@@ -12,23 +12,34 @@
 //!   accounts 0-13), so the old account-level read was a constant 0.
 //!   When a position lacks the field the sum cannot be trusted and
 //!   PnL is `None` (the frontend shows —).
-//! - No order placement in this phase.
+//! - Orders (Lighter trading integration): DLL signing via the
+//!   official lighter-go shared library (sidecar, lazy-loaded,
+//!   SHA256-verified) + REST `sendTx` submit, order reads
+//!   (`accountActiveOrders` / `accountOrders` /
+//!   `accountInactiveOrders`, auth-token required) and fills
+//!   (`/api/v1/trades`). `supports_trading()` stays false until a
+//!   real-machine minimal order passes.
 
 pub mod catalog;
+pub mod order;
 pub mod rest;
+pub mod sign;
 pub mod stream;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use self::order::MarketPrecision;
+use self::sign::LighterSigner;
 use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, LivePosition};
 use crate::market::reconcile::ReconcileState;
+use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{CredentialField, CredentialKind, StreamPlan, Venue, VenueCtx};
 
@@ -78,6 +89,10 @@ pub struct LighterAdapter {
     id: String,
     network: LighterNetwork,
     account_index: u64,
+    /// The API key index, for the nonce URL and the signer.
+    api_key_index: i32,
+    /// The lazily loaded DLL signer (sidecar, SHA256-verified).
+    signer: Arc<LighterSigner>,
     account_id: String,
     http: reqwest::Client,
     bus: EventBus,
@@ -97,6 +112,15 @@ pub struct LighterAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
+    /// The order store (cloid -> order id resolution for cancel
+    /// and query paths, same as Arcus).
+    orders: Arc<OrderStore>,
+    /// Cool-down after a 429/5xx: order calls fail fast until it
+    /// expires (same as Arcus).
+    cool_until: Mutex<Option<Instant>>,
+    /// Per-symbol order precision, from /api/v1/orderBookDetails
+    /// (session cache; decimals are static).
+    precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
 }
 
 impl LighterAdapter {
@@ -104,15 +128,20 @@ impl LighterAdapter {
         id: &str,
         network: LighterNetwork,
         account_index: u64,
+        api_key_index: i32,
+        signer: Arc<LighterSigner>,
         account_id: String,
         bus: EventBus,
         live: Arc<RwLock<HashMap<String, AccountLive>>>,
+        orders: Arc<OrderStore>,
         reconcile: Arc<ReconcileState>,
     ) -> Self {
         Self {
             id: id.to_string(),
             network,
             account_index,
+            api_key_index,
+            signer,
             account_id,
             http: crate::net::shared_http_client(),
             bus,
@@ -126,6 +155,9 @@ impl LighterAdapter {
             last_rest_rtt: Mutex::new(None),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
+            orders,
+            cool_until: Mutex::new(None),
+            precision: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -284,13 +316,36 @@ impl Venue for LighterVenue {
             .get("account_index")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| "保存的凭证缺少 Account Index".to_string())?;
+        let api_key_index = creds
+            .get("api_key_index")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "保存的凭证缺少 API Key Index".to_string())?
+            as i32;
+        let api_key = creds
+            .get("api_key_private_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "保存的凭证缺少 API Key 私钥".to_string())?;
+        // Normalize (80 hex chars, 0x-prefixed lowercase) here so a
+        // bad key fails at build, not at the first order. The signer
+        // itself is only created — the DLL is not touched until the
+        // first order / cancel / authenticated query.
+        let api_key = sign::normalize_api_key(api_key)?;
+        let signer = Arc::new(LighterSigner::new(
+            self.network.chain_id() as i32,
+            api_key_index,
+            index as i64,
+            api_key,
+        ));
         Ok(Arc::new(LighterAdapter::new(
             self.id,
             self.network,
             index,
+            api_key_index,
+            signer,
             ctx.account_id.clone(),
             ctx.bus.clone(),
             ctx.live.clone(),
+            ctx.orders.clone(),
             ctx.reconcile.clone(),
         )))
     }

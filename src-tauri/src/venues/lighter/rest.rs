@@ -12,7 +12,9 @@ use serde_json::Value;
 use super::{LighterAdapter, LighterNetwork, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
-use crate::core::types::{AccountLive, Balance, LivePosition, Order, OrderRequest, Position};
+use crate::core::types::{
+    AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
+};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -141,7 +143,7 @@ impl LighterAdapter {
         }
         self.publish_live();
     }
-    fn symbol_for(&self, market_id: u64) -> String {
+    pub(crate) fn symbol_for(&self, market_id: u64) -> String {
         self.symbols
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -346,6 +348,108 @@ impl LighterAdapter {
             self.poll_account().await;
         }
     }
+    /// 429/5xx cool-down (same as Arcus): order calls fail fast
+    /// until it lapses.
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_some_and(|u| Instant::now() < u) {
+            return Err(VenueError::Rejected {
+                code: Some(429),
+                msg: "Lighter 触发限流，冷却中，请 2 分钟后再试".to_string(),
+            });
+        }
+        Ok(())
+    }
+    /// Record a 2-minute cool-down after a 429/5xx.
+    fn note_cool(&self) {
+        *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + Duration::from_secs(super::order::COOL_DOWN_SECS));
+    }
+    /// The `{code, message}` envelope: a non-200 code is a
+    /// rejection (e.g. 20001: auth missing).
+    fn ensure_code_ok(v: &Value) -> VenueResult<()> {
+        match v.get("code").and_then(|c| c.as_i64()) {
+            Some(200) | None => Ok(()),
+            Some(code) => Err(VenueError::Rejected {
+                code: Some(code),
+                msg: v["message"]
+                    .as_str()
+                    .unwrap_or("Lighter 接口返回错误")
+                    .to_string(),
+            }),
+        }
+    }
+    /// Parse a response body as JSON, enforcing the
+    /// `{code, message}` envelope. 429/5xx notes the cool-down
+    /// before the error is returned.
+    async fn json_body(&self, resp: reqwest::Response) -> VenueResult<Value> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| crate::net::http_error(&e))
+            .map_err(VenueError::transport)?;
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.note_cool();
+        }
+        if !status.is_success() {
+            return Err(super::order::map_order_error(status, &text));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| VenueError::transport(format!("Lighter 响应不是有效 JSON（{e}）")))?;
+        Self::ensure_code_ok(&v)?;
+        Ok(v)
+    }
+    /// One authenticated GET (order reads): the Authorization header
+    /// carries a fresh auth token from the DLL. A token failure is
+    /// pre-send (the read was never sent).
+    pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
+        let token = self.signer.auth_token().map_err(VenueError::rejected)?;
+        let url = format!("{}{}", self.network.rest_base(), path);
+        let resp =
+            crate::net::send_read(|| self.http.get(&url).header("Authorization", token.clone()))
+                .await
+                .map_err(VenueError::transport)?;
+        self.json_body(resp).await
+    }
+    /// One public GET (nextNonce, orderBookDetails, trades).
+    pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
+        let url = format!("{}{}", self.network.rest_base(), path);
+        let resp = crate::net::send_read(|| self.http.get(&url))
+            .await
+            .map_err(VenueError::transport)?;
+        self.json_body(resp).await
+    }
+    /// One sendTx POST (form `tx_type` + `tx_info`). Sent once,
+    /// plainly — never retried: a retried write can execute twice.
+    /// A transport failure is `UnknownOutcome` (the tx may have
+    /// been accepted). Returns the accepted tx hash.
+    pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+        let url = format!("{}/api/v1/sendTx", self.network.rest_base());
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .form(&[
+                ("tx_type", tx_type.to_string()),
+                ("tx_info", tx_info.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                VenueError::UnknownOutcome(format!(
+                    "Lighter sendTx 发送失败：{}",
+                    crate::net::http_error(&e)
+                ))
+            })?;
+        let v = self.json_body(resp).await?;
+        v.get("tx_hash")
+            .and_then(|h| h.as_str())
+            .map(|h| h.to_string())
+            .ok_or_else(|| {
+                VenueError::UnknownOutcome("Lighter sendTx 响应缺少 tx_hash".to_string())
+            })
+    }
 }
 
 #[async_trait]
@@ -408,20 +512,32 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
-        Err(VenueError::unsupported("查询持仓单"))
+        self.open_orders_lighter().await
     }
 
-    async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
-        Err(VenueError::unsupported("下单"))
+    async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.place_order_lighter(req).await
     }
 
     async fn cancel_order(
         &self,
         _account_id: &str,
-        _order_id: &str,
-        _symbol: &str,
+        order_id: &str,
+        symbol: &str,
     ) -> VenueResult<()> {
-        Err(VenueError::unsupported("撤单"))
+        self.cancel_order_lighter(order_id, symbol).await
+    }
+
+    async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+        self.query_order_by_cloid_lighter(cloid).await
+    }
+
+    async fn query_order_by_oid(&self, _account_id: &str, oid: u64) -> VenueResult<OrderInfo> {
+        self.query_order_by_oid_lighter(oid).await
+    }
+
+    async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.query_fills_lighter(cloid).await
     }
 
     async fn run(&self) {
@@ -503,11 +619,41 @@ mod tests {
             "lighter",
             LighterNetwork::Mainnet,
             0,
+            4,
+            Arc::new(crate::venues::lighter::sign::LighterSigner::new(
+                304,
+                4,
+                0,
+                format!("0x{}", "11".repeat(40)),
+            )),
             "acc-1".to_string(),
             EventBus::new(16),
             Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(ReconcileState::new()),
         )
+    }
+
+    #[test]
+    fn ensure_code_ok_rejects_the_auth_missing_envelope() {
+        // 20001: the order reads need an auth token (verified live
+        // 2026-11-28) — a 200 HTTP with this code is a rejection.
+        let v = serde_json::json!({"code":20001,"message":"invalid param : auth query param and Authorization header are empty"});
+        let e = LighterAdapter::ensure_code_ok(&v).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                VenueError::Rejected {
+                    code: Some(20001),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.pre_send());
+        // code 200 passes; a missing code passes.
+        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({"code":200})).is_ok());
+        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({})).is_ok());
     }
 
     #[test]

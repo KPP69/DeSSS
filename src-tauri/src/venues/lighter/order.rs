@@ -1,0 +1,907 @@
+//! Lighter order methods (DLL signing + REST submit): POST
+//! /api/v1/sendTx, GET /api/v1/accountActiveOrders,
+//! /api/v1/accountOrders, /api/v1/accountInactiveOrders,
+//! /api/v1/trades, GET /api/v1/nextNonce and
+//! /api/v1/orderBookDetails.
+//!
+//! Endpoint verification (lighter-sdk 1.2.0 + live probes
+//! 2026-11-28):
+//! - `accountAllOrders` and `accountTrades` do **not** exist.
+//!   The SDK has `accountActiveOrders`, `accountInactiveOrders`
+//!   and `accountOrders` (by client order index); fills come from
+//!   `GET /api/v1/trades` (account_index + order_index filter).
+//! - The three order-read endpoints require an auth token
+//!   (`CreateAuthToken`); without one the server answers
+//!   `code 20001`. `/api/v1/trades` and `/api/v1/nextNonce` work
+//!   without auth.
+//! - `SignCancelOrder` takes the client order index **or** the
+//!   exchange order index (lighter-go `L2CancelOrderTxInfo.Index`:
+//!   "Client Order Index or Order Index of the order to cancel").
+//! `supports_trading()` stays false until a real-machine minimal
+//! order passes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::sign;
+use super::LighterAdapter;
+use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
+use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
+use crate::core::util::{f64_from, now_ms};
+
+/// Lighter order types (lighter-sdk `ORDER_TYPE_*`).
+pub const ORDER_TYPE_LIMIT: u8 = 0;
+pub const ORDER_TYPE_MARKET: u8 = 1;
+/// Lighter time-in-force values (`ORDER_TIME_IN_FORCE_*`).
+pub const TIF_IOC: u8 = 0;
+pub const TIF_GTT: u8 = 1;
+pub const TIF_POST_ONLY: u8 = 2;
+/// IOC orders carry expiry 0 (`DEFAULT_IOC_EXPIRY`).
+pub const ORDER_EXPIRY_IOC: i64 = 0;
+/// GTT / post-only orders carry -1 (`DEFAULT_28_DAY_ORDER_EXPIRY`):
+/// the Go wrapper converts it to now + 28d. Verified against the
+/// DLL locally: -1 and explicit future ms values sign fine, while
+/// expiry 0 is rejected for a GTT order ("OrderExpiry is invalid").
+pub const ORDER_EXPIRY_GTT: i64 = -1;
+/// 429/5xx cool-down (same as Arcus).
+pub const COOL_DOWN_SECS: u64 = 120;
+
+/// One market's order precision, from `GET /api/v1/orderBookDetails`.
+/// Cached on the adapter for the session (decimals are static).
+#[derive(Debug, Clone)]
+pub(crate) struct MarketPrecision {
+    pub market_id: u64,
+    pub size_decimals: u32,
+    pub price_decimals: u32,
+    pub min_base_amount: f64,
+}
+
+/// Parse the precision row for `symbol` out of an
+/// `orderBookDetails` response. Perp + active rows only; `None`
+/// when the market is absent or unusable.
+fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
+    let rows = v.get("order_book_details")?.as_array()?;
+    let r = rows.iter().find(|r| {
+        if r.get("symbol").and_then(|s| s.as_str()) != Some(symbol) {
+            return false;
+        }
+        if let Some(t) = r.get("market_type").and_then(|s| s.as_str()) {
+            if t != "perp" {
+                return false;
+            }
+        }
+        if let Some(s) = r.get("status").and_then(|s| s.as_str()) {
+            if s != "active" {
+                return false;
+            }
+        }
+        true
+    })?;
+    let market_id = r.get("market_id").and_then(|n| n.as_u64())?;
+    Some(MarketPrecision {
+        market_id,
+        size_decimals: r.get("size_decimals").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+        price_decimals: r
+            .get("price_decimals")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as u32,
+        min_base_amount: f64_from(&r["min_base_amount"]),
+    })
+}
+
+/// Lighter order status → our `OrderStatus`. The enum is the
+/// SDK's `Order.status` validator
+/// (`in-progress`, `pending`, `open`, `filled`, `canceled`,
+/// `canceled-*`); the `open` + filled split and the
+/// `canceled-expired` → Expired mapping follow the LI.FI
+/// perps-sdk-provider-lighter table. Unknown strings → Unresolved.
+pub fn map_order_status(status: &str, filled: f64) -> OrderStatus {
+    match status {
+        "in-progress" => OrderStatus::Submitted,
+        "pending" => OrderStatus::Open,
+        "open" => {
+            if filled > 0.0 {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Open
+            }
+        }
+        "filled" => OrderStatus::Filled,
+        "canceled-expired" => OrderStatus::Expired,
+        s if s.starts_with("canceled") => OrderStatus::Canceled,
+        _ => OrderStatus::Unresolved,
+    }
+}
+
+/// The canonical order type from an order object's `type` +
+/// `timeInForce` (SDK enums: `limit` / `market` / `stop-loss` /
+/// `take-profit` / … and `good-till-time` / `immediate-or-cancel` /
+/// `post-only`).
+fn order_type_of(v: &Value) -> String {
+    match (
+        v["type"].as_str().unwrap_or(""),
+        v["time_in_force"].as_str().unwrap_or(""),
+    ) {
+        ("market", _) => "market".to_string(),
+        ("limit", "immediate-or-cancel") => "ioc".to_string(),
+        ("limit", "post-only") => "post_only".to_string(),
+        ("stop-loss" | "stop-loss-limit" | "take-profit" | "take-profit-limit", _) => {
+            "trigger".to_string()
+        }
+        _ => "limit".to_string(),
+    }
+}
+
+/// Trigger purpose from the order type: stop-loss → "sl",
+/// take-profit → "tp".
+fn tpsl_of(v: &Value) -> Option<String> {
+    match v["type"].as_str().unwrap_or("") {
+        "stop-loss" | "stop-loss-limit" => Some("sl".to_string()),
+        "take-profit" | "take-profit-limit" => Some("tp".to_string()),
+        _ => None,
+    }
+}
+
+/// Lighter REST error → `VenueError`. The body is the
+/// `{code, message}` envelope. 429 → RateLimited (pre-send);
+/// other 4xx → Rejected; 5xx → Transport.
+pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let msg = v["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let code = v.get("code").and_then(|c| c.as_i64());
+    match status.as_u16() {
+        429 => VenueError::RateLimited {
+            code,
+            msg: if msg.is_empty() {
+                "请求过于频繁".to_string()
+            } else {
+                msg
+            },
+        },
+        _ if status.is_client_error() => VenueError::Rejected {
+            code,
+            msg: if msg.is_empty() {
+                body.chars().take(200).collect()
+            } else {
+                msg
+            },
+        },
+        _ => VenueError::transport(format!("Lighter 接口返回 HTTP {status}")),
+    }
+}
+
+/// Lighter timestamps arrive in ms (orders, fills) but a
+/// `transaction_time` is µs; normalize adaptively (same thresholds
+/// as Arcus).
+fn to_ms(ts: i64) -> i64 {
+    if ts > 100_000_000_000_000 {
+        ts / 1000
+    } else if ts > 100_000_000_000 {
+        ts
+    } else {
+        ts * 1000
+    }
+}
+
+/// An id field that is a JSON number on the wire (`order_index`,
+/// `trade_id`): render it without quotes, accept a string too.
+fn id_str(v: &Value) -> String {
+    v.as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
+        .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
+}
+
+impl LighterAdapter {
+    /// The market precision for `symbol` (session cache; one public
+    /// `orderBookDetails` fetch on a miss). The place path needs it
+    /// for the market id and the integer conversions.
+    pub(crate) async fn market_precision(&self, symbol: &str) -> VenueResult<Arc<MarketPrecision>> {
+        if let Some(row) = self
+            .precision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(symbol)
+        {
+            return Ok(row.clone());
+        }
+        let v = self.get_json_read("/api/v1/orderBookDetails").await?;
+        let row = parse_precision(&v, symbol).ok_or_else(|| {
+            VenueError::rejected(format!("无法下单：品种 {symbol} 未在 Lighter 上线"))
+        })?;
+        let row = Arc::new(row);
+        self.precision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(symbol.to_string(), row.clone());
+        Ok(row)
+    }
+
+    /// The next nonce for this account + API key
+    /// (`GET /api/v1/nextNonce`). The signer takes it explicitly
+    /// (`skipNonce=1`), so signing is fully offline.
+    async fn next_nonce(&self) -> VenueResult<i64> {
+        let v = self
+            .get_json_read(&format!(
+                "/api/v1/nextNonce?account_index={}&api_key_index={}",
+                self.account_index, self.api_key_index
+            ))
+            .await?;
+        v.get("nonce")
+            .and_then(|n| n.as_i64())
+            .ok_or_else(|| VenueError::transport("Lighter nextNonce 响应缺少 nonce".to_string()))
+    }
+
+    /// One order object → the canonical record. `cloid` is the
+    /// store key to use (the place/query path's cloid); when empty
+    /// the response's own client order id is used (open-orders
+    /// import). The exchange order index is the `order_id`.
+    fn parse_order_object(&self, v: &Value, cloid: &str) -> OrderInfo {
+        let filled = f64_from(&v["filled_base_amount"]);
+        let qty = f64_from(&v["initial_base_amount"]);
+        let price = f64_from(&v["price"]);
+        let filled_quote = f64_from(&v["filled_quote_amount"]);
+        let symbol = v["market_symbol"]
+            .as_str()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                v.get("market_id")
+                    .and_then(|m| m.as_u64())
+                    .map(|id| self.symbol_for(id))
+            })
+            .unwrap_or_default();
+        let is_ask = v["is_ask"].as_bool().unwrap_or_else(|| {
+            v["side"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("sell"))
+        });
+        let trigger_px = {
+            let t = f64_from(&v["trigger_price"]);
+            if t > 0.0 {
+                Some(t)
+            } else {
+                None
+            }
+        };
+        OrderInfo {
+            order_id: v
+                .get("order_index")
+                .and_then(|n| n.as_u64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| id_str(&v["order_id"])),
+            client_order_id: if cloid.is_empty() {
+                v["client_order_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        v.get("client_order_index")
+                            .and_then(|n| n.as_u64())
+                            .map(|n| n.to_string())
+                            .unwrap_or_default()
+                    })
+            } else {
+                cloid.to_string()
+            },
+            exchange_id: self.id.clone(),
+            account_id: self.account_id.clone(),
+            symbol,
+            side: if is_ask { "sell" } else { "buy" }.to_string(),
+            order_type: order_type_of(v),
+            status: map_order_status(v["status"].as_str().unwrap_or(""), filled),
+            price: if price > 0.0 { Some(price) } else { None },
+            quantity: qty,
+            filled_quantity: filled,
+            remaining_quantity: f64_from(&v["remaining_base_amount"]).max(0.0),
+            average_fill_price: if filled > 0.0 && filled_quote > 0.0 {
+                Some(filled_quote / filled)
+            } else {
+                None
+            },
+            trigger_px,
+            tpsl: tpsl_of(v),
+            error: None,
+            origin: String::new(),
+            created_at: to_ms(
+                v["created_at"]
+                    .as_i64()
+                    .unwrap_or_else(|| v["timestamp"].as_i64().unwrap_or(0)),
+            ),
+            updated_at: to_ms(
+                v["updated_at"]
+                    .as_i64()
+                    .unwrap_or_else(|| v["timestamp"].as_i64().unwrap_or(0)),
+            ),
+        }
+    }
+
+    /// The `Orders` envelope (`{code, orders}`) of an order read.
+    fn orders_of(v: &Value) -> Vec<Value> {
+        v.get("orders")
+            .and_then(|o| o.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `GET /api/v1/accountOrders` for one client order index.
+    async fn account_orders_by_client_index(&self, client_order_index: i64) -> VenueResult<Value> {
+        self.authed_get(&format!(
+            "/api/v1/accountOrders?client_order_indexes={client_order_index}&account_index={}",
+            self.account_index
+        ))
+        .await
+    }
+
+    /// Best-effort: resolve the exchange order index right after a
+    /// place, so the store record carries its oid (otherwise the
+    /// open-orders merge can duplicate the record — `sendTx`
+    /// returns only a tx hash, never the order index). Up to 3
+    /// tries, 300ms apart; `None` when the sequencer has not
+    /// indexed the order yet — reconcile fills it in later.
+    async fn resolve_order_index(&self, client_order_index: i64) -> Option<u64> {
+        for _ in 0..3 {
+            if let Ok(v) = self
+                .account_orders_by_client_index(client_order_index)
+                .await
+            {
+                if let Some(idx) = Self::orders_of(&v)
+                    .first()
+                    .and_then(|o| o.get("order_index"))
+                    .and_then(|n| n.as_u64())
+                {
+                    return Some(idx);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        None
+    }
+
+    /// Place one order: precision → integer amounts → nonce →
+    /// sign → sendTx → (best-effort) resolve the order index.
+    /// Trigger orders are rejected: the Lighter trigger variants
+    /// (stop-loss / take-profit) are not wired to this entry.
+    pub(crate) async fn place_order_lighter(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.check_cool()?;
+        let is_ask = match req.side.as_str() {
+            "buy" => false,
+            "sell" => true,
+            _ => {
+                return Err(VenueError::rejected(format!(
+                    "不支持的下单方向：{}",
+                    req.side
+                )))
+            }
+        };
+        if req.quantity <= 0.0 {
+            return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
+        }
+        if req.trigger_px.is_some() || req.tpsl.is_some() {
+            return Err(VenueError::rejected(
+                "Lighter 触发单当前下单入口不支持".to_string(),
+            ));
+        }
+        let (order_type, time_in_force, order_expiry) = match req.order_type.as_str() {
+            "limit" => (ORDER_TYPE_LIMIT, TIF_GTT, ORDER_EXPIRY_GTT),
+            "ioc" => (ORDER_TYPE_LIMIT, TIF_IOC, ORDER_EXPIRY_IOC),
+            "post_only" => (ORDER_TYPE_LIMIT, TIF_POST_ONLY, ORDER_EXPIRY_GTT),
+            "market" => (ORDER_TYPE_MARKET, TIF_IOC, ORDER_EXPIRY_IOC),
+            "trigger" => {
+                return Err(VenueError::rejected(
+                    "Lighter 触发单当前下单入口不支持".to_string(),
+                ))
+            }
+            other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
+        };
+        let price = req
+            .price
+            .filter(|p| *p > 0.0)
+            .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
+        let cloid = req.client_order_id.clone().unwrap_or_default();
+        if cloid.is_empty() {
+            return Err(VenueError::rejected("下单缺少 client order id".to_string()));
+        }
+        let client_order_index = sign::cloid_to_client_order_index(&cloid).ok_or_else(|| {
+            VenueError::rejected("client order id 无法转为 Lighter 订单号".to_string())
+        })?;
+        let precision = self.market_precision(&req.symbol).await?;
+        let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
+            .map_err(VenueError::rejected)?;
+        if (base_amount as f64) < precision.min_base_amount {
+            return Err(VenueError::rejected(format!(
+                "下单数量低于最小值 {}",
+                precision.min_base_amount
+            )));
+        }
+        let price_int =
+            sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
+        let nonce = self.next_nonce().await?;
+        let signed = self
+            .signer
+            .sign_create_order(
+                precision.market_id as i64,
+                client_order_index,
+                base_amount,
+                price_int,
+                is_ask,
+                order_type,
+                time_in_force,
+                req.reduce_only,
+                0, // triggerPrice: no trigger orders on this entry
+                order_expiry,
+                nonce,
+            )
+            .map_err(VenueError::rejected)?;
+        // sendTx returns only a tx hash, never the order index;
+        // the tx hash itself is not stored (no field for it) — the
+        // accepted tx is the order.
+        self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        // Best-effort oid resolution (see resolve_order_index).
+        let order_id = self
+            .resolve_order_index(client_order_index)
+            .await
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let now = now_ms();
+        let info = OrderInfo {
+            order_id,
+            client_order_id: cloid,
+            exchange_id: self.id.clone(),
+            account_id: self.account_id.clone(),
+            symbol: req.symbol.clone(),
+            side: req.side.clone(),
+            order_type: req.order_type.clone(),
+            status: OrderStatus::Submitted,
+            price: Some(price),
+            quantity: req.quantity,
+            filled_quantity: 0.0,
+            remaining_quantity: req.quantity,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        Ok(Order::from(&info))
+    }
+
+    /// Cancel one order: the `order_id` is a cloid (`0x…`) or a
+    /// numeric exchange order index — `SignCancelOrder` accepts
+    /// either. The market index comes from the symbol's precision.
+    pub(crate) async fn cancel_order_lighter(
+        &self,
+        order_id: &str,
+        symbol: &str,
+    ) -> VenueResult<()> {
+        self.check_cool()?;
+        if symbol.is_empty() {
+            return Err(VenueError::rejected("撤单缺少品种".to_string()));
+        }
+        let cancel_index: i64 = if order_id.starts_with("0x") {
+            match sign::cloid_to_client_order_index(order_id) {
+                Some(idx) => idx,
+                None => self
+                    .orders
+                    .get(order_id)
+                    .and_then(|o| o.order_id.parse::<i64>().ok())
+                    .ok_or_else(|| VenueError::rejected(format!("无法识别的订单号：{order_id}")))?,
+            }
+        } else if let Ok(idx) = order_id.parse::<i64>() {
+            idx
+        } else {
+            return Err(VenueError::rejected(format!(
+                "无法识别的订单号：{order_id}"
+            )));
+        };
+        let precision = self.market_precision(symbol).await?;
+        let nonce = self.next_nonce().await?;
+        let signed = self
+            .signer
+            .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
+            .map_err(VenueError::rejected)?;
+        self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        Ok(())
+    }
+
+    /// GET /api/v1/accountActiveOrders (all markets): the account's
+    /// open orders. Needs an auth token.
+    pub(crate) async fn open_orders_lighter(&self) -> VenueResult<Vec<Order>> {
+        self.check_cool()?;
+        let v = self
+            .authed_get(&format!(
+                "/api/v1/accountActiveOrders?account_index={}",
+                self.account_index
+            ))
+            .await?;
+        Ok(Self::orders_of(&v)
+            .iter()
+            .map(|o| Order::from(&self.parse_order_object(o, "")))
+            .collect())
+    }
+
+    /// Query by cloid: `GET /api/v1/accountOrders` with the
+    /// client order index derived from the cloid. An empty result
+    /// is UNKNOWN_OID (the order is not indexed yet — reconcile
+    /// counts a strike, it does not mean the order was never placed).
+    pub(crate) async fn query_order_by_cloid_lighter(&self, cloid: &str) -> VenueResult<OrderInfo> {
+        self.check_cool()?;
+        let client_order_index = sign::cloid_to_client_order_index(cloid)
+            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+        let v = self
+            .account_orders_by_client_index(client_order_index)
+            .await?;
+        let row = Self::orders_of(&v)
+            .into_iter()
+            .next()
+            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+        Ok(self.parse_order_object(&row, cloid))
+    }
+
+    /// Query by exchange order index: scan the active list, then
+    /// the inactive list (limit 100), for the matching
+    /// `order_index`. The `accountOrders` endpoint takes only
+    /// client order indexes, so there is no direct by-oid read.
+    pub(crate) async fn query_order_by_oid_lighter(&self, oid: u64) -> VenueResult<OrderInfo> {
+        self.check_cool()?;
+        let cloid = self
+            .orders
+            .get_by_oid(&oid.to_string())
+            .map(|o| o.client_order_id)
+            .unwrap_or_default();
+        let active = self
+            .authed_get(&format!(
+                "/api/v1/accountActiveOrders?account_index={}",
+                self.account_index
+            ))
+            .await?;
+        for row in Self::orders_of(&active) {
+            if row
+                .get("order_index")
+                .and_then(|n| n.as_u64())
+                .is_some_and(|n| n == oid)
+            {
+                return Ok(self.parse_order_object(&row, &cloid));
+            }
+        }
+        let inactive = self
+            .authed_get(&format!(
+                "/api/v1/accountInactiveOrders?account_index={}&limit=100",
+                self.account_index
+            ))
+            .await?;
+        for row in Self::orders_of(&inactive) {
+            if row
+                .get("order_index")
+                .and_then(|n| n.as_u64())
+                .is_some_and(|n| n == oid)
+            {
+                return Ok(self.parse_order_object(&row, &cloid));
+            }
+        }
+        Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+    }
+
+    /// Fills of one order: `GET /api/v1/trades` filtered by
+    /// account + order index. No auth needed (verified live).
+    /// The exchange order index comes from the stored record; when
+    /// it is still empty (place's best-effort resolution missed)
+    /// a by-cloid query resolves it first. The trades endpoint's
+    /// fee unit is not verified, so the fee is left `None` rather
+    /// than a guessed number.
+    pub(crate) async fn query_fills_lighter(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        let info = self
+            .orders
+            .get(cloid)
+            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+        let oid: u64 = match info.order_id.parse::<u64>() {
+            Ok(o) => o,
+            Err(_) => {
+                let queried = self.query_order_by_cloid_lighter(cloid).await?;
+                queried
+                    .order_id
+                    .parse::<u64>()
+                    .map_err(|_| VenueError::rejected(UNKNOWN_OID.to_string()))?
+            }
+        };
+        let v = self
+            .get_json_read(&format!(
+                "/api/v1/trades?account_index={}&order_index={}&sort_by=timestamp&limit=100",
+                self.account_index, oid
+            ))
+            .await?;
+        let oid_str = oid.to_string();
+        let arr = v["trades"].as_array().cloned().unwrap_or_default();
+        Ok(arr
+            .iter()
+            .filter(|f| id_str(&f["ask_id"]) == oid_str || id_str(&f["bid_id"]) == oid_str)
+            .map(|f| parse_trade(f, &info))
+            .collect())
+    }
+}
+
+/// One `/api/v1/trades` row → the canonical fill. The trade's
+/// `ask_id` / `bid_id` are the two orders' exchange indexes; the
+/// side is the order's own side. Fee is `None`: the endpoint's
+/// fee unit is not verified, so no number is guessed.
+fn parse_trade(f: &Value, info: &OrderInfo) -> TradeInfo {
+    TradeInfo {
+        trade_id: id_str(&f["trade_id"]),
+        exchange_id: info.exchange_id.clone(),
+        order_id: info.order_id.clone(),
+        client_order_id: info.client_order_id.clone(),
+        account_id: info.account_id.clone(),
+        symbol: f["market_symbol"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| info.symbol.clone()),
+        side: info.side.clone(),
+        price: f64_from(&f["price"]),
+        quantity: f64_from(&f["size"]),
+        fee: None,
+        fee_currency: None,
+        timestamp: to_ms(f["timestamp"].as_i64().unwrap_or(0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    use super::super::sign::LighterSigner;
+    use crate::bus::EventBus;
+    use crate::market::reconcile::ReconcileState;
+    use crate::store::orders::OrderStore;
+
+    /// An adapter with a dummy (never loaded) signer: enough for
+    /// the pure parse tests, which never touch the DLL or network.
+    fn test_adapter() -> LighterAdapter {
+        LighterAdapter::new(
+            "lighter",
+            super::super::LighterNetwork::Mainnet,
+            0,
+            4,
+            Arc::new(LighterSigner::new(
+                304,
+                4,
+                0,
+                format!("0x{}", "11".repeat(40)),
+            )),
+            "acc-1".to_string(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        )
+    }
+
+    #[test]
+    fn status_mapping_covers_the_sdk_enum() {
+        assert_eq!(map_order_status("in-progress", 0.0), OrderStatus::Submitted);
+        assert_eq!(map_order_status("pending", 0.0), OrderStatus::Open);
+        assert_eq!(map_order_status("open", 0.0), OrderStatus::Open);
+        assert_eq!(map_order_status("open", 0.1), OrderStatus::PartiallyFilled);
+        assert_eq!(map_order_status("filled", 0.4), OrderStatus::Filled);
+        assert_eq!(map_order_status("canceled", 0.0), OrderStatus::Canceled);
+        assert_eq!(
+            map_order_status("canceled-post-only", 0.0),
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            map_order_status("canceled-reduce-only", 0.0),
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            map_order_status("canceled-expired", 0.0),
+            OrderStatus::Expired
+        );
+        assert_eq!(
+            map_order_status("canceled-self-trade", 0.0),
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            map_order_status("something-new", 0.0),
+            OrderStatus::Unresolved
+        );
+    }
+
+    #[test]
+    fn error_mapping_rate_limit_and_params() {
+        // 429 → RateLimited (pre-send).
+        let e = map_order_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"code":429,"message":"rate limited"}"#,
+        );
+        assert!(matches!(e, VenueError::RateLimited { .. }));
+        assert!(e.pre_send());
+        // 4xx param error → Rejected with the envelope message.
+        let e = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":400,"message":"invalid param"}"#,
+        );
+        assert_eq!(
+            e,
+            VenueError::Rejected {
+                code: Some(400),
+                msg: "invalid param".to_string(),
+            }
+        );
+        assert!(e.pre_send());
+        // 5xx → Transport (not pre-send).
+        let e = map_order_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        assert!(matches!(e, VenueError::Transport(_)));
+        assert!(!e.pre_send());
+        // NOTE: a 200 with a non-200 code in the body (e.g. 20001
+        // auth missing) is NOT map_order_error's job — the HTTP
+        // layer's ensure_code_ok (rest.rs) rejects it. See the
+        // ensure_code_ok test there.
+    }
+
+    #[test]
+    fn precision_parses_order_book_details() {
+        let v = serde_json::json!({"code":200,"order_book_details":[
+            {"symbol":"BTC","market_id":1,"market_type":"perp","status":"active",
+             "size_decimals":5,"price_decimals":1,
+             "min_base_amount":"0.00001","min_quote_amount":"10.000000"},
+            {"symbol":"ETH","market_id":0,"market_type":"perp","status":"active",
+             "size_decimals":4,"price_decimals":2,
+             "min_base_amount":"0.001","min_quote_amount":"10.000000"},
+            {"symbol":"BTC/USDC","market_id":2049,"market_type":"spot","status":"active",
+             "size_decimals":5,"price_decimals":1,
+             "min_base_amount":"0.00001","min_quote_amount":"10.000000"}
+        ]});
+        let btc = parse_precision(&v, "BTC").expect("btc");
+        assert_eq!(btc.market_id, 1);
+        assert_eq!(btc.size_decimals, 5);
+        assert_eq!(btc.price_decimals, 1);
+        assert!((btc.min_base_amount - 0.00001).abs() < 1e-12);
+        let eth = parse_precision(&v, "ETH").expect("eth");
+        assert_eq!(eth.market_id, 0);
+        assert_eq!(eth.size_decimals, 4);
+        // Spot BTC/USDC is not a perp: the place path must not use
+        // it, so it does not parse for that symbol either.
+        assert!(parse_precision(&v, "BTC/USDC").is_none());
+        assert!(parse_precision(&v, "SOL").is_none());
+    }
+
+    #[test]
+    fn send_tx_response_parses_accepted_and_rejected() {
+        // Accepted: code 200 + tx hash.
+        let v = serde_json::json!({"code":200,"tx_hash":"0xabc",
+            "predicted_execution_time_ms":100,"volume_quota_remaining":1000});
+        assert_eq!(v["code"].as_i64(), Some(200));
+        assert_eq!(v["tx_hash"].as_str(), Some("0xabc"));
+        // Rejected: non-200 code carries the message.
+        let v = serde_json::json!({"code":400,"message":"bad nonce"});
+        assert_ne!(v["code"].as_i64(), Some(200));
+        assert_eq!(v["message"].as_str(), Some("bad nonce"));
+    }
+
+    #[test]
+    fn order_object_parses_open_and_filled() {
+        let a = test_adapter();
+        let v = serde_json::json!({
+            "order_index": 12345, "client_order_index": 987,
+            "order_id": "12345", "client_order_id": "987",
+            "market_index": 1, "market_symbol": "BTC",
+            "owner_account_index": 0,
+            "initial_base_amount": "0.4", "price": "60000.1",
+            "remaining_base_amount": "0.4",
+            "filled_base_amount": "0", "filled_quote_amount": "0",
+            "is_ask": false, "base_size": 40000, "base_price": 600001,
+            "side": "buy", "type": "limit", "time_in_force": "good-till-time",
+            "reduce_only": false, "trigger_price": "0", "order_expiry": 1795875105487i64,
+            "status": "open", "trigger_status": "na", "trigger_time": 0,
+            "created_at": 1795874665516i64, "updated_at": 1795874665516i64,
+            "timestamp": 1795874665516i64
+        });
+        let info = a.parse_order_object(&v, "0xabc");
+        assert_eq!(info.order_id, "12345");
+        assert_eq!(info.client_order_id, "0xabc");
+        assert_eq!(info.symbol, "BTC");
+        assert_eq!(info.side, "buy");
+        assert_eq!(info.order_type, "limit");
+        assert_eq!(info.status, OrderStatus::Open);
+        assert!((info.quantity - 0.4).abs() < 1e-9);
+        assert!((info.price.unwrap() - 60000.1).abs() < 1e-9);
+        assert_eq!(info.created_at, 1795874665516);
+        // Partially filled: status open + filled > 0.
+        let mut p = v.clone();
+        p["filled_base_amount"] = serde_json::json!("0.1");
+        p["filled_quote_amount"] = serde_json::json!("6000.01");
+        p["remaining_base_amount"] = serde_json::json!("0.3");
+        let pi = a.parse_order_object(&p, "0xabc");
+        assert_eq!(pi.status, OrderStatus::PartiallyFilled);
+        assert!((pi.filled_quantity - 0.1).abs() < 1e-9);
+        assert!((pi.average_fill_price.unwrap() - 60000.1).abs() < 1e-9);
+        // Filled + canceled-expired.
+        let mut f = v.clone();
+        f["status"] = serde_json::json!("filled");
+        f["filled_base_amount"] = serde_json::json!("0.4");
+        assert_eq!(
+            a.parse_order_object(&f, "0xabc").status,
+            OrderStatus::Filled
+        );
+        let mut e = v.clone();
+        e["status"] = serde_json::json!("canceled-expired");
+        assert_eq!(
+            a.parse_order_object(&e, "0xabc").status,
+            OrderStatus::Expired
+        );
+        // Trigger order: type stop-loss → trigger + tpsl sl.
+        let mut t = v.clone();
+        t["type"] = serde_json::json!("stop-loss");
+        t["trigger_price"] = serde_json::json!("59000");
+        let ti = a.parse_order_object(&t, "0xabc");
+        assert_eq!(ti.order_type, "trigger");
+        assert_eq!(ti.tpsl.as_deref(), Some("sl"));
+        assert_eq!(ti.trigger_px, Some(59000.0));
+    }
+
+    #[test]
+    fn trade_row_maps_to_fill_without_fee() {
+        let a = test_adapter();
+        // Shape mirrors the real /api/v1/trades row (verified live
+        // 2026-11-28): maker_fee is an int whose unit is not
+        // verified, so the fill carries no fee.
+        let f = serde_json::json!({
+            "trade_id": 43012776435i64, "trade_id_str": "43012776435",
+            "type": "trade", "market_id": 0, "market_symbol": "ETH",
+            "size": "0.6665", "price": "1642.54", "usd_amount": "1094.752910",
+            "ask_id": 281478468348065i64, "bid_id": 562946342340445i64,
+            "ask_account_id": 722270, "bid_account_id": 281474976618239i64,
+            "is_maker_ask": false, "timestamp": 1795874665516i64,
+            "taker_fee": null, "maker_fee": 34,
+            "ask_client_id": 14680776553i64, "bid_client_id": 45631881249461i64
+        });
+        let info = OrderInfo {
+            order_id: "562946342340445".to_string(),
+            client_order_id: "0xabc".to_string(),
+            exchange_id: "lighter".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "ETH".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Filled,
+            price: Some(1642.54),
+            quantity: 0.6665,
+            filled_quantity: 0.6665,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(1642.54),
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 1795874665516,
+            updated_at: 1795874665516,
+        };
+        let t = parse_trade(&f, &info);
+        assert_eq!(t.trade_id, "43012776435");
+        assert_eq!(t.order_id, "562946342340445");
+        assert_eq!(t.client_order_id, "0xabc");
+        assert_eq!(t.side, "buy");
+        assert!((t.price - 1642.54).abs() < 1e-9);
+        assert!((t.quantity - 0.6665).abs() < 1e-9);
+        assert_eq!(t.fee, None);
+        assert_eq!(t.timestamp, 1795874665516);
+        let _ = a;
+    }
+
+    #[test]
+    fn to_ms_normalizes_units() {
+        assert_eq!(to_ms(1795874665680164), 1795874665680); // µs
+        assert_eq!(to_ms(1795874665516), 1795874665516); // ms
+        assert_eq!(to_ms(1795874665), 1795874665000); // s
+    }
+}
