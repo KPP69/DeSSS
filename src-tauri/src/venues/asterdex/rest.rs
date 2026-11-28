@@ -12,7 +12,7 @@ use super::{
     AsterdexAdapter, Snapshot, ASTER_REST_URL,
 };
 use crate::bus::AppEvent;
-use crate::core::error::{VenueError, VenueResult};
+use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{
     AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
 };
@@ -124,6 +124,12 @@ fn map_order_error(status: reqwest::StatusCode, body: &str, path: &str) -> Venue
             code: Some(-5050),
             msg: "该账户未入金，AsterDEX 交易不可用".to_string(),
         };
+    }
+    if code == Some(-2013) {
+        // Unknown order (Arcus order §五.14 alignment): the
+        // UNKNOWN_OID sentinel lets reconcile count it toward the
+        // 5-strike failure, same as HL.
+        return VenueError::rejected(UNKNOWN_OID.to_string());
     }
     match status.as_u16() {
         429 => VenueError::RateLimited {
@@ -742,6 +748,16 @@ mod tests {
         ));
         assert!(e.pre_send());
         assert!(e.to_string().contains("未入金"));
+        // -2013 (unknown order) → the UNKNOWN_OID sentinel, so
+        // reconcile counts it toward the 5-strike failure (Arcus
+        // order §五.14 alignment; same as HL).
+        let e = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":-2013,"msg":"Order does not exist."}"#,
+            "/fapi/v3/order",
+        );
+        assert_eq!(e, VenueError::rejected(UNKNOWN_OID.to_string()));
+        assert!(e.pre_send());
         // A 4xx param error (-2010) → Rejected{code, msg}, verbatim.
         let e = map_order_error(
             reqwest::StatusCode::BAD_REQUEST,
