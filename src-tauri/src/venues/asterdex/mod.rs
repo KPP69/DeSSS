@@ -13,8 +13,9 @@
 //! - Orders: POST /fapi/v3/order, DELETE /fapi/v3/order,
 //!   GET /fapi/v3/openOrders, /fapi/v3/order, /fapi/v3/userTrades —
 //!   the same EIP-712 signature (POST sends it as a form field,
-//!   GET/DELETE append it to the query). `supports_trading()` stays
-//!   false until a real-machine minimal order passes.
+//!   GET/DELETE append it to the query). `supports_trading()` is
+//!   true (enabled by user order 2026-11-28); no real-machine
+//!   minimal order has passed yet.
 //! - Multi-asset margin: the `total*` fields are USDT-only, so equity /
 //!   available / PnL are summed from `assets[]` (marginBalance /
 //!   availableBalance / unrealizedProfit) with the totals as fallback;
@@ -189,6 +190,12 @@ impl Venue for AsterdexVenue {
 
     fn display_name(&self) -> &'static str {
         "AsterDEX"
+    }
+
+    /// Orders are implemented; enabled by user order 2026-11-28.
+    /// No real-machine minimal order has passed yet.
+    fn supports_trading(&self) -> bool {
+        true
     }
 
     fn note(&self) -> Option<&'static str> {

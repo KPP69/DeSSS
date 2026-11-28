@@ -17,8 +17,9 @@
 //!   SHA256-verified) + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
-//!   (`/api/v1/trades`). `supports_trading()` stays false until a
-//!   real-machine minimal order passes.
+//!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
+//!   user order 2026-11-28); no real-machine minimal order has
+//!   passed yet.
 
 pub mod catalog;
 pub mod order;
@@ -262,6 +263,13 @@ impl Venue for LighterVenue {
             LighterNetwork::Mainnet => "Lighter",
             LighterNetwork::Robinhood => "Lighter RH",
         }
+    }
+
+    /// Orders are implemented; enabled by user order 2026-11-28.
+    /// No real-machine minimal order has passed yet. Covers both
+    /// Lighter and Lighter RH (one implementation).
+    fn supports_trading(&self) -> bool {
+        true
     }
 
     fn credentials(&self) -> &'static [CredentialField] {

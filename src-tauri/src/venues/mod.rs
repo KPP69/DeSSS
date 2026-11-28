@@ -435,12 +435,12 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // Only Hyperliquid / Entropy take orders (Phase 3.1): the
-        // Strategy page filters its exchange dropdown on this flag.
-        assert!(schemas[0].supports_trading);
-        assert!(schemas[1].supports_trading);
-        assert!(schemas[2..].iter().all(|s| !s.supports_trading));
+        // All six venues take orders now (AsterDEX / Arcus / Lighter
+        // enabled by user order 2026-11-28; none real-machine
+        // verified yet): the Strategy page filters its exchange
+        // dropdown on this flag.
+        assert!(schemas.iter().all(|s| s.supports_trading));
         assert_eq!(v[1]["supportsTrading"], true);
-        assert_eq!(v[2]["supportsTrading"], false);
+        assert_eq!(v[2]["supportsTrading"], true);
     }
 }

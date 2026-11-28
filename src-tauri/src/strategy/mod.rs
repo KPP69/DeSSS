@@ -733,10 +733,11 @@ mod tests {
     }
 
     #[test]
-    fn save_rejects_non_trading_venue_and_unconnected_account() {
+    fn save_accepts_lighter_leg_and_rejects_unconnected_account() {
         let (db, _dir) = testkit::temp_db();
         let sync = connected_sync(&db);
-        // Lighter does not support trading yet.
+        // Lighter supports trading now (enabled by user order
+        // 2026-11-28), so a Lighter leg is accepted.
         db.insert_account(&testkit::account_row("acc-li", "lighter"))
             .expect("insert lighter");
         sync.insert(
@@ -746,8 +747,7 @@ mod tests {
         let mut input = testkit::input();
         input.leg_b.account_id = "acc-li".to_string();
         input.leg_b.exchange_id = "lighter".to_string();
-        let err = save_strategy(&db, &sync, input).unwrap_err();
-        assert!(err.contains("暂不支持下单"), "{err}");
+        assert!(save_strategy(&db, &sync, input).is_ok());
         // An account row with no running adapter is not connected.
         db.insert_account(&testkit::account_row("acc-off", "entropy"))
             .expect("insert off");

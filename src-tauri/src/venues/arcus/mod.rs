@@ -15,7 +15,8 @@
 //!   /v1/cancelOrder (signed canonical JSON + X-API-Key /
 //!   X-Timestamp / X-Signature); GET /v1/openOrders, /v1/order/{id},
 //!   /v1/fills (address only, no signature). `supports_trading()`
-//!   stays false until a real-machine minimal order passes.
+//!   is true (enabled by user order 2026-11-28); no real-machine
+//!   minimal order has passed yet.
 
 //! Venue home (PR-1.3 commit 2): the adapter moved verbatim from
 //! `adapters/arcus.rs`; the catalog moved from
@@ -120,8 +121,8 @@ impl ArcusAdapter {
 }
 
 /// Arcus venue: one registry entry. Orders are implemented;
-/// `supports_trading()` stays false until a real-machine
-/// minimal order passes.
+/// `supports_trading()` is true (enabled by user order
+/// 2026-11-28); no real-machine minimal order has passed yet.
 pub struct ArcusVenue;
 
 pub static ARCUS: ArcusVenue = ArcusVenue;
@@ -159,6 +160,12 @@ impl Venue for ArcusVenue {
 
     fn display_name(&self) -> &'static str {
         "Arcus"
+    }
+
+    /// Orders are implemented; enabled by user order 2026-11-28.
+    /// No real-machine minimal order has passed yet.
+    fn supports_trading(&self) -> bool {
+        true
     }
 
     fn credentials(&self) -> &'static [CredentialField] {
