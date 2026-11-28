@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use super::order::map_order_error;
 use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
 use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
-use crate::core::types::{AccountLive, Balance, LivePosition, Order, OrderRequest, Position};
+use crate::core::types::{
+    AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
+};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -209,6 +212,100 @@ impl ArcusAdapter {
     }
 }
 
+impl ArcusAdapter {
+    /// One signed Arcus request (place/cancel are POST): the
+    /// canonical JSON is signed, the HTTP body is a separate JSON.
+    /// `ts_ns` is the ONE timestamp — it must equal the `ct` in the
+    /// canonical message and the `X-Timestamp` header. A 429 or 5xx
+    /// records the 2-minute cool-down but is still returned, so the
+    /// caller maps it. Transport failures are `Err(String)`.
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        canonical_msg: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+        let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
+        let resp = crate::net::send_read(|| {
+            let req = if method == reqwest::Method::POST {
+                self.http.post(&url)
+            } else {
+                self.http.delete(&url)
+            };
+            req.header("X-API-Key", self.signer.public_key_hex())
+                .header("X-Timestamp", ts_ns.to_string())
+                .header("X-Signature", signature.clone())
+                .header("Content-Type", "application/json")
+                .body(http_body.to_string())
+        })
+        .await
+        .map_err(|e| format!("Arcus {path} 请求失败：{e}"))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 || status.is_server_error() {
+            *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_secs(120));
+            self.log(
+                "error",
+                "Arcus 触发限流/服务异常，已冷却 2 分钟".to_string(),
+            );
+        }
+        Ok((status, body))
+    }
+
+    /// One signed POST order request: errors map to `VenueError`;
+    /// transport / unparseable body → Transport.
+    pub(crate) async fn signed_post(
+        &self,
+        path: &str,
+        canonical_msg: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Value> {
+        let (status, body) = self
+            .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
+            .await
+            .map_err(VenueError::transport)?;
+        if !status.is_success() {
+            return Err(map_order_error(status, &body));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
+    }
+
+    /// One unsigned read (openOrders / order / fills): `?address=`
+    /// only, no signature. Errors map to `VenueError`.
+    pub(crate) async fn unsigned_get(&self, path: &str) -> VenueResult<Value> {
+        let url = format!("{ARCUS_REST_URL}{path}");
+        let resp = crate::net::send_read(|| self.http.get(&url))
+            .await
+            .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_order_error(status, &body));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
+    }
+
+    /// 429/5xx cool-down: the venue is unavailable for 2 minutes;
+    /// order calls fail fast until it lapses.
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_some_and(|u| Instant::now() < u) {
+            return Err(VenueError::Rejected {
+                code: Some(429),
+                msg: "Arcus 触发限流，冷却中，请 2 分钟后再试".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ExchangeAdapter for ArcusAdapter {
     fn id(&self) -> &str {
@@ -265,20 +362,32 @@ impl ExchangeAdapter for ArcusAdapter {
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
-        Err(VenueError::unsupported("查询持仓单"))
+        self.open_orders_arcus().await
     }
 
-    async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
-        Err(VenueError::unsupported("下单"))
+    async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.place_order_arcus(req).await
     }
 
     async fn cancel_order(
         &self,
         _account_id: &str,
-        _order_id: &str,
-        _symbol: &str,
+        order_id: &str,
+        symbol: &str,
     ) -> VenueResult<()> {
-        Err(VenueError::unsupported("撤单"))
+        self.cancel_order_arcus(order_id, symbol).await
+    }
+
+    async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+        self.query_order_by_cloid_arcus(cloid).await
+    }
+
+    async fn query_order_by_oid(&self, _account_id: &str, oid: u64) -> VenueResult<OrderInfo> {
+        self.query_order_by_oid_arcus(oid).await
+    }
+
+    async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.query_fills_arcus(cloid).await
     }
 
     async fn run(&self) {
@@ -335,5 +444,39 @@ mod tests {
         assert_eq!(parse_side(&Value::Null, 1.5), "long");
         assert_eq!(parse_side(&Value::Null, -1.5), "short");
         assert_eq!(parse_side(&serde_json::json!("weird"), -1.0), "short");
+    }
+
+    use crate::bus::EventBus;
+    use crate::market::reconcile::ReconcileState;
+    use crate::store::orders::OrderStore;
+    use crate::venues::arcus::sign::ArcusSigner;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn cool_down_gate_blocks_then_lapses() {
+        let a = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-1".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        assert!(a.check_cool().is_ok());
+        *a.cool_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(120));
+        let e = a.check_cool().unwrap_err();
+        assert!(matches!(
+            e,
+            VenueError::Rejected {
+                code: Some(429),
+                ..
+            }
+        ));
+        assert!(e.to_string().contains("冷却"));
+        *a.cool_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        assert!(a.check_cool().is_ok());
     }
 }

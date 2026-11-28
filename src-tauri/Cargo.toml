@@ -33,6 +33,11 @@ webpki-roots = "0.26"
 k256 = { version = "0.13", features = ["ecdsa"] }
 sha3 = "0.10"
 hex = "0.4"
+# Arcus: Ed25519 order signing. ring is already in the build graph
+# (rustls 0.23 uses it for TLS); this makes it a direct dependency
+# so the Arcus adapter can use ring::signature::Ed25519KeyPair.
+# No new crate enters the build graph.
+ring = "0.17"
 # Phase 5A §3: strict order precision (pure Rust, no C deps). Decimal
 # stays internal to alignment / risk math; f64 at every API boundary,
 # so no serde feature is needed. The `macros` feature only adds the
