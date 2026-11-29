@@ -165,6 +165,18 @@ pub fn run() {
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
+                    // Keep batch quotes warm in memory every 10s so Data-page
+                    // search returns full prices/funding/volumes in <8ms.
+                    let quote_catalog = state.catalog.clone();
+                    let quote_ids = ids.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(10));
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            quote_catalog.refresh_quotes(&quote_ids, false).await;
+                        }
+                    });
                     loop {
                         tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
                         state.catalog.refresh_exchanges(&ids, false).await;

@@ -1,6 +1,6 @@
 use crate::AppState;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::State;
 
 /// The credential-form definition, straight from the registry
@@ -53,19 +53,22 @@ pub async fn search_market_info(
         }
         return Ok(vec![]);
     }
-    // Rows on screen: claim the 5s-staleness fallback slot (at most one
-    // task per 10s) and let WS frames arrive first.
-    if state.catalog.claim_fallback_slot() {
+    // Rows on screen: if any of the top 5 rows are missing BBO (and WS is not
+    // fresh), enrich them immediately in the background (throttled by
+    // `claim_fallback_slot()`). No artificial 5s delay.
+    let stale: Vec<_> = MarketCatalog::stale_top5(&rows, |ex, sym| {
+        state
+            .streams
+            .is_stale(&(ex.to_string(), sym.to_string()))
+    })
+    .into_iter()
+    .filter(|r| r.bid_px.is_none() || r.ask_px.is_none())
+    .collect();
+    if !stale.is_empty() && state.catalog.claim_fallback_slot() {
         let catalog = state.catalog.clone();
-        let streams = state.streams.clone();
         let bus = state.bus.clone();
-        let snapshot = rows.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let stale = MarketCatalog::stale_top5(&snapshot, |ex, sym| {
-                streams.is_stale(&(ex.to_string(), sym.to_string()))
-            });
-            if !stale.is_empty() && catalog.merge_enriched(stale).await {
+            if catalog.merge_enriched(stale).await {
                 bus.publish(crate::bus::AppEvent::CatalogUpdated);
             }
         });

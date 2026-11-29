@@ -1,12 +1,11 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Button, Input, RefreshButton } from "../components/ui";
+import { Button, Input } from "../components/ui";
 import PageState from "../components/PageState";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
 import { fmtTime } from "../lib/format";
 import { api } from "../lib/tauri";
-import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
@@ -24,27 +23,6 @@ export default function SystemPage() {
   useEffect(() => {
     if (proxy.data) setInput(proxy.data.custom ?? "");
   }, [proxy.data]);
-
-  const onRefresh = () => {
-    proxy.refresh();
-    catalog.refresh();
-    appInfo.refresh();
-  };
-
-  const register = useShellActions((s) => s.register);
-  const unregister = useShellActions((s) => s.unregister);
-  useLayoutEffect(() => {
-    register("system", {
-      right: (
-        <RefreshButton
-          onClick={onRefresh}
-          loading={proxy.loading || catalog.loading || appInfo.loading}
-        />
-      ),
-    });
-    return () => unregister("system");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, proxy.loading, catalog.loading, appInfo.loading]);
 
   const save = async () => {
     setSaving(true);

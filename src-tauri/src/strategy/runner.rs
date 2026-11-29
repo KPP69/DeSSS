@@ -119,6 +119,10 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         let Some(effective) = resolve_auto_instance(deps, &inst, now) else {
             return;
         };
+        if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await
+        {
+            return;
+        }
         maybe_take_profit(deps, &effective, now).await;
         match effective.kind.as_str() {
             "spread_instant" => run_instant_instance(deps, &effective, now).await,
@@ -538,7 +542,7 @@ fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
 /// last-error the page shows. A disabled instance never trades
 /// again until the user re-enables it. An instant instance that
 /// stops with a residual position warns once (v1 never auto-closes).
-fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
+pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     if let Some(w) = super::residual_position_warn(&deps.exec.sync, &deps.exec.catalog, inst) {
         log(deps, "warn", w);
     }
@@ -2471,7 +2475,8 @@ mod tests {
     async fn instant_net_exposure_over_limit_disables() {
         let now = now_ms();
         let h = instant_harness(now, true).await;
-        set_position(&h.deps, "acc-a", "BTC", "long", 0.15);
+        set_position(&h.deps, "acc-a", "BTC", "long", 0.20);
+        set_position(&h.deps, "acc-b", "io:BTC", "short", 0.05);
         run_round(&h.deps, now).await;
         assert!(!instance_enabled(&h.deps, &h.inst_id), "must be disabled");
         assert!(placed(&h.fake_a).is_empty(), "disabled: no orders");
@@ -2484,6 +2489,7 @@ mod tests {
         let now = now_ms();
         let h = instant_harness(now, false).await;
         set_position(&h.deps, "acc-a", "BTC", "long", 0.05);
+        set_position(&h.deps, "acc-b", "io:BTC", "short", 0.05);
         run_round(&h.deps, now).await;
         let a = placed(&h.fake_a);
         let b = placed(&h.fake_b);
@@ -2608,6 +2614,7 @@ mod tests {
         // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
         // The wide books fire SellA, which would add to the short.
         set_position(&h.deps, "acc-a", "BTC", "short", 0.11);
+        set_position(&h.deps, "acc-b", "io:BTC", "long", 0.11);
         run_round(&h.deps, now).await;
         assert!(
             placed(&h.fake_a).is_empty(),

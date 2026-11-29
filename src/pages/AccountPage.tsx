@@ -76,10 +76,10 @@ export default function AccountPage() {
   const unregister = useShellActions((s) => s.unregister);
   useLayoutEffect(() => {
     register("account", {
-      right: (
+      left: (
         <>
-          <RefreshButton onClick={() => void onRefresh()} loading={refreshing} />
           <Button onClick={openAdd}>添加账户</Button>
+          <RefreshButton onClick={() => void onRefresh()} loading={refreshing} />
         </>
       ),
     });
@@ -157,10 +157,10 @@ export default function AccountPage() {
     ) : listError && accounts.length === 0 ? (
       <PageState error={`账户列表加载失败：${listError}`} onRetry={() => void fetchAll()} />
     ) : accounts.length === 0 ? (
-      <PageState empty action={<Button onClick={openAdd}>添加账户</Button>}>
+      <PageState empty>
         <div>
           <div className="text-[13px] font-semibold text-ds-text-1">暂无账户</div>
-          <div className="mt-1">添加第一个账户，凭证只加密保存在本机。</div>
+          <div className="mt-1">点击上方「添加账户」添加第一个账户，凭证只加密保存在本机。</div>
         </div>
       </PageState>
     ) : (

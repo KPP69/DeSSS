@@ -47,6 +47,10 @@ fn default_mode() -> String {
     "manual".to_string()
 }
 
+fn default_profit_close_pct() -> f64 {
+    100.0
+}
+
 /// One configurable field in a strategy's schema (rendered dynamically
 /// by the Strategy Drawer).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,7 +155,9 @@ pub struct SpreadParams {
     pub fee_b_bps: Option<f64>,
     /// Take-profit / stop-loss distance from the fill price, in bps.
     /// 0 = disabled (no protection order for that side).
+    #[serde(default)]
     pub tp_bps: f64,
+    #[serde(default)]
     pub sl_bps: f64,
     /// Margin allocated per leg, in USD (one pair). Shared by both
     /// strategy kinds; the per-order notional is margin * leverage.
@@ -173,7 +179,7 @@ pub struct SpreadParams {
     #[serde(default)]
     pub profit_target_pct: f64,
     /// Percent of the position to close when the profit target hits.
-    #[serde(default)]
+    #[serde(default = "default_profit_close_pct")]
     pub profit_close_pct: f64,
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
@@ -1420,8 +1426,14 @@ mod tests {
         assert!(!instant.supports_calibration);
         for s in &schemas {
             assert!(
-                s.fields.iter().all(|f| !f.key.to_lowercase().contains("skew")),
-                "no inventory skew field allowed"
+                s.fields.iter().all(|f| {
+                    let k = f.key.to_lowercase();
+                    !k.contains("skew")
+                        && !k.contains("tp")
+                        && !k.contains("sl")
+                        && !k.contains("profit")
+                }),
+                "no inventory skew, tp/sl, or profit-target fields in strategy_schemas"
             );
         }
     }

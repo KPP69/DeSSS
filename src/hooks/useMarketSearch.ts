@@ -15,10 +15,12 @@ const QUOTE_INTERVAL_MS: Record<string, number> = {
 
 /**
  * Data page manual search state:
- * - Typing edits `query` only — never auto-searches on keystroke.
- * - Submit (Enter / button) sets `submittedQuery` and runs local catalog search.
- * - Clear (`×` / Esc) immediately clears `query`, `submittedQuery`, `results`,
- *   resets `searched`, and unsubscribes all WS streams cleanly.
+ * - Typing edits `query` only; `searchNow()` submits explicitly.
+ * - `clearSearch()` resets query, submittedQuery, results, and WS streams.
+ * - `setStreamSymbols` is deduplicated via `lastStreamSigRef` so 2s polls
+ *   never spam unchanged subscriptions.
+ * - `searchGen` bumps only on fresh searches / filter changes so DataPage
+ *   can lock row sort order and update live prices in-place without jumping.
  */
 export function useMarketSearch() {
   const query = useDataUiStore((s) => s.query);
@@ -29,6 +31,7 @@ export function useMarketSearch() {
   const setChecked = useDataUiStore((s) => s.setChecked);
 
   const [results, setResults] = useState<MarketInfo[]>([]);
+  const [searchGen, setSearchGen] = useState(0);
   const [searched, setSearched] = useState(false);
   const [searching, setSearching] = useState(false);
   const [notReady, setNotReady] = useState(false);
@@ -37,6 +40,7 @@ export function useMarketSearch() {
   const [cacheUpdatedAt, setCacheUpdatedAt] = useState<number | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const reqId = useRef(0);
+  const lastStreamSigRef = useRef<string>("");
 
   const status = useInvoke(() => api.getCatalogStatus(), []);
   const venueStatus: CatalogStatus | null = status.data;
@@ -47,6 +51,7 @@ export function useMarketSearch() {
       if (!trimmed) {
         reqId.current += 1;
         setResults([]);
+        setSearchGen((g) => g + 1);
         setSearched(false);
         setSearching(false);
         setNotReady(false);
@@ -63,7 +68,13 @@ export function useMarketSearch() {
           setSearched(true);
           setNotReady(false);
           setSearchError(null);
-          if (mode === "fresh") setExpandedKey(null);
+          if (mode === "fresh") {
+            setExpandedKey(null);
+            setSearchGen((g) => g + 1);
+            if (rows.some((r) => r.quoteAt == null || r.markPx == null) && exchangeIds.length > 0) {
+              void api.refreshQuotes(exchangeIds, false).catch(() => {});
+            }
+          }
           if (rows.length > 0) {
             setCacheUpdatedAt(Math.max(...rows.map((r) => r.updatedAt)));
           }
@@ -88,7 +99,7 @@ export function useMarketSearch() {
     [],
   );
 
-  // Re-run current submitted query when venue filter changes or page remounts.
+  // Re-run submitted query when venue filter changes or page remounts.
   useEffect(() => {
     if (!submittedQuery.trim()) {
       void runSearch("", checked, "fresh");
@@ -144,20 +155,27 @@ export function useMarketSearch() {
     return () => clearInterval(t);
   }, [submittedQuery, checked]);
 
-  // Stream reconciliation for active result rows.
+  // Reconcile WS streams ONLY when the serialized sorted key set actually changes.
   useEffect(() => {
-    if (!submittedQuery.trim()) {
-      void api.setStreamSymbols([]).catch(() => {});
-      return;
-    }
-    void api
-      .setStreamSymbols(results.map((r) => ({ exchangeId: r.exchangeId, symbol: r.symbol })))
-      .catch(() => {});
+    const keys =
+      !submittedQuery.trim()
+        ? []
+        : results.map((r) => ({ exchangeId: r.exchangeId, symbol: r.symbol }));
+    const sig = keys
+      .map((k) => `${k.exchangeId}:${k.symbol}`)
+      .sort()
+      .join(",");
+    if (sig === lastStreamSigRef.current) return;
+    lastStreamSigRef.current = sig;
+    void api.setStreamSymbols(keys).catch(() => {});
   }, [submittedQuery, results]);
 
   // Unsubscribe on unmount.
   useEffect(() => () => {
-    void api.setStreamSymbols([]).catch(() => {});
+    if (lastStreamSigRef.current !== "") {
+      lastStreamSigRef.current = "";
+      void api.setStreamSymbols([]).catch(() => {});
+    }
   }, []);
 
   const searchNow = useCallback(() => {
@@ -170,7 +188,10 @@ export function useMarketSearch() {
     setQuery("");
     setSubmittedQuery("");
     void runSearch("", checked, "fresh");
-    void api.setStreamSymbols([]).catch(() => {});
+    if (lastStreamSigRef.current !== "") {
+      lastStreamSigRef.current = "";
+      void api.setStreamSymbols([]).catch(() => {});
+    }
   }, [checked, runSearch, setQuery, setSubmittedQuery]);
 
   const retrySearch = useCallback(() => {
@@ -198,6 +219,7 @@ export function useMarketSearch() {
     checked,
     setChecked,
     results,
+    searchGen,
     searched,
     searching,
     notReady,

@@ -3,8 +3,6 @@ export { default as Badge } from "./Badge";
 export { default as StatCard } from "./StatCard";
 export { default as DataTable, tdCls, tdClsCompact, tdClsCompactLeft, tdClsCompactRight, tdClsRight, trCls } from "./DataTable";
 export { default as Modal } from "./Modal";
-export { default as Drawer } from "./Drawer";
-export { default as SearchInput } from "./SearchInput";
 export { default as SelectDropdown, type SelectOption } from "./SelectDropdown";
 export { default as MultiSelectDropdown } from "./MultiSelectDropdown";
 export { default as ConfirmDialog } from "./ConfirmDialog";

@@ -2,9 +2,9 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import {
   Button,
   DataTable,
+  Input,
   MultiSelectDropdown,
   RefreshButton,
-  SearchInput,
   Tooltip,
   tdClsCompactLeft,
   tdClsCompactRight,
@@ -21,24 +21,16 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const LIVE_MS = 5000;
-const QUOTE_STALE_MS = 15_000;
-
 const COL_WIDTHS = ["13%", "16%", "16%", "24%", "21%", "10%"];
 const COL_ALIGNS = ["left", "left", "right", "right", "right", "right"] as const;
 
 function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
-  const quoteFresh = m.quoteAt != null && Date.now() - m.quoteAt <= QUOTE_STALE_MS;
-  if (quoteFresh && m.markPx != null && m.markPx > 0) return m.markPx;
+  if (m.markPx != null && m.markPx > 0) return m.markPx;
   const book = books[`${m.exchangeId}:${m.symbol}`];
-  if (book != null && Date.now() - book.ts <= LIVE_MS) {
-    const bid = book.bids[0]?.[0];
-    const ask = book.asks[0]?.[0];
-    if (bid != null && ask != null) return (bid + ask) / 2;
-    if (bid != null) return bid;
-    if (ask != null) return ask;
-  }
-  return m.markPx ?? -1;
+  const bid = book?.bids[0]?.[0] ?? m.bidPx;
+  const ask = book?.asks[0]?.[0] ?? m.askPx;
+  if (bid != null && ask != null) return (bid + ask) / 2;
+  return bid ?? ask ?? -1;
 }
 
 function marketRowNodes({
@@ -57,13 +49,13 @@ function marketRowNodes({
   return rows.map((m) => {
     const key = `${m.exchangeId}:${m.symbol}`;
     const book = books[key];
-    const liveFresh = book != null && Date.now() - book.ts <= LIVE_MS;
-    const bidPx = liveFresh ? (book.bids[0]?.[0] ?? null) : null;
-    const askPx = liveFresh ? (book.asks[0]?.[0] ?? null) : null;
-    const quoteFresh = m.quoteAt != null && Date.now() - m.quoteAt <= QUOTE_STALE_MS;
+    // Keep last valid WS BBO (or catalog fallback) — never blink out to `—`.
+    const bidPx = book?.bids[0]?.[0] ?? m.bidPx ?? null;
+    const askPx = book?.asks[0]?.[0] ?? m.askPx ?? null;
+    const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : m.midPx ?? null;
 
     const rateCls =
-      !quoteFresh || m.funding1h == null
+      m.funding1h == null
         ? "text-ds-text-3"
         : m.funding1h > 0
           ? "text-ds-up"
@@ -71,7 +63,7 @@ function marketRowNodes({
             ? "text-ds-down"
             : "";
     const aprCls =
-      !quoteFresh || m.fundingApr == null
+      m.fundingApr == null
         ? "text-ds-text-3"
         : m.fundingApr > 0
           ? "text-ds-up"
@@ -80,26 +72,23 @@ function marketRowNodes({
             : "";
 
     const detail: [string, React.ReactNode][] = [
-      ["指数价", quoteFresh ? fmtPrice(m.indexPx, m.tickSize) : "—"],
-      [
-        "中间价",
-        bidPx != null && askPx != null ? fmtPrice((bidPx + askPx) / 2, m.tickSize) : "—",
-      ],
+      ["指数价", fmtPrice(m.indexPx, m.tickSize)],
+      ["中间价", fmtPrice(midPx, m.tickSize)],
       [
         "资金费率",
-        quoteFresh && m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
+        m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
       ],
       ["价格步长", fmtQty(m.tickSize)],
       ["数量步长", fmtQty(m.stepSize)],
       ["结算币种", m.settlementCurrency],
       ["目录更新", fmtClock(m.updatedAt)],
-      ["持仓量", quoteFresh ? fmtUsdCompact(m.openInterestUsd) : "—"],
-      ["成交额", quoteFresh ? fmtUsdCompact(m.volume24hUsd) : "—"],
-      ["下次结算", quoteFresh ? fmtTime(m.nextFundingTime) : "—"],
+      ["持仓量", fmtUsdCompact(m.openInterestUsd)],
+      ["成交额", fmtUsdCompact(m.volume24hUsd)],
+      ["下次结算", fmtTime(m.nextFundingTime)],
       ["最小名义", m.minNotional == null ? "—" : `$${fmtQty(m.minNotional)}`],
       ["最大杠杆", m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`],
       ["费率周期", m.fundingIntervalHours == null ? "—" : `${m.fundingIntervalHours}h`],
-      ["盘口更新", liveFresh ? fmtClock(book.ts) : "—"],
+      ["盘口更新", book ? fmtClock(book.ts) : "—"],
     ];
 
     return (
@@ -124,10 +113,10 @@ function marketRowNodes({
             </Tooltip>
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
-            {quoteFresh ? fmtPrice(m.markPx, m.tickSize) : <span className="text-ds-text-3">—</span>}
+            {m.markPx != null ? fmtPrice(m.markPx, m.tickSize) : <span className="text-ds-text-3">—</span>}
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
-            {liveFresh && (bidPx != null || askPx != null) ? (
+            {bidPx != null || askPx != null ? (
               <>
                 <span className="text-ds-up">{fmtPrice(bidPx, m.tickSize)}</span>
                 {" / "}
@@ -138,7 +127,7 @@ function marketRowNodes({
             )}
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
-            {quoteFresh ? (
+            {m.funding1h != null || m.fundingApr != null ? (
               <>
                 <span className={rateCls}>
                   {m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
@@ -192,7 +181,9 @@ export default function DataPage() {
   const { schemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
+
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
+  const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
 
   const {
     query,
@@ -201,6 +192,7 @@ export default function DataPage() {
     checked,
     setChecked,
     results,
+    searchGen,
     searched,
     searching,
     notReady,
@@ -216,16 +208,39 @@ export default function DataPage() {
     onRefresh,
   } = search;
 
-  // Sort by price descending by default; header click toggles desc/asc.
-  const sortedResults = useMemo(() => {
+  // Lock row order ONLY on fresh search (`searchGen`) or explicit header sort toggle (`priceSort`).
+  // Live WS price updates never re-sort or jump rows.
+  useEffect(() => {
     const dir = priceSort === "desc" ? -1 : 1;
-    return [...results].sort((a, b) => {
-      const pa = sortPriceOf(a, books);
-      const pb = sortPriceOf(b, books);
+    const snapBooks = useLiveStore.getState().books;
+    const sorted = [...results].sort((a, b) => {
+      const pa = sortPriceOf(a, snapBooks);
+      const pb = sortPriceOf(b, snapBooks);
       if (pa === pb) return a.exchangeId.localeCompare(b.exchangeId);
       return (pa - pb) * dir;
     });
-  }, [results, books, priceSort]);
+    setOrderedKeys(sorted.map((r) => `${r.exchangeId}:${r.symbol}`));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchGen, priceSort]);
+
+  const orderedResults = useMemo(() => {
+    const byKey = new Map<string, MarketInfo>();
+    for (const r of results) byKey.set(`${r.exchangeId}:${r.symbol}`, r);
+    const out: MarketInfo[] = [];
+    const seen = new Set<string>();
+    for (const k of orderedKeys) {
+      const item = byKey.get(k);
+      if (item) {
+        out.push(item);
+        seen.add(k);
+      }
+    }
+    for (const r of results) {
+      const k = `${r.exchangeId}:${r.symbol}`;
+      if (!seen.has(k)) out.push(r);
+    }
+    return out;
+  }, [results, orderedKeys]);
 
   const prevVenueErrors = useRef<Map<string, string | null> | null>(null);
   useEffect(() => {
@@ -248,20 +263,17 @@ export default function DataPage() {
   useLayoutEffect(() => {
     register("data", {
       left: (
-        <div className="w-48 shrink-0">
-          <MultiSelectDropdown
-            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
-            values={checked}
-            onChange={setChecked}
-            label="交易所"
-          />
-        </div>
+        <>
+          <RefreshButton onClick={onRefresh} loading={refreshing} />
+          <Button variant="secondary" size="sm" onClick={clearSearch}>
+            重置
+          </Button>
+        </>
       ),
-      right: <RefreshButton onClick={onRefresh} loading={refreshing} />,
     });
     return () => unregister("data");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, refreshing, onRefresh, schemas, checked, setChecked]);
+  }, [register, unregister, refreshing, onRefresh, clearSearch]);
 
   const headers: React.ReactNode[] = [
     "交易所",
@@ -282,14 +294,32 @@ export default function DataPage() {
 
   return (
     <div>
-      <div className="mb-3">
-        <SearchInput
-          value={query}
-          onChange={setQuery}
-          onSubmit={searchNow}
-          onClear={clearSearch}
-          placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称，按 Enter 或点击搜索"
-        />
+      <div className="flex items-center gap-2 mb-3">
+        <div className="flex-1 min-w-0">
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (query.trim()) searchNow();
+                else clearSearch();
+              }
+            }}
+            placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称"
+          />
+        </div>
+        <Button onClick={searchNow} disabled={!query.trim()} className="shrink-0">
+          搜索
+        </Button>
+        <div className="w-48 shrink-0">
+          <MultiSelectDropdown
+            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
+            values={checked}
+            onChange={setChecked}
+            label="交易所"
+          />
+        </div>
       </div>
 
       {!searched && !searching ? (
@@ -300,13 +330,13 @@ export default function DataPage() {
         <PageState empty>目录未就绪，正在拉取…</PageState>
       ) : searchError ? (
         <PageState error={`搜索失败：${searchError}`} onRetry={retrySearch} />
-      ) : results.length === 0 ? (
+      ) : orderedResults.length === 0 ? (
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
           <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} aligns={[...COL_ALIGNS]}>
             {marketRowNodes({
-              rows: sortedResults,
+              rows: orderedResults,
               books,
               expandedKey,
               onToggle: (key) => setExpandedKey((cur) => (cur === key ? null : key)),
@@ -314,7 +344,7 @@ export default function DataPage() {
             })}
           </DataTable>
           <div className="text-xs text-ds-text-3 mt-2">
-            共 {sortedResults.length} 个交易所结果
+            共 {orderedResults.length} 个交易所结果
             {cacheUpdatedAt != null && <> · 缓存更新于 {fmtClock(cacheUpdatedAt)}</>}
             {" · "}点击行查看完整规则详情 · 费率正值（多头付费）为绿，负值为红
           </div>

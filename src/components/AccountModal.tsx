@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import type { AccountView, CredentialMap, VenueSchemaField } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
+import { useAccountUiStore } from "../store/useAccountUiStore";
 import { toast } from "../store/useToastStore";
-import { Button, Drawer, Input, SelectDropdown } from "./ui";
+import { Button, Input, Modal, SelectDropdown } from "./ui";
 
 type Props = {
   open: boolean;
@@ -31,16 +32,20 @@ function fieldForBackendError(message: string, fields: VenueSchemaField[]): stri
   return hit ? hit.key : null;
 }
 
-/** Add / edit account right-side Drawer (480px), schema-driven. */
+/** Centered add / edit account modal; draft persists in useAccountUiStore across page switches. */
 export default function AccountModal({ open, editing, onClose }: Props) {
   const create = useAccountStore((s) => s.create);
   const update = useAccountStore((s) => s.update);
+  const label = useAccountUiStore((s) => s.label);
+  const exchangeId = useAccountUiStore((s) => s.exchangeId);
+  const values = useAccountUiStore((s) => s.values);
+  const setLabel = useAccountUiStore((s) => s.setLabel);
+  const setExchangeId = useAccountUiStore((s) => s.setExchangeId);
+  const setFieldValue = useAccountUiStore((s) => s.setFieldValue);
+
   const isEdit = editing !== null;
   const { schemas, loading: schemasLoading, error: schemasError, fetchSchemas } = useVenueSchemas();
 
-  const [label, setLabel] = useState("");
-  const [exchangeId, setExchangeId] = useState("");
-  const [values, setValues] = useState<Record<string, string>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -53,34 +58,16 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   );
   const fields = def?.fields ?? [];
 
-  function reset() {
-    setLabel("");
-    setExchangeId("");
-    setValues({});
+  function close() {
     setFieldErrors({});
     setFormError(null);
     setSubmitting(false);
-  }
-
-  useEffect(() => {
-    if (!open) return;
-    reset();
-    if (editing) {
-      setLabel(editing.label);
-      setExchangeId(editing.exchangeId);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editing?.id]);
-
-  function close() {
-    reset();
     onClose();
   }
 
   function pickExchange(id: string) {
     if (isEdit) return;
     setExchangeId(id);
-    setValues({});
     setFieldErrors({});
   }
 
@@ -141,64 +128,66 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const labelCls = "block text-xs text-ds-text-2 mb-1.5";
 
   return (
-    <Drawer
+    <Modal
       open={open}
       title={isEdit ? "编辑账户" : "添加账户"}
       onClose={close}
+      size="md"
       footer={
         <>
           <Button variant="secondary" onClick={close} disabled={submitting}>
             取消
           </Button>
-          <Button onClick={submit} loading={submitting} disabled={!def}>
+          <Button onClick={() => void submit()} loading={submitting} disabled={!def}>
             {isEdit ? "保存修改" : "添加账户"}
           </Button>
         </>
       }
     >
-      <div className="space-y-4">
-        <div>
-          <label className={labelCls}>账户名</label>
-          <Input
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            placeholder="例如：主账户"
-            error={fieldErrors.label}
-          />
-        </div>
-        <div>
-          <label className={labelCls}>交易所</label>
-          <SelectDropdown
-            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
-            value={exchangeId || def?.id || ""}
-            onChange={pickExchange}
-            disabled={isEdit || schemasLoading}
-          />
-          {isEdit ? (
-            <p className="text-xs text-ds-text-3 mt-1.5">
-              交易所创建后不可修改；如需更换，请删除后重新创建。
-            </p>
-          ) : (
-            def?.note && <p className="text-xs text-ds-text-3 mt-1.5">{def.note}</p>
+      <div className="grid grid-cols-2 gap-6">
+        <div className="space-y-4 min-w-0">
+          <div>
+            <label className={labelCls}>账户名</label>
+            <Input
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="例如：主账户"
+              error={fieldErrors.label}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>交易所</label>
+            <SelectDropdown
+              options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
+              value={exchangeId || def?.id || ""}
+              onChange={pickExchange}
+              disabled={isEdit || schemasLoading}
+            />
+            {isEdit ? (
+              <p className="text-xs text-ds-text-3 mt-1.5">
+                交易所创建后不可修改；如需更换，请删除后重新创建。
+              </p>
+            ) : (
+              def?.note && <p className="text-xs text-ds-text-3 mt-1.5">{def.note}</p>
+            )}
+          </div>
+          {isEdit && (
+            <div className="rounded-lg border border-ds-line bg-ds-panel/60 p-3 text-xs text-ds-text-3 space-y-1">
+              <p>
+                标识：<span className="num text-ds-text-2">{editing.maskedIdentifier}</span>
+              </p>
+              <p>
+                凭证状态：
+                <span className="text-ds-text-2">
+                  {editing.credentialConfigured ? "已配置" : "未配置"}
+                </span>
+              </p>
+              <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
+            </div>
           )}
         </div>
 
-        {isEdit && (
-          <div className="rounded-lg border border-ds-line bg-ds-panel-2/60 p-3 text-xs text-ds-text-3 space-y-1">
-            <p>
-              标识：<span className="num text-ds-text-2">{editing.maskedIdentifier}</span>
-            </p>
-            <p>
-              凭证状态：
-              <span className="text-ds-text-2">
-                {editing.credentialConfigured ? "已配置" : "未配置"}
-              </span>
-            </p>
-            <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
-          </div>
-        )}
-
-        <div className="border-t border-ds-line pt-4 space-y-4">
+        <div className="space-y-4 min-w-0">
           {schemasError && !schemas ? (
             <div>
               <p className="text-xs text-ds-down leading-relaxed">
@@ -226,7 +215,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
                   type={f.kind === "password" ? "password" : f.kind === "number" ? "number" : "text"}
                   value={values[f.key] ?? ""}
                   autoComplete="off"
-                  onChange={(e) => setValues((v) => ({ ...v, [f.key]: e.target.value }))}
+                  onChange={(e) => setFieldValue(f.key, e.target.value)}
                   placeholder={isEdit ? "留空保留原凭证" : undefined}
                   error={fieldErrors[f.key]}
                 />
@@ -238,13 +227,13 @@ export default function AccountModal({ open, editing, onClose }: Props) {
             凭证只会加密保存在本机 ./data/vault.enc，不会上传或写入数据库明文。
           </p>
         </div>
-
-        {formError && (
-          <div className="text-xs text-ds-down bg-ds-panel-2 border border-ds-down/40 rounded-lg px-3 py-2">
-            {formError}
-          </div>
-        )}
       </div>
-    </Drawer>
+
+      {formError && (
+        <div className="mt-4 text-xs text-ds-down bg-ds-panel border border-ds-down/40 rounded-lg px-3 py-2">
+          {formError}
+        </div>
+      )}
+    </Modal>
   );
 }

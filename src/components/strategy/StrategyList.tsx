@@ -40,7 +40,6 @@ type StrategyListProps = {
   loading: boolean;
   error: string | null;
   onRetry: () => void;
-  onNew: () => void;
   togglingId: string | null;
   onToggle: (v: StrategyView, next: boolean) => void;
   onDelete: (v: StrategyView) => void;
@@ -56,7 +55,6 @@ export default function StrategyList({
   loading,
   error,
   onRetry,
-  onNew,
   togglingId,
   onToggle,
   onDelete,
@@ -78,10 +76,10 @@ export default function StrategyList({
   }
   if (instances.length === 0) {
     return (
-      <PageState empty action={<Button onClick={onNew}>新建策略</Button>}>
+      <PageState empty>
         <div>
           <div className="text-[13px] font-semibold text-ds-text-1">当前没有策略实例</div>
-          <div className="mt-1">点击右上角「新建策略」创建一个套利策略。</div>
+          <div className="mt-1">点击上方「新建策略」创建一个套利策略。</div>
         </div>
       </PageState>
     );
