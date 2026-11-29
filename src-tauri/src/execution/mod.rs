@@ -25,6 +25,8 @@
 //!   a rejection is the gateway working, not an anomaly. Exchange
 //!   failures (UnknownOutcome, definite rejections) do.
 
+pub mod maker;
+
 use std::sync::Arc;
 
 use rust_decimal::prelude::ToPrimitive;
