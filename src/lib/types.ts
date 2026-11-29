@@ -70,7 +70,8 @@ export type AccountLive = {
   status: string;
   latencyMs: number | null;
   equityUsd: number;
-  availableUsd: number;
+  /** Free margin, or null when the venue does not report it — never a fake 0. */
+  availableUsd: number | null;
   pnlUsd: number | null;
   currency: string;
   positions: LivePosition[];
@@ -214,11 +215,22 @@ export type SpreadParams = {
   lowerBps: number;
   persistSec: number;
   takeFraction: number;
+  /** Legacy per-order notional cap (migration source only). */
   maxNotionalUsd: number;
   feeBpsA: number;
   feeBpsB: number;
   tpBps: number;
   slBps: number;
+  /** Margin per leg, USD (one pair). Shared by both kinds. */
+  marginPerLegUsd: number;
+  leverageA: number;
+  leverageB: number;
+  /** How many pairs may be open at once (>= 1). */
+  pairs: number;
+  /** Profit target % (0 = disabled). */
+  profitTargetPct: number;
+  /** % of the position to close on the profit target (0, 100]. */
+  profitClosePct: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -244,6 +256,12 @@ export const DEFAULT_PARAMS: SpreadParams = {
   feeBpsB: 0,
   tpBps: 0,
   slBps: 0,
+  marginPerLegUsd: 100,
+  leverageA: 1,
+  leverageB: 1,
+  pairs: 1,
+  profitTargetPct: 0,
+  profitClosePct: 100,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

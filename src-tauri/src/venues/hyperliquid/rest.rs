@@ -220,7 +220,7 @@ impl HyperliquidAdapter {
             status,
             latency_ms: self.latency_ms(),
             equity_usd: snap.equity_usd,
-            available_usd: snap.available_usd,
+            available_usd: Some(snap.available_usd),
             pnl_usd: Some(snap.pnl_usd),
             currency: "USDC".to_string(),
             positions: snap.positions,

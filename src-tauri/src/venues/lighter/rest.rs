@@ -121,7 +121,7 @@ impl LighterAdapter {
             status,
             latency_ms: self.latency_ms(),
             equity_usd: snap.equity,
-            available_usd: snap.available,
+            available_usd: Some(snap.available),
             pnl_usd: snap.pnl,
             currency: self.network.currency().to_string(),
             positions: snap.positions,

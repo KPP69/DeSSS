@@ -2,8 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import { displaySymbol } from "../lib/symbol";
 import {
-  DEFAULT_INSTANT_PARAMS,
-  DEFAULT_PARAMS,
   INSTANT_PARAM_KEYS,
   PARAM_KEYS,
   toNativeSymbol,
@@ -90,6 +88,9 @@ export function useStrategies() {
   const [symbolOptions, setSymbolOptions] = useState<string[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
   const symbolCache = useRef(new Map<string, string[]>());
+  // Max leverage per (exchange, display symbol), captured by the
+  // same sweep — the leverage inputs default to it.
+  const leverageCache = useRef(new Map<string, number>());
 
   const fetchVenueSymbols = async (exchangeId: string): Promise<string[]> => {
     const cached = symbolCache.current.get(exchangeId);
@@ -102,12 +103,22 @@ export function useStrategies() {
     );
     const set = new Set<string>();
     for (const rows of lists) {
-      for (const r of rows) set.add(displaySymbol(r.symbol));
+      for (const r of rows) {
+        const disp = displaySymbol(r.symbol);
+        set.add(disp);
+        if (r.maxLeverage != null) {
+          leverageCache.current.set(`${exchangeId}|${disp}`, r.maxLeverage);
+        }
+      }
     }
     const out = [...set].sort();
     symbolCache.current.set(exchangeId, out);
     return out;
   };
+
+  /** Max leverage for a symbol on an exchange (null until swept). */
+  const maxLeverage = (exchangeId: string, symbol: string): number | null =>
+    leverageCache.current.get(`${exchangeId}|${symbol}`) ?? null;
 
   // A newer load invalidates an older in-flight one (same role as
   // the `cancelled` flag the page effect used to carry).
@@ -141,8 +152,14 @@ export function useStrategies() {
     const errors: Record<string, string> = {};
     validateLeg(form.legA, isInstant ? "挂单腿" : "A 腿", "legA", options, errors);
     validateLeg(form.legB, isInstant ? "市价腿" : "B 腿", "legB", options, errors);
-    const parsed = (isInstant ? {} : parseNumbers(form.params, PARAM_KEYS, errors)) as Record<keyof SpreadParams, number>;
+    // The shared left-column fields are validated for both kinds.
+    const parsed = parseNumbers(form.params, PARAM_KEYS, errors) as Record<keyof SpreadParams, number>;
     const parsedInstant = (isInstant ? parseNumbers(form.instantParams, INSTANT_PARAM_KEYS, errors) : {}) as Record<keyof InstantParams, number>;
+    if (parsed.marginPerLegUsd !== undefined && parsed.marginPerLegUsd <= 0) errors.marginPerLegUsd = "保证金必须大于 0。";
+    if (parsed.leverageA !== undefined && parsed.leverageA < 1) errors.leverageA = "杠杆必须大于等于 1。";
+    if (parsed.leverageB !== undefined && parsed.leverageB < 1) errors.leverageB = "杠杆必须大于等于 1。";
+    if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对必须大于等于 1。";
+    if (parsed.profitClosePct !== undefined && (parsed.profitClosePct <= 0 || parsed.profitClosePct > 100)) errors.profitClosePct = "平仓比例必须在 (0, 100] 之间。";
     if (isInstant) {
       if (parsedInstant.sizeBase !== undefined && parsedInstant.sizeBase <= 0) errors.sizeBase = "每笔数量必须大于 0。";
       if (parsedInstant.maxPositionBase !== undefined && parsedInstant.maxPositionBase <= 0) errors.maxPositionBase = "仓位上限必须大于 0，否则不下单。";
@@ -159,7 +176,9 @@ export function useStrategies() {
       kind: form.kind,
       legA: { ...form.legA, symbol: toNativeSymbol(form.legA.exchangeId, form.legA.symbol.trim()) },
       legB: { ...form.legB, symbol: toNativeSymbol(form.legB.exchangeId, form.legB.symbol.trim()) },
-      params: isInstant ? DEFAULT_PARAMS : parsed,
+      // Both kinds carry the shared left-column fields in `params`
+      // (the instant form keeps the spread-only fields at defaults).
+      params: parsed,
       instantParams: isInstant ? parsedInstant : null,
       enabled: form.enabled,
       recordOnly: form.recordOnly,
@@ -236,6 +255,7 @@ export function useStrategies() {
     symbolsLoading,
     loadSymbols,
     resetSymbols,
+    maxLeverage,
     save,
     saving,
     toggle,

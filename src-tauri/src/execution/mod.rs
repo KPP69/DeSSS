@@ -284,7 +284,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         .as_ref()
         .map(|s| s.status == "connected")
         .unwrap_or(false);
-    let available = live.as_ref().map(|s| s.available_usd).unwrap_or(0.0);
+    let available = live.as_ref().and_then(|s| s.available_usd);
     let equity = live.as_ref().map(|s| s.equity_usd).unwrap_or(0.0);
     if equity > 0.0 {
         deps.risk.record_equity(equity);
@@ -314,7 +314,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         side: intent.side.clone(),
         notional_usd: aligned_price * aligned_qty,
         current_position_notional_usd: current_position_notional,
-        available_usd: to_decimal(available),
+        available_usd: available.map(to_decimal),
         qty: aligned_qty,
         position_qty_signed,
         price: Some(aligned_price),
@@ -1040,7 +1040,7 @@ mod tests {
                     status: "connected".to_string(),
                     latency_ms: Some(50),
                     equity_usd: 10_000.0,
-                    available_usd: 10_000.0,
+                    available_usd: Some(10_000.0),
                     pnl_usd: Some(0.0),
                     currency: "USDC".to_string(),
                     positions: vec![LivePosition {
@@ -1261,7 +1261,7 @@ mod tests {
                     status: "connected".to_string(),
                     latency_ms: Some(50),
                     equity_usd: 10_000.0,
-                    available_usd: 10_000.0,
+                    available_usd: Some(10_000.0),
                     pnl_usd: Some(0.0),
                     currency: "USDC".to_string(),
                     positions: vec![],

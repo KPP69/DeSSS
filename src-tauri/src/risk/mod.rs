@@ -221,8 +221,10 @@ pub struct RiskCheckContext {
     pub notional_usd: Decimal,
     /// Current total position notional across the account, in USD.
     pub current_position_notional_usd: Decimal,
-    /// Account available balance, in USD.
-    pub available_usd: Decimal,
+    /// Account available balance, in USD. `None` when the venue does
+    /// not report it — the available-funds check is skipped then (the
+    /// exchange still rejects an under-funded order).
+    pub available_usd: Option<Decimal>,
     pub qty: Decimal,
     /// Current net position in this symbol, signed (long +, short
     /// -). Only the max-position check may exempt a reduce (F5).
@@ -413,11 +415,13 @@ impl RiskGateway {
                 cfg.max_position_usd
             ));
         }
-        if ctx.notional_usd > ctx.available_usd {
-            return Err(format!(
-                "可用资金不足：单笔名义 ${}，可用 ${}",
-                ctx.notional_usd, ctx.available_usd
-            ));
+        if let Some(avail) = ctx.available_usd {
+            if ctx.notional_usd > avail {
+                return Err(format!(
+                    "可用资金不足：单笔名义 ${}，可用 ${}",
+                    ctx.notional_usd, avail
+                ));
+            }
         }
         Ok(())
     }
@@ -444,7 +448,7 @@ mod tests {
             side: "buy".to_string(),
             notional_usd: dec!(1000),
             current_position_notional_usd: dec!(0),
-            available_usd: dec!(5000),
+            available_usd: Some(dec!(5000)),
             qty: dec!(0.01),
             position_qty_signed: 0.0,
             price: Some(dec!(100000)),
@@ -545,7 +549,7 @@ mod tests {
         let mut c = ctx();
         c.current_position_notional_usd = dec!(50000);
         c.position_qty_signed = 0.5;
-        c.available_usd = dec!(100000);
+        c.available_usd = Some(dec!(100000));
         c.side = "sell".to_string();
         c.qty = dec!(0.05);
         c.notional_usd = dec!(500);

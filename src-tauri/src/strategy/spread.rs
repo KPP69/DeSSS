@@ -236,10 +236,12 @@ fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
 /// - (b) Premium vs threshold (midline ± band + both fees).
 /// - (c) The direction must persist `persist_sec` (armed state).
 /// - (d) Position state machine: flat → any open; short A → only
-///   buy-A (close); long A → only sell-A (close).
+///   buy-A (close), plus sell-A (add) while pairs < cap; long A →
+///   only sell-A (close), plus buy-A (add) while pairs < cap. Pairs
+///   are counted in notional: |net| * mid / (margin * leverage).
 /// - (e) Quantity from the executable depth, capped by
-///   `take_fraction` and `max_notional_usd`, step-aligned, and
-///   above both legs' minimum notional.
+///   `take_fraction` and the per-order notional (margin * leverage,
+///   per leg), step-aligned, and above both legs' minimum notional.
 /// - (f) Limit = the opposite side's top price × (1 ∓ protection).
 // Eight parameters is the spec-fixed signature (two books, two
 // specs, params, armed state, net qty, now) — not a smell to
@@ -275,12 +277,29 @@ pub fn evaluate(
     };
     // (d) position state machine: net_qty is the signed A position
     // (+ long, − short); a position smaller than one step is flat.
+    // A non-flat position may still add in its own direction while
+    // the open pairs stay under `pairs` (counted in notional against
+    // the leg-A mid price); the closing direction is always allowed.
+    let pairs_open = {
+        let mid_a = match (a.best_bid(), a.best_ask()) {
+            (Some(bid), Some(ask)) => (bid + ask) / 2.0,
+            (Some(bid), None) => bid,
+            (None, Some(ask)) => ask,
+            (None, None) => 0.0,
+        };
+        let per_pair = p.margin_per_leg_usd * p.leverage_a;
+        if per_pair > 0.0 && mid_a > 0.0 {
+            net_qty.abs() * mid_a / per_pair
+        } else {
+            0.0
+        }
+    };
     let allowed = if net_qty.abs() < spec_a.step_size {
         true
     } else if net_qty < 0.0 {
-        dir == Dir::BuyA
+        dir == Dir::BuyA || (dir == Dir::SellA && pairs_open + 1e-9 < p.pairs)
     } else {
-        dir == Dir::SellA
+        dir == Dir::SellA || (dir == Dir::BuyA && pairs_open + 1e-9 < p.pairs)
     };
     if !allowed {
         st.clear();
@@ -312,7 +331,15 @@ pub fn evaluate(
         Dir::SellA => (b.best_ask().unwrap(), a.best_bid().unwrap()),
         Dir::BuyA => (a.best_ask().unwrap(), b.best_bid().unwrap()),
     };
-    let qty = (accum * p.take_fraction).min(p.max_notional_usd / buy_price);
+    // Per-order notional cap (one pair) per leg: margin * leverage.
+    // price_a / price_b are the legs' own trade prices.
+    let (price_a, price_b) = match dir {
+        Dir::SellA => (sell_price, buy_price),
+        Dir::BuyA => (buy_price, sell_price),
+    };
+    let cap_a = p.per_order_notional(p.leverage_a) / price_a;
+    let cap_b = p.per_order_notional(p.leverage_b) / price_b;
+    let qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
     let qty = align_qty(qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {
         return None;
@@ -454,9 +481,9 @@ mod tests {
         assert!((intents[0].price - 91000.0 * 0.9998).abs() < 1e-9);
         assert!((intents[1].price - 90000.0 * 1.0002).abs() < 1e-9);
         assert_eq!(intents[0].quantity, intents[1].quantity);
-        // Depth 1.0, take 1.0, notional cap 5000/90000 = 0.0555…,
-        // step-aligned to 0.055.
-        assert!((intents[0].quantity - 0.055).abs() < 1e-12);
+        // Depth 1.0, take 1.0, per-order cap min(5000/91000,
+        // 5000/90000) = 0.0549…, step-aligned to 0.054.
+        assert!((intents[0].quantity - 0.054).abs() < 1e-12);
         // Firing clears the armed state.
         assert!(st.armed_side.is_none());
     }
@@ -620,7 +647,7 @@ mod tests {
         let b = book(&[(89990.0, 1.0)], &[(90000.0, 0.5)], 1000);
         let mut p = params();
         p.take_fraction = 1.0;
-        p.max_notional_usd = 100_000.0;
+        p.margin_per_leg_usd = 100_000.0;
         let mut st = SpreadState::default();
         let intents = evaluate(
             &a,

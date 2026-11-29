@@ -97,6 +97,8 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         .into_iter()
         .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "spread_instant"))
     {
+        // Profit target is checked every round, independent of signals.
+        maybe_take_profit(deps, &inst, now).await;
         match inst.kind.as_str() {
             "spread_instant" => run_instant_instance(deps, &inst, now).await,
             _ => run_instance(deps, &inst, now).await,
@@ -410,6 +412,146 @@ fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     log(deps, "error", format!("策略 {} 已停用：{reason}", inst.id));
 }
 
+/// Profit target (software-side, §四): each round, when a pair
+/// position is open, compare the pair's unrealized PnL / occupied
+/// margin against `profit_target_pct`. On reaching it, close
+/// `profit_close_pct` of each leg with a reduce-only IOC order.
+/// Each pair fires only once (`stats.profit_taken`); the flag resets
+/// when the pair goes flat. This does not survive a program restart —
+/// price TP/SL is the exchange's job (the protection orders).
+async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
+    let p = &inst.params;
+    if p.profit_target_pct <= 0.0 {
+        return;
+    }
+    let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
+        return;
+    };
+    let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
+        return;
+    };
+    if live_a.status != "connected" || live_b.status != "connected" {
+        return;
+    }
+    if live_a.degraded || live_b.degraded {
+        return;
+    }
+    if now - live_a.ts > POSITION_STALE_MS || now - live_b.ts > POSITION_STALE_MS {
+        return;
+    }
+    let reset_taken = |deps: &RunnerDeps| {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = stats.get_mut(&inst.id) {
+            e.profit_taken = false;
+        }
+    };
+    let Some(spec_a) = spec_for(deps, &inst.leg_a) else {
+        return;
+    };
+    let Some(spec_b) = spec_for(deps, &inst.leg_b) else {
+        return;
+    };
+    let pos_a = live_a
+        .positions
+        .iter()
+        .find(|x| x.symbol == inst.leg_a.symbol);
+    let pos_b = live_b
+        .positions
+        .iter()
+        .find(|x| x.symbol == inst.leg_b.symbol);
+    let (Some(pa), Some(pb)) = (pos_a, pos_b) else {
+        reset_taken(deps);
+        return;
+    };
+    // A sub-step residual on either leg counts as flat.
+    let qty_a = net_qty(&live_a, &inst.leg_a.symbol);
+    let qty_b = net_qty(&live_b, &inst.leg_b.symbol);
+    if qty_a.abs() < spec_a.step_size || qty_b.abs() < spec_b.step_size {
+        reset_taken(deps);
+        return;
+    }
+    let taken = {
+        let stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.get(&inst.id).map(|e| e.profit_taken).unwrap_or(false)
+    };
+    if taken {
+        return;
+    }
+    if p.leverage_a <= 0.0 || p.leverage_b <= 0.0 {
+        return;
+    }
+    if pa.mark_price <= 0.0 || pb.mark_price <= 0.0 {
+        return;
+    }
+    let pnl = pa.unrealized_pnl + pb.unrealized_pnl;
+    let margin =
+        qty_a.abs() * pa.mark_price / p.leverage_a + qty_b.abs() * pb.mark_price / p.leverage_b;
+    if margin <= 0.0 {
+        return;
+    }
+    let ret_pct = pnl / margin * 100.0;
+    if ret_pct < p.profit_target_pct {
+        return;
+    }
+    // Close `profit_close_pct` of each leg, reduce-only IOC, at the
+    // current opposite top price (fall back to the mark price).
+    let books = deps.exec.bus.snapshot_books();
+    let origin = format!("strategy:{}", inst.id);
+    let mut closed = false;
+    for (leg, qty, spec, is_a) in [
+        (&inst.leg_a, qty_a, &spec_a, true),
+        (&inst.leg_b, qty_b, &spec_b, false),
+    ] {
+        let close_qty =
+            (qty.abs() * p.profit_close_pct / 100.0 / spec.step_size).floor() * spec.step_size;
+        if close_qty <= 0.0 {
+            continue;
+        }
+        let book = find_book(&books, leg);
+        let price = if qty > 0.0 {
+            book.and_then(|b| b.bids.first().map(|l| l.0))
+        } else {
+            book.and_then(|b| b.asks.first().map(|l| l.0))
+        }
+        .unwrap_or(if is_a { pa.mark_price } else { pb.mark_price });
+        let intent = SpreadIntent {
+            side: if qty > 0.0 {
+                "sell".into()
+            } else {
+                "buy".into()
+            },
+            order_type: "ioc".into(),
+            quantity: close_qty,
+            price,
+        };
+        match execution::place_order(&deps.exec, to_exec_intent(leg, &intent, &origin, true)).await
+        {
+            Ok(_) => closed = true,
+            Err(e) => {
+                log(
+                    deps,
+                    "error",
+                    format!("策略 {} 收益目标平仓失败（{}）：{e}", inst.id, leg.symbol),
+                );
+            }
+        }
+    }
+    if closed {
+        {
+            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.entry(inst.id.clone()).or_default().profit_taken = true;
+        }
+        log(
+            deps,
+            "info",
+            format!(
+                "策略 {} 收益目标达成（{ret_pct:.2}% ≥ {:.2}%），已按 {:.0}% 平仓",
+                inst.id, p.profit_target_pct, p.profit_close_pct
+            ),
+        );
+    }
+}
+
 /// First-order check (M1 follow-up): the order just placed must be
 /// found on the exchange, under its cloid, on the intended coin.
 /// The live open-orders list is tried first; a filled (or
@@ -501,10 +643,10 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // untouched — the cleanup above already ran, and only new fires
     // are gated here.
     let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
-        return skip(deps, inst, "A 腿账户未连接");
+        return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
     };
     let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
-        return skip(deps, inst, "B 腿账户未连接");
+        return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
     };
     if live_a.status != "connected" {
         return skip(deps, inst, &format!("A 腿账户状态 {}", live_a.status));
@@ -594,6 +736,43 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         }
     }
     let (ia, ib) = (&intents[0], &intents[1]);
+    // (17) Margin check: the required margin per leg (notional /
+    // leverage) must fit the account's available margin — never
+    // silently shrink the order. Two distinct rejections: an
+    // unknown available margin (the venue does not report it) is
+    // "无法获取", never a 0; a known-but-short margin is
+    // "所需 …，可用 …".
+    let margin_a = ia.quantity * ia.price / inst.params.leverage_a;
+    let margin_b = ib.quantity * ib.price / inst.params.leverage_b;
+    if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
+        return skip(deps, inst, "杠杆配置无效");
+    }
+    match live_a.available_usd {
+        None => {
+            return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
+        }
+        Some(avail) if margin_a > avail => {
+            return skip(
+                deps,
+                inst,
+                &format!("A 腿所需保证金 {margin_a:.2}，可用 {avail:.2}"),
+            );
+        }
+        _ => {}
+    }
+    match live_b.available_usd {
+        None => {
+            return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
+        }
+        Some(avail) if margin_b > avail => {
+            return skip(
+                deps,
+                inst,
+                &format!("B 腿所需保证金 {margin_b:.2}，可用 {avail:.2}"),
+            );
+        }
+        _ => {}
+    }
     let dir_label = if ia.side == "sell" {
         "卖A买B"
     } else {
@@ -801,10 +980,10 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         return skip(deps, inst, "市价腿盘口陈旧");
     }
     let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
-        return skip(deps, inst, "挂单腿账户未连接");
+        return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
     };
     let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
-        return skip(deps, inst, "市价腿账户未连接");
+        return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
     };
     // (9) Net exposure: a residual over 2 × size_base disables.
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
@@ -837,6 +1016,56 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     }
     if !is_long && pos_a <= -p.max_position_base {
         return skip(deps, inst, "挂单腿仓位已达上限");
+    }
+    // (16) Pairs cap: the maker leg holds at most `pairs` units of
+    // size_base in one direction.
+    let pairs_cap = inst.params.pairs * p.size_base;
+    if is_long && pos_a >= pairs_cap {
+        return skip(deps, inst, "挂单腿已达配对上限");
+    }
+    if !is_long && pos_a <= -pairs_cap {
+        return skip(deps, inst, "挂单腿已达配对上限");
+    }
+    // (17) Margin check for both legs (maker price is known; the
+    // hedge leg is estimated at its current best price). Never
+    // silently shrink the order. Unknown available margin is
+    // "无法获取", never a 0; a known-but-short margin is
+    // "所需 …，可用 …".
+    if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
+        return skip(deps, inst, "杠杆配置无效");
+    }
+    let maker_margin = p.size_base * maker_price / inst.params.leverage_a;
+    match live_a.available_usd {
+        None => {
+            return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
+        }
+        Some(avail) if maker_margin > avail => {
+            return skip(
+                deps,
+                inst,
+                &format!("挂单腿所需保证金 {maker_margin:.2}，可用 {avail:.2}"),
+            );
+        }
+        _ => {}
+    }
+    let hedge_price = if is_long {
+        snap_b.best_bid().unwrap_or(maker_price)
+    } else {
+        snap_b.best_ask().unwrap_or(maker_price)
+    };
+    let hedge_margin = p.size_base * hedge_price / inst.params.leverage_b;
+    match live_b.available_usd {
+        None => {
+            return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
+        }
+        Some(avail) if hedge_margin > avail => {
+            return skip(
+                deps,
+                inst,
+                &format!("市价腿所需保证金 {hedge_margin:.2}，可用 {avail:.2}"),
+            );
+        }
+        _ => {}
     }
     let qty = if is_long { p.size_base } else { -p.size_base };
     let outcome = maker::place_maker_then_hedge(
@@ -892,7 +1121,7 @@ mod tests {
             status: "connected".to_string(),
             latency_ms: Some(50),
             equity_usd: 10_000.0,
-            available_usd: 10_000.0,
+            available_usd: Some(10_000.0),
             pnl_usd: Some(0.0),
             currency: "USDC".to_string(),
             positions: vec![],
@@ -1392,7 +1621,9 @@ mod tests {
             assert_eq!(req.side, "buy", "protection closes the short");
             assert_eq!(req.trigger_px, Some(want_trigger), "{tpsl} trigger");
             assert_eq!(req.price, Some(want_px), "{tpsl} limit price");
-            assert!((req.quantity - 0.055).abs() < 1e-12, "matched qty");
+            // Entry qty is the two-leg cap min(5000/91000, 5000/90000)
+            // step-aligned: 0.054.
+            assert!((req.quantity - 0.054).abs() < 1e-12, "matched qty");
         }
         let placed_b = placed(&h.fake_b);
         assert_eq!(placed_b.len(), 3, "entry + TP + SL on B");
@@ -2104,6 +2335,205 @@ mod tests {
         assert_eq!(a[0].order_type, "post_only");
         assert_eq!(b.len(), 1, "market leg must hedge once");
         assert_eq!(b[0].side, "buy");
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    fn set_available(deps: &RunnerDeps, account_id: &str, available: f64) {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        if let Some(live) = m.get_mut(account_id) {
+            live.available_usd = Some(available);
+        }
+    }
+
+    fn set_available_none(deps: &RunnerDeps, account_id: &str) {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        if let Some(live) = m.get_mut(account_id) {
+            live.available_usd = None;
+        }
+    }
+
+    fn set_position_pnl(
+        deps: &RunnerDeps,
+        account_id: &str,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        mark_price: f64,
+        pnl: f64,
+    ) {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        if let Some(live) = m.get_mut(account_id) {
+            live.positions = vec![LivePosition {
+                symbol: symbol.to_string(),
+                side: side.to_string(),
+                qty,
+                entry_price: mark_price,
+                mark_price,
+                unrealized_pnl: pnl,
+            }];
+        }
+    }
+
+    fn set_margin_params(
+        deps: &RunnerDeps,
+        inst_id: &str,
+        margin: f64,
+        lev_a: f64,
+        lev_b: f64,
+        pairs: f64,
+        target: f64,
+        close: f64,
+    ) {
+        let mut input = testkit::input();
+        input.id = Some(inst_id.to_string());
+        input.params.margin_per_leg_usd = margin;
+        input.params.leverage_a = lev_a;
+        input.params.leverage_b = lev_b;
+        input.params.pairs = pairs;
+        input.params.profit_target_pct = target;
+        input.params.profit_close_pct = close;
+        crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save margin");
+    }
+
+    /// §三-17 (spread): required margin above the account's available
+    /// margin rejects the fire — no orders, and the skip names it.
+    #[tokio::test]
+    async fn spread_margin_shortfall_rejects_the_fire() {
+        let now = now_ms();
+        let h = harness(now).await;
+        // The wide-book fire needs ~0.054 * 91000 / 1 ≈ 4914 margin;
+        // leave only 100 available on leg A.
+        set_available(&h.deps, "acc-a", 100.0);
+        run_round(&h.deps, now).await;
+        assert!(placed(&h.fake_a).is_empty(), "no A order on shortfall");
+        assert!(placed(&h.fake_b).is_empty(), "no B order on shortfall");
+        assert!(
+            last_skip(&h.deps, &h.inst_id).contains("所需保证金"),
+            "skip names the shortfall: {}",
+            last_skip(&h.deps, &h.inst_id)
+        );
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    /// §三-17 (spread): an unknown available margin (None — the
+    /// venue does not report it) rejects the fire with "无法获取",
+    /// never with the shortfall wording.
+    #[tokio::test]
+    async fn spread_margin_unknown_rejects_as_unavailable() {
+        let now = now_ms();
+        let h = harness(now).await;
+        set_available_none(&h.deps, "acc-a");
+        run_round(&h.deps, now).await;
+        assert!(placed(&h.fake_a).is_empty(), "no A order on unknown margin");
+        assert!(placed(&h.fake_b).is_empty(), "no B order on unknown margin");
+        let skip = last_skip(&h.deps, &h.inst_id);
+        assert!(
+            skip.contains("无法获取 A 腿可用保证金"),
+            "skip says unavailable: {skip}"
+        );
+        assert!(
+            !skip.contains("不足") && !skip.contains("所需保证金"),
+            "unknown margin must not read as a shortfall: {skip}"
+        );
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    /// §三-16 (spread): at the pairs cap, adding in the same
+    /// direction is blocked, but closing is still allowed.
+    #[tokio::test]
+    async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
+        let now = now_ms();
+        let h = harness(now).await;
+        set_margin_params(&h.deps, &h.inst_id, 5000.0, 1.0, 1.0, 2.0, 0.0, 100.0);
+        // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
+        // The wide books fire SellA, which would add to the short.
+        set_position(&h.deps, "acc-a", "BTC", "short", 0.11);
+        run_round(&h.deps, now).await;
+        assert!(
+            placed(&h.fake_a).is_empty(),
+            "at 2 pairs, no add in the same direction"
+        );
+        assert!(placed(&h.fake_b).is_empty());
+        // Flip the books so the signal is BuyA (the closing
+        // direction): it must still fire.
+        for b in [
+            book(
+                "hyperliquid",
+                "BTC",
+                &[(89990.0, 1.0)],
+                &[(90000.0, 1.0)],
+                now,
+            ),
+            book(
+                "entropy",
+                "io:BTC",
+                &[(91000.0, 1.0)],
+                &[(91010.0, 1.0)],
+                now,
+            ),
+        ] {
+            h.streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+        run_round(&h.deps, now).await;
+        assert_eq!(placed(&h.fake_a).len(), 1, "closing fire still allowed");
+        assert_eq!(placed(&h.fake_a)[0].side, "buy");
+    }
+
+    /// §四-18/19: the pair's PnL / margin reaches the target, so the
+    /// runner closes 50% of each leg (reduce-only IOC) — and only
+    /// once per pair.
+    #[tokio::test]
+    async fn profit_target_closes_half_once() {
+        let now = now_ms();
+        let h = harness(now).await;
+        fill_both(&h);
+        set_margin_params(&h.deps, &h.inst_id, 100.0, 10.0, 10.0, 1.0, 5.0, 50.0);
+        // Pair: A long 0.01 @ 10000 (PnL +0.5), B short 0.01 @ 10000
+        // (PnL +0.5). Margin used = 0.01*10000/10 + 0.01*10000/10 = 20;
+        // return = 1.0 / 20 = 5% = target.
+        set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.01, 10000.0, 0.5);
+        set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.01, 10000.0, 0.5);
+        // Narrow books: no entry signal, so only the profit target acts.
+        for b in [
+            book(
+                "hyperliquid",
+                "BTC",
+                &[(10000.0, 1.0)],
+                &[(10010.0, 1.0)],
+                now,
+            ),
+            book(
+                "entropy",
+                "io:BTC",
+                &[(9990.0, 1.0)],
+                &[(10000.0, 1.0)],
+                now,
+            ),
+        ] {
+            h.streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+        run_round(&h.deps, now).await;
+        let a = placed(&h.fake_a);
+        let b = placed(&h.fake_b);
+        assert_eq!(a.len(), 1, "one profit close on A");
+        assert_eq!(a[0].side, "sell", "close the long");
+        assert_eq!(a[0].order_type, "ioc");
+        assert!(a[0].reduce_only, "reduce-only");
+        assert!((a[0].quantity - 0.005).abs() < 1e-12, "50% of 0.01");
+        assert_eq!(b.len(), 1, "one profit close on B");
+        assert_eq!(b[0].side, "buy", "close the short");
+        assert_eq!(b[0].order_type, "ioc");
+        assert!(b[0].reduce_only, "reduce-only");
+        assert!((b[0].quantity - 0.005).abs() < 1e-12, "50% of 0.01");
+        // Second round: the same pair must not fire again.
+        run_round(&h.deps, now).await;
+        assert_eq!(placed(&h.fake_a).len(), 1, "no repeat close on A");
+        assert_eq!(placed(&h.fake_b).len(), 1, "no repeat close on B");
         assert!(instance_enabled(&h.deps, &h.inst_id));
     }
 }

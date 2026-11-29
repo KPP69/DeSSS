@@ -93,6 +93,7 @@ export default function AccountPage() {
     const seen = new Set<string>();
     let equity = 0;
     let available = 0;
+    let availableKnown = false;
     let pnl = 0;
     let count = 0;
     for (const a of accounts) {
@@ -105,11 +106,14 @@ export default function AccountPage() {
       if (seen.has(key)) continue;
       seen.add(key);
       equity += lv.equityUsd;
-      available += lv.availableUsd;
+      if (lv.availableUsd != null) {
+        available += lv.availableUsd;
+        availableKnown = true;
+      }
       if (lv.pnlUsd != null) pnl += lv.pnlUsd;
       count++;
     }
-    return { equity, available, pnl, count };
+    return { equity, available, availableKnown, pnl, count };
   }, [accounts, live]);
 
   useEffect(() => {
@@ -171,7 +175,7 @@ export default function AccountPage() {
         />
         <StatCard
           title="可用权益"
-          value={`$${fmt(summary.available)}`}
+          value={summary.availableKnown ? `$${fmt(summary.available)}` : "—"}
           sub="各所可用保证金合计"
           compact
         />
@@ -249,7 +253,11 @@ export default function AccountPage() {
               {lv ? `$${fmt(lv.equityUsd)}` : <span className="text-ds-text-3">—</span>}
             </td>
             <td className={tdClsCompactRight}>
-              {lv ? `$${fmt(lv.availableUsd)}` : <span className="text-ds-text-3">—</span>}
+              {lv && lv.availableUsd != null ? (
+                `$${fmt(lv.availableUsd)}`
+              ) : (
+                <span className="text-ds-text-3">—</span>
+              )}
             </td>
             <td className="text-center px-2 py-1.5 text-[13px] text-ds-text-1 whitespace-nowrap">
               <div className="flex flex-wrap items-center justify-center gap-1.5">

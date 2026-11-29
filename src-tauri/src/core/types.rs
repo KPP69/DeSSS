@@ -438,7 +438,11 @@ pub struct AccountLive {
     /// Never frame staleness.
     pub latency_ms: Option<u64>,
     pub equity_usd: f64,
-    pub available_usd: f64,
+    /// Free margin the venue reports. `None` means unknown — never a
+    /// fake 0 (a venue that does not report it, or a snapshot that
+    /// has not arrived yet). The strategy runner refuses to open when
+    /// it is `None`; the risk gateway skips its available-funds check.
+    pub available_usd: Option<f64>,
     /// Unrealised PnL, when the venue reports it. `None` means
     /// unknown — never a fake 0 (Lighter has no account-level
     /// field; a position without one makes the sum untrustworthy).

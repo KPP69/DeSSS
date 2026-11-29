@@ -320,7 +320,7 @@ mod tests {
             status: "connected".to_string(),
             latency_ms: Some(120),
             equity_usd: 10000.0,
-            available_usd: 8000.0,
+            available_usd: Some(8000.0),
             pnl_usd: Some(0.0),
             currency: "USDC".to_string(),
             positions: vec![LivePosition {

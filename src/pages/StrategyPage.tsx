@@ -81,6 +81,7 @@ export default function StrategyPage() {
     symbolOptions: s.symbolOptions,
     symbolsLoading: s.symbolsLoading,
     loadSymbols: s.loadSymbols,
+    maxLeverage: s.maxLeverage,
     save: s.save,
     saving: s.saving,
   };

@@ -46,6 +46,9 @@ pub struct SpreadParams {
     pub lower_bps: f64,
     pub persist_sec: f64,
     pub take_fraction: f64,
+    /// Legacy per-order notional cap (kept for migration only). The
+    /// live cap is derived: per-order notional = margin * leverage,
+    /// per-leg position cap = margin * leverage * pairs.
     pub max_notional_usd: f64,
     pub fee_bps_a: f64,
     pub fee_bps_b: f64,
@@ -53,6 +56,40 @@ pub struct SpreadParams {
     /// 0 = disabled (no protection order for that side).
     pub tp_bps: f64,
     pub sl_bps: f64,
+    /// Margin allocated per leg, in USD (one pair). Shared by both
+    /// strategy kinds; the per-order notional is margin * leverage.
+    #[serde(default)]
+    pub margin_per_leg_usd: f64,
+    /// Leverage for leg A (>= 1).
+    #[serde(default)]
+    pub leverage_a: f64,
+    /// Leverage for leg B (>= 1).
+    #[serde(default)]
+    pub leverage_b: f64,
+    /// How many pairs may be open at once (>= 1).
+    #[serde(default)]
+    pub pairs: f64,
+    /// Profit target in percent (0 = disabled). When the pair's
+    /// unrealized PnL / occupied margin reaches this, the runner
+    /// closes `profit_close_pct` of the position (software-side only;
+    /// it does not survive a program restart).
+    #[serde(default)]
+    pub profit_target_pct: f64,
+    /// Percent of the position to close when the profit target hits.
+    #[serde(default)]
+    pub profit_close_pct: f64,
+}
+
+impl SpreadParams {
+    /// Per-order notional cap for one leg (one pair): margin * leverage.
+    pub fn per_order_notional(&self, leverage: f64) -> f64 {
+        self.margin_per_leg_usd * leverage
+    }
+
+    /// Per-leg total notional cap: margin * leverage * pairs.
+    pub fn per_leg_notional_cap(&self, leverage: f64) -> f64 {
+        self.margin_per_leg_usd * leverage * self.pairs
+    }
 }
 
 /// One persisted strategy instance.
@@ -108,12 +145,14 @@ pub struct SaveStrategyResult {
 /// Runtime stats for one instance (memory only, restart resets).
 /// `last_skip` is the last round-skip reason, kept so the runner logs
 /// a skip only when the reason changes; it is never sent to the
-/// frontend.
+/// frontend. `profit_taken` marks that this pair already fired its
+/// profit target once; it resets when the pair goes flat.
 #[derive(Clone, Debug, Default)]
 pub struct StrategyStats {
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_skip: Option<String>,
+    pub profit_taken: bool,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -142,10 +181,52 @@ pub struct StrategyView {
 const SETTINGS_KEY: &str = "strategies";
 
 /// All persisted instances (empty when nothing was saved yet).
+/// One-time migration: configs saved before the margin model carry
+/// only `max_notional_usd`. Margin is back-derived as
+/// notional / leverage (leverage defaults to 1, so margin = notional),
+/// pairs = 1, close = 100%. The migrated list is persisted once so
+/// later loads see the new fields.
 pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     match db.get_setting(SETTINGS_KEY)? {
         None => Ok(Vec::new()),
-        Some(raw) => serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}")),
+        Some(raw) => {
+            let mut list: Vec<StrategyInstance> =
+                serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))?;
+            let mut changed = false;
+            for inst in &mut list {
+                let p = &mut inst.params;
+                if p.margin_per_leg_usd == 0.0 && p.max_notional_usd > 0.0 {
+                    if p.leverage_a == 0.0 {
+                        p.leverage_a = 1.0;
+                    }
+                    if p.leverage_b == 0.0 {
+                        p.leverage_b = 1.0;
+                    }
+                    p.margin_per_leg_usd = p.max_notional_usd / p.leverage_a;
+                    changed = true;
+                }
+                if p.leverage_a == 0.0 {
+                    p.leverage_a = 1.0;
+                    changed = true;
+                }
+                if p.leverage_b == 0.0 {
+                    p.leverage_b = 1.0;
+                    changed = true;
+                }
+                if p.pairs == 0.0 {
+                    p.pairs = 1.0;
+                    changed = true;
+                }
+                if p.profit_close_pct == 0.0 {
+                    p.profit_close_pct = 100.0;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = store_strategies(db, &list);
+            }
+            Ok(list)
+        }
     }
 }
 
@@ -164,6 +245,12 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
         (p.max_notional_usd, "max_notional_usd"),
         (p.fee_bps_a, "fee_bps_a"),
         (p.fee_bps_b, "fee_bps_b"),
+        (p.margin_per_leg_usd, "margin_per_leg_usd"),
+        (p.leverage_a, "leverage_a"),
+        (p.leverage_b, "leverage_b"),
+        (p.pairs, "pairs"),
+        (p.profit_target_pct, "profit_target_pct"),
+        (p.profit_close_pct, "profit_close_pct"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
@@ -181,14 +268,28 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
         return Err("take_fraction 必须在 (0, 1] 之间".to_string());
     }
-    if p.max_notional_usd <= 0.0 {
-        return Err("max_notional_usd 必须大于 0".to_string());
-    }
+    // max_notional_usd is legacy (migration source only); the live
+    // cap is margin * leverage, so it is no longer required > 0.
     if p.fee_bps_a < 0.0 || p.fee_bps_b < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
     if p.tp_bps < 0.0 || p.sl_bps < 0.0 {
         return Err("止盈/止损 bps 不能小于 0（0 表示不挂）".to_string());
+    }
+    if p.margin_per_leg_usd <= 0.0 {
+        return Err("保证金必须大于 0".to_string());
+    }
+    if p.leverage_a < 1.0 || p.leverage_b < 1.0 {
+        return Err("杠杆必须大于等于 1".to_string());
+    }
+    if p.pairs < 1.0 {
+        return Err("配对必须大于等于 1".to_string());
+    }
+    if p.profit_target_pct < 0.0 {
+        return Err("收益目标不能小于 0（0 表示不启用）".to_string());
+    }
+    if !(p.profit_close_pct > 0.0 && p.profit_close_pct <= 100.0) {
+        return Err("平仓比例必须在 (0, 100] 之间".to_string());
     }
     Ok(())
 }
@@ -270,6 +371,10 @@ pub fn save_strategy(
     match input.kind.as_str() {
         "spread" => validate_params(&input.params)?,
         "spread_instant" => {
+            // The shared left-column fields (margin / leverage /
+            // pairs / profit) live in `params` for both kinds; the
+            // spread-only fields sit at their defaults for instant.
+            validate_params(&input.params)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -746,6 +851,12 @@ pub(crate) mod testkit {
             fee_bps_b: 0.0,
             tp_bps: 0.0,
             sl_bps: 0.0,
+            margin_per_leg_usd: 5000.0,
+            leverage_a: 1.0,
+            leverage_b: 1.0,
+            pairs: 1.0,
+            profit_target_pct: 0.0,
+            profit_close_pct: 100.0,
         }
     }
 
@@ -841,19 +952,27 @@ mod tests {
         // One mutation per illegal parameter (fn pointers so the
         // cases share one type).
         type ParamCase = (fn(&mut SpreadParams), &'static str);
-        let cases: [ParamCase; 9] = [
+        let cases: [ParamCase; 14] = [
             (|p: &mut SpreadParams| p.upper_bps = 0.0, "upper 0"),
             (|p: &mut SpreadParams| p.lower_bps = -1.0, "lower -1"),
             (|p: &mut SpreadParams| p.persist_sec = -1.0, "persist -1"),
             (|p: &mut SpreadParams| p.take_fraction = 0.0, "take 0"),
             (|p: &mut SpreadParams| p.take_fraction = 1.5, "take 1.5"),
-            (
-                |p: &mut SpreadParams| p.max_notional_usd = 0.0,
-                "notional 0",
-            ),
             (|p: &mut SpreadParams| p.fee_bps_a = -1.0, "fee -1"),
             (|p: &mut SpreadParams| p.tp_bps = -1.0, "tp -1"),
             (|p: &mut SpreadParams| p.sl_bps = -1.0, "sl -1"),
+            (
+                |p: &mut SpreadParams| p.margin_per_leg_usd = 0.0,
+                "margin 0",
+            ),
+            (|p: &mut SpreadParams| p.leverage_a = 0.5, "lev A 0.5"),
+            (|p: &mut SpreadParams| p.leverage_b = 0.0, "lev B 0"),
+            (|p: &mut SpreadParams| p.pairs = 0.0, "pairs 0"),
+            (|p: &mut SpreadParams| p.profit_close_pct = 0.0, "close 0"),
+            (
+                |p: &mut SpreadParams| p.profit_close_pct = 101.0,
+                "close 101",
+            ),
         ];
         for (mutate, why) in cases {
             let mut input = testkit::input();
@@ -1031,5 +1150,43 @@ mod tests {
         );
         let err = delete_strategy(&db, &streams, "no-such-id").unwrap_err();
         assert!(err.contains("策略不存在"), "{err}");
+    }
+
+    /// §二-13: per-order notional = margin * leverage; per-leg total
+    /// cap = margin * leverage * pairs.
+    #[test]
+    fn notional_derivation_margin_times_leverage_times_pairs() {
+        let mut p = testkit::params();
+        p.margin_per_leg_usd = 100.0;
+        p.leverage_a = 10.0;
+        p.leverage_b = 5.0;
+        p.pairs = 2.0;
+        assert!((p.per_order_notional(p.leverage_a) - 1000.0).abs() < 1e-12);
+        assert!((p.per_order_notional(p.leverage_b) - 500.0).abs() < 1e-12);
+        assert!((p.per_leg_notional_cap(p.leverage_a) - 2000.0).abs() < 1e-12);
+        assert!((p.per_leg_notional_cap(p.leverage_b) - 1000.0).abs() < 1e-12);
+    }
+
+    /// §二-14: an old config (max_notional_usd only, no new fields)
+    /// migrates once: margin = notional / leverage (leverage 1, so
+    /// margin = notional), pairs = 1, close = 100%.
+    #[test]
+    fn old_config_migrates_margin_from_notional() {
+        let (db, _dir) = testkit::temp_db();
+        let old = r#"[{"id":"old-1","kind":"spread","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"maxNotionalUsd":5000,"feeBpsA":0,"feeBpsB":0,"tpBps":0,"slBps":0},"enabled":true,"recordOnly":false,"createdAt":0}]"#;
+        db.set_setting(SETTINGS_KEY, old).expect("seed old config");
+        let list = load_strategies(&db).expect("load migrates");
+        assert_eq!(list.len(), 1);
+        let p = &list[0].params;
+        assert!((p.margin_per_leg_usd - 5000.0).abs() < 1e-12);
+        assert!((p.leverage_a - 1.0).abs() < 1e-12);
+        assert!((p.leverage_b - 1.0).abs() < 1e-12);
+        assert!((p.pairs - 1.0).abs() < 1e-12);
+        assert!((p.profit_close_pct - 100.0).abs() < 1e-12);
+        // Migrated once: the stored JSON now carries the new fields.
+        let again = load_strategies(&db).expect("load again");
+        assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
+        let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
+        assert!(raw.contains("marginPerLegUsd"), "{raw}");
     }
 }

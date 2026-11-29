@@ -714,7 +714,7 @@ mod tests {
                 status: "connected".to_string(),
                 latency_ms: None,
                 equity_usd: 15000.0,
-                available_usd: 8000.0,
+                available_usd: Some(8000.0),
                 pnl_usd: Some(0.0),
                 currency: "USDC".to_string(),
                 positions,
@@ -757,7 +757,7 @@ mod tests {
         assert!(!l.degraded);
         assert_eq!(l.positions.len(), 2);
         assert!((l.equity_usd - 15200.0).abs() < 1e-9);
-        assert!((l.available_usd - 8150.0).abs() < 1e-9);
+        assert!((l.available_usd.unwrap_or(0.0) - 8150.0).abs() < 1e-9);
         assert!((l.pnl_usd.unwrap() - 300.0).abs() < 1e-9);
         let btc = l.positions.iter().find(|p| p.symbol == "BTC").unwrap();
         assert_eq!(btc.side, "long");
