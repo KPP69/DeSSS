@@ -204,6 +204,9 @@ export type TradeInfo = {
  * and Entropy are two rows of the same wallet. */
 export type LegRef = { accountId: string; exchangeId: string; symbol: string };
 
+/** One leg of the strategy form (editable; same shape as LegRef). */
+export type LegForm = { exchangeId: string; accountId: string; symbol: string };
+
 /** Mean-reversion spread parameters (all bps unless noted). */
 export type SpreadParams = {
   midlineBps: number;
@@ -228,6 +231,39 @@ export type InstantParams = {
   fillTimeoutMs: number;
   slippageBps: number;
 };
+
+/** Mean-reversion spread defaults (the new-instance form starts here). */
+export const DEFAULT_PARAMS: SpreadParams = {
+  midlineBps: 0,
+  upperBps: 10,
+  lowerBps: 10,
+  persistSec: 0,
+  takeFraction: 1,
+  maxNotionalUsd: 5000,
+  feeBpsA: 0,
+  feeBpsB: 0,
+  tpBps: 0,
+  slBps: 0,
+};
+
+export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
+
+/** Instant-spread defaults (spec): enter 10, fees 3/3, timeout 1500ms, slippage 50. */
+export const DEFAULT_INSTANT_PARAMS: InstantParams = {
+  sizeBase: 0.05,
+  maxPositionBase: 0.2,
+  enterBps: 10,
+  feeMakerBps: 3,
+  feeTakerBps: 3,
+  fillTimeoutMs: 1500,
+  slippageBps: 50,
+};
+
+export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
+
+/** Native wire symbol for a display name (Entropy carries the io: prefix). */
+export const toNativeSymbol = (exchangeId: string, display: string) =>
+  exchangeId === "entropy" ? `io:${display}` : display;
 
 export type StrategyInstance = {
   id: string;
@@ -276,3 +312,23 @@ export type PremiumAnalysis = {
 };
 
 export type SaveStrategyResult = { instance: StrategyInstance; warning: string | null };
+
+/** The form values a strategy save needs. */
+export type StrategyFormValues = {
+  id: string | null;
+  kind: string;
+  legA: LegForm;
+  legB: LegForm;
+  params: Record<keyof SpreadParams, string>;
+  instantParams: Record<keyof InstantParams, string>;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+/** What a strategy save returns: the field errors, or the backend
+ * warning (null when the save is clean), or null when the API call
+ * itself failed. */
+export type SaveOutcome =
+  | { ok: true; warning: string | null }
+  | { ok: false; errors: Record<string, string> }
+  | null;
