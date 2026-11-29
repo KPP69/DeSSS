@@ -1679,7 +1679,7 @@ mod tests {
             .into_iter()
             .find(|i| i.id == h.inst_id)
             .expect("instance");
-        let spec = spec_for(&h.deps, &inst.leg_a).expect("spec");
+        let spec = spec_for(&h.deps.exec, &inst.leg_a).expect("spec");
         let origin = format!("strategy:{}", h.inst_id);
         // Same fill, twice: the second call must find the first
         // call's orders in the store and skip.
