@@ -6,7 +6,7 @@ import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import { api } from "../lib/tauri";
 import { displaySymbol } from "../lib/symbol";
 import { fmtClock } from "../lib/format";
-import type { LegRef, MarketInfo, SaveStrategyInput, SpreadParams, StrategyView } from "../lib/types";
+import type { LegRef, MarketInfo, PremiumAnalysis, SaveStrategyInput, SpreadParams, StrategyView } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
@@ -164,6 +164,11 @@ export default function StrategyPage() {
     slBps: "0",
   });
   const [enabled, setEnabled] = useState(true);
+  const [recordOnly, setRecordOnly] = useState(false);
+  // Calibration analysis for one instance (pair key =
+  // exchangeA|symbolA|exchangeB|symbolB, same as the backend).
+  const [analysis, setAnalysis] = useState<{ id: string; legs: string; result: PremiumAnalysis } | null>(null);
+  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [pendingDisable, setPendingDisable] = useState<StrategyView | null>(null);
@@ -215,12 +220,13 @@ export default function StrategyPage() {
       slBps: String(DEFAULT_PARAMS.slBps),
     });
     setEnabled(true);
+    setRecordOnly(false);
     setFieldErrors({});
     setFormWarning(null);
     setFormOpen(true);
   };
 
-  const openEdit = (v: StrategyView) => {
+  const openEdit = (v: StrategyView, paramOverride?: Partial<Record<keyof SpreadParams, string>>) => {
     setEditingId(v.id);
     setSelectedKind(v.kind);
     setFormStep("config");
@@ -238,11 +244,37 @@ export default function StrategyPage() {
       feeBpsB: String(v.params.feeBpsB),
       tpBps: String(v.params.tpBps),
       slBps: String(v.params.slBps),
+      ...paramOverride,
     });
     setEnabled(v.enabled);
+    setRecordOnly(v.recordOnly ?? false);
     setFieldErrors({});
     setFormWarning(null);
     setFormOpen(true);
+  };
+
+  /** Run the calibration analysis for one instance (24h window). */
+  const onAnalyze = async (v: StrategyView) => {
+    if (analyzingId) return;
+    setAnalyzingId(v.id);
+    try {
+      const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
+      const result = await api.analyzePremium(pairKey, 24, v.params.feeBpsA + v.params.feeBpsB);
+      setAnalysis({ id: v.id, legs: `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`, result });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAnalyzingId(null);
+    }
+  };
+
+  /** Fill the form's midline / upper / lower from an analysis (no auto-save). */
+  const onFillParams = (v: StrategyView, r: PremiumAnalysis) => {
+    openEdit(v, {
+      midlineBps: String(r.midline),
+      upperBps: String(r.upper),
+      lowerBps: String(r.lower),
+    });
   };
 
   const setParam = (key: keyof SpreadParams, value: string) =>
@@ -299,6 +331,7 @@ export default function StrategyPage() {
       legB: { ...legB, symbol: toNativeSymbol(legB.exchangeId, legB.symbol.trim()) },
       params: parsed,
       enabled,
+      recordOnly,
     };
     setSaving(true);
     try {
@@ -496,6 +529,12 @@ export default function StrategyPage() {
             checked={enabled}
             onChange={(e) => setEnabled(e.target.checked)}
           />
+          <Checkbox
+            className="mt-2"
+            label="只录不下单（用于标定）"
+            checked={recordOnly}
+            onChange={(e) => setRecordOnly(e.target.checked)}
+          />
           <div className="mt-4 flex gap-2">
             <Button onClick={onSave} loading={saving} disabled={noIntersection}>
               保存
@@ -553,6 +592,9 @@ export default function StrategyPage() {
             ),
             <span className="num">{v.ordersPlaced}</span>,
             <span className="flex items-center justify-center gap-1">
+              <Button size="sm" variant="ghost" onClick={() => void onAnalyze(v)} disabled={analyzingId === v.id}>
+                分析
+              </Button>
               <Button size="sm" variant="ghost" onClick={() => openEdit(v)}>
                 编辑
               </Button>
@@ -563,6 +605,46 @@ export default function StrategyPage() {
           ])}
         />
       ) : null}
+
+      {analysis && (
+        <div className="mt-4 rounded-[10px] border border-ds-line bg-ds-panel p-4">
+          <div className="mb-2 flex items-center justify-between">
+            <div className="text-[13px] font-semibold text-ds-text-1">
+              标定分析 · {analysis.legs}（24 小时）
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => setAnalysis(null)}>
+              收起
+            </Button>
+          </div>
+          <div className="grid grid-cols-4 gap-3 text-[13px]">
+            <div><div className="text-xs text-ds-text-2">中线</div><span className="num">{analysis.result.midline} bps</span></div>
+            <div><div className="text-xs text-ds-text-2">上轨</div><span className="num">{analysis.result.upper} bps</span></div>
+            <div><div className="text-xs text-ds-text-2">下轨</div><span className="num">{analysis.result.lower} bps</span></div>
+            <div><div className="text-xs text-ds-text-2">样本分钟</div><span className="num">{analysis.result.minutes}（{analysis.result.samples} 秒）</span></div>
+          </div>
+          <div className="mt-3 text-xs text-ds-text-2">
+            预计每天触发次数：
+            {analysis.result.triggerPerDay.map((t) => (
+              <span key={t.bandwidth} className="num ml-2">{t.bandwidth}→{t.perDay.toFixed(1)}</span>
+            ))}
+          </div>
+          {analysis.result.warnings.length > 0 && (
+            <div className="mt-2 text-xs text-ds-warn">{analysis.result.warnings.join("；")}</div>
+          )}
+          <div className="mt-3">
+            <Button
+              size="sm"
+              onClick={() => {
+                const v = instances.find((x) => x.id === analysis.id);
+                if (v) onFillParams(v, analysis.result);
+              }}
+            >
+              填入参数
+            </Button>
+            <span className="ml-2 text-xs text-ds-text-2">写入中线 / 上轨 / 下轨，需点保存才生效。</span>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={pendingDisable !== null}

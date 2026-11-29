@@ -225,6 +225,8 @@ export type StrategyInstance = {
   legB: LegRef;
   params: SpreadParams;
   enabled: boolean;
+  /** Record-only (calibration): sample the books, never order. */
+  recordOnly: boolean;
   createdAt: number;
 };
 
@@ -242,6 +244,20 @@ export type SaveStrategyInput = {
   legB: LegRef;
   params: SpreadParams;
   enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type TriggerTier = { bandwidth: number; perDay: number };
+
+/** Mean-reversion calibration result (analyze_premium). */
+export type PremiumAnalysis = {
+  minutes: number;
+  samples: number;
+  midline: number;
+  upper: number;
+  lower: number;
+  triggerPerDay: TriggerTier[];
+  warnings: string[];
 };
 
 export type SaveStrategyResult = { instance: StrategyInstance; warning: string | null };

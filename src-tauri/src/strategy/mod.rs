@@ -17,6 +17,7 @@ use crate::data_engine::DataEngine;
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 
+pub mod premium;
 pub mod runner;
 pub mod spread;
 
@@ -59,6 +60,10 @@ pub struct StrategyInstance {
     pub leg_b: LegRef,
     pub params: SpreadParams,
     pub enabled: bool,
+    /// Record-only (calibration): sample the books, never order.
+    /// `#[serde(default)]` keeps old saved configs readable.
+    #[serde(default)]
+    pub record_only: bool,
     pub created_at: i64,
 }
 
@@ -74,6 +79,9 @@ pub struct SaveStrategyInput {
     pub leg_b: LegRef,
     pub params: SpreadParams,
     pub enabled: bool,
+    /// Record-only (calibration): sample the books, never order.
+    #[serde(default)]
+    pub record_only: bool,
 }
 
 /// The save result: the stored instance, plus the midline warning
@@ -110,6 +118,7 @@ pub struct StrategyView {
     pub leg_b: LegRef,
     pub params: SpreadParams,
     pub enabled: bool,
+    pub record_only: bool,
     pub created_at: i64,
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
@@ -241,6 +250,7 @@ pub fn save_strategy(
         leg_b: input.leg_b,
         params: input.params,
         enabled: input.enabled,
+        record_only: input.record_only,
         created_at,
     };
     match list.iter_mut().find(|s| s.id == instance.id) {
@@ -322,6 +332,7 @@ pub fn list_strategy_views(
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
                 enabled: s.enabled,
+                record_only: s.record_only,
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
@@ -651,6 +662,7 @@ pub(crate) mod testkit {
             },
             params: params(),
             enabled: true,
+            record_only: false,
         }
     }
 }
@@ -862,6 +874,7 @@ mod tests {
             leg_b: input.leg_b,
             params: testkit::params(),
             enabled: true,
+            record_only: false,
             created_at: 0,
         };
         store_strategies(&db, &[inst]).expect("store");

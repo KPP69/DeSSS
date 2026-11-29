@@ -1,0 +1,538 @@
+//! Mean-reversion calibration (Phase 3.1, record-only): sample the
+//! two legs' books once a second into per-minute premium rows, and
+//! analyze those rows into a midline / upper / lower band.
+//!
+//! The recorder is driven by the runner: a `record_only` instance
+//! never evaluates or orders, it only feeds `Recorder::sample`.
+//! One sampling task per pair_key — the recorder throttles to one
+//! sample per second per pair_key, so several instances sharing a
+//! pair deduplicate naturally. Rows live in SQLite
+//! (`premium_minutes`, 90-day retention, pruned at startup).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+
+use crate::core::types::OrderBook;
+use crate::core::util::now_ms;
+use crate::data_engine::DataEngine;
+
+use super::spread::{self, BookSnapshot};
+use super::LegRef;
+
+/// Rows older than this are deleted at startup.
+const RETENTION_MS: i64 = 90 * 24 * 3600 * 1000;
+/// A minute with fewer valid seconds is dropped by the analysis.
+const MIN_SAMPLES: i64 = 10;
+/// Fewer valid minutes than this, and the analysis warns.
+const MIN_MINUTES: usize = 30;
+/// Candidate bandwidths (bps) for the per-day trigger count.
+const BANDWIDTHS: [f64; 11] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0];
+
+/// Stable pair key: `exchangeA|symbolA|exchangeB|symbolB`. `|` never
+/// appears in exchange ids or symbols (symbols may contain `:` like
+/// `io:BTC`, so `:` is NOT a safe separator). The frontend builds the
+/// same string for the analyze call.
+pub fn pair_key(a: &LegRef, b: &LegRef) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        a.exchange_id, a.symbol, b.exchange_id, b.symbol
+    )
+}
+
+/// One minute row (only the fields the analysis and tests use).
+#[derive(Clone, Debug)]
+struct Minute {
+    minute_ts: i64,
+    premium_close: f64,
+    premium_mean: f64,
+    sell_edge_max: f64,
+    buy_edge_max: f64,
+    samples: i64,
+}
+
+/// One bandwidth tier's expected triggers per day of observation.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerTier {
+    pub bandwidth: f64,
+    pub per_day: f64,
+}
+
+/// What `analyze_premium` returns.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PremiumAnalysis {
+    /// Valid minutes used (samples >= 10).
+    pub minutes: i64,
+    /// Total valid seconds across those minutes.
+    pub samples: i64,
+    pub midline: f64,
+    pub upper: f64,
+    pub lower: f64,
+    pub trigger_per_day: Vec<TriggerTier>,
+    pub warnings: Vec<String>,
+}
+
+/// In-memory aggregation for one pair_key's current minute.
+#[derive(Clone, Debug, Default)]
+struct MinuteAgg {
+    minute_ts: i64,
+    bid_a: f64,
+    ask_a: f64,
+    bid_b: f64,
+    ask_b: f64,
+    premium_open: f64,
+    premium_high: f64,
+    premium_low: f64,
+    premium_close: f64,
+    premium_sum: f64,
+    premium_sum_sq: f64,
+    sell_edge_max: f64,
+    buy_edge_max: f64,
+    samples: i64,
+    last_sample_sec: i64,
+}
+
+/// Per-pair minute aggregator. `sample` is called by the runner
+/// every 200ms round; it records at most once per second per pair.
+#[derive(Default)]
+pub struct Recorder {
+    aggs: HashMap<String, MinuteAgg>,
+}
+
+#[cfg(test)]
+impl Recorder {
+    /// Samples recorded for one pair_key in the current minute.
+    pub fn samples_for(&self, pair_key: &str) -> i64 {
+        self.aggs.get(pair_key).map(|a| a.samples).unwrap_or(0)
+    }
+}
+
+impl Recorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one sample (both books must already be fresh). On a
+    /// minute rollover the finished minute is written to SQLite.
+    /// A DB error is returned, never panics; the runner logs it.
+    pub fn sample(
+        &mut self,
+        db: &DataEngine,
+        pair_key: &str,
+        book_a: &OrderBook,
+        book_b: &OrderBook,
+        now: i64,
+    ) -> Result<(), String> {
+        let second = now / 1000;
+        let minute = now / 60_000 * 60_000;
+        let agg = self.aggs.entry(pair_key.to_string()).or_default();
+        if agg.samples > 0 && agg.last_sample_sec == second {
+            return Ok(());
+        }
+        if agg.samples > 0 && agg.minute_ts != minute {
+            let done = std::mem::take(agg);
+            insert_minute(db, pair_key, &done)?;
+            agg.minute_ts = minute;
+        }
+        if agg.samples == 0 {
+            agg.minute_ts = minute;
+        }
+        let snap_a = BookSnapshot::from_order_book(book_a);
+        let snap_b = BookSnapshot::from_order_book(book_b);
+        let (bid_a, ask_a) = (snap_a.best_bid(), snap_a.best_ask());
+        let (bid_b, ask_b) = (snap_b.best_bid(), snap_b.best_ask());
+        let (Some(bid_a), Some(ask_a), Some(bid_b), Some(ask_b)) = (bid_a, ask_a, bid_b, ask_b)
+        else {
+            return Ok(());
+        };
+        if ask_a <= 0.0 || ask_b <= 0.0 {
+            return Ok(());
+        }
+        let mid_a = (bid_a + ask_a) / 2.0;
+        let mid_b = (bid_b + ask_b) / 2.0;
+        if mid_b <= 0.0 {
+            return Ok(());
+        }
+        // Mid premium: positive when A is expensive (same direction
+        // as the sell edge). Edges reuse the evaluator's definition.
+        let premium = (mid_a / mid_b - 1.0) * 10_000.0;
+        let (sell_edge, buy_edge) = spread::premiums(&snap_a, &snap_b);
+        let (Some(sell_edge), Some(buy_edge)) = (sell_edge, buy_edge) else {
+            return Ok(());
+        };
+        if agg.samples == 0 {
+            agg.premium_open = premium;
+            agg.premium_high = premium;
+            agg.premium_low = premium;
+            agg.sell_edge_max = sell_edge;
+            agg.buy_edge_max = buy_edge;
+        } else {
+            agg.premium_high = agg.premium_high.max(premium);
+            agg.premium_low = agg.premium_low.min(premium);
+            agg.sell_edge_max = agg.sell_edge_max.max(sell_edge);
+            agg.buy_edge_max = agg.buy_edge_max.max(buy_edge);
+        }
+        agg.premium_close = premium;
+        agg.premium_sum += premium;
+        agg.premium_sum_sq += premium * premium;
+        agg.bid_a = bid_a;
+        agg.ask_a = ask_a;
+        agg.bid_b = bid_b;
+        agg.ask_b = ask_b;
+        agg.samples += 1;
+        agg.last_sample_sec = second;
+        Ok(())
+    }
+}
+
+fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(), String> {
+    if agg.samples == 0 {
+        return Ok(());
+    }
+    let mean = agg.premium_sum / agg.samples as f64;
+    let var = (agg.premium_sum_sq / agg.samples as f64 - mean * mean).max(0.0);
+    let conn = db.lock();
+    conn.execute(
+        "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+           premium_open, premium_high, premium_low, premium_close, premium_mean,
+           premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        rusqlite::params![
+            pair_key,
+            agg.minute_ts,
+            agg.bid_a,
+            agg.ask_a,
+            agg.bid_b,
+            agg.ask_b,
+            agg.premium_open,
+            agg.premium_high,
+            agg.premium_low,
+            agg.premium_close,
+            mean,
+            var.sqrt(),
+            agg.sell_edge_max,
+            agg.buy_edge_max,
+            agg.samples,
+        ],
+    )
+    .map_err(|e| format!("写入溢价分钟数据失败：{e}"))?;
+    Ok(())
+}
+
+fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minute>, String> {
+    let conn = db.lock();
+    let mut stmt = conn
+        .prepare(
+            "SELECT minute_ts, premium_close, premium_mean, sell_edge_max_bps,
+               buy_edge_max_bps, samples FROM premium_minutes
+             WHERE pair_key = ?1 AND minute_ts >= ?2 ORDER BY minute_ts",
+        )
+        .map_err(|e| format!("准备溢价查询失败：{e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![pair_key, since], |r| {
+            Ok(Minute {
+                minute_ts: r.get(0)?,
+                premium_close: r.get(1)?,
+                premium_mean: r.get(2)?,
+                sell_edge_max: r.get(3)?,
+                buy_edge_max: r.get(4)?,
+                samples: r.get(5)?,
+            })
+        })
+        .map_err(|e| format!("查询溢价分钟数据失败：{e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("读取溢价分钟数据失败：{e}"))?);
+    }
+    Ok(out)
+}
+
+/// Delete rows older than 90 days. Called once at startup; a failure
+/// only leaves old rows behind.
+pub fn prune_old(db: &DataEngine) -> Result<(), String> {
+    let cutoff = now_ms() - RETENTION_MS;
+    let conn = db.lock();
+    conn.execute(
+        "DELETE FROM premium_minutes WHERE minute_ts < ?1",
+        rusqlite::params![cutoff],
+    )
+    .map_err(|e| format!("清理旧溢价分钟数据失败：{e}"))?;
+    Ok(())
+}
+
+/// Median (average of the two middles for even counts).
+fn median(vals: &[f64]) -> f64 {
+    let mut v = vals.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Quantile by nearest rank (p in [0, 1]).
+fn quantile(vals: &[f64], p: f64) -> f64 {
+    let mut v = vals.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if v.is_empty() {
+        return 0.0;
+    }
+    let rank = (p * v.len() as f64).ceil() as usize;
+    v[rank.max(1).min(v.len()) - 1]
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+fn round_half(x: f64) -> f64 {
+    (x * 2.0).round() / 2.0
+}
+
+/// Analyze one pair's recorded minutes. Minutes with samples < 10
+/// are dropped; fewer than 30 valid minutes still returns a result
+/// but with a warning. `fees_bps` is the combined taker fee.
+pub fn analyze_premium(
+    db: &DataEngine,
+    pair_key: &str,
+    hours: f64,
+    fees_bps: f64,
+) -> Result<PremiumAnalysis, String> {
+    let since = now_ms() - (hours * 3600.0 * 1000.0) as i64;
+    let rows = query_minutes(db, pair_key, since)?;
+    let valid: Vec<&Minute> = rows.iter().filter(|r| r.samples >= MIN_SAMPLES).collect();
+    let mut warnings = Vec::new();
+    if valid.is_empty() {
+        warnings.push("暂无符合条件的分钟数据（samples ≥ 10）".to_string());
+    } else if valid.len() < MIN_MINUTES {
+        warnings.push(format!(
+            "有效分钟仅 {} 分钟，不足 30 分钟，结果仅供参考",
+            valid.len()
+        ));
+    }
+    let closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
+    let midline = round1(median(&closes));
+    let sell_rooms: Vec<f64> = valid
+        .iter()
+        .map(|r| r.sell_edge_max - midline - fees_bps)
+        .collect();
+    let buy_rooms: Vec<f64> = valid
+        .iter()
+        .map(|r| r.buy_edge_max + midline - fees_bps)
+        .collect();
+    let upper = round_half(quantile(&sell_rooms, 0.9)).max(1.0);
+    let lower = round_half(quantile(&buy_rooms, 0.9)).max(1.0);
+    // Trigger count per bandwidth: minutes where either direction's
+    // room exceeds the bandwidth, scaled to one day of observation.
+    let days = (valid.len() as f64 / 1440.0).max(1.0 / 1440.0);
+    let trigger_per_day = BANDWIDTHS
+        .iter()
+        .map(|&w| {
+            let count = valid
+                .iter()
+                .filter(|r| {
+                    r.sell_edge_max - midline - fees_bps > w
+                        || r.buy_edge_max + midline - fees_bps > w
+                })
+                .count();
+            TriggerTier {
+                bandwidth: w,
+                per_day: count as f64 / days,
+            }
+        })
+        .collect();
+    Ok(PremiumAnalysis {
+        minutes: valid.len() as i64,
+        samples: valid.iter().map(|r| r.samples).sum(),
+        midline,
+        upper,
+        lower,
+        trigger_per_day,
+        warnings,
+    })
+}
+
+/// Recorder state type for the runner (one per process).
+pub type RecorderState = Arc<Mutex<Recorder>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::PriceLevel;
+
+    fn temp_db() -> (Arc<DataEngine>, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("desss-premium-test-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            root: root.clone(),
+            data_dir: data.clone(),
+            db_path: data.join("desss.db"),
+            log_dir: data.join("logs"),
+            vault_key_path: data.join("vault.key"),
+            vault_enc_path: data.join("vault.enc"),
+        };
+        let db = Arc::new(DataEngine::open(paths).expect("open temp db"));
+        (db, root)
+    }
+
+    fn book(adapter: &str, symbol: &str, bid: f64, ask: f64, ts: i64) -> OrderBook {
+        OrderBook {
+            adapter_id: adapter.to_string(),
+            symbol: symbol.to_string(),
+            bids: vec![PriceLevel(bid, 1.0)],
+            asks: vec![PriceLevel(ask, 1.0)],
+            ts,
+        }
+    }
+
+    fn legs() -> (LegRef, LegRef) {
+        (
+            LegRef {
+                account_id: "acc-a".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: "BTC".to_string(),
+            },
+            LegRef {
+                account_id: "acc-b".to_string(),
+                exchange_id: "entropy".to_string(),
+                symbol: "io:BTC".to_string(),
+            },
+        )
+    }
+
+    fn insert_row(db: &DataEngine, pair_key: &str, minute_ts: i64, close: f64, samples: i64) {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+               premium_open, premium_high, premium_low, premium_close, premium_mean,
+               premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+             VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, ?3, ?3, ?3, ?3, ?3, 0.0, ?4, ?5, ?6)",
+            rusqlite::params![
+                pair_key,
+                minute_ts,
+                close,
+                close + 5.0,
+                close + 3.0,
+                samples
+            ],
+        )
+        .expect("insert test row");
+    }
+
+    #[test]
+    fn pair_key_uses_pipe_separator() {
+        let (a, b) = legs();
+        assert_eq!(pair_key(&a, &b), "hyperliquid|BTC|entropy|io:BTC");
+    }
+
+    #[test]
+    fn recorder_throttles_to_one_sample_per_second_and_rolls_the_minute() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        let mut rec = Recorder::new();
+        // Minute M starts at a round ms boundary.
+        let base = 1_700_000_000_000i64;
+        let minute = base / 60_000 * 60_000;
+        let book_a = book("hyperliquid", "BTC", 100.0, 100.1, base);
+        let book_b = book("entropy", "io:BTC", 99.9, 100.0, base);
+        // Three calls in the same second count once; +1s and +2s count.
+        rec.sample(&db, &key, &book_a, &book_b, minute + 500)
+            .expect("sample");
+        rec.sample(&db, &key, &book_a, &book_b, minute + 600)
+            .expect("sample");
+        rec.sample(&db, &key, &book_a, &book_b, minute + 700)
+            .expect("sample");
+        rec.sample(&db, &key, &book_a, &book_b, minute + 1500)
+            .expect("sample");
+        rec.sample(&db, &key, &book_a, &book_b, minute + 2500)
+            .expect("sample");
+        assert_eq!(rec.samples_for(&key), 3);
+        // Nothing written yet: the minute is still open.
+        assert!(query_minutes(&db, &key, 0).expect("query").is_empty());
+        // First sample of the next minute flushes the finished one.
+        rec.sample(&db, &key, &book_a, &book_b, minute + 60_000 + 500)
+            .expect("sample");
+        let rows = query_minutes(&db, &key, 0).expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].minute_ts, minute);
+        assert_eq!(rows[0].samples, 3);
+        // Mid premium (100.05/99.95 - 1) * 10000 ≈ 10.005 bps.
+        assert!((rows[0].premium_close - 10.005).abs() < 0.01);
+        assert!((rows[0].premium_mean - 10.005).abs() < 0.01);
+        // Sell edge (100/100.0 - 1) * 10000 = 0; buy edge ≈ -19.98.
+        assert!((rows[0].sell_edge_max - 0.0).abs() < 0.01);
+        assert!((rows[0].buy_edge_max + 19.98).abs() < 0.01);
+    }
+
+    #[test]
+    fn analyze_matches_hand_computation() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        // 40 minutes, close = 0..40, sell_edge = close + 5,
+        // buy_edge = close + 3, fees = 2.
+        let base = now_ms() - 40 * 60_000;
+        for i in 0..40 {
+            insert_row(&db, &key, base + i * 60_000, i as f64, 60);
+        }
+        let r = analyze_premium(&db, &key, 24.0, 2.0).expect("analyze");
+        assert_eq!(r.minutes, 40);
+        assert_eq!(r.samples, 40 * 60);
+        assert!(r.warnings.is_empty());
+        // Median of 0..40 = 19.5.
+        assert!((r.midline - 19.5).abs() < 1e-9, "midline {}", r.midline);
+        // sell_room = close + 5 - 19.5 - 2 = close - 16.5; p90 = 18.6
+        // -> round to 0.5 = 18.5.
+        assert!((r.upper - 18.5).abs() < 1e-9, "upper {}", r.upper);
+        // buy_room = close + 3 + 19.5 - 2 = close + 20.5; p90 = 55.6
+        // -> round to 0.5 = 55.5.
+        assert!((r.lower - 55.5).abs() < 1e-9, "lower {}", r.lower);
+        assert_eq!(r.trigger_per_day.len(), 11);
+        // Bandwidth 1: buy_room >= 20.5 > 1 for all 40 minutes, so
+        // 40 triggers over 40/1440 days = 1440/day.
+        assert!((r.trigger_per_day[0].per_day - 1440.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn analyze_warns_and_drops_thin_minutes() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        let base = now_ms() - 20 * 60_000;
+        // 20 valid minutes + 5 thin ones (samples 3 < 10, dropped).
+        for i in 0..20 {
+            insert_row(&db, &key, base + i * 60_000, 5.0, 60);
+        }
+        for i in 20..25 {
+            insert_row(&db, &key, base + i * 60_000, 5.0, 3);
+        }
+        let r = analyze_premium(&db, &key, 24.0, 0.0).expect("analyze");
+        assert_eq!(r.minutes, 20);
+        assert_eq!(r.samples, 20 * 60);
+        assert!(!r.warnings.is_empty(), "expected a <30-minute warning");
+    }
+
+    #[test]
+    fn prune_old_removes_rows_past_90_days() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        let now = now_ms();
+        insert_row(&db, &key, now - 91 * 24 * 3600 * 1000, 1.0, 60);
+        insert_row(&db, &key, now - 10 * 24 * 3600 * 1000, 1.0, 60);
+        prune_old(&db).expect("prune");
+        let rows = query_minutes(&db, &key, 0).expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].minute_ts, now - 10 * 24 * 3600 * 1000);
+    }
+}

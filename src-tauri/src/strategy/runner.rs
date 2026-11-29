@@ -15,6 +15,7 @@ use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
+use super::premium::{self, RecorderState};
 use super::spread::{self, BookSnapshot, MarketSpec, PlaceIntent as SpreadIntent, SpreadState};
 use super::{load_strategies, set_strategy_enabled, LegRef, StrategyInstance, StrategyStatsMap};
 
@@ -44,6 +45,8 @@ pub struct RunnerDeps {
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
     /// Last successful runner request per exchange id (warm-up).
     pub last_success: Arc<Mutex<HashMap<String, i64>>>,
+    /// Premium recorder (calibration): per-pair minute aggregations.
+    pub recorder: RecorderState,
 }
 
 impl RunnerDeps {
@@ -54,6 +57,7 @@ impl RunnerDeps {
             stats,
             states: Default::default(),
             last_success: Default::default(),
+            recorder: Default::default(),
         }
     }
 }
@@ -436,6 +440,8 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
 async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // (3.1.2) clear stale protection first, even on a stale-book
     // round: it needs no book, only the live position snapshot.
+    // A record-only instance never holds protection, so this is a
+    // no-op for it.
     cleanup_protection(deps, inst, now).await;
     // The legs' streams must be wanted, or no frames ever arrive.
     // Only (re)subscribe when the book is missing or stale: a fresh
@@ -462,6 +468,18 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     }
     if now - book_b.ts > BOOK_STALE_MS {
         return skip(deps, inst, "B 腿盘口陈旧");
+    }
+    // Record-only (calibration): sample the books, never evaluate
+    // or order. The legs' streams were ensured above, so the books
+    // arrive; the recorder throttles to one sample per second per
+    // pair_key, which also dedups shared pairs.
+    if inst.record_only {
+        let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
+        let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
+            log(deps, "error", format!("溢价采样失败：{e}"));
+        }
+        return;
     }
     // (b) position snapshots fresh (≤3s, Phase 3.3) and (c) neither
     // leg's exchange down / rate-limited. There is no separate
@@ -1055,6 +1073,38 @@ mod tests {
         // the run is still a skip, not a placement.
         run_round(&h.deps, now).await;
         assert!(placed_accounts(&h.fake_a).is_empty());
+    }
+
+    #[tokio::test]
+    async fn record_only_samples_without_placing() {
+        let now = now_ms();
+        let h = harness(now).await;
+        // Flip the saved instance to record-only via a re-save.
+        let mut input = testkit::input();
+        input.id = Some(h.inst_id.clone());
+        input.record_only = true;
+        crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
+            .expect("save record-only");
+        // The harness books are wide enough to fire — a normal
+        // instance would place on both legs.
+        run_round(&h.deps, now).await;
+        assert!(placed_accounts(&h.fake_a).is_empty());
+        assert!(placed_accounts(&h.fake_b).is_empty());
+        // The recorder sampled once for the pair.
+        let pair = crate::strategy::premium::pair_key(
+            &LegRef {
+                account_id: "acc-a".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: "BTC".to_string(),
+            },
+            &LegRef {
+                account_id: "acc-b".to_string(),
+                exchange_id: "entropy".to_string(),
+                symbol: "io:BTC".to_string(),
+            },
+        );
+        let rec = h.deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(rec.samples_for(&pair), 1);
     }
 
     #[tokio::test]

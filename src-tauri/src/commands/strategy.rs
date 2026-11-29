@@ -5,6 +5,7 @@
 //! Command names are the function names: `list_strategies`,
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
+use crate::strategy::premium::PremiumAnalysis;
 use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
 use std::sync::Arc;
@@ -54,4 +55,17 @@ pub fn delete_strategy(
     id: String,
 ) -> Result<StrategyInstance, String> {
     crate::strategy::delete_strategy(&state.db, &state.streams, &id)
+}
+
+/// Mean-reversion calibration: analyze one pair's recorded premium
+/// minutes into a midline / upper / lower band. `hours` is the look
+/// back window, `fees_bps` the combined taker fee.
+#[tauri::command]
+pub fn analyze_premium(
+    state: State<'_, Arc<AppState>>,
+    pair_key: String,
+    hours: f64,
+    fees_bps: f64,
+) -> Result<PremiumAnalysis, String> {
+    crate::strategy::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
 }

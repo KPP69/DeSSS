@@ -55,6 +55,18 @@ impl DataEngine {
                updated_at INTEGER NOT NULL,
                status TEXT NOT NULL DEFAULT 'configured',
                credential_configured INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS premium_minutes(
+               pair_key TEXT NOT NULL,
+               minute_ts INTEGER NOT NULL,
+               bid_a REAL NOT NULL, ask_a REAL NOT NULL,
+               bid_b REAL NOT NULL, ask_b REAL NOT NULL,
+               premium_open REAL NOT NULL, premium_high REAL NOT NULL,
+               premium_low REAL NOT NULL, premium_close REAL NOT NULL,
+               premium_mean REAL NOT NULL, premium_std_bps REAL NOT NULL,
+               sell_edge_max_bps REAL NOT NULL, buy_edge_max_bps REAL NOT NULL,
+               samples INTEGER NOT NULL,
+               PRIMARY KEY (pair_key, minute_ts)
              );",
         )?;
         Ok(Self {

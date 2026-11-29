@@ -1,6 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppInfo, AccountView, CredentialMap, OrderBook, AccountLive, LogEntry, RuntimeSnapshot, ProxyState, MarketInfo, CatalogRefresh, QuoteVenueResult, CatalogStatus, RiskConfig, DrawdownStatus, OrderInfo, TradeInfo, VenueSchema, StrategyView, StrategyInstance, SaveStrategyInput, SaveStrategyResult } from "./types";
+import type { AppInfo, AccountView, CredentialMap, OrderBook, AccountLive, LogEntry, RuntimeSnapshot, ProxyState, MarketInfo, CatalogRefresh, QuoteVenueResult, CatalogStatus, RiskConfig, DrawdownStatus, OrderInfo, TradeInfo, VenueSchema, StrategyView, StrategyInstance, SaveStrategyInput, SaveStrategyResult, PremiumAnalysis } from "./types";
 
 // Tauri 框架级英文报错翻译成中文（实机事故 2026-11-26：下单失败只显示
 // "invalid args input for command place_order: missing field account_id"，
@@ -121,6 +121,9 @@ export const api = {
     invoke<StrategyInstance>("set_strategy_enabled", { id, enabled }),
   deleteStrategy: (id: string) =>
     invoke<StrategyInstance>("delete_strategy", { id }),
+  // Mean-reversion calibration: analyze one pair's recorded minutes.
+  analyzePremium: (pairKey: string, hours: number, feesBps: number) =>
+    invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
   // Account center (phase 2). Credentials go to the Rust vault exactly once;
   // nothing secret is ever returned.
   listAccounts: () => invoke<AccountView[]>("list_accounts"),

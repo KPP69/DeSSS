@@ -53,6 +53,10 @@ pub fn run() {
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
     let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
+    // Premium minutes (mean-reversion calibration): drop rows older
+    // than 90 days at startup. Best-effort — a failure only leaves
+    // old rows behind.
+    let _ = crate::strategy::premium::prune_old(&db);
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -261,7 +265,8 @@ pub fn run() {
             commands::strategy::list_strategies,
             commands::strategy::save_strategy,
             commands::strategy::set_strategy_enabled,
-            commands::strategy::delete_strategy
+            commands::strategy::delete_strategy,
+            commands::strategy::analyze_premium
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeSSS");
