@@ -1,81 +1,93 @@
 # DeSSS
 
-便携式桌面量化交易工具 — Tauri v2 (Rust + React + TypeScript + Tailwind + SQLite)
+便携式永续 DEX 桌面量化交易终端 — 基于 **Tauri v2**（Rust 后端 + React / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite）。
 
-> 当前阶段：六所交易所实盘只读与下单管线均已打通（含统一风控网关、实时盘口流与策略引擎）。
+所有行情、账户、持仓与订单均直连真实交易所并由 Rust 后端统一代理，前端不直接发起外部网络请求（CSP `connect-src` 仅允许 `'self'` 与 `ipc:`）。
 
-## 交易所支持范围
+---
 
-| 交易所 | 读内容 | 下单 |
-| --- | --- | --- |
-| Hyperliquid | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（Agent EIP-712 签名） |
-| Entropy（HIP-3，dex=`io`） | 同上（与 Hyperliquid 共用主钱包资金池） | 支持（Agent EIP-712 签名） |
-| Lighter（主网） | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（需同级 Windows 签名 DLL） |
-| Lighter（Robinhood Chain） | 同上 | 支持（需同级 Windows 签名 DLL） |
-| AsterDEX（V3，仅 Agent 钱包） | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（V3 EIP-712 签名） |
-| Arcus | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（Ed25519 签名） |
+## 核心能力
 
-所有数字都来自真实交易所读取，没有模拟数据。前端从不直连交易所（CSP
-connect-src 只有 `'self'` 与 `ipc:`），全部流量走 Rust 后端。
+### 1. 五个统一页面
 
-## 后端四层架构
+采用深色低眩光默认主题（支持暖色纸感切换），各页面共享统一标题栏与工具栏骨架，切换页面时表单草稿与视图状态自动保留：
 
-1. **核心层 (`core/` · `net/` · `vault/` · `data_engine/` · `store/`)**：统一类型/精度/盘口数学、共享 HTTP/WS 传输与代理、AES-256-GCM 凭证库、SQLite WAL 持久化与按需实时行情流。
-2. **交易所适配层 (`venues/`)**：单一 `Venue` / `ExchangeAdapter` 注册表，封装六所的签名、目录、行情流与下单/撤单/查单协议。
-3. **交易与策略层 (`execution/` · `risk/` · `market/` · `strategy/`)**：统一执行路由、风控网关（限额 / 净值回撤 / 总开关 / 盘口新鲜度）、持仓与挂单对账、双腿价差/溢价/即时策略调度。
-4. **接口与桌面层 (`bus/` · `commands/` · `lib.rs` + React UI)**：Tauri v2 IPC 命令面、事件总线转发与便携式 WebView2 桌面端。
+- **账户**：多交易所账户管理（居中弹窗增删改、AES-256-GCM 本地加密 Vault）、单行独立连接/断开、主钱包去重总权益统计。
+- **数据**：本地 SQLite 品种目录手动搜索、六所实时盘口（WS 250ms 节流）与资金费率对比、锁定排序防跳行、行展开查看合约步长与规则。
+- **交易**：实时持仓（支持部分减仓 IOC 仅减仓平仓、止盈止损保护单管理）、委托挂单（`order://update` 实时推送 + 撤单二次确认）、订单历史（SQLite 持久化）与成交明细。
+- **策略**：内置双腿跨所策略管理、页内向导式创建与编辑、24 小时溢价标定分析与一键「全部停止」。
+- **系统**：主题切换、自定义本地代理（REST + WS 生效）、目录状态与数据/日志目录快捷打开。
 
-## 品种目录与刷新
+### 2. 六家永续 DEX 交易所支持
 
-品种目录（交易所 / 合约 / 标记价 / 资金费率 / 杠杆等）落库保存，数据页搜索
-只读本地库、不走网络。后台刷新时机：启动时、每 12 小时、搜索未命中时、
-手动点「刷新」。盘口（买一 / 卖一）走 WebSocket 实时流，5 秒无帧回退到
-目录里的值。
+| 交易所 ID | 名称 | 下单 (`trading`) | 触发保护单 (`trigger_orders`) | 账户 WS (`account_ws`) | 杠杆设置 (`set_leverage`) | 签名与说明 |
+| --- | --- | :---: | :---: | :---: | :---: | --- |
+| `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 |
+| `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名（与 HL 共用主钱包资金池） |
+| `lighter` | Lighter（主网） | ✅ | ❌ | ❌ | ❌ | 需同级放置 `lighter-signer-windows-amd64.dll`（已固定 SHA-256 校验） |
+| `lighter_robinhood` | RH Lighter | ✅ | ❌ | ❌ | ❌ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
+| `asterdex` | AsterDEX | ✅ | ❌ | ❌ | ✅ | V3 EIP-712 Agent 钱包签名 |
+| `arcus` | Arcus | ✅ | ❌ | ❌ | ✅ | Ed25519 签名（Scheme 1 下单/撤单，Scheme 2 设杠杆） |
 
-## 便携式目录
+### 3. 内置策略引擎
 
-所有持久化文件只读写 **可执行文件同级** 的 `./data`：
+内置两种双腿跨所策略，支持 **手动选币**（按两所共同标的实时价差排行选择）与 **自动选币**（自动筛选最优共同标的并在持仓期间锁定）：
 
-```
+- **价差均值回归 (`spread`)**：监控两所同一标的价差偏离中线时开仓、回归时平仓；自动模式支持滚动窗口溢价录制与 24h 标定分析。
+- **即时价差套利 (`spread_instant`)**：A 腿挂单成交后 B 腿即时市价对冲，捕捉跨所瞬时价差。
+- **统一风控与安全机制**：单策略独立配置每腿保证金（USD）、统一两腿杠杆、最大配对数、双腿费率、演练模式（只录不下单）与连续失败自动停用；内置 **孤腿平仓**（一腿成交另一腿失败时自动市价/IOC 反向平掉孤腿）。
+
+---
+
+## 便携式目录结构
+
+所有持久化数据仅读写可执行文件同级的 `./data` 目录，不写入 `%APPDATA%` 或 `~/.config`：
+
+```text
 DeSSS/
   desss.exe
+  lighter-signer-windows-amd64.dll   # 使用 Lighter / RH Lighter 下单时放置于此
   data/
-    desss.db        # 账户元数据 + 品种目录（SQLite）
-    vault.key       # 凭证加密密钥
-    vault.enc       # AES-256-GCM 加密后的账户凭证
-    proxy.json      # 自定义代理（可选）
+    desss.db                         # 账户元数据、品种目录、策略配置、订单历史与溢价分钟数据（SQLite WAL）
+    vault.key                        # 本地加密密钥（迁移电脑需与 vault.enc 一同拷贝）
+    vault.enc                        # AES-256-GCM 加密后的交易所凭证
+    proxy.json                       # 自定义代理配置（可选）
     logs/
-      app.log       # 应用日志，5 MB × 2 滚动（app.log / app.log.1）
-      crash.log     # 崩溃日志（panic 时写）
-    webview/        # WebView 缓存
+      app.log                        # 运行日志（5 MB 滚动，底部控制台实时同源显示）
+      crash.log                      # 进程 panic 崩溃日志
+    webview/                         # WebView2 本地缓存
 ```
 
-不使用 `%APPDATA%` / `~/.config` 等系统全局配置目录。整个 DeSSS 文件夹拷到
-另一台 Windows 电脑仍可恢复凭证（`vault.key` 与 `vault.enc` 须一起拷）。
+---
 
-## 如何看日志
+## 本地开发与构建
 
-- 应用内：底部控制台抽屉实时显示日志（与 `app.log` 同源）。
-- 文件：打开 `./data/logs/app.log`，最新内容在文件末尾；`app.log.1` 是上一轮。
-- 报错时请贴 `app.log` 末尾 50 行（不要贴整文件），并注明操作步骤。
-- 崩溃（窗口直接消失）时看 `./data/logs/crash.log`。
-
-## 工作流（分支）
-
-1. 功能在分支上开发（如 `feat/realtime-ws-and-order-core`），不直接推 `main`
-2. 推分支后到 GitHub Actions 下载 Windows 便携包实机测试：
-   仓库 → Actions → **Build (portable test)** → 最新 run → Artifacts → `DeSSS-windows-portable`
-3. 实机验证通过后，再决定是否合并；合并后再开新分支做下一阶段
-
-## 本地开发
+### 本地运行
 
 ```bash
 npm install
-python scripts/gen_icon.py   # 首次本地构建需生成图标（icon.png / icon.ico）
-npm run tauri dev            # 桌面应用（需 Rust 工具链）
-npm run build                # 仅前端构建
-npx tsc --noEmit             # 类型检查
+python scripts/gen_icon.py                         # 首次本地构建需生成 src-tauri/icons/icon.{png,ico}
+npm run tauri dev                                  # 启动桌面应用（需 Rust 工具链）
 ```
 
-后端测试用 scratch crate（`rebuild-desss-test.sh`，不含 Tauri 依赖的
-commands / lib.rs / logging / strategy_engine 由 CI 的 `cargo check` 覆盖）。
+### 前端与后端检查
+
+```bash
+npx tsc --noEmit                                   # 前端 TypeScript 类型检查
+npm run build                                      # 前端生产构建（tsc && vite build）
+cargo check --manifest-path src-tauri/Cargo.toml   # Rust 后端编译检查
+cargo test --manifest-path src-tauri/Cargo.toml    # Rust 后端单元测试
+```
+
+### CI 便携版产物
+
+推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
+- **Linux (`check-linux`)**：前端 `npm run build` + 后端 `cargo check` 与 `cargo test`。
+- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`，上传 Artifact **`DeSSS-windows-portable`**（包含 `desss.exe` 与 `data/.keep`）。
+
+---
+
+## 文档导航
+
+- 架构设计与模块职责：[ARCHITECTURE.md](./ARCHITECTURE.md)
+- 协作与开发规范：[AGENTS.md](./AGENTS.md)
