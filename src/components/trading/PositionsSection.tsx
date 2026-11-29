@@ -1,6 +1,7 @@
 import React from "react";
 import { Badge, Button, DataTable, EmptyState } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
+import { fmtPrice } from "../../lib/format";
 import type { OrderBook, OrderInfo, StrategyView } from "../../lib/types";
 import {
   bookFresh,
@@ -109,8 +110,8 @@ export default function PositionsSection({
             </span>,
             <span key="q" className="num">{p.qty}</span>,
             <span key="px" className="num">
-              <span className="block">{p.entryPrice.toFixed(2)}</span>
-              <span className="block text-xs text-ds-text-2">{p.markPrice.toFixed(2)}</span>
+              <span className="block">{fmtPrice(p.entryPrice)}</span>
+              <span className="block text-xs text-ds-text-2">{fmtPrice(p.markPrice)}</span>
             </span>,
             <span
               key="p"

@@ -41,7 +41,9 @@ use crate::core::types::{AccountLive, LivePosition};
 use crate::market::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
-use crate::venues::{CredentialField, CredentialKind, StreamPlan, Venue, VenueCtx};
+use crate::venues::{
+    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+};
 
 use account_ws::{WsLegs, WsState};
 
@@ -85,6 +87,8 @@ pub struct HyperliquidAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
+    /// Signaled by `disconnect` to cancel WS reconnect backoff / active loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
     /// Agent/API wallet private key for order signing, when the
     /// account saved one. Never logged, never returned, never sent
     /// anywhere except into the EIP-712 signature. `None` means the
@@ -165,6 +169,7 @@ impl HyperliquidAdapter {
             last_rest_rtt: Mutex::new(None),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
+            stop: Arc::new(tokio::sync::Notify::new()),
             agent_secret,
             agent_address,
             asset_meta: Mutex::new(None),
@@ -210,6 +215,14 @@ impl Venue for HyperliquidVenue {
     /// these two venues.
     fn supports_trading(&self) -> bool {
         true
+    }
+
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: true,
+            trigger_orders: true,
+            account_ws: true,
+        }
     }
 
     fn display_name(&self) -> &'static str {

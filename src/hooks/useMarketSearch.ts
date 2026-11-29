@@ -145,10 +145,12 @@ export function useMarketSearch() {
       if (s.view === "search" && s.submittedQuery.trim()) {
         void runSearch(s.submittedQuery, s.checked, "tick");
       }
-    }).then((u) => {
-      if (cancelled) u();
-      else unlisten = u;
-    });
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
       unlisten?.();
@@ -184,7 +186,7 @@ export function useMarketSearch() {
       });
       if (due.length === 0) return;
       for (const id of due) lastQuoteAt.current.set(id, now);
-      void api.refreshQuotes(due, false);
+      void api.refreshQuotes(due, false).catch(() => {});
     }, 5000);
     return () => clearInterval(t);
   }, [view, submittedQuery, checked]);
@@ -197,17 +199,19 @@ export function useMarketSearch() {
   // repeat calls with the same keys are no-ops.
   useEffect(() => {
     if (view !== "search" || !submittedQuery.trim()) {
-      void api.setStreamSymbols([]);
+      void api.setStreamSymbols([]).catch(() => {});
       return;
     }
-    void api.setStreamSymbols(
-      results.map((r) => ({ exchangeId: r.exchangeId, symbol: r.symbol })),
-    );
+    void api
+      .setStreamSymbols(
+        results.map((r) => ({ exchangeId: r.exchangeId, symbol: r.symbol })),
+      )
+      .catch(() => {});
   }, [view, submittedQuery, results]);
 
   // Leaving the page stops every stream.
   useEffect(() => () => {
-    void api.setStreamSymbols([]);
+    void api.setStreamSymbols([]).catch(() => {});
   }, []);
 
   /** Enter key / search button (F4.4): write the submitted query to

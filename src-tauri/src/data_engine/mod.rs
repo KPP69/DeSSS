@@ -5,20 +5,6 @@ pub mod realtime;
 
 use crate::portable::PortablePaths;
 
-/// One row of the `accounts` table. Metadata only — credentials live in the
-/// encrypted vault, keyed by `id`, never in SQLite.
-#[derive(Clone, Debug)]
-pub struct AccountRow {
-    pub id: String,
-    pub label: String,
-    pub exchange_id: String,
-    pub masked_identifier: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub status: String,
-    pub credential_configured: bool,
-}
-
 pub struct DataEngine {
     pub conn: Mutex<Connection>,
     pub paths: PortablePaths,
@@ -28,6 +14,12 @@ impl DataEngine {
     pub fn open(paths: PortablePaths) -> Result<Self, Box<dyn std::error::Error>> {
         paths.ensure_dirs()?;
         let conn = Connection::open(&paths.db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;",
+        )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
              CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, symbol TEXT, side TEXT, qty REAL, status TEXT, ts INTEGER);

@@ -107,13 +107,16 @@ impl RiskConfig {
     /// The persisted limits must be sane; a bad config is rejected at
     /// save time, never silently clamped.
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_order_notional_usd <= 0.0 {
+        if !(self.max_order_notional_usd.is_finite() && self.max_order_notional_usd > 0.0) {
             return Err("单笔最大名义必须大于 0".to_string());
         }
-        if self.max_position_usd <= 0.0 {
+        if !(self.max_position_usd.is_finite() && self.max_position_usd > 0.0) {
             return Err("最大持仓名义必须大于 0".to_string());
         }
-        if !(self.max_drawdown_pct > 0.0 && self.max_drawdown_pct <= 100.0) {
+        if !(self.max_drawdown_pct.is_finite()
+            && self.max_drawdown_pct > 0.0
+            && self.max_drawdown_pct <= 100.0)
+        {
             return Err("最大回撤必须在 0–100% 之间".to_string());
         }
         if self.auto_pause_after_failures > 10 {
@@ -233,6 +236,12 @@ pub struct RiskCheckContext {
     pub price: Option<Decimal>,
     pub tick_size: Decimal,
     pub step_size: Decimal,
+    /// Reduce-only order (close / rescue / TP-SL): exempt from kill switch,
+    /// drawdown, direction, notional/position caps, and available-margin checks.
+    pub reduce_only: bool,
+    /// Effective leverage for initial-margin check (`notional / leverage`).
+    /// `None` defaults to `1.0`.
+    pub leverage: Option<f64>,
 }
 
 /// The gateway: one shared config + the pure check functions. No path
@@ -266,8 +275,17 @@ impl RiskGateway {
     }
 
     pub fn set_config(&self, config: RiskConfig) {
+        let mut reset_failures = false;
         if let Ok(mut c) = self.config.write() {
+            if c.kill_switch && !config.kill_switch {
+                reset_failures = true;
+            }
             *c = config;
+        }
+        if reset_failures {
+            if let Ok(mut count) = self.consecutive_failures.lock() {
+                *count = 0;
+            }
         }
     }
 
@@ -346,18 +364,25 @@ impl RiskGateway {
     /// The first failure wins and the order is never sent.
     pub fn check_order(&self, ctx: &RiskCheckContext) -> Result<(), String> {
         let cfg = self.config();
-        if cfg.kill_switch {
-            return Err("风控总开关已开启，禁止下单".to_string());
-        }
-        // Drawdown is a session-level stop, like the kill switch: once
-        // the session is over its allowed drawdown, no new position
-        // may be opened until equity recovers.
-        let dd = self.current_drawdown_pct();
-        if dd > cfg.max_drawdown_pct {
-            return Err(format!(
-                "当前回撤 {dd:.2}% 超过上限 {}%，停止开仓",
-                cfg.max_drawdown_pct
-            ));
+        let reducing = ((ctx.side == "buy" && ctx.position_qty_signed < 0.0)
+            || (ctx.side == "sell" && ctx.position_qty_signed > 0.0))
+            && ctx.qty <= to_decimal(ctx.position_qty_signed.abs());
+        let exempt = ctx.reduce_only || reducing;
+
+        if !exempt {
+            if cfg.kill_switch {
+                return Err("风控总开关已开启，禁止下单".to_string());
+            }
+            // Drawdown is a session-level stop, like the kill switch: once
+            // the session is over its allowed drawdown, no new position
+            // may be opened until equity recovers.
+            let dd = self.current_drawdown_pct();
+            if dd > cfg.max_drawdown_pct {
+                return Err(format!(
+                    "当前回撤 {dd:.2}% 超过上限 {}%，停止开仓",
+                    cfg.max_drawdown_pct
+                ));
+            }
         }
         if !ctx.account_connected {
             return Err("账户未连接，无法下单".to_string());
@@ -385,42 +410,39 @@ impl RiskGateway {
                 ));
             }
         }
-        match cfg.allowed_sides {
-            AllowedSides::LongOnly if ctx.side == "sell" => {
-                return Err("当前只允许做多，禁止开空".to_string());
+        if !exempt {
+            match cfg.allowed_sides {
+                AllowedSides::LongOnly if ctx.side == "sell" => {
+                    return Err("当前只允许做多，禁止开空".to_string());
+                }
+                AllowedSides::ShortOnly if ctx.side == "buy" => {
+                    return Err("当前只允许做空，禁止开多".to_string());
+                }
+                _ => {}
             }
-            AllowedSides::ShortOnly if ctx.side == "buy" => {
-                return Err("当前只允许做空，禁止开多".to_string());
-            }
-            _ => {}
-        }
-        let max_notional = to_decimal(cfg.max_order_notional_usd);
-        if ctx.notional_usd > max_notional {
-            return Err(format!(
-                "单笔名义 ${} 超过上限 ${}",
-                ctx.notional_usd, cfg.max_order_notional_usd
-            ));
-        }
-        let max_position = to_decimal(cfg.max_position_usd);
-        // F5: a reduce (side against the position, size within it)
-        // never grows the position, so the max-position cap does not
-        // apply to it. Nothing else is exempted.
-        let reducing = ((ctx.side == "buy" && ctx.position_qty_signed < 0.0)
-            || (ctx.side == "sell" && ctx.position_qty_signed > 0.0))
-            && ctx.qty <= to_decimal(ctx.position_qty_signed.abs());
-        if !reducing && ctx.current_position_notional_usd + ctx.notional_usd > max_position {
-            return Err(format!(
-                "持仓名义将达到 ${}，超过上限 ${}",
-                ctx.current_position_notional_usd + ctx.notional_usd,
-                cfg.max_position_usd
-            ));
-        }
-        if let Some(avail) = ctx.available_usd {
-            if ctx.notional_usd > avail {
+            let max_notional = to_decimal(cfg.max_order_notional_usd);
+            if ctx.notional_usd > max_notional {
                 return Err(format!(
-                    "可用资金不足：单笔名义 ${}，可用 ${}",
-                    ctx.notional_usd, avail
+                    "单笔名义 ${} 超过上限 ${}",
+                    ctx.notional_usd, cfg.max_order_notional_usd
                 ));
+            }
+            let max_position = to_decimal(cfg.max_position_usd);
+            if ctx.current_position_notional_usd + ctx.notional_usd > max_position {
+                return Err(format!(
+                    "持仓名义将达到 ${}，超过上限 ${}",
+                    ctx.current_position_notional_usd + ctx.notional_usd,
+                    cfg.max_position_usd
+                ));
+            }
+            if let Some(avail) = ctx.available_usd {
+                let lev = to_decimal(ctx.leverage.unwrap_or(1.0).max(1.0));
+                let required_margin = ctx.notional_usd / lev;
+                if required_margin > avail {
+                    return Err(format!(
+                        "可用资金不足：所需保证金 ${required_margin}，可用 ${avail}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -454,6 +476,8 @@ mod tests {
             price: Some(dec!(100000)),
             tick_size: dec!(0.5),
             step_size: dec!(0.001),
+            reduce_only: false,
+            leverage: None,
         }
     }
 
@@ -665,5 +689,76 @@ mod tests {
         assert!(json.contains("\"killSwitch\":true"), "{json}");
         assert!(json.contains("\"allowedSides\":\"long_only\""), "{json}");
         assert!(!json.contains("kill_switch"), "{json}");
+    }
+
+    #[test]
+    fn reduce_only_exempt_from_caps_and_kill_switch_but_not_connectivity_or_alignment() {
+        let g = gateway();
+        g.set_config(RiskConfig {
+            kill_switch: true,
+            allowed_sides: AllowedSides::LongOnly,
+            max_order_notional_usd: 100.0,
+            max_position_usd: 100.0,
+            max_drawdown_pct: 5.0,
+            auto_pause_after_failures: 3,
+        });
+        g.record_equity(10_000.0);
+        g.record_equity(8_000.0); // 20% drawdown
+
+        let mut c = ctx();
+        c.reduce_only = true;
+        c.side = "sell".to_string();
+        c.notional_usd = dec!(5000);
+        c.current_position_notional_usd = dec!(5000);
+        c.available_usd = Some(dec!(10));
+        assert!(g.check_order(&c).is_ok());
+
+        // Still enforces connectivity and alignment.
+        c.account_connected = false;
+        assert!(g.check_order(&c).is_err());
+        c.account_connected = true;
+        c.qty = dec!(0.0105);
+        assert!(g.check_order(&c).is_err());
+    }
+
+    #[test]
+    fn initial_margin_check_uses_leverage() {
+        let g = gateway();
+        let mut c = ctx();
+        c.notional_usd = dec!(10000);
+        c.available_usd = Some(dec!(1000));
+        c.leverage = None;
+        assert!(g.check_order(&c).is_err());
+        c.leverage = Some(10.0);
+        assert!(g.check_order(&c).is_ok());
+        c.available_usd = Some(dec!(999));
+        assert!(g.check_order(&c).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_nan_and_unpause_resets_failures() {
+        let bad = RiskConfig {
+            max_order_notional_usd: f64::NAN,
+            ..RiskConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad2 = RiskConfig {
+            max_position_usd: f64::INFINITY,
+            ..RiskConfig::default()
+        };
+        assert!(bad2.validate().is_err());
+
+        let g = gateway();
+        assert!(!g.record_order_outcome(false));
+        assert!(!g.record_order_outcome(false));
+        assert!(g.record_order_outcome(false));
+        assert!(g.config().kill_switch);
+        // Manual unpause resets consecutive_failures so next single failure does not re-trip.
+        g.set_config(RiskConfig {
+            kill_switch: false,
+            ..g.config()
+        });
+        assert!(!g.record_order_outcome(false));
+        assert!(!g.config().kill_switch);
     }
 }

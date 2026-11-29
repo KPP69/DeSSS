@@ -66,7 +66,10 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                 // A burst (book flood) must lag the forwarder, never kill
                 // it: dropping the loop here used to silence the console
                 // while live data still looked fine (snapshot restore).
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("[bus] forwarder lagged, skipped {n} events");
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -124,6 +127,7 @@ pub fn set_proxy(url: String) -> Result<ProxyState, String> {
     } else {
         Some(trimmed)
     })?;
+    crate::net::reset_http_client();
     Ok(ProxyState {
         custom: crate::net::proxy::read_proxy_file_pub(),
         effective: crate::net::proxy::resolve_proxy(),

@@ -99,8 +99,9 @@ export default function AccountPage() {
     for (const a of accounts) {
       const lv = live[a.id];
       if (!lv) continue;
-      const key =
-        a.exchangeId === "hyperliquid" || a.exchangeId === "entropy"
+      const key = lv.walletKey
+        ? `wallet:${lv.walletKey}`
+        : a.exchangeId === "hyperliquid" || a.exchangeId === "entropy"
           ? `wallet:${a.maskedIdentifier}`
           : `account:${a.id}`;
       if (seen.has(key)) continue;

@@ -1,5 +1,6 @@
 import React, { useEffect } from "react";
 import AppShell from "./components/AppShell";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
 import { useAppStore, type PageKey } from "./store/useAppStore";
@@ -52,14 +53,16 @@ export default function App() {
   }, [page]);
 
   return (
-    <AppShell title={PAGE_TITLES[page]}>
-      {page === "account" && <AccountPage />}
-      {page === "strategy" && <StrategyPage />}
-      {page === "trading" && <TradingPage />}
-      {page === "data" && <DataPage />}
-      {page === "risk" && <RiskPage />}
-      {page === "system" && <SystemPage />}
-      {page === "_ui" && <UiShowcasePage />}
-    </AppShell>
+    <ErrorBoundary>
+      <AppShell title={PAGE_TITLES[page]}>
+        {page === "account" && <AccountPage />}
+        {page === "strategy" && <StrategyPage />}
+        {page === "trading" && <TradingPage />}
+        {page === "data" && <DataPage />}
+        {page === "risk" && <RiskPage />}
+        {page === "system" && <SystemPage />}
+        {page === "_ui" && <UiShowcasePage />}
+      </AppShell>
+    </ErrorBoundary>
   );
 }

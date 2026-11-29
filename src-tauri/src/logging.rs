@@ -46,6 +46,9 @@ impl RollingWriter {
     }
 
     fn rotate(&mut self) {
+        // Close the open handle before renaming; on Windows, renaming an
+        // open file handle fails with ERROR_SHARING_VIOLATION.
+        self.file = None;
         let cur = self.dir.join("app.log");
         let prev = self.dir.join("app.log.1");
         let _ = std::fs::remove_file(&prev);

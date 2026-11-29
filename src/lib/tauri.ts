@@ -64,6 +64,8 @@ export const api = {
   // The refresh button fires a background refresh and returns at once.
   searchMarketInfo: (query: string, exchangeIds: string[]) =>
     invoke<MarketInfo[]>("search_market_info", { query, exchangeIds }),
+  listVenueSymbols: (exchangeId: string) =>
+    invoke<string[]>("list_venue_symbols", { exchangeId }),
   refreshMarketCatalog: (exchangeIds: string[]) =>
     invoke<CatalogRefresh>("refresh_market_catalog", { exchangeIds }),
   // Batch quote refresh (PR-B1): one batch endpoint per venue, merged

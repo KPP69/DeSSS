@@ -7,7 +7,10 @@
 //! order or a no-fill cancel abandons the signal — it never degrades
 //! to a market order.
 
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
+
+use crate::core::precision::to_decimal;
 
 use super::spread::BookSnapshot;
 
@@ -69,6 +72,9 @@ pub fn evaluate(
     tick: f64,
     p: &InstantParams,
 ) -> Option<(InstantDir, f64)> {
+    if !(tick > 0.0 && tick.is_finite()) {
+        return None;
+    }
     let maker_bid = maker.best_bid()?;
     let maker_ask = maker.best_ask()?;
     let market_bid = market.best_bid()?;
@@ -78,15 +84,20 @@ pub fn evaluate(
         return None;
     }
     let fees = p.fee_maker_bps + p.fee_taker_bps;
-    let long_px = maker_ask - tick;
-    let long_edge = (market_bid - long_px) / mid * 10_000.0 - fees;
-    if long_edge > p.enter_bps {
-        return Some((InstantDir::Long, long_px));
+    let tick_dec = to_decimal(tick);
+    let long_px = (to_decimal(maker_ask) - tick_dec).to_f64()?;
+    if long_px > 0.0 {
+        let long_edge = (market_bid - long_px) / mid * 10_000.0 - fees;
+        if long_edge > p.enter_bps {
+            return Some((InstantDir::Long, long_px));
+        }
     }
-    let short_px = maker_bid + tick;
-    let short_edge = (short_px - market_ask) / mid * 10_000.0 - fees;
-    if short_edge > p.enter_bps {
-        return Some((InstantDir::Short, short_px));
+    let short_px = (to_decimal(maker_bid) + tick_dec).to_f64()?;
+    if short_px > 0.0 {
+        let short_edge = (short_px - market_ask) / mid * 10_000.0 - fees;
+        if short_edge > p.enter_bps {
+            return Some((InstantDir::Short, short_px));
+        }
     }
     None
 }
@@ -164,5 +175,25 @@ mod tests {
         let p = params();
         let maker = book(10000.0, 10010.0);
         assert_eq!(evaluate(&maker, &book(10005.0, 10015.0), 1.0, &p), None);
+    }
+
+    #[test]
+    fn decimal_tick_avoids_float_drift_and_rejects_zero_tick() {
+        use crate::core::precision::is_aligned;
+        let p = params();
+        // 0.1 + 0.2 in f64 is 0.30000000000000004, which would fail Decimal is_aligned.
+        let maker = book(0.2, 0.4);
+        let market = book(0.2, 0.25);
+        let res = evaluate(&maker, &market, 0.1, &p);
+        let (dir, px) = res.expect("short signal should fire");
+        assert_eq!(dir, InstantDir::Short);
+        assert!(
+            is_aligned(to_decimal(px), to_decimal(0.1)),
+            "maker price {px} must stay tick-aligned"
+        );
+        // Zero / negative / NaN tick returns None.
+        assert_eq!(evaluate(&maker, &market, 0.0, &p), None);
+        assert_eq!(evaluate(&maker, &market, -0.1, &p), None);
+        assert_eq!(evaluate(&maker, &market, f64::NAN, &p), None);
     }
 }

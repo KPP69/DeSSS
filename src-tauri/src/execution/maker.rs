@@ -147,6 +147,7 @@ async fn place_ioc(
     qty: Decimal,
     price: Decimal,
     reduce_only: bool,
+    origin: &str,
 ) -> Result<Decimal, String> {
     let info = place_order(
         deps,
@@ -161,7 +162,7 @@ async fn place_ioc(
             trigger_px: None,
             tpsl: None,
             is_market: None,
-            origin: "strategy".to_string(),
+            origin: origin.to_string(),
         },
     )
     .await?;
@@ -174,13 +175,14 @@ async fn place_ioc(
 }
 
 /// Close the unhedged remainder on the maker leg with a reduce-only
-/// IOC. `Ok` means the residual was (at least partly) closed; `Err`
-/// means even that failed.
+/// IOC. `Ok(closed)` returns the filled close quantity; `Err` means
+/// the order failed to place.
 async fn close_residual(
     deps: &ExecDeps,
     params: &MakerHedgeParams,
     maker_side: &str,
     residual: Decimal,
+    origin: &str,
 ) -> Result<Decimal, String> {
     let close_side = if maker_side == "buy" { "sell" } else { "buy" };
     let price = counter_price(
@@ -191,12 +193,13 @@ async fn close_residual(
         2,
     )
     .ok_or_else(|| "maker 腿盘口不新鲜，无法定价 reduce-only".to_string())?;
-    place_ioc(deps, &params.maker, close_side, residual, price, true).await
+    place_ioc(deps, &params.maker, close_side, residual, price, true, origin).await
 }
 
 pub async fn place_maker_then_hedge(
     deps: &ExecDeps,
     params: MakerHedgeParams,
+    origin: &str,
 ) -> MakerHedgeOutcome {
     let failed = |stage: Stage, err: String| MakerHedgeOutcome::Failed { stage, err };
     let is_buy = params.qty > Decimal::ZERO;
@@ -231,7 +234,7 @@ pub async fn place_maker_then_hedge(
         return failed(Stage::PreCheck, "数量或价格未按步长对齐".to_string());
     }
 
-    // 2) Post-only limit on the maker leg, origin "strategy".
+    // 2) Post-only limit on the maker leg, carrying the caller's origin.
     let placed = match place_order(
         deps,
         PlaceIntent {
@@ -245,7 +248,7 @@ pub async fn place_maker_then_hedge(
             trigger_px: None,
             tpsl: None,
             is_market: None,
-            origin: "strategy".to_string(),
+            origin: origin.to_string(),
         },
     )
     .await
@@ -302,23 +305,30 @@ pub async fn place_maker_then_hedge(
     }
 
     // 5) Hedge the total filled quantity with one IOC at the
-    // counterparty price ± protection.
+    // counterparty price ± protection. If the hedge book went stale,
+    // fall through to step 6 so `close_residual` still closes the
+    // naked maker leg rather than leaving unhedged exposure.
     let mut hedge_filled = Decimal::ZERO;
-    let price = match counter_price(
+    if let Some(price) = counter_price(
         deps,
         &params.hedge,
         hedge_side,
         params.hedge_protection_bps,
         0,
     ) {
-        Some(p) => p,
-        None => {
-            return failed(Stage::Hedge, "对冲腿盘口不新鲜，无法定价".to_string());
+        if let Ok(f) = place_ioc(
+            deps,
+            &params.hedge,
+            hedge_side,
+            maker_filled,
+            price,
+            false,
+            origin,
+        )
+        .await
+        {
+            hedge_filled += f;
         }
-    };
-    match place_ioc(deps, &params.hedge, hedge_side, maker_filled, price, false).await {
-        Ok(f) => hedge_filled += f,
-        Err(_) => {}
     }
 
     // 6) Hedge short: one more IOC, one tick wider, for the remainder;
@@ -333,19 +343,39 @@ pub async fn place_maker_then_hedge(
             1,
         );
         if let Some(p) = widened {
-            if let Ok(f) = place_ioc(deps, &params.hedge, hedge_side, remainder, p, false).await {
+            if let Ok(f) = place_ioc(
+                deps,
+                &params.hedge,
+                hedge_side,
+                remainder,
+                p,
+                false,
+                origin,
+            )
+            .await
+            {
                 hedge_filled += f;
             }
         }
         if hedge_filled + qty_eps() < maker_filled {
             let left = maker_filled - hedge_filled;
-            match close_residual(deps, &params, maker_side, left).await {
-                Ok(_) => {
+            match close_residual(deps, &params, maker_side, left, origin).await {
+                Ok(closed) if closed > qty_eps() => {
                     // The residual was closed, but the hedge itself
                     // failed — the caller must disable the instance.
                     return failed(
                         Stage::Hedge,
-                        format!("对冲未完成（已对冲 {hedge_filled}/{maker_filled}），剩余已 reduce-only 平掉"),
+                        format!(
+                            "对冲未完成（已对冲 {hedge_filled}/{maker_filled}），剩余已 reduce-only 平掉 {closed}"
+                        ),
+                    );
+                }
+                Ok(_) => {
+                    return failed(
+                        Stage::ReduceOnly,
+                        format!(
+                            "对冲未完成（已对冲 {hedge_filled}/{maker_filled}），reduce-only 平仓未成交（剩余 {left}）"
+                        ),
                     );
                 }
                 Err(e) => return failed(Stage::ReduceOnly, e),
@@ -528,7 +558,7 @@ mod tests {
         let h = harness(now_ms());
         set_fraction(&h.fake_maker, "acc-a", 1.0);
         set_fraction(&h.fake_hedge, "acc-b", 1.0);
-        let outcome = place_maker_then_hedge(&h.deps, params()).await;
+        let outcome = place_maker_then_hedge(&h.deps, params(), "strategy:test").await;
         assert!(
             matches!(
                 outcome,
@@ -565,7 +595,7 @@ mod tests {
     async fn timeout_no_fill_cancels_once() {
         let h = harness(now_ms());
         set_fraction(&h.fake_maker, "acc-a", 0.0);
-        let outcome = place_maker_then_hedge(&h.deps, params()).await;
+        let outcome = place_maker_then_hedge(&h.deps, params(), "strategy:test").await;
         assert!(
             matches!(outcome, MakerHedgeOutcome::CanceledNoFill),
             "{outcome:?}"
@@ -601,7 +631,7 @@ mod tests {
         // status, not on the timeout.
         let mut p = params();
         p.qty = Decimal::new(50, 3);
-        let outcome = place_maker_then_hedge(&h.deps, p).await;
+        let outcome = place_maker_then_hedge(&h.deps, p, "strategy:test").await;
         assert!(
             matches!(
                 outcome,
@@ -632,7 +662,7 @@ mod tests {
         set_fraction(&h.fake_hedge, "acc-b", 1.0);
         // The fill lands just before the cancel: the fraction flips
         // mid-wait, so the cancel's reconcile query reports Filled.
-        let (outcome, _) = tokio::join!(place_maker_then_hedge(&h.deps, params()), async {
+        let (outcome, _) = tokio::join!(place_maker_then_hedge(&h.deps, params(), "strategy:test"), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             set_fraction(&h.fake_maker, "acc-a", 1.0);
         });
@@ -660,7 +690,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert("acc-b".to_string());
-        let outcome = place_maker_then_hedge(&h.deps, params()).await;
+        let outcome = place_maker_then_hedge(&h.deps, params(), "strategy:test").await;
         assert!(
             matches!(outcome, MakerHedgeOutcome::Failed { .. }),
             "{outcome:?}"
@@ -707,7 +737,7 @@ mod tests {
                 ts: stale,
             },
         );
-        let outcome = place_maker_then_hedge(&h.deps, params()).await;
+        let outcome = place_maker_then_hedge(&h.deps, params(), "strategy:test").await;
         assert!(
             matches!(
                 outcome,

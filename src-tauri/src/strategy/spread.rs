@@ -318,12 +318,17 @@ pub fn evaluate(
     if now_ms - armed_at < (p.persist_sec * 1000.0) as i64 {
         return None;
     }
-    st.clear();
-    // (e) quantity: executable depth, capped, step-aligned.
-    let theta = PROTECTION_BPS / 10_000.0;
+    // (e) quantity: executable depth must clear the full band + fees
+    // (not just fees + protection), capped, step-aligned. Only clear
+    // `st` once all sizing checks pass so temporary depth/min-notional
+    // skips do not wipe the `persist_sec` arming timer.
+    let required_band = match dir {
+        Dir::SellA => (p.midline_bps + p.upper_bps) / 10_000.0,
+        Dir::BuyA => (p.lower_bps - p.midline_bps) / 10_000.0,
+    };
     let fee_a = p.fee_bps_a / 10_000.0;
     let fee_b = p.fee_bps_b / 10_000.0;
-    let accum = executable_qty(a, b, fee_a, fee_b, theta, dir == Dir::SellA);
+    let accum = executable_qty(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
     if accum <= 0.0 {
         return None;
     }
@@ -366,6 +371,7 @@ pub fn evaluate(
             return None;
         }
     }
+    st.clear();
     // (f) limits: sell at the bid less protection, buy at the ask
     // plus protection. The price is the worst acceptable price, and
     // the order is IOC (D9): a resting entry can fill later with no

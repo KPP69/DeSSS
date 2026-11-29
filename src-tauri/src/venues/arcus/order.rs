@@ -2,14 +2,14 @@
 //! POST /v1/cancelOrder, GET /v1/openOrders, /v1/order/{id},
 //! /v1/fills. Reads are address-only (no signature); writes sign
 //! the canonical JSON payload and carry it in the headers.
-//! `supports_trading()` stays false until a real-machine minimal
-//! order passes.
+//! `supports_trading()` is true (enabled by user order 2026-11-28).
 //!
 //! Tick tiers live on the market row: the adapter fetches
-//! `/v1/markets?market=` once per symbol (session cache) and the
-//! place path rounds the price to the tier tick before signing.
+//! `/v1/markets?market=` per symbol (60s TTL cache) and the
+//! place path aligns the price to the tier tick before signing.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -18,9 +18,12 @@ use serde_json::{json, Value};
 use super::sign;
 use super::{ArcusAdapter, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
-use crate::core::precision::to_decimal;
+use crate::core::precision::{align_price_for_side, to_decimal};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
+
+/// Market row cache TTL (keeps mark_price fresh for the 10% deviation guard).
+const MARKET_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// One tick tier from `GET /v1/markets` (`tickTiers`): prices up
 /// to `up_to_price` use this `tick`. The last tier has no
@@ -73,16 +76,16 @@ pub fn tick_for_price(tiers: &[TickTier], price: f64) -> Option<f64> {
     None
 }
 
-/// Round a price to the nearest multiple of `tick` (Decimal math,
-/// so 0.1-scale ticks are exact). Returns the rounded price.
-pub fn round_to_tick(price: f64, tick: f64) -> f64 {
+/// Directionally align a price to a multiple of `tick` (Decimal math):
+/// buys round down (floor, never pay more / keeps ALO passive), sells
+/// round up (ceil, never accept less / keeps ALO passive).
+pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool) -> f64 {
     let p = to_decimal(price);
     let t = to_decimal(tick);
     if t <= Decimal::ZERO {
         return price;
     }
-    let ticks = (p / t).round();
-    (ticks * t).to_f64().unwrap_or(price)
+    align_price_for_side(p, t, is_buy).to_f64().unwrap_or(price)
 }
 
 /// Exact conversion price → integer ticks (order §5: the signed
@@ -164,6 +167,21 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     }
     if status.as_u16() == 404 {
         return VenueError::rejected(UNKNOWN_OID.to_string());
+    }
+    if status.is_success() {
+        let detail = if !reason.is_empty() {
+            reason.to_string()
+        } else if !msg.is_empty() {
+            msg
+        } else if let Some(st) = v["status"].as_str() {
+            st.to_string()
+        } else {
+            body.chars().take(200).collect()
+        };
+        return VenueError::Rejected {
+            code: None,
+            msg: detail,
+        };
     }
     match status.as_u16() {
         429 => VenueError::RateLimited {
@@ -262,17 +280,19 @@ fn order_type_of(v: &Value) -> String {
 }
 
 impl ArcusAdapter {
-    /// The market row for `symbol` (session cache; one public fetch
-    /// on a miss). The place/cancel paths need it for `m`, the tick
-    /// tiers and the mark price.
+    /// The market row for `symbol` (60s TTL cache; one public fetch
+    /// on a miss or expiry). The place/cancel paths need it for `m`,
+    /// the tick tiers and a fresh mark price.
     pub(crate) async fn market_row(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
-        if let Some(row) = self
+        if let Some((row, fetched_at)) = self
             .markets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(symbol)
         {
-            return Ok(row.clone());
+            if fetched_at.elapsed() < MARKET_CACHE_TTL {
+                return Ok(row.clone());
+            }
         }
         let v = crate::core::market::get_json(
             &self.http,
@@ -287,7 +307,7 @@ impl ArcusAdapter {
         self.markets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(symbol.to_string(), row.clone());
+            .insert(symbol.to_string(), (row.clone(), Instant::now()));
         Ok(row)
     }
 
@@ -363,7 +383,7 @@ impl ArcusAdapter {
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
             .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
-        let rounded = round_to_tick(price, tick);
+        let rounded = round_to_tick_for_side(price, tick, side == 0);
         if rounded <= 0.0 {
             return Err(VenueError::rejected(
                 "归整后价格不大于 0，无法下单".to_string(),
@@ -678,16 +698,15 @@ mod tests {
     }
 
     #[test]
-    fn round_to_tick_is_exact() {
-        // Banker's rounding (half to even), same as the guide's
-        // Python round(): 60000.05 sits exactly on the half-tick.
-        assert!((round_to_tick(60000.05, 0.1) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick(60000.15, 0.1) - 60000.2).abs() < 1e-9);
-        assert!((round_to_tick(60000.04, 0.1) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick(60000.06, 0.1) - 60000.1).abs() < 1e-9);
-        assert!((round_to_tick(1_500_000.3, 0.5) - 1_500_000.5).abs() < 1e-9);
-        // Already a multiple: unchanged.
-        assert!((round_to_tick(60000.2, 0.2) - 60000.2).abs() < 1e-9);
+    fn round_to_tick_is_directional() {
+        // Buys floor (never pay more / ALO passive); sells ceil (never accept less / ALO passive).
+        assert!((round_to_tick_for_side(60000.06, 0.1, true) - 60000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.04, 0.1, false) - 60000.1).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true) - 1_500_000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false) - 1_500_000.5).abs() < 1e-9);
+        // Already a multiple: unchanged in both directions.
+        assert!((round_to_tick_for_side(60000.2, 0.2, true) - 60000.2).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.2, 0.2, false) - 60000.2).abs() < 1e-9);
     }
 
     #[test]
@@ -743,6 +762,31 @@ mod tests {
             r#"{"status":"REJECTED","rejectionReason":"ORDER_NOT_FOUND"}"#,
         );
         assert_eq!(e, VenueError::rejected(UNKNOWN_OID.to_string()));
+        // HTTP 200 REJECTED with another rejectionReason → Rejected (never Transport).
+        let e = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"POST_ONLY_REJECTED"}"#,
+        );
+        assert_eq!(
+            e,
+            VenueError::Rejected {
+                code: None,
+                msg: "POST_ONLY_REJECTED".to_string(),
+            }
+        );
+        assert!(e.pre_send());
+        // HTTP 200 MARGIN_CANCELED without rejectionReason → Rejected with status.
+        let e = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"MARGIN_CANCELED"}"#,
+        );
+        assert_eq!(
+            e,
+            VenueError::Rejected {
+                code: None,
+                msg: "MARGIN_CANCELED".to_string(),
+            }
+        );
         // 429 → RateLimited (pre-send).
         let e = map_order_error(
             reqwest::StatusCode::TOO_MANY_REQUESTS,

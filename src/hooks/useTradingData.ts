@@ -199,14 +199,19 @@ export function useTradingData() {
   const labelOf = (accountId: string) =>
     accounts.find((a) => a.id === accountId)?.label ?? accountId;
 
-  // Open orders come from every connected Hyperliquid / Entropy
-  // account; the backend syncs each list with the exchange.
-  const tradeAccounts = accounts.filter(
-    (a) => a.exchangeId === "hyperliquid" || a.exchangeId === "entropy",
+  // Open orders come from every connected tradable account; the
+  // backend syncs each list with the exchange.
+  const { schemas } = useVenueSchemas();
+  const tradable = new Set(
+    (schemas ?? [])
+      .filter((s) => s.capabilities?.trading ?? s.supportsTrading)
+      .map((s) => s.id),
   );
+  const tradableKey = [...tradable].sort().join(",");
+  const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
   const lists = useInvoke(async () => {
     const ids = accounts
-      .filter((a) => a.exchangeId === "hyperliquid" || a.exchangeId === "entropy")
+      .filter((a) => tradable.has(a.exchangeId))
       .map((a) => a.id);
     const [open, records, fills] = await Promise.all([
       Promise.all(ids.map((id) => api.listOpenOrders(id))).then((l) => l.flat()),
@@ -214,7 +219,7 @@ export function useTradingData() {
       api.listOrderFills(),
     ]);
     return { open, records, fills };
-  }, [accounts]);
+  }, [accounts, tradableKey]);
   const openOrders = lists.data?.open ?? [];
   const records = lists.data?.records ?? [];
   const fills = lists.data?.fills ?? [];
@@ -272,13 +277,8 @@ export function useTradingData() {
   const venueName = (id: string) => names[id] ?? id;
 
   // Position protection (PR-3.1.1): only exchanges whose backend
-  // supports trading (HL / Entropy today) get the buttons.
+  // supports trading get the buttons.
   const books = useLiveStore((s) => s.books);
-  const { schemas } = useVenueSchemas();
-  const tradable = new Set(
-    (schemas ?? []).filter((s) => s.supportsTrading).map((s) => s.id),
-  );
-  const tradableKey = [...tradable].sort().join(",");
   const positionKeys = positions
     .filter((p) => tradable.has(p.adapterId))
     .map((p) => `${p.adapterId}:${p.symbol}`)
@@ -293,9 +293,9 @@ export function useTradingData() {
     const keys = positions
       .filter((p) => tradable.has(p.adapterId))
       .map((p) => ({ exchangeId: p.adapterId, symbol: p.symbol }));
-    void api.setStreamSymbols(keys);
+    void api.setStreamSymbols(keys).catch(() => {});
     return () => {
-      void api.setStreamSymbols([]);
+      void api.setStreamSymbols([]).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);

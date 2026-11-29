@@ -21,10 +21,11 @@ use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Sum one numeric field across the `assets[]` rows, if present.
+/// Sum one numeric field across the `assets[]` rows, if non-empty.
 fn sum_assets(v: &Value, field: &str) -> Option<f64> {
     v["assets"]
         .as_array()
+        .filter(|arr| !arr.is_empty())
         .map(|arr| arr.iter().map(|a| f64_from(&a[field])).sum::<f64>())
 }
 
@@ -269,25 +270,24 @@ impl AsterdexAdapter {
         let base = format!("{ASTER_REST_URL}{path}");
         let resp = if method == reqwest::Method::POST {
             let body = format!("{msg}&signature={signature}");
-            crate::net::send_read(|| {
+            crate::net::send_write(
                 self.http
                     .post(&base)
                     .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(body.clone())
-            })
+                    .body(body),
+            )
             .await
-        } else {
-            // GET / DELETE append the signature to the query.
+            .map_err(|e| crate::net::http_error(&e))
+        } else if method == reqwest::Method::DELETE {
+            // DELETE appends the signature to the query; one-shot, never retries.
             let url = format!("{base}?{msg}&signature={signature}");
-            let is_delete = method == reqwest::Method::DELETE;
-            crate::net::send_read(|| {
-                if is_delete {
-                    self.http.delete(&url)
-                } else {
-                    self.http.get(&url)
-                }
-            })
-            .await
+            crate::net::send_write(self.http.delete(&url))
+                .await
+                .map_err(|e| crate::net::http_error(&e))
+        } else {
+            // GET appends the signature to the query.
+            let url = format!("{base}?{msg}&signature={signature}");
+            crate::net::send_read(|| self.http.get(&url)).await
         }
         .map_err(|e| format!("AsterDEX {path} 请求失败：{e}"))?;
         let status = resp.status();
@@ -304,23 +304,41 @@ impl AsterdexAdapter {
         Ok((status, body))
     }
     /// One V3 signed order request (POST / DELETE / GET): errors map
-    /// to `VenueError` (order §三.12); transport / timeout /
-    /// unparseable body → Transport (outcome unknown).
+    /// to `VenueError` (order §三.12); transport / timeout / 5xx /
+    /// unparseable body → UnknownOutcome on writes (POST/DELETE),
+    /// Transport on reads (GET).
     pub(crate) async fn signed_order_v3(
         &self,
         method: reqwest::Method,
         path: &str,
         params: &str,
     ) -> Result<Value, VenueError> {
+        let is_write = method != reqwest::Method::GET;
         let (status, body) = self
             .signed_request(method, path, params)
             .await
-            .map_err(VenueError::transport)?;
+            .map_err(|e| {
+                if is_write {
+                    VenueError::UnknownOutcome(e)
+                } else {
+                    VenueError::transport(e)
+                }
+            })?;
         if !status.is_success() {
-            return Err(map_order_error(status, &body, path));
+            let err = map_order_error(status, &body, path);
+            return Err(match err {
+                VenueError::Transport(m) if is_write => VenueError::UnknownOutcome(m),
+                other => other,
+            });
         }
-        serde_json::from_str(&body)
-            .map_err(|e| VenueError::transport(format!("AsterDEX {path} 响应解析失败：{e}")))
+        serde_json::from_str(&body).map_err(|e| {
+            let msg = format!("AsterDEX {path} 响应解析失败：{e}");
+            if is_write {
+                VenueError::UnknownOutcome(msg)
+            } else {
+                VenueError::transport(msg)
+            }
+        })
     }
     /// One V3 signed POST (order §一.4): the signature is a form field.
     pub(crate) async fn signed_post_v3(&self, path: &str, params: &str) -> VenueResult<Value> {
@@ -387,6 +405,9 @@ impl AsterdexAdapter {
         // would return a pre-fill snapshot and overwrite the fresh
         // local estimate — skip the round entirely.
         if self.reconcile.in_grace(&self.account_id) {
+            return;
+        }
+        if self.check_cool().is_err() {
             return;
         }
         let started = Instant::now();
@@ -693,6 +714,22 @@ mod tests {
             "totalUnrealizedProfit": "-20.0",
             "totalMarginBalance": "1980.0",
             "availableBalance": "1500.0"
+        });
+        let (equity, available, pnl, currency) = parse_account_v3(&v).expect("parse");
+        assert!((equity - 1980.0).abs() < 1e-9);
+        assert!((available - 1500.0).abs() < 1e-9);
+        assert!((pnl + 20.0).abs() < 1e-9);
+        assert_eq!(currency, "USDT");
+    }
+
+    #[test]
+    fn v3_account_parse_empty_assets_falls_back_to_totals() {
+        let v = serde_json::json!({
+            "totalWalletBalance": "2000.0",
+            "totalUnrealizedProfit": "-20.0",
+            "totalMarginBalance": "1980.0",
+            "availableBalance": "1500.0",
+            "assets": []
         });
         let (equity, available, pnl, currency) = parse_account_v3(&v).expect("parse");
         assert!((equity - 1980.0).abs() < 1e-9);

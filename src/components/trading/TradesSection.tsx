@@ -2,6 +2,7 @@ import React from "react";
 import { Badge, DataTable, EmptyState } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
+import { fmtClock } from "../../lib/format";
 import type { OrderInfo, TradeInfo } from "../../lib/types";
 import { originLabel } from "../../hooks/useTradingData";
 import { AccountCell } from "./OrdersSection";
@@ -60,7 +61,7 @@ export default function TradesSection({
             const origin =
               originByOrder.get(f.orderId) ?? originByOrder.get(f.clientOrderId);
             return [
-              <span key="t" className="num">{new Date(f.timestamp).toLocaleTimeString()}</span>,
+              <span key="t" className="num">{fmtClock(f.timestamp)}</span>,
               <AccountCell key="a" accountId={f.accountId} exchangeId={f.exchangeId} labelOf={labelOf} venueName={venueName} maxW="max-w-[130px]" />,
               <span key="s" className="num">{displaySymbol(f.symbol)}</span>,
               <span key="d">

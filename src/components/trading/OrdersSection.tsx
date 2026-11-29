@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Badge, Button, ConfirmDialog, DataTable, EmptyState, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
+import { fmtClock } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
 import { originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
 
@@ -88,7 +89,7 @@ export default function OrdersSection({
     <div>
       <div className="font-semibold text-ds-text-1 mb-2">委托挂单 · 与交易所实时同步</div>
       {tradeAccounts.length === 0 ? (
-        <EmptyState>还没有 Hyperliquid 或 Entropy 账户 — 先在账户中心添加并连接。</EmptyState>
+        <EmptyState>还没有可交易账户 — 先在账户中心添加并连接。</EmptyState>
       ) : openOrders.length === 0 ? (
         <EmptyState>当前无挂单 — 交易所的活动挂单会显示在这里（每 10 秒同步），在官网挂的单也会出现。</EmptyState>
       ) : (
@@ -99,7 +100,7 @@ export default function OrdersSection({
             colWidths={["11%", "18%", "10%", "6%", "10%", "11%", "9%", "13%", "12%"]}
             aligns={["right", "left", "left", "center", "right", "right", "center", "left", "center"]}
             rows={openOrders.map((o) => [
-              <span key="t" className="num">{new Date(o.createdAt).toLocaleTimeString()}</span>,
+              <span key="t" className="num">{fmtClock(o.createdAt)}</span>,
               <AccountCell key="a" accountId={o.accountId} exchangeId={o.exchangeId} labelOf={labelOf} venueName={venueName} maxW="max-w-[90px]" />,
               <span key="s" className="num">{displaySymbol(o.symbol)}</span>,
               <span key="d">
@@ -159,7 +160,7 @@ export default function OrdersSection({
             aligns={["right", "left", "left", "center", "right", "right", "center", "left", "left"]}
             rows={records.map((o) => [
               <span key="t" className="num">
-                {new Date(o.createdAt).toLocaleTimeString()}
+                {fmtClock(o.createdAt)}
               </span>,
               <AccountCell key="a" accountId={o.accountId} exchangeId={o.exchangeId} labelOf={labelOf} venueName={venueName} maxW="max-w-[104px]" />,
               <span key="s" className="num">{displaySymbol(o.symbol)}</span>,

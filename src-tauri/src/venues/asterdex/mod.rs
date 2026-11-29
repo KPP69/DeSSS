@@ -55,7 +55,9 @@ use crate::core::types::{AccountLive, LivePosition};
 use crate::market::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
-use crate::venues::{CredentialField, CredentialKind, StreamPlan, Venue, VenueCtx};
+use crate::venues::{
+    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+};
 
 /// V3 REST base (fapi). Also used by the catalog (exchangeInfo and
 /// the four live endpoints).
@@ -152,7 +154,6 @@ impl AsterdexAdapter {
 }
 
 /// AsterDEX venue: one registry entry, V3 agent wallets only.
-/// No order placement in this phase.
 pub struct AsterdexVenue;
 
 pub static ASTERDEX: AsterdexVenue = AsterdexVenue;
@@ -196,6 +197,14 @@ impl Venue for AsterdexVenue {
     /// No real-machine minimal order has passed yet.
     fn supports_trading(&self) -> bool {
         true
+    }
+
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: true,
+            trigger_orders: false,
+            account_ws: false,
+        }
     }
 
     fn note(&self) -> Option<&'static str> {

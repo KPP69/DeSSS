@@ -9,7 +9,6 @@ import {
 import type {
   InstantParams,
   LegForm,
-  MarketInfo,
   PremiumAnalysis,
   SaveStrategyInput,
   SaveOutcome,
@@ -58,6 +57,10 @@ const parseNumbers = (
   return out;
 };
 
+/** Module-level cache of display symbols per exchange so unmounting
+ * StrategyPage doesn't re-fetch. */
+const venueSymbolCache = new Map<string, string[]>();
+
 /** Strategy data + actions: instance list (10s refresh), symbol
  * intersection, and save / enable / disable / delete / analyze. */
 export function useStrategies() {
@@ -79,46 +82,25 @@ export function useStrategies() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const tradable = (schemas ?? []).filter((s) => s.supportsTrading);
+  const tradable = (schemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
   const instances = list.data ?? [];
 
-  // Symbol intersection (F4.1): display names both legs share. The
-  // backend refuses empty queries, so the list is built by sweeping
-  // a-z0-9 and intersecting the two sets. Cached per exchange.
+  // Symbol intersection: display names both legs share, fetched via a
+  // single `list_venue_symbols` IPC call per exchange (cached at module level).
   const [symbolOptions, setSymbolOptions] = useState<string[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
-  const symbolCache = useRef(new Map<string, string[]>());
-  // Max leverage per (exchange, display symbol), captured by the
-  // same sweep — the leverage inputs default to it.
-  const leverageCache = useRef(new Map<string, number>());
 
   const fetchVenueSymbols = async (exchangeId: string): Promise<string[]> => {
-    const cached = symbolCache.current.get(exchangeId);
+    const cached = venueSymbolCache.get(exchangeId);
     if (cached) return cached;
-    const probes = "abcdefghijklmnopqrstuvwxyz0123456789".split("");
-    const lists = await Promise.all(
-      probes.map((q) =>
-        api.searchMarketInfo(q, [exchangeId]).catch(() => [] as MarketInfo[]),
-      ),
-    );
-    const set = new Set<string>();
-    for (const rows of lists) {
-      for (const r of rows) {
-        const disp = displaySymbol(r.symbol);
-        set.add(disp);
-        if (r.maxLeverage != null) {
-          leverageCache.current.set(`${exchangeId}|${disp}`, r.maxLeverage);
-        }
-      }
-    }
-    const out = [...set].sort();
-    symbolCache.current.set(exchangeId, out);
+    const raw = await api.listVenueSymbols(exchangeId).catch(() => [] as string[]);
+    const out = [...new Set(raw.map((s) => displaySymbol(s)))].sort();
+    if (out.length > 0) venueSymbolCache.set(exchangeId, out);
     return out;
   };
 
-  /** Max leverage for a symbol on an exchange (null until swept). */
-  const maxLeverage = (exchangeId: string, symbol: string): number | null =>
-    leverageCache.current.get(`${exchangeId}|${symbol}`) ?? null;
+  /** Max leverage for a symbol on an exchange (null when unavailable). */
+  const maxLeverage = (_exchangeId: string, _symbol: string): number | null => null;
 
   // A newer load invalidates an older in-flight one (same role as
   // the `cancelled` flag the page effect used to carry).

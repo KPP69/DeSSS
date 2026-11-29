@@ -6,30 +6,26 @@
 //! catalog. A round that cannot verify its inputs is skipped, and a
 //! skip is logged only when its reason changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::join_all;
+
 use crate::core::precision::to_decimal;
-use crate::core::types::{AccountLive, OrderBook, OrderInfo, OrderStatus};
+use crate::core::types::OrderInfo;
 use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
+use super::guard::{self, find_book, live_of, net_qty, spec_for, ReadyResult, POSITION_STALE_MS};
 use super::instant::{self, InstantDir};
 use super::premium::{self, RecorderState};
+use super::rescue;
 use super::spread::{self, BookSnapshot, MarketSpec, PlaceIntent as SpreadIntent, SpreadState};
 use super::{load_strategies, set_strategy_enabled, LegRef, StrategyInstance, StrategyStatsMap};
 
-/// A book older than this is stale for the runner (same 5s as the
-/// evaluator's rule).
-const BOOK_STALE_MS: i64 = 5_000;
-/// A position snapshot older than this is stale (Phase 3.3: 3s —
-///
-/// under the account WS the snapshot is at most a 1s heartbeat old,
-/// so anything older means the live feed is gone).
-const POSITION_STALE_MS: i64 = 3_000;
 /// A protection order younger than this is left alone by the cleanup
 /// below: it may predate the position snapshot, which can lag a fresh
 /// fill by up to one 10s poll. Split from POSITION_STALE_MS in Phase
@@ -38,6 +34,8 @@ const PROTECTION_STALE_MS: i64 = 15_000;
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
 const WARMUP_IDLE_MS: i64 = 60_000;
+/// Aggressive IOC slippage buffer for profit-target closes (10 bps).
+const PROFIT_CLOSE_SLIPPAGE_BPS: f64 = 10.0;
 const ROUND_MS: u64 = 200;
 
 pub struct RunnerDeps {
@@ -50,6 +48,8 @@ pub struct RunnerDeps {
     pub last_success: Arc<Mutex<HashMap<String, i64>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
+    /// Instant instances currently executing a maker-hedge cycle.
+    pub active_instant: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RunnerDeps {
@@ -61,7 +61,20 @@ impl RunnerDeps {
             states: Default::default(),
             last_success: Default::default(),
             recorder: Default::default(),
+            active_instant: Default::default(),
         }
+    }
+}
+
+struct ActiveInstantGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for ActiveInstantGuard {
+    fn drop(&mut self) {
+        let mut s = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        s.remove(&self.id);
     }
 }
 
@@ -93,87 +106,20 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
             return;
         }
     };
-    for inst in instances
+    let enabled: Vec<StrategyInstance> = instances
         .into_iter()
         .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "spread_instant"))
-    {
-        // Profit target is checked every round, independent of signals.
+        .collect();
+    // Run instances concurrently so a slow maker-hedge wait on one
+    // instant strategy never starves other instances in the round.
+    join_all(enabled.into_iter().map(|inst| async move {
         maybe_take_profit(deps, &inst, now).await;
         match inst.kind.as_str() {
             "spread_instant" => run_instant_instance(deps, &inst, now).await,
             _ => run_instance(deps, &inst, now).await,
         }
-    }
-}
-
-fn find_book(books: &[OrderBook], leg: &LegRef) -> Option<OrderBook> {
-    books
-        .iter()
-        .find(|b| b.adapter_id == leg.exchange_id && b.symbol == leg.symbol)
-        .cloned()
-}
-
-fn live_of(deps: &RunnerDeps, account_id: &str) -> Option<AccountLive> {
-    deps.exec
-        .sync
-        .live_states()
-        .into_iter()
-        .find(|s| s.account_id == account_id)
-}
-
-/// Signed net position of one symbol in a live snapshot (long +,
-/// short −), matched exactly by the leg's symbol.
-fn net_qty(live: &AccountLive, symbol: &str) -> f64 {
-    live.positions
-        .iter()
-        .find(|p| p.symbol == symbol)
-        .map(|p| if p.side == "short" { -p.qty } else { p.qty })
-        .unwrap_or(0.0)
-}
-
-fn spec_for(deps: &RunnerDeps, leg: &LegRef) -> Option<MarketSpec> {
-    let row = deps
-        .exec
-        .catalog
-        .search(&leg.symbol, std::slice::from_ref(&leg.exchange_id))
-        .into_iter()
-        .find(|r| r.symbol == leg.symbol)?;
-    MarketSpec::from_row(&row)
-}
-
-/// In-flight gate (D6): true while this instance still has a
-/// non-terminal order on the books. `Unresolved` is deliberately
-/// NOT in the set — it exists to be resolved by the 10s open-orders
-/// poll, and blocking on it would stall the strategy on every
-/// timeout.
-fn has_inflight_order(deps: &RunnerDeps, inst_id: &str) -> bool {
-    let origin = format!("strategy:{inst_id}");
-    deps.exec.orders.list().iter().any(|o| {
-        o.origin == origin
-            // (3.1.2) resting protection (trigger) orders do not block
-            // firing: they are exits, not entries. Without this, the
-            // first protected position would deadlock the strategy —
-            // it could never close or reopen while TP/SL rests.
-            && o.trigger_px.is_none()
-            && matches!(
-                o.status,
-                OrderStatus::Pending
-                    | OrderStatus::Submitted
-                    | OrderStatus::Open
-                    | OrderStatus::PartiallyFilled
-            )
-    })
-}
-
-// (D7) first unresolved strategy order younger than 60s, with its age
-// in seconds; older ones are most likely already Failed (10s poll x5).
-fn fresh_unresolved(deps: &RunnerDeps, inst_id: &str, now: i64) -> Option<(String, u64)> {
-    let origin = format!("strategy:{inst_id}");
-    deps.exec.orders.list().iter().find_map(|o| {
-        let age = now - o.updated_at;
-        (o.origin == origin && o.status == OrderStatus::Unresolved && age < 60_000)
-            .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
-    })
+    }))
+    .await;
 }
 
 /// Skip this round for one instance, logging only when the reason
@@ -333,10 +279,10 @@ async fn place_protection(
 async fn cleanup_protection(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let origin = format!("strategy:{}", inst.id);
     for leg in [&inst.leg_a, &inst.leg_b] {
-        let Some(live) = live_of(deps, &leg.account_id) else {
+        let Some(live) = live_of(&deps.exec, &leg.account_id) else {
             continue;
         };
-        let Some(spec) = spec_for(deps, leg) else {
+        let Some(spec) = spec_for(&deps.exec, leg) else {
             continue;
         };
         if net_qty(&live, &leg.symbol).abs() >= spec.step_size {
@@ -352,14 +298,15 @@ async fn cleanup_protection(deps: &RunnerDeps, inst: &StrategyInstance, now: i64
             {
                 continue;
             }
-            let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
-                continue;
+            let cancel_ref = if o.order_id.is_empty() {
+                o.client_order_id.as_str()
+            } else {
+                o.order_id.as_str()
             };
-            match adapter
-                .cancel_order(&leg.account_id, &o.client_order_id, &leg.symbol)
+            match execution::cancel_order(&deps.exec, &leg.account_id, cancel_ref, &leg.symbol)
                 .await
             {
-                Ok(()) => log(
+                Ok(_) => log(
                     deps,
                     "info",
                     format!(
@@ -424,10 +371,10 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
     if p.profit_target_pct <= 0.0 {
         return;
     }
-    let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
+    let Some(live_a) = live_of(&deps.exec, &inst.leg_a.account_id) else {
         return;
     };
-    let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
+    let Some(live_b) = live_of(&deps.exec, &inst.leg_b.account_id) else {
         return;
     };
     if live_a.status != "connected" || live_b.status != "connected" {
@@ -445,10 +392,10 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
             e.profit_taken = false;
         }
     };
-    let Some(spec_a) = spec_for(deps, &inst.leg_a) else {
+    let Some(spec_a) = spec_for(&deps.exec, &inst.leg_a) else {
         return;
     };
-    let Some(spec_b) = spec_for(deps, &inst.leg_b) else {
+    let Some(spec_b) = spec_for(&deps.exec, &inst.leg_b) else {
         return;
     };
     let pos_a = live_a
@@ -493,11 +440,13 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
     if ret_pct < p.profit_target_pct {
         return;
     }
-    // Close `profit_close_pct` of each leg, reduce-only IOC, at the
-    // current opposite top price (fall back to the mark price).
+    // Close `profit_close_pct` of each leg, reduce-only IOC, priced
+    // aggressively off the opposite top price with a small slippage buffer.
     let books = deps.exec.bus.snapshot_books();
     let origin = format!("strategy:{}", inst.id);
-    let mut closed = false;
+    let mut legs_needed = 0usize;
+    let mut legs_ok = 0usize;
+    let slip = PROFIT_CLOSE_SLIPPAGE_BPS / 10_000.0;
     for (leg, qty, spec, is_a) in [
         (&inst.leg_a, qty_a, &spec_a, true),
         (&inst.leg_b, qty_b, &spec_b, false),
@@ -507,13 +456,19 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
         if close_qty <= 0.0 {
             continue;
         }
+        legs_needed += 1;
         let book = find_book(&books, leg);
-        let price = if qty > 0.0 {
+        let base_price = if qty > 0.0 {
             book.and_then(|b| b.bids.first().map(|l| l.0))
         } else {
             book.and_then(|b| b.asks.first().map(|l| l.0))
         }
         .unwrap_or(if is_a { pa.mark_price } else { pb.mark_price });
+        let price = if qty > 0.0 {
+            base_price * (1.0 - slip)
+        } else {
+            base_price * (1.0 + slip)
+        };
         let intent = SpreadIntent {
             side: if qty > 0.0 {
                 "sell".into()
@@ -526,7 +481,7 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
         };
         match execution::place_order(&deps.exec, to_exec_intent(leg, &intent, &origin, true)).await
         {
-            Ok(_) => closed = true,
+            Ok(_) => legs_ok += 1,
             Err(e) => {
                 log(
                     deps,
@@ -536,7 +491,7 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
             }
         }
     }
-    if closed {
+    if legs_needed > 0 && legs_ok == legs_needed {
         {
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.entry(inst.id.clone()).or_default().profit_taken = true;
@@ -595,94 +550,25 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // A record-only instance never holds protection, so this is a
     // no-op for it.
     cleanup_protection(deps, inst, now).await;
-    // The legs' streams must be wanted, or no frames ever arrive.
-    // Only (re)subscribe when the book is missing or stale: a fresh
-    // book means the stream is already running, and the Data page's
-    // set_stream_symbols may have removed a key the strategy needs.
-    let books = deps.exec.bus.snapshot_books();
-    for leg in [&inst.leg_a, &inst.leg_b] {
-        let fresh = find_book(&books, leg).map(|b| now - b.ts <= BOOK_STALE_MS);
-        if fresh != Some(true) {
-            deps.exec
-                .streams
-                .ensure_wanted((leg.exchange_id.clone(), leg.symbol.clone()));
+    let guard::ReadyContext {
+        book_a,
+        book_b,
+        live_a,
+        live_b,
+        spec_a,
+        spec_b,
+    } = match guard::check_ready(&deps.exec, inst, now) {
+        ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
+        ReadyResult::RecordOnly { book_a, book_b } => {
+            let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
+            let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
+                log(deps, "error", format!("溢价采样失败：{e}"));
+            }
+            return;
         }
-    }
-    // (a) books fresh (≤5s).
-    let Some(book_a) = find_book(&books, &inst.leg_a) else {
-        return skip(deps, inst, "A 腿盘口尚未就绪");
+        ReadyResult::Ready(ctx) => ctx,
     };
-    let Some(book_b) = find_book(&books, &inst.leg_b) else {
-        return skip(deps, inst, "B 腿盘口尚未就绪");
-    };
-    if now - book_a.ts > BOOK_STALE_MS {
-        return skip(deps, inst, "A 腿盘口陈旧");
-    }
-    if now - book_b.ts > BOOK_STALE_MS {
-        return skip(deps, inst, "B 腿盘口陈旧");
-    }
-    // Record-only (calibration): sample the books, never evaluate
-    // or order. The legs' streams were ensured above, so the books
-    // arrive; the recorder throttles to one sample per second per
-    // pair_key, which also dedups shared pairs.
-    if inst.record_only {
-        let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
-        let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
-            log(deps, "error", format!("溢价采样失败：{e}"));
-        }
-        return;
-    }
-    // (b) position snapshots fresh (≤3s, Phase 3.3) and (c) neither
-    // leg's exchange down / rate-limited. There is no separate
-    // venue-health registry: the account's live status is the signal —
-    // the adapter poll loop reports "error" when its REST fails,
-    // including 429s — so "connected" is the gate. (Phase 3.3) A
-    // degraded leg (WS down or silent) never opens a new position:
-    // the snapshot is REST fallback, not live. Existing positions are
-    // untouched — the cleanup above already ran, and only new fires
-    // are gated here.
-    let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
-        return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
-    };
-    let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
-        return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
-    };
-    if live_a.status != "connected" {
-        return skip(deps, inst, &format!("A 腿账户状态 {}", live_a.status));
-    }
-    if live_b.status != "connected" {
-        return skip(deps, inst, &format!("B 腿账户状态 {}", live_b.status));
-    }
-    if live_a.degraded {
-        return skip(deps, inst, "A 腿账户数据降级，不开新仓");
-    }
-    if live_b.degraded {
-        return skip(deps, inst, "B 腿账户数据降级，不开新仓");
-    }
-    if now - live_a.ts > POSITION_STALE_MS {
-        return skip(deps, inst, "A 腿持仓快照陈旧");
-    }
-    if now - live_b.ts > POSITION_STALE_MS {
-        return skip(deps, inst, "B 腿持仓快照陈旧");
-    }
-    let Some(spec_a) = spec_for(deps, &inst.leg_a) else {
-        return skip(deps, inst, "A 腿品种不在目录中");
-    };
-    let Some(spec_b) = spec_for(deps, &inst.leg_b) else {
-        return skip(deps, inst, "B 腿品种不在目录中");
-    };
-    // (D6) in-flight gate: while this instance still has a
-    // non-terminal order on the books, do not fire again — a resting
-    // order must fill or cancel before the next signal.
-    if has_inflight_order(deps, &inst.id) {
-        return skip(deps, inst, "有在途策略单，等待成交或撤销");
-    }
-    // (D7) fresh Unresolved, bounded to 60s: it may already be filled.
-    if let Some((cloid, age)) = fresh_unresolved(deps, &inst.id, now) {
-        let msg = format!("等待未确认订单 {cloid}（已 {age} 秒）");
-        return skip(deps, inst, &msg);
-    }
     // (D7) clear AFTER the gate — before it, last_skip was wiped every round.
     clear_skip(deps, inst);
     let net = net_qty(&live_a, &inst.leg_a.symbol);
@@ -848,13 +734,14 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         return;
     }
     // Balance the fills: the leg that filled more is flattened down
-    // to the matched quantity with a reduce-only order.
+    // to the matched quantity with an aggressive reduce-only IOC off
+    // the latest live book.
     let matched = fill_a.min(fill_b);
-    let legs: [(&LegRef, &SpreadIntent, f64, &MarketSpec, &OrderBook); 2] = [
-        (&inst.leg_a, ia, fill_a - matched, &spec_a, &book_a),
-        (&inst.leg_b, ib, fill_b - matched, &spec_b, &book_b),
+    let legs: [(&LegRef, &SpreadIntent, f64, &MarketSpec); 2] = [
+        (&inst.leg_a, ia, fill_a - matched, &spec_a),
+        (&inst.leg_b, ib, fill_b - matched, &spec_b),
     ];
-    for (leg, intent, excess, spec, book) in legs {
+    for (leg, intent, excess, spec) in legs {
         if excess <= 0.0 {
             continue;
         }
@@ -866,33 +753,26 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             );
             continue;
         }
-        // Reduce at the current opposite top price (fall back to the
-        // original limit when the book has no such side).
-        let price = if intent.side == "sell" {
-            book.bids.first().map(|l| l.0)
-        } else {
-            book.asks.first().map(|l| l.0)
-        }
-        .unwrap_or(intent.price);
-        let balance = SpreadIntent {
-            side: if intent.side == "sell" {
-                "buy".to_string()
-            } else {
-                "sell".to_string()
-            },
-            order_type: "limit".to_string(),
-            quantity: excess,
-            price,
-        };
-        match execution::place_order(&deps.exec, to_exec_intent(leg, &balance, &origin, true)).await
+        match rescue::rescue_orphan(
+            &deps.exec,
+            leg,
+            &intent.side,
+            excess,
+            intent.price,
+            &origin,
+        )
+        .await
         {
-            Ok(_) => {
+            Ok(info) => {
                 log(
                     deps,
                     "info",
                     format!(
-                        "策略 {} 补平：{} {} x {excess} @ {price}",
-                        inst.id, leg.symbol, balance.side
+                        "策略 {} 补平：{} {} x {excess} @ {}",
+                        inst.id,
+                        leg.symbol,
+                        info.side,
+                        info.price.unwrap_or(0.0)
                     ),
                 );
             }
@@ -957,33 +837,37 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     let Some(p) = inst.instant_params.as_ref() else {
         return;
     };
-    let books = deps.exec.bus.snapshot_books();
-    for leg in [&inst.leg_a, &inst.leg_b] {
-        let fresh = find_book(&books, leg).map(|b| now - b.ts <= BOOK_STALE_MS);
-        if fresh != Some(true) {
-            deps.exec
-                .streams
-                .ensure_wanted((leg.exchange_id.clone(), leg.symbol.clone()));
+    {
+        let mut active = deps
+            .active_instant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(inst.id.clone()) {
+            return;
         }
     }
-    // (10) A stale book means no new position this round.
-    let Some(book_a) = find_book(&books, &inst.leg_a) else {
-        return skip(deps, inst, "挂单腿盘口尚未就绪");
+    let _guard = ActiveInstantGuard {
+        set: deps.active_instant.clone(),
+        id: inst.id.clone(),
     };
-    let Some(book_b) = find_book(&books, &inst.leg_b) else {
-        return skip(deps, inst, "市价腿盘口尚未就绪");
-    };
-    if now - book_a.ts > BOOK_STALE_MS {
-        return skip(deps, inst, "挂单腿盘口陈旧");
-    }
-    if now - book_b.ts > BOOK_STALE_MS {
-        return skip(deps, inst, "市价腿盘口陈旧");
-    }
-    let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
-        return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
-    };
-    let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
-        return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
+    let guard::ReadyContext {
+        book_a,
+        book_b,
+        live_a,
+        live_b,
+        spec_a,
+        spec_b: _,
+    } = match guard::check_ready(&deps.exec, inst, now) {
+        ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
+        ReadyResult::RecordOnly { book_a, book_b } => {
+            let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
+            let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
+                log(deps, "error", format!("溢价采样失败：{e}"));
+            }
+            return;
+        }
+        ReadyResult::Ready(ctx) => ctx,
     };
     // (9) Net exposure: a residual over 2 × size_base disables.
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
@@ -1000,11 +884,6 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.entry(inst.id.clone()).or_default().last_eval_ms = Some(now);
     }
-    // The maker price is one tick inside the counterparty price, so
-    // the signal needs the leg's tick (from the catalog).
-    let Some(spec_a) = spec_for(deps, &inst.leg_a) else {
-        return skip(deps, inst, "挂单腿不在品种目录中");
-    };
     let Some((dir, maker_price)) = instant::evaluate(&snap_a, &snap_b, spec_a.tick_size, p) else {
         return;
     };
@@ -1068,6 +947,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         _ => {}
     }
     let qty = if is_long { p.size_base } else { -p.size_base };
+    let origin = format!("strategy:{}", inst.id);
     let outcome = maker::place_maker_then_hedge(
         &deps.exec,
         MakerHedgeParams {
@@ -1078,6 +958,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
             hedge_protection_bps: p.slippage_bps,
             fill_timeout: Duration::from_millis(p.fill_timeout_ms as u64),
         },
+        &origin,
     )
     .await;
     match outcome {
@@ -1093,6 +974,12 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         MakerHedgeOutcome::CanceledNoFill => {
             skip(deps, inst, "挂单未成交，已放弃本轮信号");
         }
+        MakerHedgeOutcome::Failed {
+            stage: maker::Stage::Hedge | maker::Stage::ReduceOnly,
+            err,
+        } => {
+            disable_instance(deps, inst, &format!("执行失败：{err}"));
+        }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));
         }
@@ -1104,7 +991,7 @@ mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::market::Instrument;
-    use crate::core::types::{AccountLive, LivePosition, OrderBook, PriceLevel};
+    use crate::core::types::{AccountLive, LivePosition, OrderBook, OrderStatus, PriceLevel};
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
@@ -1730,10 +1617,10 @@ mod tests {
         assert_eq!(placed_b[0].order_type, "ioc");
         assert_eq!(placed_a.len(), 4, "entry + hedge + TP + SL on A");
         assert_eq!(placed_b.len(), 3, "entry + TP + SL on B");
-        // The hedge is unchanged: a limit reduce-only order.
+        // The orphan rescue is an aggressive reduce-only IOC order.
         // Quantities are floored to the step in the pipeline, so the
         // 0.0275 excess / matched become 0.027 (0.0005 sub-step dust).
-        assert_eq!(placed_a[1].order_type, "limit");
+        assert_eq!(placed_a[1].order_type, "ioc");
         assert!(placed_a[1].reduce_only);
         assert_eq!(placed_a[1].side, "buy");
         assert!(

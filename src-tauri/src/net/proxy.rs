@@ -90,13 +90,30 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<(String, u16), String> {
 }
 
 /// Parse a Windows `ProxyServer` registry value: `127.0.0.1:7897`, or a
-/// per-protocol list like `http=127.0.0.1:7897;https=127.0.0.1:7897`.
+/// per-protocol list like `ftp=127.0.0.1:21;http=127.0.0.1:7897;https=127.0.0.1:7897`.
+/// Prefers `http=` / `https=` entries over other protocols (e.g. `ftp=`).
 fn parse_proxy_server(server: &str) -> Option<String> {
-    let first = server.split(';').next()?.trim();
-    if first.is_empty() {
+    let entries: Vec<&str> = server
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
         return None;
     }
-    let addr = first.split('=').last()?.trim();
+    let chosen = entries
+        .iter()
+        .find(|e| e.to_ascii_lowercase().starts_with("http="))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.to_ascii_lowercase().starts_with("https="))
+        })
+        .unwrap_or(&entries[0]);
+    let addr = match chosen.split_once('=') {
+        Some((_, v)) => v.trim(),
+        None => *chosen,
+    };
     if addr.is_empty() {
         return None;
     }
@@ -140,6 +157,14 @@ mod tests {
         assert_eq!(
             parse_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7897"),
             Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            parse_proxy_server("ftp=127.0.0.1:2121;http=127.0.0.1:7897;https=127.0.0.1:7898"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            parse_proxy_server("ftp=127.0.0.1:2121;https=127.0.0.1:7898"),
+            Some("http://127.0.0.1:7898".to_string())
         );
         assert_eq!(parse_proxy_server(""), None);
         assert_eq!(

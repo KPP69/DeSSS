@@ -19,8 +19,19 @@ use crate::market::reconcile::ReconcileState;
 
 pub mod arcus;
 pub mod asterdex;
+pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
+
+/// Capabilities a venue supports, exposed to both backend routing and
+/// the frontend schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueCapabilities {
+    pub trading: bool,
+    pub trigger_orders: bool,
+    pub account_ws: bool,
+}
 
 /// One credential field, shared by the frontend form and the backend
 /// check (v3 §1.1): a venue declares its fields once, both sides read
@@ -146,6 +157,16 @@ pub trait Venue: Send + Sync {
     /// Default false; Hyperliquid / Entropy override to true.
     fn supports_trading(&self) -> bool {
         false
+    }
+    /// Capabilities this venue exposes (trading, trigger orders,
+    /// account WS). Defaults to `trading = supports_trading()` and
+    /// `false` for the rest.
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: self.supports_trading(),
+            trigger_orders: false,
+            account_ws: false,
+        }
     }
     /// Validate the credentials and build a connected account's
     /// runtime handle.
@@ -317,6 +338,7 @@ pub struct VenueSchema {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
     pub supports_trading: bool,
+    pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
 }
 
@@ -332,6 +354,7 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             name: v.display_name(),
             note: v.note(),
             supports_trading: v.supports_trading(),
+            capabilities: v.capabilities(),
             fields: v
                 .credentials()
                 .iter()
@@ -442,5 +465,11 @@ mod tests {
         assert!(schemas.iter().all(|s| s.supports_trading));
         assert_eq!(v[1]["supportsTrading"], true);
         assert_eq!(v[2]["supportsTrading"], true);
+        assert_eq!(v[0]["capabilities"]["trading"], true);
+        assert_eq!(v[0]["capabilities"]["triggerOrders"], true);
+        assert_eq!(v[0]["capabilities"]["accountWs"], true);
+        assert_eq!(v[2]["capabilities"]["trading"], true);
+        assert_eq!(v[2]["capabilities"]["triggerOrders"], false);
+        assert_eq!(v[2]["capabilities"]["accountWs"], false);
     }
 }

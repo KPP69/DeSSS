@@ -155,7 +155,12 @@ pub fn run() {
                             bus: state.bus.clone(),
                         };
                         for (account_id, exchange_id) in state.sync.connected_accounts() {
-                            if exchange_id != "hyperliquid" && exchange_id != "entropy" {
+                            let trading = crate::venues::all()
+                                .iter()
+                                .find(|v| v.id() == exchange_id.as_str())
+                                .map(|v| v.supports_trading())
+                                .unwrap_or(false);
+                            if !trading {
                                 continue;
                             }
                             let degraded = state
@@ -253,6 +258,7 @@ pub fn run() {
             commands::market::get_catalog_status,
             commands::market::get_venue_schemas,
             commands::market::set_stream_symbols,
+            commands::market::list_venue_symbols,
             commands::risk::get_risk_config,
             commands::risk::set_risk_config,
             commands::risk::set_kill_switch,
@@ -268,6 +274,26 @@ pub fn run() {
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DeSSS");
+        .build(tauri::generate_context!())
+        .expect("error while building DeSSS")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    for (account_id, _) in state.sync.connected_accounts() {
+                        state.sync.abort_task(&account_id);
+                        if let Some(adapter) = state.sync.remove(&account_id) {
+                            tauri::async_runtime::block_on(async {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    adapter.disconnect(),
+                                )
+                                .await;
+                            });
+                        }
+                        state.sync.remove_live(&account_id);
+                    }
+                }
+            }
+        });
 }

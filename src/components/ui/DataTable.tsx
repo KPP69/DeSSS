@@ -179,7 +179,7 @@ export default function DataTable({
       heightsRef.current = next;
       setMeasureTick((t) => t + 1);
     }
-  });
+  }, [virtualized, count, win?.start, win?.end]);
 
   // Scroll updates are rAF-throttled so a fast wheel drag renders
   // at most one window per frame.

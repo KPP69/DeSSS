@@ -41,7 +41,9 @@ use crate::core::types::{AccountLive, LivePosition};
 use crate::market::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
-use crate::venues::{CredentialField, CredentialKind, StreamPlan, Venue, VenueCtx};
+use crate::venues::{
+    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+};
 
 use self::order::MarketRow;
 use self::sign::ArcusSigner;
@@ -74,12 +76,14 @@ pub struct ArcusAdapter {
     last_rest_rtt: Mutex<Option<Duration>>,
     /// 429/5xx cool-down: the venue is unavailable for 2 minutes.
     cool_until: Mutex<Option<Instant>>,
+    /// HTTP status code that triggered the active cool-down (429 vs 5xx).
+    cool_code: Mutex<Option<i64>>,
     /// The order store: a cloid's oid lives here, so
     /// `query_order_by_cloid` / `query_fills` can resolve it.
     orders: Arc<OrderStore>,
-    /// Market precision cache (session): one public fetch per
-    /// symbol, for the place path's tick tiers and mark price.
-    markets: Mutex<HashMap<String, Arc<MarketRow>>>,
+    /// Market precision cache (60s TTL): one public fetch per
+    /// symbol, for the place path's tick tiers and fresh mark price.
+    markets: Mutex<HashMap<String, (Arc<MarketRow>, Instant)>>,
     /// Post-fill reconciliation grace (spec §3): polls skip their write
     /// while the account is inside the window.
     reconcile: Arc<ReconcileState>,
@@ -112,6 +116,7 @@ impl ArcusAdapter {
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),
             cool_until: Mutex::new(None),
+            cool_code: Mutex::new(None),
             orders,
             markets: Mutex::new(HashMap::new()),
             reconcile,
@@ -166,6 +171,14 @@ impl Venue for ArcusVenue {
     /// No real-machine minimal order has passed yet.
     fn supports_trading(&self) -> bool {
         true
+    }
+
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: true,
+            trigger_orders: false,
+            account_ws: false,
+        }
     }
 
     fn credentials(&self) -> &'static [CredentialField] {

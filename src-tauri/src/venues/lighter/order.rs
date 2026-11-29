@@ -252,7 +252,8 @@ impl LighterAdapter {
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                v.get("market_id")
+                v.get("market_index")
+                    .or_else(|| v.get("market_id"))
                     .and_then(|m| m.as_u64())
                     .map(|id| self.symbol_for(id))
             })
@@ -412,37 +413,37 @@ impl LighterAdapter {
             VenueError::rejected("client order id 无法转为 Lighter 订单号".to_string())
         })?;
         let precision = self.market_precision(&req.symbol).await?;
+        check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
             .map_err(VenueError::rejected)?;
-        if (base_amount as f64) < precision.min_base_amount {
-            return Err(VenueError::rejected(format!(
-                "下单数量低于最小值 {}",
-                precision.min_base_amount
-            )));
-        }
         let price_int =
             sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
-        let nonce = self.next_nonce().await?;
-        let signed = self
-            .signer
-            .sign_create_order(
-                precision.market_id as i64,
-                client_order_index,
-                base_amount,
-                price_int,
-                is_ask,
-                order_type,
-                time_in_force,
-                req.reduce_only,
-                0, // triggerPrice: no trigger orders on this entry
-                order_expiry,
-                nonce,
-            )
-            .map_err(VenueError::rejected)?;
-        // sendTx returns only a tx hash, never the order index;
-        // the tx hash itself is not stored (no field for it) — the
-        // accepted tx is the order.
-        self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        // Serialize nonce fetch + sign + sendTx per adapter so concurrent
+        // place/cancel calls never collide on the same nonce.
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let nonce = self.next_nonce().await?;
+            let signed = self
+                .signer
+                .sign_create_order(
+                    precision.market_id as i64,
+                    client_order_index,
+                    base_amount,
+                    price_int,
+                    is_ask,
+                    order_type,
+                    time_in_force,
+                    req.reduce_only,
+                    0, // triggerPrice: no trigger orders on this entry
+                    order_expiry,
+                    nonce,
+                )
+                .map_err(VenueError::rejected)?;
+            // sendTx returns only a tx hash, never the order index;
+            // the tx hash itself is not stored (no field for it) — the
+            // accepted tx is the order.
+            self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        }
         // Best-effort oid resolution (see resolve_order_index).
         let order_id = self
             .resolve_order_index(client_order_index)
@@ -503,12 +504,15 @@ impl LighterAdapter {
             )));
         };
         let precision = self.market_precision(symbol).await?;
-        let nonce = self.next_nonce().await?;
-        let signed = self
-            .signer
-            .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
-            .map_err(VenueError::rejected)?;
-        self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let nonce = self.next_nonce().await?;
+            let signed = self
+                .signer
+                .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
+                .map_err(VenueError::rejected)?;
+            self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+        }
         Ok(())
     }
 
@@ -626,6 +630,17 @@ impl LighterAdapter {
             .map(|f| parse_trade(f, &info))
             .collect())
     }
+}
+
+/// Verify unscaled order quantity against Lighter's `min_base_amount`
+/// (which `orderBookDetails` reports in unscaled base units, e.g. `0.001`).
+pub(crate) fn check_min_base_amount(quantity: f64, min_base_amount: f64) -> VenueResult<()> {
+    if quantity < min_base_amount {
+        return Err(VenueError::rejected(format!(
+            "下单数量低于最小值 {min_base_amount}"
+        )));
+    }
+    Ok(())
 }
 
 /// One `/api/v1/trades` row → the canonical fill. The trade's
@@ -903,5 +918,36 @@ mod tests {
         assert_eq!(to_ms(1795874665680164), 1795874665680); // µs
         assert_eq!(to_ms(1795874665516), 1795874665516); // ms
         assert_eq!(to_ms(1795874665), 1795874665000); // s
+    }
+
+    #[test]
+    fn min_base_amount_compares_unscaled_quantity() {
+        // ETH min_base_amount is 0.001 (unscaled); 0.0005 must fail even
+        // though its scaled base_amount (5 with size_decimals=4) > 0.001.
+        assert!(check_min_base_amount(0.0005, 0.001).is_err());
+        assert!(check_min_base_amount(0.001, 0.001).is_ok());
+        assert!(check_min_base_amount(0.01, 0.001).is_ok());
+    }
+
+    #[test]
+    fn order_object_falls_back_to_market_index_when_symbol_missing() {
+        let a = test_adapter();
+        a.symbols.lock().unwrap().insert(7, "SOL".to_string());
+        let v = serde_json::json!({
+            "order_index": 55,
+            "market_index": 7,
+            "initial_base_amount": "1.0",
+            "remaining_base_amount": "1.0",
+            "filled_base_amount": "0",
+            "filled_quote_amount": "0",
+            "price": "150.0",
+            "is_ask": false,
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "status": "open",
+            "timestamp": 1795874665516i64
+        });
+        let info = a.parse_order_object(&v, "0xabc");
+        assert_eq!(info.symbol, "SOL");
     }
 }

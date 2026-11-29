@@ -21,8 +21,10 @@ use crate::store::orders::OrderStore;
 
 use instant::InstantParams;
 
+pub mod guard;
 pub mod instant;
 pub mod premium;
+pub mod rescue;
 pub mod runner;
 pub mod spread;
 
@@ -245,6 +247,8 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
         (p.max_notional_usd, "max_notional_usd"),
         (p.fee_bps_a, "fee_bps_a"),
         (p.fee_bps_b, "fee_bps_b"),
+        (p.tp_bps, "tp_bps"),
+        (p.sl_bps, "sl_bps"),
         (p.margin_per_leg_usd, "margin_per_leg_usd"),
         (p.leverage_a, "leverage_a"),
         (p.leverage_b, "leverage_b"),

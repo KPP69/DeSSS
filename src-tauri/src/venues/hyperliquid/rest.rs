@@ -113,9 +113,12 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
             if p.is_null() {
                 continue;
             }
+            let szi = f64_from(&p["szi"]);
+            if szi == 0.0 {
+                continue;
+            }
             let upnl = f64_from(&p["unrealizedPnl"]);
             pnl += upnl;
-            let szi = f64_from(&p["szi"]);
             positions.push(LivePosition {
                 symbol: p["coin"].as_str().unwrap_or("").to_string(),
                 side: if szi >= 0.0 {

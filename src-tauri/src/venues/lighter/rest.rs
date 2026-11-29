@@ -63,11 +63,7 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
         let Some(mid) = m.get("market_id").and_then(u64_from) else {
             continue;
         };
-        // Perpetual markets are named "BTC"/"ETH"; spot pairs ("BTC/USDC")
-        // never match the exact names below.
-        if sym == "BTC" || sym == "ETH" {
-            out.push((sym.to_string(), mid));
-        }
+        out.push((sym.to_string(), mid));
     }
     Ok(out)
 }
@@ -188,9 +184,9 @@ impl LighterAdapter {
                 ids.insert(sym, mid);
             }
         }
-        if !ids.contains_key("BTC") || !ids.contains_key("ETH") {
+        if ids.is_empty() {
             return Err(format!(
-                "lighter market list has no active BTC/ETH perps (got {ids:?}); body: {}",
+                "lighter market list has no active perps; body: {}",
                 body_snippet(&text, 500)
             ));
         }
@@ -426,23 +422,46 @@ impl LighterAdapter {
     /// been accepted). Returns the accepted tx hash.
     pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
-        let resp = self
+        let req = self
             .http
             .post(&url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .form(&[
                 ("tx_type", tx_type.to_string()),
                 ("tx_info", tx_info.to_string()),
-            ])
-            .send()
-            .await
-            .map_err(|e| {
-                VenueError::UnknownOutcome(format!(
-                    "Lighter sendTx 发送失败：{}",
-                    crate::net::http_error(&e)
-                ))
-            })?;
-        let v = self.json_body(resp).await?;
+            ]);
+        let resp = crate::net::send_write(req).await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 发送失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 响应读取失败，订单状态未知：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
+        if status.as_u16() == 429 {
+            self.note_cool();
+            return Err(super::order::map_order_error(status, &text));
+        }
+        if status.is_server_error() {
+            self.note_cool();
+            return Err(VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 返回 HTTP {status}，订单状态未知"
+            )));
+        }
+        if !status.is_success() {
+            return Err(super::order::map_order_error(status, &text));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 响应不是有效 JSON（{e}），订单状态未知"
+            ))
+        })?;
+        Self::ensure_code_ok(&v)?;
         v.get("tx_hash")
             .and_then(|h| h.as_str())
             .map(|h| h.to_string())

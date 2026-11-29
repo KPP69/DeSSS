@@ -42,7 +42,9 @@ use crate::core::types::{AccountLive, LivePosition};
 use crate::market::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
-use crate::venues::{CredentialField, CredentialKind, StreamPlan, Venue, VenueCtx};
+use crate::venues::{
+    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LighterNetwork {
@@ -122,6 +124,9 @@ pub struct LighterAdapter {
     /// Per-symbol order precision, from /api/v1/orderBookDetails
     /// (session cache; decimals are static).
     precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
+    /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
+    /// place/cancel calls never collide on the same nonce.
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
 impl LighterAdapter {
@@ -159,6 +164,7 @@ impl LighterAdapter {
             orders,
             cool_until: Mutex::new(None),
             precision: Mutex::new(HashMap::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -270,6 +276,14 @@ impl Venue for LighterVenue {
     /// Lighter and Lighter RH (one implementation).
     fn supports_trading(&self) -> bool {
         true
+    }
+
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: true,
+            trigger_orders: false,
+            account_ws: false,
+        }
     }
 
     fn credentials(&self) -> &'static [CredentialField] {

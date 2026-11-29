@@ -1,6 +1,34 @@
 use crate::AppState;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::State;
+
+/// In-flight `connect_account` guard: prevents two concurrent calls for the
+/// same account id from racing past `is_running(&id)` before `connect().await`
+/// completes and leaking a duplicate adapter/task.
+static CONNECTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct ConnectGuard(String);
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if let Some(set) = CONNECTING.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn try_begin_connect(id: &str) -> Option<ConnectGuard> {
+    let set = CONNECTING.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(id.to_string()) {
+        Some(ConnectGuard(id.to_string()))
+    } else {
+        None
+    }
+}
 
 // ---- Real read-only exchange sync (phase 3) ----
 // Only the public identifier (wallet address / account index) is read from
@@ -39,6 +67,8 @@ async fn connect_account_inner(
     state: Arc<AppState>,
     id: String,
 ) -> Result<crate::core::types::AccountLive, String> {
+    let _connect_guard =
+        try_begin_connect(&id).ok_or_else(|| "该账户正在连接中".to_string())?;
     if state.sync.is_running(&id) {
         return Err("该账户已连接".to_string());
     }

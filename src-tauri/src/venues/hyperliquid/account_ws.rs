@@ -296,7 +296,10 @@ impl HyperliquidAdapter {
             if started.elapsed() >= Duration::from_secs(60) {
                 backoff = BACKOFF_START;
             }
-            tokio::time::sleep(backoff).await;
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = self.stop.notified() => break,
+            }
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
@@ -356,6 +359,10 @@ impl HyperliquidAdapter {
                     let _ = ws
                         .send(Message::Text("{\"method\":\"ping\"}".to_string().into()))
                         .await;
+                }
+                _ = self.stop.notified() => {
+                    let _ = ws.close(None).await;
+                    return Ok(());
                 }
             }
             if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
@@ -462,7 +469,9 @@ impl HyperliquidAdapter {
             return;
         }
         self.note_ws_frame();
-        let _ = self.orders.merge_open_orders(&self.account_id, &orders);
+        if dex == self.dex_name() {
+            let _ = self.orders.merge_open_orders(&self.account_id, &orders);
+        }
     }
 
     /// An `orderUpdates` frame applies each order status to the store

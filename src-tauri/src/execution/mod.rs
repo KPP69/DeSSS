@@ -197,11 +197,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     } else {
         price_dec
     };
-    if let Some(min) = min_notional {
-        if price_dec * qty_dec < min {
-            return Err(format!("订单名义价值低于该品种最小值 ${min}", min = min));
-        }
-    }
     // Align first (buy rounds down, sell rounds up); the gateway
     // re-verifies alignment, so a bug here is caught, not shipped.
     let aligned_price = align_price_for_side(price_dec, tick, intent.side == "buy");
@@ -217,6 +212,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     if aligned_qty <= Decimal::ZERO {
         return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
     }
+    if let Some(min) = min_notional {
+        if aligned_price * aligned_qty < min {
+            return Err(format!("订单名义价值低于该品种最小值 ${min}", min = min));
+        }
+    }
     if aligned_price != price_dec || aligned_qty != qty_dec {
         log(
             deps,
@@ -226,6 +226,18 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 symbol, intent.side, price_dec, aligned_price, qty_dec, aligned_qty
             ),
         );
+    }
+
+    if let Some(dup) = deps.orders.has_unresolved_duplicate(
+        &intent.account_id,
+        &symbol,
+        &intent.side,
+        aligned_qty.to_f64().unwrap_or(0.0),
+        aligned_price.to_f64().unwrap_or(0.0),
+    ) {
+        return Err(format!(
+            "存在未确认订单 {dup}（相同账户/品种/方向/数量/价格），请先查询或对账，禁止重复提交"
+        ));
     }
 
     let cloid = signing::generate_cloid();
@@ -285,9 +297,9 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         .map(|s| s.status == "connected")
         .unwrap_or(false);
     let available = live.as_ref().and_then(|s| s.available_usd);
-    let equity = live.as_ref().map(|s| s.equity_usd).unwrap_or(0.0);
-    if equity > 0.0 {
-        deps.risk.record_equity(equity);
+    let total_equity = deps.sync.total_equity();
+    if total_equity > 0.0 {
+        deps.risk.record_equity(total_equity);
     }
     let current_position_notional: Decimal = live
         .as_ref()
@@ -320,6 +332,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         price: Some(aligned_price),
         tick_size: tick,
         step_size: step,
+        reduce_only: intent.reduce_only,
+        leverage: None,
     };
     // A gateway rejection is the gateway working — it does not count
     // toward auto-pause, and the record is Rejected, not Failed.
@@ -329,18 +343,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         info.error = Some(e.clone());
         deps.orders.insert(info.clone());
         return Err(e);
-    }
-
-    if let Some(dup) = deps.orders.has_unresolved_duplicate(
-        &intent.account_id,
-        &symbol,
-        &intent.side,
-        aligned_qty.to_f64().unwrap_or(0.0),
-        aligned_price.to_f64().unwrap_or(0.0),
-    ) {
-        return Err(format!(
-            "存在未确认订单 {dup}（相同账户/品种/方向/数量/价格），请先查询或对账，禁止重复提交"
-        ));
     }
 
     let req = OrderRequest {
@@ -701,10 +703,41 @@ async fn reconcile_unresolved(
         })
         .collect();
     for record in stale {
+        let prev_filled = record.filled_quantity;
         match query_order_latest(adapter, &record).await {
-            Ok(queried) if queried.status.is_terminal() => {
-                deps.orders.apply_query(&queried);
-                deps.orders.clear_unknown_oid(&record.client_order_id);
+            Ok(queried)
+                if queried.status.is_terminal()
+                    || queried.status == OrderStatus::PartiallyFilled =>
+            {
+                let merged = deps.orders.apply_query(&queried);
+                if queried.status.is_terminal() {
+                    deps.orders.clear_unknown_oid(&record.client_order_id);
+                }
+                let delta = (merged.filled_quantity - prev_filled).max(0.0);
+                if delta > 0.0 {
+                    let oid = merged.order_id.parse::<u64>().unwrap_or(0);
+                    let fresh = deps
+                        .orders
+                        .note_applied_fill(&record.account_id, oid, delta, 0);
+                    if fresh
+                        && deps
+                            .orders
+                            .fill_fresh(&record.account_id, std::time::Instant::now())
+                    {
+                        let px = merged
+                            .average_fill_price
+                            .unwrap_or(merged.price.unwrap_or(0.0));
+                        if let Some(live) = deps.sync.apply_fill(
+                            &record.account_id,
+                            &record.symbol,
+                            &record.side,
+                            delta,
+                            px,
+                        ) {
+                            deps.bus.publish(AppEvent::AccountLive(live));
+                        }
+                    }
+                }
             }
             Ok(_) => {}
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {

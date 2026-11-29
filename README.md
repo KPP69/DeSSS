@@ -2,22 +2,28 @@
 
 便携式桌面量化交易工具 — Tauri v2 (Rust + React + TypeScript + Tailwind + SQLite)
 
-> 当前阶段：Phase 1 后端收口 + Phase 2 前端收口已完成。六所交易所只读接入已打通，
-> 下单仅 Hyperliquid / Entropy（后端管线在，交易页无手动下单入口，留给策略模块调用）。
+> 当前阶段：六所交易所实盘只读与下单管线均已打通（含统一风控网关、实时盘口流与策略引擎）。
 
-## 交易所与只读范围
+## 交易所支持范围
 
 | 交易所 | 读内容 | 下单 |
 | --- | --- | --- |
-| Hyperliquid | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（后端管线） |
-| Entropy（HIP-3，dex=`io`） | 同上（与 Hyperliquid 共用主钱包资金池） | 支持（后端管线） |
-| Lighter（主网） | 权益 / 持仓 / 品种目录 | 不支持 |
-| Lighter（Robinhood Chain） | 同上 | 不支持 |
-| AsterDEX（V3，仅 Agent 钱包） | 权益 / 持仓 / 品种目录 | 不支持 |
-| Arcus | 权益 / 持仓 / 品种目录 | 不支持 |
+| Hyperliquid | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（Agent EIP-712 签名） |
+| Entropy（HIP-3，dex=`io`） | 同上（与 Hyperliquid 共用主钱包资金池） | 支持（Agent EIP-712 签名） |
+| Lighter（主网） | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（需同级 Windows 签名 DLL） |
+| Lighter（Robinhood Chain） | 同上 | 支持（需同级 Windows 签名 DLL） |
+| AsterDEX（V3，仅 Agent 钱包） | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（V3 EIP-712 签名） |
+| Arcus | 权益 / 持仓 / 挂单 / 盘口 / 品种目录 | 支持（Ed25519 签名） |
 
 所有数字都来自真实交易所读取，没有模拟数据。前端从不直连交易所（CSP
 connect-src 只有 `'self'` 与 `ipc:`），全部流量走 Rust 后端。
+
+## 后端四层架构
+
+1. **核心层 (`core/` · `net/` · `vault/` · `data_engine/` · `store/`)**：统一类型/精度/盘口数学、共享 HTTP/WS 传输与代理、AES-256-GCM 凭证库、SQLite WAL 持久化与按需实时行情流。
+2. **交易所适配层 (`venues/`)**：单一 `Venue` / `ExchangeAdapter` 注册表，封装六所的签名、目录、行情流与下单/撤单/查单协议。
+3. **交易与策略层 (`execution/` · `risk/` · `market/` · `strategy/`)**：统一执行路由、风控网关（限额 / 净值回撤 / 总开关 / 盘口新鲜度）、持仓与挂单对账、双腿价差/溢价/即时策略调度。
+4. **接口与桌面层 (`bus/` · `commands/` · `lib.rs` + React UI)**：Tauri v2 IPC 命令面、事件总线转发与便携式 WebView2 桌面端。
 
 ## 品种目录与刷新
 
@@ -65,9 +71,10 @@ DeSSS/
 
 ```bash
 npm install
-npm run tauri dev   # 桌面应用（需 Rust 工具链）
-npm run build       # 仅前端构建
-npx tsc --noEmit    # 类型检查
+python scripts/gen_icon.py   # 首次本地构建需生成图标（icon.png / icon.ico）
+npm run tauri dev            # 桌面应用（需 Rust 工具链）
+npm run build                # 仅前端构建
+npx tsc --noEmit             # 类型检查
 ```
 
 后端测试用 scratch crate（`rebuild-desss-test.sh`，不含 Tauri 依赖的

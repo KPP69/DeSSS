@@ -10,8 +10,12 @@
 //! auth doc); the body carries it as a microsecond string, the
 //! signed `g` as nanoseconds (µs × 1000).
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use ring::signature::KeyPair;
 use serde_json::Value;
+
+static LAST_NS: AtomicI64 = AtomicI64::new(0);
 
 /// Ed25519 signer: the keypair plus its public key in hex (the
 /// `X-API-Key` header value). Built once from the 32-byte seed;
@@ -68,13 +72,22 @@ pub fn canonical_json(pairs: &[(&str, Value)]) -> String {
     serde_json::to_string(&Value::Object(map)).unwrap_or_default()
 }
 
-/// Wall-clock nanoseconds since the Unix epoch (one source for
-/// `ct` and `X-Timestamp`).
+/// Strictly monotonic wall-clock nanoseconds since the Unix epoch
+/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses
+/// even under concurrent calls or backward clock adjustments.
 pub fn now_ns() -> i64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let mut prev = LAST_NS.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev + 1);
+        match LAST_NS.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 /// goodTilTime, microseconds: now + 40 days (≥ 1 month, the
@@ -178,5 +191,15 @@ mod tests {
         );
         assert!(decode_seed("zz").is_err());
         assert!(decode_seed(&"11".repeat(16)).is_err());
+    }
+
+    #[test]
+    fn now_ns_is_strictly_monotonic() {
+        let mut prev = now_ns();
+        for _ in 0..1000 {
+            let next = now_ns();
+            assert!(next > prev, "expected {next} > {prev}");
+            prev = next;
+        }
     }
 }

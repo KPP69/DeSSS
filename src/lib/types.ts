@@ -31,13 +31,21 @@ export type VenueSchemaField = {
   hint?: string;
 };
 
+/** Per-venue runtime capabilities reported by `get_venue_schemas`. */
+export type VenueCapabilities = {
+  trading: boolean;
+  triggerOrders: boolean;
+  accountWs: boolean;
+};
+
 /** One venue's form definition from `get_venue_schemas`. */
 export type VenueSchema = {
   id: string;
   name: string;
   note?: string;
-  /** Phase 3.1: the venue can take orders (HL / Entropy only). */
+  /** Whether the venue can take orders (legacy flag; prefer `capabilities.trading`). */
   supportsTrading: boolean;
+  capabilities?: VenueCapabilities;
   fields: VenueSchemaField[];
 };
 
@@ -80,6 +88,8 @@ export type AccountLive = {
   source: "ws" | "rest";
   /** true while the account WS is down or silent: REST fallback (Phase 3.3) */
   degraded: boolean;
+  /** Shared wallet identifier for cross-venue equity deduplication (e.g. HL + Entropy). */
+  walletKey?: string | null;
   ts: number;
 };
 

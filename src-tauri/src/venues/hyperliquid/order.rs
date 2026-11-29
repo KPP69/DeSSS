@@ -550,6 +550,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.stop.notify_waiters();
+        self.wake.notify_waiters();
         Ok(())
     }
 

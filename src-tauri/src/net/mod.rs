@@ -25,10 +25,28 @@ pub mod ws;
 /// errors. `reqwest::Client` is cheap to clone: clones share the pool.
 /// 20s timeout covers the slowest endpoint (Lighter can be slow); the
 /// timeout only bounds the worst case, it does not slow fast requests.
-static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static SHARED_CLIENT: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new(None);
 
 pub fn shared_http_client() -> reqwest::Client {
-    SHARED_CLIENT.get_or_init(build_shared_client).clone()
+    if let Ok(guard) = SHARED_CLIENT.read() {
+        if let Some(client) = guard.as_ref() {
+            return client.clone();
+        }
+    }
+    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = guard.as_ref() {
+        return client.clone();
+    }
+    let client = build_shared_client();
+    *guard = Some(client.clone());
+    client
+}
+
+/// Drop the cached HTTP client so the next `shared_http_client()` call
+/// rebuilds it with the updated proxy configuration.
+pub fn reset_http_client() {
+    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 fn build_shared_client() -> reqwest::Client {
@@ -139,6 +157,14 @@ pub async fn send_read(
             }
         }
     }
+}
+
+/// Send a WRITE request (orders, cancels, leverage) strictly ONE-SHOT:
+/// never retries, bounded by a 30s timeout.
+pub async fn send_write(
+    req: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    req.timeout(std::time::Duration::from_secs(30)).send().await
 }
 
 /// Send a READ-ONLY JSON request and parse the response as JSON, with

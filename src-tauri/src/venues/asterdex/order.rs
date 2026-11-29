@@ -2,7 +2,7 @@
 //! DELETE /fapi/v3/order, GET /fapi/v3/openOrders, /fapi/v3/order,
 //! /fapi/v3/userTrades — the same EIP-712 signature as the account
 //! reads (POST: form field; GET/DELETE: query). `supports_trading()`
-//! stays false until a real-machine minimal order passes.
+//! is true (enabled by user order 2026-11-28).
 //!
 //! The V3 order endpoints require a `symbol`, but the trait methods
 //! only carry an id — the symbol is resolved from the order store.
@@ -171,9 +171,11 @@ impl AsterdexAdapter {
             }
             other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
         };
+        let qty_str = crate::venues::common::format_f64_decimal(req.quantity)
+            .map_err(VenueError::rejected)?;
         let mut params = format!(
-            "symbol={}&side={side}&type={otype}&quantity={}&newClientOrderId={}&reduceOnly={}",
-            req.symbol, req.quantity, cloid, req.reduce_only,
+            "symbol={}&side={side}&type={otype}&quantity={qty_str}&newClientOrderId={cloid}&reduceOnly={}",
+            req.symbol, req.reduce_only,
         );
         if let Some(t) = tif {
             params.push_str(&format!("&timeInForce={t}"));
@@ -183,7 +185,9 @@ impl AsterdexAdapter {
                 .price
                 .filter(|p| *p > 0.0)
                 .ok_or_else(|| VenueError::rejected("限价单必须有大于 0 的价格".to_string()))?;
-            params.push_str(&format!("&price={price}"));
+            let price_str = crate::venues::common::format_f64_decimal(price)
+                .map_err(VenueError::rejected)?;
+            params.push_str(&format!("&price={price_str}"));
         }
         let v = self.signed_post_v3("/fapi/v3/order", &params).await?;
         Ok(Order::from(&self.parse_order_info(&v)))

@@ -179,14 +179,19 @@ impl ArcusAdapter {
         if self.reconcile.in_grace(&self.account_id) {
             return;
         }
+        if self.check_cool().is_err() {
+            return;
+        }
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok((snap, balance)) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.bus.publish(AppEvent::Balance(balance));
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                 self.log("error", format!("账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
@@ -229,35 +234,40 @@ impl ArcusAdapter {
     ) -> Result<(reqwest::StatusCode, String), String> {
         let signature = self.signer.sign_hex(canonical_msg.as_bytes());
         let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
-        let resp = crate::net::send_read(|| {
-            let req = if method == reqwest::Method::POST {
-                self.http.post(&url)
-            } else {
-                self.http.delete(&url)
-            };
-            req.header("X-API-Key", self.signer.public_key_hex())
-                .header("X-Timestamp", ts_ns.to_string())
-                .header("X-Signature", signature.clone())
-                .header("Content-Type", "application/json")
-                .body(http_body.to_string())
-        })
-        .await
-        .map_err(|e| format!("Arcus {path} 请求失败：{e}"))?;
+        let req = if method == reqwest::Method::POST {
+            self.http.post(&url)
+        } else {
+            self.http.delete(&url)
+        }
+        .header("X-API-Key", self.signer.public_key_hex())
+        .header("X-Timestamp", ts_ns.to_string())
+        .header("X-Signature", signature)
+        .header("Content-Type", "application/json")
+        .body(http_body.to_string());
+        let resp = crate::net::send_write(req)
+            .await
+            .map_err(|e| format!("Arcus {path} 请求失败：{}", crate::net::http_error(&e)))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
             *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(Instant::now() + Duration::from_secs(120));
-            self.log(
-                "error",
-                "Arcus 触发限流/服务异常，已冷却 2 分钟".to_string(),
-            );
+            *self.cool_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(status.as_u16() as i64);
+            let msg = if status.as_u16() == 429 {
+                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
+            } else {
+                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
+            };
+            self.log("error", msg);
         }
         Ok((status, body))
     }
 
     /// One signed POST order request: errors map to `VenueError`;
-    /// transport / unparseable body → Transport.
+    /// transport / 5xx / unparseable body → UnknownOutcome.
+    /// Also inspects HTTP 200 JSON responses for REJECTED / ERROR /
+    /// MARGIN_CANCELED statuses.
     pub(crate) async fn signed_post(
         &self,
         path: &str,
@@ -268,12 +278,22 @@ impl ArcusAdapter {
         let (status, body) = self
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
-            .map_err(VenueError::transport)?;
+            .map_err(VenueError::UnknownOutcome)?;
         if !status.is_success() {
+            return Err(match map_order_error(status, &body) {
+                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                other => other,
+            });
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
+        if matches!(
+            v["status"].as_str(),
+            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+        ) {
             return Err(map_order_error(status, &body));
         }
-        serde_json::from_str(&body)
-            .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
+        Ok(v)
     }
 
     /// One unsigned read (openOrders / order / fills): `?address=`
@@ -297,9 +317,15 @@ impl ArcusAdapter {
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
         let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
         if until.is_some_and(|u| Instant::now() < u) {
+            let code = *self.cool_code.lock().unwrap_or_else(|e| e.into_inner());
+            let (err_code, msg) = if code == Some(429) {
+                (Some(429), "Arcus 触发限流，冷却中，请 2 分钟后再试")
+            } else {
+                (code, "Arcus 服务异常，冷却中，请 2 分钟后再试")
+            };
             return Err(VenueError::Rejected {
-                code: Some(429),
-                msg: "Arcus 触发限流，冷却中，请 2 分钟后再试".to_string(),
+                code: err_code,
+                msg: msg.to_string(),
             });
         }
         Ok(())
@@ -467,6 +493,7 @@ mod tests {
         );
         assert!(a.check_cool().is_ok());
         *a.cool_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(120));
+        *a.cool_code.lock().unwrap() = Some(429);
         let e = a.check_cool().unwrap_err();
         assert!(matches!(
             e,
@@ -476,6 +503,16 @@ mod tests {
             }
         ));
         assert!(e.to_string().contains("冷却"));
+        *a.cool_code.lock().unwrap() = Some(503);
+        let e5 = a.check_cool().unwrap_err();
+        assert!(matches!(
+            e5,
+            VenueError::Rejected {
+                code: Some(503),
+                ..
+            }
+        ));
+        assert!(e5.to_string().contains("服务异常"));
         *a.cool_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
         assert!(a.check_cool().is_ok());
     }

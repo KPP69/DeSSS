@@ -101,10 +101,10 @@ pub struct RealtimeEngine {
     catalog: Arc<MarketCatalog>,
     /// Data-page rows, replaced wholesale by `set_wanted` (F4.4).
     ui: Mutex<HashSet<StreamKey>>,
-    /// Strategy legs + pre-order ensures, appended by
-    /// `ensure_wanted` and never removed by `set_wanted`. The
+    /// Strategy legs + pre-order ensures, refcounted by `ensure_wanted` /
+    /// `release_pinned` and never removed by `set_wanted`. The
     /// running streams are ui ∪ pinned.
-    pinned: Mutex<HashSet<StreamKey>>,
+    pinned: Mutex<HashMap<StreamKey, usize>>,
     tasks: Mutex<HashMap<StreamKey, JoinHandle<()>>>,
     /// Last accepted frame per key, in wall-clock ms.
     last_update: RwLock<HashMap<StreamKey, i64>>,
@@ -126,7 +126,7 @@ impl RealtimeEngine {
             bus,
             catalog,
             ui: Mutex::new(HashSet::new()),
-            pinned: Mutex::new(HashSet::new()),
+            pinned: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             last_update: RwLock::new(HashMap::new()),
             sync,
@@ -146,8 +146,9 @@ impl RealtimeEngine {
         let clearing = new_ui.is_empty();
         let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        let old_effective: HashSet<StreamKey> = ui.union(&pinned).cloned().collect();
-        let new_effective: HashSet<StreamKey> = new_ui.union(&pinned).cloned().collect();
+        let old_effective: HashSet<StreamKey> = ui.iter().chain(pinned.keys()).cloned().collect();
+        let new_effective: HashSet<StreamKey> =
+            new_ui.iter().chain(pinned.keys()).cloned().collect();
         let removed: Vec<StreamKey> = old_effective.difference(&new_effective).cloned().collect();
         let added: Vec<StreamKey> = new_effective.difference(&old_effective).cloned().collect();
         *ui = new_ui;
@@ -193,17 +194,20 @@ impl RealtimeEngine {
         if self.ui.lock().map(|m| m.contains(key)).unwrap_or(false) {
             return true;
         }
-        self.pinned.lock().map(|m| m.contains(key)).unwrap_or(false)
+        self.pinned
+            .lock()
+            .map(|m| m.contains_key(key))
+            .unwrap_or(false)
     }
 
-    /// Pin one key (spawning its stream task when new). Additive only
-    /// — unlike `set_wanted` it never removes anything, so the
-    /// strategy legs and the order path can make sure a symbol's book
-    /// is live without disturbing the Data page's set, and the Data
-    /// page's clears can no longer kick them out (F4.4).
+    /// Pin one key (spawning its stream task when new). Refcounted —
+    /// multiple callers (e.g. two strategies sharing a leg) increment the
+    /// pin count and only the last matching `release_pinned` aborts it.
     pub fn ensure_wanted(self: &Arc<Self>, key: StreamKey) {
         let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        if !pinned.insert(key.clone()) {
+        let count = pinned.entry(key.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
             return; // already pinned
         }
         drop(pinned);
@@ -224,15 +228,26 @@ impl RealtimeEngine {
         self.bus.log(level, source, message);
     }
 
-    /// Release pinned keys (F4.4 add-on): drop them from the pinned set; a key not on the ui half has its stream task aborted at once. A key still shown on the Data page keeps running; each released pin logs `stream <venue> <symbol> 已释放（策略停止）`.
+    /// Release pinned keys (F4.4 add-on): decrement their refcount and,
+    /// when a count hits 0, remove the key from `pinned` and abort its
+    /// task if it is not on the ui half. A key still shown on the Data
+    /// page keeps running; each released pin logs
+    /// `stream <venue> <symbol> 已释放（策略停止）`.
     pub fn release_pinned(&self, keys: Vec<StreamKey>) {
         // Locks in the same order as set_wanted (ui, pinned, tasks).
         let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            if !pinned.remove(&key) {
-                continue;
+            match pinned.get_mut(&key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    continue;
+                }
+                Some(_) => {
+                    pinned.remove(&key);
+                }
+                None => continue,
             }
             if !ui.contains(&key) {
                 if let Some(handle) = tasks.remove(&key) {
@@ -846,6 +861,22 @@ mod tests {
             .snapshot_logs()
             .into_iter()
             .any(|l| l.message.contains("arcus BTC-USD 已释放")));
+    }
+
+    #[tokio::test]
+    async fn pinned_refcount_keeps_stream_until_last_release() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        engine.ensure_wanted(leg.clone());
+        engine.ensure_wanted(leg.clone());
+        engine.release_pinned(vec![leg.clone()]);
+        assert!(engine.is_wanted(&leg), "second pin still active");
+        assert!(engine.has_task(&leg), "task stays alive while refcount > 0");
+        engine.release_pinned(vec![leg.clone()]);
+        assert!(!engine.is_wanted(&leg), "released once refcount hits 0");
+        assert!(!engine.has_task(&leg), "task aborted once refcount hits 0");
     }
 
     /// Frontend/backend field alignment: the exact JSON `tauri.ts`

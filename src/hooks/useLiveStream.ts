@@ -20,18 +20,24 @@ export function useLiveStream() {
     let unbook: (() => void) | undefined;
     let unlive: (() => void) | undefined;
     let unlog: (() => void) | undefined;
-    void onBook((b) => useLiveStore.getState().setBook(b)).then((u) => {
-      if (cancelled) u();
-      else unbook = u;
-    });
-    void onAccountLive((a) => useLiveStore.getState().setLive(a)).then((u) => {
-      if (cancelled) u();
-      else unlive = u;
-    });
-    void onLog((l) => useConsoleStore.getState().addLog(l)).then((u) => {
-      if (cancelled) u();
-      else unlog = u;
-    });
+    void onBook((b) => useLiveStore.getState().setBook(b))
+      .then((u) => {
+        if (cancelled) u();
+        else unbook = u;
+      })
+      .catch(() => {});
+    void onAccountLive((a) => useLiveStore.getState().setLive(a))
+      .then((u) => {
+        if (cancelled) u();
+        else unlive = u;
+      })
+      .catch(() => {});
+    void onLog((l) => useConsoleStore.getState().addLog(l))
+      .then((u) => {
+        if (cancelled) u();
+        else unlog = u;
+      })
+      .catch(() => {});
     api
       .getRuntimeSnapshot()
       .then((snap) => {
