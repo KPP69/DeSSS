@@ -10,11 +10,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::core::precision::to_decimal;
 use crate::core::types::{AccountLive, OrderBook, OrderInfo, OrderStatus};
 use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
+use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
+use super::instant::{self, InstantDir};
 use super::premium::{self, RecorderState};
 use super::spread::{self, BookSnapshot, MarketSpec, PlaceIntent as SpreadIntent, SpreadState};
 use super::{load_strategies, set_strategy_enabled, LegRef, StrategyInstance, StrategyStatsMap};
@@ -92,9 +95,12 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     };
     for inst in instances
         .into_iter()
-        .filter(|s| s.enabled && s.kind == "spread")
+        .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "spread_instant"))
     {
-        run_instance(deps, &inst, now).await;
+        match inst.kind.as_str() {
+            "spread_instant" => run_instant_instance(deps, &inst, now).await,
+            _ => run_instance(deps, &inst, now).await,
+        }
     }
 }
 
@@ -378,8 +384,12 @@ fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
 
 /// Disable one instance (persisted) with an error log and a
 /// last-error the page shows. A disabled instance never trades
-/// again until the user re-enables it.
+/// again until the user re-enables it. An instant instance that
+/// stops with a residual position warns once (v1 never auto-closes).
 fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
+    if let Some(w) = super::residual_position_warn(&deps.exec.sync, &deps.exec.catalog, inst) {
+        log(deps, "warn", w);
+    }
     if let Err(e) = set_strategy_enabled(&deps.db, &inst.id, false) {
         log(
             deps,
@@ -757,12 +767,115 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     }
 }
 
+/// Instant spread (kind "spread_instant"): leg_a is the maker leg,
+/// leg_b the market leg. A signal fires when the net-of-fees edge
+/// exceeds `enter_bps`; the maker executor then posts on the maker
+/// leg and IOC-hedges on the market leg. A rejected maker order or
+/// a no-fill cancel abandons the signal — never a market order.
+/// The net-exposure check runs every round: |maker + market| over
+/// 2 × size_base disables the instance.
+async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
+    let Some(p) = inst.instant_params.as_ref() else {
+        return;
+    };
+    let books = deps.exec.bus.snapshot_books();
+    for leg in [&inst.leg_a, &inst.leg_b] {
+        let fresh = find_book(&books, leg).map(|b| now - b.ts <= BOOK_STALE_MS);
+        if fresh != Some(true) {
+            deps.exec
+                .streams
+                .ensure_wanted((leg.exchange_id.clone(), leg.symbol.clone()));
+        }
+    }
+    // (10) A stale book means no new position this round.
+    let Some(book_a) = find_book(&books, &inst.leg_a) else {
+        return skip(deps, inst, "挂单腿盘口尚未就绪");
+    };
+    let Some(book_b) = find_book(&books, &inst.leg_b) else {
+        return skip(deps, inst, "市价腿盘口尚未就绪");
+    };
+    if now - book_a.ts > BOOK_STALE_MS {
+        return skip(deps, inst, "挂单腿盘口陈旧");
+    }
+    if now - book_b.ts > BOOK_STALE_MS {
+        return skip(deps, inst, "市价腿盘口陈旧");
+    }
+    let Some(live_a) = live_of(deps, &inst.leg_a.account_id) else {
+        return skip(deps, inst, "挂单腿账户未连接");
+    };
+    let Some(live_b) = live_of(deps, &inst.leg_b.account_id) else {
+        return skip(deps, inst, "市价腿账户未连接");
+    };
+    // (9) Net exposure: a residual over 2 × size_base disables.
+    let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
+    if net.abs() > 2.0 * p.size_base {
+        return disable_instance(
+            deps,
+            inst,
+            &format!("净敞口超限：{net}（上限 {}）", 2.0 * p.size_base),
+        );
+    }
+    let snap_a = BookSnapshot::from_order_book(&book_a);
+    let snap_b = BookSnapshot::from_order_book(&book_b);
+    {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.entry(inst.id.clone()).or_default().last_eval_ms = Some(now);
+    }
+    // The maker price is one tick inside the counterparty price, so
+    // the signal needs the leg's tick (from the catalog).
+    let Some(spec_a) = spec_for(deps, &inst.leg_a) else {
+        return skip(deps, inst, "挂单腿不在品种目录中");
+    };
+    let Some((dir, maker_price)) = instant::evaluate(&snap_a, &snap_b, spec_a.tick_size, p) else {
+        return;
+    };
+    let is_long = dir == InstantDir::Long;
+    // (6) Position gate on the maker leg.
+    let pos_a = net_qty(&live_a, &inst.leg_a.symbol);
+    if is_long && pos_a >= p.max_position_base {
+        return skip(deps, inst, "挂单腿仓位已达上限");
+    }
+    if !is_long && pos_a <= -p.max_position_base {
+        return skip(deps, inst, "挂单腿仓位已达上限");
+    }
+    let qty = if is_long { p.size_base } else { -p.size_base };
+    let outcome = maker::place_maker_then_hedge(
+        &deps.exec,
+        MakerHedgeParams {
+            maker: inst.leg_a.clone(),
+            hedge: inst.leg_b.clone(),
+            qty: to_decimal(qty),
+            maker_price: to_decimal(maker_price),
+            hedge_protection_bps: p.slippage_bps,
+            fill_timeout: Duration::from_millis(p.fill_timeout_ms as u64),
+        },
+    )
+    .await;
+    match outcome {
+        MakerHedgeOutcome::FilledAndHedged { .. } | MakerHedgeOutcome::CanceledPartial { .. } => {
+            clear_skip(deps, inst);
+            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = stats.get_mut(&inst.id) {
+                entry.last_error = None;
+            }
+        }
+        // (8) Rejected maker / no-fill cancel: abandon the signal,
+        // never downgrade to market. `skip` logs once per reason.
+        MakerHedgeOutcome::CanceledNoFill => {
+            skip(deps, inst, "挂单未成交，已放弃本轮信号");
+        }
+        MakerHedgeOutcome::Failed { stage: _, err } => {
+            skip(deps, inst, &format!("执行失败：{err}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::market::Instrument;
-    use crate::core::types::{AccountLive, OrderBook, PriceLevel};
+    use crate::core::types::{AccountLive, LivePosition, OrderBook, PriceLevel};
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
@@ -1756,5 +1869,241 @@ mod tests {
         set_live_ts(&h.deps, "acc-b", now - 2_000);
         run_round(&h.deps, now).await;
         assert_eq!(placed(&h.fake_a).len(), 1, "2s-old snapshot must fire");
+    }
+
+    // ---- Instant spread (strategy group 3/3) ----
+
+    fn set_position(deps: &RunnerDeps, account_id: &str, symbol: &str, side: &str, qty: f64) {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        if let Some(live) = m.get_mut(account_id) {
+            live.positions = vec![LivePosition {
+                symbol: symbol.to_string(),
+                side: side.to_string(),
+                qty,
+                entry_price: 10000.0,
+                mark_price: 10000.0,
+                unrealized_pnl: 0.0,
+            }];
+        }
+    }
+
+    /// Instant harness: an instant instance + books that fire the
+    /// given direction. `long` books: maker bid 10000 / market bid
+    /// 10200 (long edge ~194 bps). Short books: maker ask 10010 /
+    /// market ask 9810 (short edge ~194 bps).
+    async fn instant_harness(now: i64, long: bool) -> Harness {
+        let (db, _dir) = testkit::temp_db();
+        let sync = Arc::new(SyncManager::new());
+        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
+        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
+        for (id, exchange, fake) in [
+            ("acc-a", "hyperliquid", fake_a.clone()),
+            ("acc-b", "entropy", fake_b.clone()),
+        ] {
+            db.insert_account(&testkit::account_row(id, exchange))
+                .expect("insert account");
+            sync.insert(id.to_string(), fake);
+        }
+        let saved = crate::strategy::save_strategy(&db, &sync, testkit::instant_input())
+            .expect("save instant instance");
+        // Orders fill at once (fake fraction 1.0); the maker executor
+        // then hedges in the same round.
+        for (fake, acc) in [(&fake_a, "acc-a"), (&fake_b, "acc-b")] {
+            fake.fill_fraction
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(acc.to_string(), 1.0);
+        }
+        for (exchange, symbol) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
+            db.replace_instruments(
+                exchange,
+                &[Instrument {
+                    exchange_id: exchange.to_string(),
+                    symbol: symbol.to_string(),
+                    tick_size: Some(1.0),
+                    step_size: Some(0.001),
+                    min_notional: Some(10.0),
+                    max_leverage: Some(40.0),
+                    funding_interval_h: Some(1.0),
+                    settlement_currency: "USDC".to_string(),
+                    market_id: None,
+                    status: "trading".to_string(),
+                    updated_at: now,
+                }],
+            )
+            .expect("seed catalog");
+        }
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
+        {
+            let map = sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert("acc-a".to_string(), live("acc-a", "hyperliquid", now));
+            m.insert("acc-b".to_string(), live("acc-b", "entropy", now));
+        }
+        let books = if long {
+            [
+                book(
+                    "hyperliquid",
+                    "BTC",
+                    &[(10000.0, 1.0)],
+                    &[(10010.0, 1.0)],
+                    now,
+                ),
+                book(
+                    "entropy",
+                    "io:BTC",
+                    &[(10200.0, 1.0)],
+                    &[(10210.0, 1.0)],
+                    now,
+                ),
+            ]
+        } else {
+            [
+                book(
+                    "hyperliquid",
+                    "BTC",
+                    &[(10000.0, 1.0)],
+                    &[(10010.0, 1.0)],
+                    now,
+                ),
+                book("entropy", "io:BTC", &[(9800.0, 1.0)], &[(9810.0, 1.0)], now),
+            ]
+        };
+        for b in &books {
+            streams.inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b.clone());
+        }
+        let deps = RunnerDeps::new(
+            ExecDeps {
+                risk: Arc::new(RiskGateway::new(RiskConfig::default())),
+                orders: Arc::new(OrderStore::new()),
+                sync: sync.clone(),
+                streams: streams.clone(),
+                catalog: catalog.clone(),
+                bus: bus.clone(),
+            },
+            db,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        Harness {
+            deps,
+            inst_id: saved.instance.id,
+            fake_a,
+            fake_b,
+            streams,
+        }
+    }
+
+    /// Long signal: buys the maker leg (post-only at its best bid)
+    /// and sells the market leg; both fill (fake fraction 1.0).
+    #[tokio::test]
+    async fn instant_long_signal_places_maker_and_hedge() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        run_round(&h.deps, now).await;
+        let a = placed(&h.fake_a);
+        let b = placed(&h.fake_b);
+        assert_eq!(a.len(), 1, "maker leg must place once");
+        assert_eq!(b.len(), 1, "market leg must hedge once");
+        assert_eq!(a[0].side, "buy");
+        assert_eq!(a[0].order_type, "post_only");
+        assert!((a[0].quantity - 0.05).abs() < 1e-12);
+        assert_eq!(b[0].side, "sell");
+        assert_eq!(b[0].order_type, "ioc");
+        assert!((b[0].quantity - 0.05).abs() < 1e-12);
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    /// Maker price is one tick inside the counterparty price: long
+    /// buys at ask − tick (10010 − 1 = 10009), short sells at bid +
+    /// tick (10000 + 1 = 10001). Both stay post-only.
+    #[tokio::test]
+    async fn instant_maker_price_is_one_tick_inside() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        run_round(&h.deps, now).await;
+        let a = placed(&h.fake_a);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].side, "buy");
+        assert!(
+            (a[0].price.unwrap_or(0.0) - 10009.0).abs() < 1e-9,
+            "long maker price must be ask - tick"
+        );
+
+        let now = now_ms();
+        let h = instant_harness(now, false).await;
+        run_round(&h.deps, now).await;
+        let a = placed(&h.fake_a);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].side, "sell");
+        assert!(
+            (a[0].price.unwrap_or(0.0) - 10001.0).abs() < 1e-9,
+            "short maker price must be bid + tick"
+        );
+    }
+
+    /// Position gate: maker leg already at max_position_base (0.2)
+    /// long — no same-direction open. The market leg is hedged
+    /// (-0.2) so the net exposure stays 0 and only the gate blocks.
+    #[tokio::test]
+    async fn instant_position_gate_blocks_at_cap() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        set_position(&h.deps, "acc-a", "BTC", "long", 0.2);
+        set_position(&h.deps, "acc-b", "io:BTC", "short", 0.2);
+        run_round(&h.deps, now).await;
+        assert!(placed(&h.fake_a).is_empty(), "at cap: no maker order");
+        assert!(placed(&h.fake_b).is_empty(), "at cap: no hedge order");
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    /// Maker rejected: no market-leg call at all, instance stays enabled.
+    #[tokio::test]
+    async fn instant_maker_rejected_places_no_hedge() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        h.fake_a
+            .fail_accounts
+            .lock()
+            .unwrap()
+            .insert("acc-a".to_string());
+        run_round(&h.deps, now).await;
+        assert_eq!(placed(&h.fake_a).len(), 1, "maker attempt was made");
+        assert!(
+            placed(&h.fake_b).is_empty(),
+            "rejected maker must not hedge"
+        );
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    /// Net exposure over 2 × size_base (0.1) disables the instance.
+    #[tokio::test]
+    async fn instant_net_exposure_over_limit_disables() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        set_position(&h.deps, "acc-a", "BTC", "long", 0.15);
+        run_round(&h.deps, now).await;
+        assert!(!instance_enabled(&h.deps, &h.inst_id), "must be disabled");
+        assert!(placed(&h.fake_a).is_empty(), "disabled: no orders");
+    }
+
+    /// Reverse signal: holding a long, a short signal sells the
+    /// maker leg (closes the old position), hedge buys.
+    #[tokio::test]
+    async fn instant_reverse_signal_sells_maker_leg() {
+        let now = now_ms();
+        let h = instant_harness(now, false).await;
+        set_position(&h.deps, "acc-a", "BTC", "long", 0.05);
+        run_round(&h.deps, now).await;
+        let a = placed(&h.fake_a);
+        let b = placed(&h.fake_b);
+        assert_eq!(a.len(), 1, "maker leg must place once");
+        assert_eq!(a[0].side, "sell", "reverse signal sells the maker leg");
+        assert_eq!(a[0].order_type, "post_only");
+        assert_eq!(b.len(), 1, "market leg must hedge once");
+        assert_eq!(b[0].side, "buy");
+        assert!(instance_enabled(&h.deps, &h.inst_id));
     }
 }

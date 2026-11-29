@@ -30,7 +30,8 @@ pub fn save_strategy(
 }
 
 /// Flip one instance's enabled flag. The runner picks the change up
-/// within one 200ms round.
+/// within one 200ms round. Disabling an instant instance with a
+/// residual position warns once (v1 never auto-closes).
 #[tauri::command]
 pub fn set_strategy_enabled(
     state: State<'_, Arc<AppState>>,
@@ -39,6 +40,10 @@ pub fn set_strategy_enabled(
 ) -> Result<StrategyInstance, String> {
     let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
     if !enabled {
+        if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
+        {
+            state.bus.log("warn", "strategy", w);
+        }
         state.streams.release_pinned(vec![
             (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
             (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),

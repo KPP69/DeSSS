@@ -1,10 +1,11 @@
 //! Strategy module (Phase 3.1, commit 1): mean-reversion spread
-//! strategies. Instances persist in the `settings` table under the
+//! strategies, plus the instant spread ("spread_instant", strategy
+//! group 3/3). Instances persist in the `settings` table under the
 //! `strategies` key (a JSON array) — no new table. The runtime state
 //! (armed spread state, per-instance stats) lives only in memory and
-//! resets on restart. Only one strategy kind exists today ("spread");
-//! the `kind` field is there so a second kind can be added without
-//! changing the storage shape.
+//! resets on restart. Two kinds exist: "spread" (mean reversion) and
+//! "spread_instant" (cross-venue instant arbitrage); `instant_params`
+//! is `Some` only for the latter.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,9 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::core::util::now_ms;
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::data_engine::DataEngine;
+use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 
+use instant::InstantParams;
+
+pub mod instant;
 pub mod premium;
 pub mod runner;
 pub mod spread;
@@ -59,6 +64,10 @@ pub struct StrategyInstance {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    /// Instant-spread parameters (`Some` only when kind is
+    /// "spread_instant"). `#[serde(default)]` keeps old configs readable.
+    #[serde(default)]
+    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     /// `#[serde(default)]` keeps old saved configs readable.
@@ -78,6 +87,9 @@ pub struct SaveStrategyInput {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    /// Instant-spread parameters (required when kind is "spread_instant").
+    #[serde(default)]
+    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     #[serde(default)]
@@ -117,6 +129,8 @@ pub struct StrategyView {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    #[serde(default)]
+    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     pub record_only: bool,
     pub created_at: i64,
@@ -179,6 +193,41 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
+    for (v, name) in [
+        (p.size_base, "size_base"),
+        (p.max_position_base, "max_position_base"),
+        (p.enter_bps, "enter_bps"),
+        (p.fee_maker_bps, "fee_maker_bps"),
+        (p.fee_taker_bps, "fee_taker_bps"),
+        (p.fill_timeout_ms, "fill_timeout_ms"),
+        (p.slippage_bps, "slippage_bps"),
+    ] {
+        if !v.is_finite() {
+            return Err(format!("{name} 必须是有限数值"));
+        }
+    }
+    if p.size_base <= 0.0 {
+        return Err("size_base 必须大于 0".to_string());
+    }
+    if p.max_position_base <= 0.0 {
+        return Err("max_position_base 必须大于 0，否则不下单".to_string());
+    }
+    if p.enter_bps <= 0.0 {
+        return Err("enter_bps 必须大于 0".to_string());
+    }
+    if p.fee_maker_bps < 0.0 || p.fee_taker_bps < 0.0 {
+        return Err("费率不能小于 0".to_string());
+    }
+    if p.fill_timeout_ms <= 0.0 {
+        return Err("fill_timeout_ms 必须大于 0".to_string());
+    }
+    if p.slippage_bps < 0.0 {
+        return Err("slippage_bps 不能小于 0".to_string());
+    }
+    Ok(())
+}
+
 fn validate_legs(
     sync: &SyncManager,
     db: &DataEngine,
@@ -218,10 +267,16 @@ pub fn save_strategy(
     sync: &SyncManager,
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
-    if input.kind != "spread" {
-        return Err(format!("未知策略类型：{}", input.kind));
+    match input.kind.as_str() {
+        "spread" => validate_params(&input.params)?,
+        "spread_instant" => {
+            let Some(p) = input.instant_params.as_ref() else {
+                return Err("即时价差缺少参数".to_string());
+            };
+            validate_instant_params(p)?;
+        }
+        other => return Err(format!("未知策略类型：{other}")),
     }
-    validate_params(&input.params)?;
     validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
     let mut list = load_strategies(db)?;
     let now = now_ms();
@@ -249,6 +304,7 @@ pub fn save_strategy(
         leg_a: input.leg_a,
         leg_b: input.leg_b,
         params: input.params,
+        instant_params: input.instant_params,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
@@ -259,6 +315,51 @@ pub fn save_strategy(
     }
     store_strategies(db, &list)?;
     Ok(SaveStrategyResult { instance, warning })
+}
+
+/// Residual net position for an instant instance, if it exceeds one
+/// step: the warn text for the disable path, `None` when flat or when
+/// the kind is not "spread_instant". The caller logs it — v1 never
+/// auto-closes; the Trading page's close button is the way out.
+pub fn residual_position_warn(
+    sync: &SyncManager,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+) -> Option<String> {
+    if inst.kind != "spread_instant" {
+        return None;
+    }
+    let signed = |account_id: &str, symbol: &str| -> f64 {
+        sync.live_states()
+            .into_iter()
+            .find(|s| s.account_id == account_id)
+            .and_then(|live| {
+                live.positions.iter().find(|p| p.symbol == symbol).map(|p| {
+                    if p.side == "short" {
+                        -p.qty
+                    } else {
+                        p.qty
+                    }
+                })
+            })
+            .unwrap_or(0.0)
+    };
+    let net = signed(&inst.leg_a.account_id, &inst.leg_a.symbol)
+        + signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
+    let step = catalog
+        .search(&inst.leg_a.symbol, &[inst.leg_a.exchange_id.clone()])
+        .into_iter()
+        .find(|r| r.symbol == inst.leg_a.symbol)
+        .and_then(|r| r.step_size)
+        .unwrap_or(0.0);
+    if net.abs() > step {
+        Some(format!(
+            "即时价差停止时仍有未平仓位：{} {}，请在交易页平仓",
+            inst.leg_a.symbol, net
+        ))
+    } else {
+        None
+    }
 }
 
 /// Flip one instance's enabled flag (what the runner's disable path
@@ -331,6 +432,7 @@ pub fn list_strategy_views(
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
+                instant_params: s.instant_params.clone(),
                 enabled: s.enabled,
                 record_only: s.record_only,
                 created_at: s.created_at,
@@ -355,6 +457,7 @@ pub(crate) mod testkit {
 
     use async_trait::async_trait;
 
+    use super::instant::InstantParams;
     use super::{LegRef, SaveStrategyInput, SpreadParams};
     use crate::core::error::{VenueError, VenueResult};
     use crate::core::types::{Balance, Order, OrderInfo, OrderRequest, OrderStatus, Position};
@@ -661,9 +764,29 @@ pub(crate) mod testkit {
                 symbol: "io:BTC".to_string(),
             },
             params: params(),
+            instant_params: None,
             enabled: true,
             record_only: false,
         }
+    }
+
+    pub fn instant_params() -> InstantParams {
+        InstantParams {
+            size_base: 0.05,
+            max_position_base: 0.2,
+            enter_bps: 10.0,
+            fee_maker_bps: 3.0,
+            fee_taker_bps: 3.0,
+            fill_timeout_ms: 1500.0,
+            slippage_bps: 50.0,
+        }
+    }
+
+    pub fn instant_input() -> SaveStrategyInput {
+        let mut i = input();
+        i.kind = "spread_instant".to_string();
+        i.instant_params = Some(instant_params());
+        i
     }
 }
 
@@ -873,6 +996,7 @@ mod tests {
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
+            instant_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,

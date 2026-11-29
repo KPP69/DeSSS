@@ -218,12 +218,25 @@ export type SpreadParams = {
   slBps: number;
 };
 
+/** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
+export type InstantParams = {
+  sizeBase: number;
+  maxPositionBase: number;
+  enterBps: number;
+  feeMakerBps: number;
+  feeTakerBps: number;
+  fillTimeoutMs: number;
+  slippageBps: number;
+};
+
 export type StrategyInstance = {
   id: string;
   kind: string;
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  /** Instant-spread parameters (only when kind is "spread_instant"). */
+  instantParams?: InstantParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;
@@ -243,6 +256,8 @@ export type SaveStrategyInput = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  /** Required when kind is "spread_instant". */
+  instantParams?: InstantParams | null;
   enabled: boolean;
   recordOnly: boolean;
 };

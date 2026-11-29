@@ -6,14 +6,15 @@ import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import { api } from "../lib/tauri";
 import { displaySymbol } from "../lib/symbol";
 import { fmtClock } from "../lib/format";
-import type { LegRef, MarketInfo, PremiumAnalysis, SaveStrategyInput, SpreadParams, StrategyView } from "../lib/types";
+import type { InstantParams, LegRef, MarketInfo, PremiumAnalysis, SaveStrategyInput, SpreadParams, StrategyView } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 /**
- * Strategy page (F3, Phase 3.1): the mean-reversion spread host.
+ * Strategy page (F3, Phase 3.1): the spread host — mean reversion
+ * ("spread") and instant cross-venue arbitrage ("spread_instant").
  * Instances are listed with their live view state (last evaluation,
  * last error, orders placed) and created / edited through the inline
  * form below the toolbar. Only venues whose schema says
@@ -46,15 +47,27 @@ const DEFAULT_PARAMS: SpreadParams = {
 
 const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
 
+/** Instant-spread defaults (spec): enter 10, fees 3/3, timeout 1500ms, slippage 50. */
+const DEFAULT_INSTANT_PARAMS: InstantParams = {
+  sizeBase: 0.05,
+  maxPositionBase: 0.2,
+  enterBps: 10,
+  feeMakerBps: 3,
+  feeTakerBps: 3,
+  fillTimeoutMs: 1500,
+  slippageBps: 50,
+};
+
+const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
+
 /**
- * Strategy types (F4.1): the picker shows display names only — the
- * backend knows a single kind ("spread") today and the instant spread
- * has no backend kind yet, so it stays disabled. Mean reversion is
- * enabled (F4.4): the runner already runs kind "spread".
+ * Strategy types (F4.1): the picker shows display names only.
+ * Both kinds run in the runner ("spread" mean reversion,
+ * "spread_instant" instant cross-venue arbitrage).
  */
 const STRATEGY_TYPES = [
   { kind: "spread", name: "均值回归", note: "可用", desc: "在 Hyperliquid 与 Entropy 之间做均值回归价差", available: true },
-  { kind: "spread_instant", name: "即时价差", note: "未实现", desc: "跨所即时价差套利", available: false },
+  { kind: "spread_instant", name: "即时价差", note: "可用", desc: "跨所即时价差套利", available: true },
 ] as const;
 
 const KIND_NAMES: Record<string, string> = {
@@ -163,6 +176,15 @@ export default function StrategyPage() {
     tpBps: "0",
     slBps: "0",
   });
+  const [instantParams, setInstantParams] = useState<Record<keyof InstantParams, string>>({
+    sizeBase: String(DEFAULT_INSTANT_PARAMS.sizeBase),
+    maxPositionBase: String(DEFAULT_INSTANT_PARAMS.maxPositionBase),
+    enterBps: String(DEFAULT_INSTANT_PARAMS.enterBps),
+    feeMakerBps: String(DEFAULT_INSTANT_PARAMS.feeMakerBps),
+    feeTakerBps: String(DEFAULT_INSTANT_PARAMS.feeTakerBps),
+    fillTimeoutMs: String(DEFAULT_INSTANT_PARAMS.fillTimeoutMs),
+    slippageBps: String(DEFAULT_INSTANT_PARAMS.slippageBps),
+  });
   const [enabled, setEnabled] = useState(true);
   const [recordOnly, setRecordOnly] = useState(false);
   // Calibration analysis for one instance (pair key =
@@ -219,6 +241,15 @@ export default function StrategyPage() {
       tpBps: String(DEFAULT_PARAMS.tpBps),
       slBps: String(DEFAULT_PARAMS.slBps),
     });
+    setInstantParams({
+      sizeBase: String(DEFAULT_INSTANT_PARAMS.sizeBase),
+      maxPositionBase: String(DEFAULT_INSTANT_PARAMS.maxPositionBase),
+      enterBps: String(DEFAULT_INSTANT_PARAMS.enterBps),
+      feeMakerBps: String(DEFAULT_INSTANT_PARAMS.feeMakerBps),
+      feeTakerBps: String(DEFAULT_INSTANT_PARAMS.feeTakerBps),
+      fillTimeoutMs: String(DEFAULT_INSTANT_PARAMS.fillTimeoutMs),
+      slippageBps: String(DEFAULT_INSTANT_PARAMS.slippageBps),
+    });
     setEnabled(true);
     setRecordOnly(false);
     setFieldErrors({});
@@ -245,6 +276,16 @@ export default function StrategyPage() {
       tpBps: String(v.params.tpBps),
       slBps: String(v.params.slBps),
       ...paramOverride,
+    });
+    const ip = v.instantParams ?? DEFAULT_INSTANT_PARAMS;
+    setInstantParams({
+      sizeBase: String(ip.sizeBase),
+      maxPositionBase: String(ip.maxPositionBase),
+      enterBps: String(ip.enterBps),
+      feeMakerBps: String(ip.feeMakerBps),
+      feeTakerBps: String(ip.feeTakerBps),
+      fillTimeoutMs: String(ip.fillTimeoutMs),
+      slippageBps: String(ip.slippageBps),
     });
     setEnabled(v.enabled);
     setRecordOnly(v.recordOnly ?? false);
@@ -292,32 +333,63 @@ export default function StrategyPage() {
 
   const onSave = async () => {
     if (saving || noIntersection) return;
+    const isInstant = selectedKind === "spread_instant";
     const errors: Record<string, string> = {};
-    if (!legA.accountId) errors.legA = "A 腿请选择账户。";
-    if (!legA.symbol.trim()) errors.legA = "A 腿请选择品种。";
+    const legALabel = isInstant ? "挂单腿" : "A 腿";
+    const legBLabel = isInstant ? "市价腿" : "B 腿";
+    if (!legA.accountId) errors.legA = `${legALabel}请选择账户。`;
+    if (!legA.symbol.trim()) errors.legA = `${legALabel}请选择品种。`;
     else if (symbolOptions !== null && !symbolOptions.includes(legA.symbol.trim())) {
-      errors.legA = "A 腿品种不在两所交集中。";
+      errors.legA = `${legALabel}品种不在两所交集中。`;
     }
-    if (!legB.accountId) errors.legB = "B 腿请选择账户。";
-    if (!legB.symbol.trim()) errors.legB = "B 腿请选择品种。";
+    if (!legB.accountId) errors.legB = `${legBLabel}请选择账户。`;
+    if (!legB.symbol.trim()) errors.legB = `${legBLabel}请选择品种。`;
     else if (symbolOptions !== null && !symbolOptions.includes(legB.symbol.trim())) {
-      errors.legB = "B 腿品种不在两所交集中。";
+      errors.legB = `${legBLabel}品种不在两所交集中。`;
     }
     const parsed = {} as Record<keyof SpreadParams, number>;
-    for (const k of PARAM_KEYS) {
-      const n = Number(params[k]);
-      if (!Number.isFinite(n)) {
-        errors[k] = "必须是数字。";
-        continue;
+    const parsedInstant = {} as Record<keyof InstantParams, number>;
+    if (isInstant) {
+      for (const k of INSTANT_PARAM_KEYS) {
+        const n = Number(instantParams[k]);
+        if (!Number.isFinite(n)) {
+          errors[k] = "必须是数字。";
+          continue;
+        }
+        if (n < 0) {
+          errors[k] = "不能为负数。";
+          continue;
+        }
+        parsedInstant[k] = n;
       }
-      if (n < 0) {
-        errors[k] = "不能为负数。";
-        continue;
+      if (parsedInstant.sizeBase !== undefined && parsedInstant.sizeBase <= 0) {
+        errors.sizeBase = "每笔数量必须大于 0。";
       }
-      parsed[k] = n;
-    }
-    if (parsed.takeFraction !== undefined && (parsed.takeFraction <= 0 || parsed.takeFraction > 1)) {
-      errors.takeFraction = "仓位比例必须在 (0, 1] 之间。";
+      if (parsedInstant.maxPositionBase !== undefined && parsedInstant.maxPositionBase <= 0) {
+        errors.maxPositionBase = "仓位上限必须大于 0，否则不下单。";
+      }
+      if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {
+        errors.enterBps = "进场门槛必须大于 0。";
+      }
+      if (parsedInstant.fillTimeoutMs !== undefined && parsedInstant.fillTimeoutMs <= 0) {
+        errors.fillTimeoutMs = "超时必须大于 0。";
+      }
+    } else {
+      for (const k of PARAM_KEYS) {
+        const n = Number(params[k]);
+        if (!Number.isFinite(n)) {
+          errors[k] = "必须是数字。";
+          continue;
+        }
+        if (n < 0) {
+          errors[k] = "不能为负数。";
+          continue;
+        }
+        parsed[k] = n;
+      }
+      if (parsed.takeFraction !== undefined && (parsed.takeFraction <= 0 || parsed.takeFraction > 1)) {
+        errors.takeFraction = "仓位比例必须在 (0, 1] 之间。";
+      }
     }
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
@@ -329,7 +401,8 @@ export default function StrategyPage() {
       kind: selectedKind ?? "spread",
       legA: { ...legA, symbol: toNativeSymbol(legA.exchangeId, legA.symbol.trim()) },
       legB: { ...legB, symbol: toNativeSymbol(legB.exchangeId, legB.symbol.trim()) },
-      params: parsed,
+      params: isInstant ? DEFAULT_PARAMS : parsed,
+      instantParams: isInstant ? parsedInstant : null,
       enabled,
       recordOnly,
     };
@@ -452,6 +525,28 @@ export default function StrategyPage() {
     </label>
   );
 
+  const setInstantParam = (key: keyof InstantParams, value: string) =>
+    setInstantParams((p) => ({ ...p, [key]: value }));
+
+  const instantParamField = (key: keyof InstantParams, label: string, unit: string, desc: string) => (
+    <label key={key} className="block">
+      <span className="mb-1 block text-xs text-ds-text-2">{label}</span>
+      <span className="flex items-center gap-1.5">
+        <span className="min-w-0 flex-1">
+          <Input
+            type="number"
+            value={instantParams[key]}
+            onChange={(e) => setInstantParam(key, e.target.value)}
+            inputMode="decimal"
+            error={fieldErrors[key]}
+          />
+        </span>
+        {unit && <span className="w-8 shrink-0 text-xs text-ds-text-3">{unit}</span>}
+      </span>
+      <span className="mt-1 block text-xs text-ds-text-2">{desc}</span>
+    </label>
+  );
+
   return (
     <div>
       {formOpen && formStep === "type" && !editingId && (
@@ -496,45 +591,77 @@ export default function StrategyPage() {
           </div>
           <div className="mb-4 text-[13px] font-semibold text-ds-text-1">两条腿</div>
           <div className="grid grid-cols-2 gap-4">
-            {legForm("A 腿", legA, setLegA, "legA")}
-            {legForm("B 腿", legB, setLegB, "legB")}
+            {legForm(selectedKind === "spread_instant" ? "挂单腿" : "A 腿", legA, setLegA, "legA")}
+            {legForm(selectedKind === "spread_instant" ? "市价腿" : "B 腿", legB, setLegB, "legB")}
           </div>
-          <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">参数</div>
-          <div className="grid grid-cols-3 gap-3">
-            {paramField("midlineBps", "中线", "bps", "两所价差长期均值，需实测")}
-            {paramField("upperBps", "上轨", "bps", "偏离多少触发")}
-            {paramField("lowerBps", "下轨", "bps", "偏离多少触发")}
-            {paramField("persistSec", "持续秒数", "秒", "信号需保持多久")}
-            {paramField("takeFraction", "仓位比例", "", "吃可成交深度的比例")}
-            {paramField("maxNotionalUsd", "最大名义", "USD", "单次开仓上限")}
-            {paramField("feeBpsA", "A 腿费率", "bps", "taker 费率，计入门槛")}
-            {paramField("feeBpsB", "B 腿费率", "bps", "taker 费率，计入门槛")}
-          </div>
-          <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">保护</div>
-          <div className="grid grid-cols-3 gap-3">
-            {paramField("tpBps", "止盈", "bps", "开仓后挂的保护")}
-            {paramField("slBps", "止损", "bps", "开仓后挂的保护")}
-          </div>
-          <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">提示</div>
-          <div className="space-y-1 text-xs text-ds-text-2">
-            <p>止盈 / 止损为 0 表示不挂保护单；保护单为 reduce-only 触发单。</p>
-            <p>仓位比例 (0, 1]：每轮最多用该比例的名义开仓。</p>
-            {noIntersection && <p className="text-ds-warn">两所无共同品种，无法保存。</p>}
-            {midlineWarning && <p className="text-ds-warn">{midlineWarning}</p>}
-            {formWarning && <p className="text-ds-warn">{formWarning}</p>}
-          </div>
+          {selectedKind === "spread_instant" ? (
+            <>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">数量与仓位</div>
+              <div className="grid grid-cols-3 gap-3">
+                {instantParamField("sizeBase", "每笔数量", "", "每笔基础数量（基础货币）")}
+                {instantParamField("maxPositionBase", "仓位上限", "", "挂单腿单边仓位上限，必须 > 0")}
+              </div>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">门槛与费率</div>
+              <div className="grid grid-cols-3 gap-3">
+                {instantParamField("enterBps", "进场门槛", "bps", "计费后价差超过多少触发")}
+                {instantParamField("feeMakerBps", "挂单费率", "bps", "maker 腿费率")}
+                {instantParamField("feeTakerBps", "市价费率", "bps", "taker 腿费率")}
+              </div>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">执行</div>
+              <div className="grid grid-cols-3 gap-3">
+                {instantParamField("fillTimeoutMs", "成交超时", "毫秒", "挂单多久未成交就撤单")}
+                {instantParamField("slippageBps", "滑点保护", "bps", "市价腿价格保护")}
+              </div>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">提示</div>
+              <div className="space-y-1 text-xs text-ds-text-2">
+                <p>挂单被拒或撤单未成交时直接放弃这笔信号，不降级为市价单。</p>
+                <p>两腿净敞口超过 2 × 每笔数量时停用实例；停用时若仍有未平仓位会记一条警告，请在交易页平仓。</p>
+                {noIntersection && <p className="text-ds-warn">两所无共同品种，无法保存。</p>}
+                {formWarning && <p className="text-ds-warn">{formWarning}</p>}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">参数</div>
+              <div className="grid grid-cols-3 gap-3">
+                {paramField("midlineBps", "中线", "bps", "两所价差长期均值，需实测")}
+                {paramField("upperBps", "上轨", "bps", "偏离多少触发")}
+                {paramField("lowerBps", "下轨", "bps", "偏离多少触发")}
+                {paramField("persistSec", "持续秒数", "秒", "信号需保持多久")}
+                {paramField("takeFraction", "仓位比例", "", "吃可成交深度的比例")}
+                {paramField("maxNotionalUsd", "最大名义", "USD", "单次开仓上限")}
+                {paramField("feeBpsA", "A 腿费率", "bps", "taker 费率，计入门槛")}
+                {paramField("feeBpsB", "B 腿费率", "bps", "taker 费率，计入门槛")}
+              </div>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">保护</div>
+              <div className="grid grid-cols-3 gap-3">
+                {paramField("tpBps", "止盈", "bps", "开仓后挂的保护")}
+                {paramField("slBps", "止损", "bps", "开仓后挂的保护")}
+              </div>
+              <div className="mt-5 mb-3 text-[13px] font-semibold text-ds-text-1">提示</div>
+              <div className="space-y-1 text-xs text-ds-text-2">
+                <p>止盈 / 止损为 0 表示不挂保护单；保护单为 reduce-only 触发单。</p>
+                <p>仓位比例 (0, 1]：每轮最多用该比例的名义开仓。</p>
+                {noIntersection && <p className="text-ds-warn">两所无共同品种，无法保存。</p>}
+                {midlineWarning && <p className="text-ds-warn">{midlineWarning}</p>}
+                {formWarning && <p className="text-ds-warn">{formWarning}</p>}
+              </div>
+            </>
+          )}
           <Checkbox
             className="mt-4"
             label="保存后启用"
             checked={enabled}
             onChange={(e) => setEnabled(e.target.checked)}
           />
-          <Checkbox
-            className="mt-2"
-            label="只录不下单（用于标定）"
-            checked={recordOnly}
-            onChange={(e) => setRecordOnly(e.target.checked)}
-          />
+          {selectedKind !== "spread_instant" && (
+            <Checkbox
+              className="mt-2"
+              label="只录不下单（用于标定）"
+              checked={recordOnly}
+              onChange={(e) => setRecordOnly(e.target.checked)}
+            />
+          )}
           <div className="mt-4 flex gap-2">
             <Button onClick={onSave} loading={saving} disabled={noIntersection}>
               保存
@@ -557,7 +684,7 @@ export default function StrategyPage() {
         >
           <div>
             <div className="text-[13px] font-semibold text-ds-text-1">当前没有可用策略</div>
-            <div className="mt-1">即时价差尚未实现。</div>
+            <div className="mt-1">新建一个策略开始。</div>
           </div>
         </PageState>
       ) : instances.length > 0 ? (
@@ -577,9 +704,15 @@ export default function StrategyPage() {
             />,
             legCell(v.legA, names, accounts),
             legCell(v.legB, names, accounts),
-            <span className="num">
-              中 {v.params.midlineBps} / 上 {v.params.upperBps} / 下 {v.params.lowerBps} bps
-            </span>,
+            v.kind === "spread_instant" && v.instantParams ? (
+              <span className="num">
+                每笔 {v.instantParams.sizeBase} / 上限 {v.instantParams.maxPositionBase} / 门槛 {v.instantParams.enterBps} bps
+              </span>
+            ) : (
+              <span className="num">
+                中 {v.params.midlineBps} / 上 {v.params.upperBps} / 下 {v.params.lowerBps} bps
+              </span>
+            ),
             <span className="num">{fmtClock(v.lastEvalMs)}</span>,
             v.lastError ? (
               <Tooltip content={v.lastError}>
@@ -592,9 +725,11 @@ export default function StrategyPage() {
             ),
             <span className="num">{v.ordersPlaced}</span>,
             <span className="flex items-center justify-center gap-1">
-              <Button size="sm" variant="ghost" onClick={() => void onAnalyze(v)} disabled={analyzingId === v.id}>
-                分析
-              </Button>
+              {v.kind !== "spread_instant" && (
+                <Button size="sm" variant="ghost" onClick={() => void onAnalyze(v)} disabled={analyzingId === v.id}>
+                  分析
+                </Button>
+              )}
               <Button size="sm" variant="ghost" onClick={() => openEdit(v)}>
                 编辑
               </Button>
