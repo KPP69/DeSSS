@@ -74,13 +74,12 @@ export default function ProtectionModal({
         await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
         cancelled++;
       }
-      const placed: string[] = [];
       for (const [px, tpsl] of [
         [tpNum, "tp"],
         [slNum, "sl"],
       ] as const) {
         if (px == null) continue;
-        const info = await api.placeOrder({
+        await api.placeOrder({
           accountId,
           symbol,
           side: closeSide,
@@ -92,15 +91,7 @@ export default function ProtectionModal({
           tpsl,
           isMarket: true,
         });
-        placed.push(
-          `${tpsl === "tp" ? "止盈" : "止损"} ${px}` +
-            `${info.status === "unresolved" ? "（未确认）" : ""}`,
-        );
       }
-      toast.success(
-        `保护已更新：${manual.length > 0 ? `撤掉 ${manual.length} 笔旧保护单；` : ""}` +
-          `${placed.length > 0 ? `已挂 ${placed.join("、")}` : "已清除全部保护"}`,
-      );
       onSaved();
       onClose();
     } catch (e) {

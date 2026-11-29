@@ -10,7 +10,6 @@ use tauri::State;
 
 fn exec_deps(state: &State<'_, Arc<AppState>>) -> crate::execution::ExecDeps {
     crate::execution::ExecDeps {
-        risk: state.risk.clone(),
         orders: state.orders.clone(),
         sync: state.sync.clone(),
         streams: state.streams.clone(),

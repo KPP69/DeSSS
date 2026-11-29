@@ -375,12 +375,11 @@ impl HyperliquidAdapter {
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, balance)) => {
+            Ok((snap, _)) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 // D10 §5: this REST snapshot is a base too — forget
                 // fills applied since the last one.
                 self.orders.note_snapshot(&self.account_id, Instant::now());
-                self.bus.publish(AppEvent::Balance(balance));
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {

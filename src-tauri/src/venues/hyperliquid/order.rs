@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::sign::{
     cancel_action_json, cancel_action_mp, cancel_by_cloid_action_json, cancel_by_cloid_action_mp,
+    update_leverage_action_json, update_leverage_action_mp,
 };
 use super::{AssetMeta, HyperliquidAdapter, ASSET_META_TTL};
 use crate::core::error::{VenueError, VenueResult};
@@ -800,6 +801,30 @@ impl ExchangeAdapter for HyperliquidAdapter {
             }))
             .await?;
         Ok(parse_fills(&v, &self.id, &self.account_id, cloid, oid))
+    }
+
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        if leverage == 0 {
+            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+        }
+        let (_secret, agent_addr) = self.signing_key()?;
+        let asset = self.resolve_asset(symbol).await?;
+        // Main dex uses cross margin; HIP-3 builder dex (e.g. Entropy `io`) uses isolated.
+        let is_cross = self.dex_name().is_empty();
+        let nonce = NonceAllocator::next(&agent_addr);
+        let action_mp = update_leverage_action_mp(asset, is_cross, leverage);
+        let action_json = update_leverage_action_json(asset, is_cross, leverage);
+        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        match v["status"].as_str() {
+            Some("ok") => Ok(()),
+            Some("err") => Err(VenueError::rejected(format!(
+                "交易所拒绝设置杠杆：{}",
+                v["response"].as_str().unwrap_or("未知原因")
+            ))),
+            _ => Err(VenueError::UnknownOutcome(
+                "设置杠杆响应状态无法识别".to_string(),
+            )),
+        }
     }
 
     async fn run(&self) {

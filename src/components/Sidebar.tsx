@@ -1,4 +1,7 @@
 import React from "react";
+import { Button } from "./ui";
+import { useInvoke } from "../hooks/useInvoke";
+import { api } from "../lib/tauri";
 import { useAppStore, type PageKey } from "../store/useAppStore";
 
 const items: { key: PageKey; label: string }[] = [
@@ -6,12 +9,13 @@ const items: { key: PageKey; label: string }[] = [
   { key: "strategy", label: "策略" },
   { key: "trading", label: "交易" },
   { key: "data", label: "数据" },
-  { key: "risk", label: "风控" },
   { key: "system", label: "系统" },
 ];
 
 export default function Sidebar() {
   const { page, setPage } = useAppStore();
+  const info = useInvoke(() => api.getAppInfo(), []);
+
   return (
     <aside className="w-56 shrink-0 h-full bg-ds-panel border-r border-ds-line flex flex-col">
       <div className="shrink-0 h-14 flex items-center px-4 text-lg font-semibold text-ds-text-1">
@@ -21,29 +25,30 @@ export default function Sidebar() {
         {items.map((i) => {
           const active = page === i.key;
           return (
-            <button
+            <Button
               key={i.key}
+              variant="ghost"
               onClick={() => setPage(i.key)}
               className={
-                "relative h-10 flex items-center px-3 text-[13px] rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 " +
+                "!justify-start relative h-10 px-3 text-[13px] " +
                 (active
-                  ? "bg-ds-accent-soft/10 text-ds-text-1 font-medium"
-                  : "text-ds-text-2 hover:bg-ds-bg-2 hover:text-ds-text-1")
+                  ? "!bg-ds-accent-soft/15 !text-ds-text-1 font-medium"
+                  : "!text-ds-text-2 hover:!text-ds-text-1")
               }
             >
               {active && (
                 <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-ds-accent" />
               )}
               {i.label}
-            </button>
+            </Button>
           );
         })}
       </nav>
-      <div className="mt-auto px-3 pb-3">
-        <div className="mt-3 px-1 text-xs text-ds-text-3 space-y-0.5">
-          <div>DeSSS v0.1.0</div>
-          <div>Portable · ./data/desss.db</div>
+      <div className="mt-auto px-4 pb-3 text-xs text-ds-text-3 space-y-0.5">
+        <div>
+          {info.data ? `${info.data.name} v${info.data.version}` : "DeSSS"}
         </div>
+        {info.data?.portable && <div>Portable</div>}
       </div>
     </aside>
   );

@@ -360,6 +360,38 @@ pub fn analyze_premium(
     })
 }
 
+/// Rolling median midline (bps) over the last `window_hours`.
+/// Returns `Some((midline_bps, valid_minutes))` ONLY when there are at
+/// least `min_minutes` valid minutes (`samples >= MIN_SAMPLES`);
+/// otherwise returns `None`.
+pub fn rolling_midline(
+    db: &DataEngine,
+    pair_key: &str,
+    window_hours: i64,
+    min_minutes: usize,
+) -> Option<(f64, usize)> {
+    let since = now_ms() - window_hours.max(1) * 3_600_000;
+    let rows = query_minutes(db, pair_key, since).ok()?;
+    let valid: Vec<f64> = rows
+        .into_iter()
+        .filter(|r| r.samples >= MIN_SAMPLES)
+        .map(|r| r.premium_close)
+        .collect();
+    if valid.len() < min_minutes {
+        return None;
+    }
+    Some((round1(median(&valid)), valid.len()))
+}
+
+/// Number of valid recorded minutes (`samples >= MIN_SAMPLES`) for
+/// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
+pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -> usize {
+    let since = now_ms() - window_hours.max(1) * 3_600_000;
+    query_minutes(db, pair_key, since)
+        .map(|rows| rows.into_iter().filter(|r| r.samples >= MIN_SAMPLES).count())
+        .unwrap_or(0)
+}
+
 /// Recorder state type for the runner (one per process).
 pub type RecorderState = Arc<Mutex<Recorder>>;
 
@@ -534,5 +566,24 @@ mod tests {
         let rows = query_minutes(&db, &key, 0).expect("query");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].minute_ts, now - 10 * 24 * 3600 * 1000);
+    }
+
+    #[test]
+    fn rolling_midline_requires_min_minutes() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        let base = now_ms() - 40 * 60_000;
+        for i in 0..29 {
+            insert_row(&db, &key, base + i * 60_000, 10.0 + i as f64, 60);
+        }
+        assert_eq!(recent_minute_count(&db, &key, 24), 29);
+        assert_eq!(rolling_midline(&db, &key, 24, 30), None);
+        // Add the 30th valid minute: now rolling_midline returns Some.
+        insert_row(&db, &key, base + 29 * 60_000, 39.0, 60);
+        assert_eq!(recent_minute_count(&db, &key, 24), 30);
+        let (mid, count) = rolling_midline(&db, &key, 24, 30).expect("ready at 30 min");
+        assert_eq!(count, 30);
+        assert!((mid - 24.5).abs() < 1e-9, "median of 10..=39 is 24.5, got {mid}");
     }
 }

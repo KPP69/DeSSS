@@ -1,126 +1,95 @@
-import { useLayoutEffect, useState } from "react";
-import { Button } from "../components/ui";
+import React, { useLayoutEffect, useState } from "react";
+import { Button, ConfirmDialog, RefreshButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
-import InstantForm from "../components/strategy/InstantForm";
-import KindPicker from "../components/strategy/KindPicker";
-import SpreadForm from "../components/strategy/SpreadForm";
+import StrategyDrawer from "../components/strategy/StrategyDrawer";
 import StrategyList from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
 import { displaySymbol } from "../lib/symbol";
 import type { PremiumAnalysis, SpreadParams, StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
 
-/**
- * Strategy page: the spread host — mean reversion ("spread") and
- * instant cross-venue arbitrage ("spread_instant"). Orchestration
- * only: which instance is edited and whether the form is open live
- * here; data and actions in useStrategies, editing state in the
- * form components, rendering in components/strategy/*.
- */
-
 export default function StrategyPage() {
   const s = useStrategies();
-  const [formOpen, setFormOpen] = useState(false);
-  const [formStep, setFormStep] = useState<"type" | "config">("type");
-  const [selectedKind, setSelectedKind] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<StrategyView | null>(null);
-  // Bumps on every open so the form remounts fresh (new instance or
-  // new analysis fill); the form reads its initial values on mount.
-  const [formKey, setFormKey] = useState(0);
-  const [paramOverride, setParamOverride] = useState<Partial<Record<keyof SpreadParams, string>> | undefined>(undefined);
-  const [analysis, setAnalysis] = useState<{ id: string; legs: string; result: PremiumAnalysis } | null>(null);
-
-  // Toolbar (F1): new-strategy action.
-  const register = useShellActions((x) => x.register);
-  const unregister = useShellActions((x) => x.unregister);
-  useLayoutEffect(() => {
-    register("strategy", { actions: <Button onClick={openNew}>新建策略</Button> });
-    return () => unregister("strategy");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, s.tradable]);
+  const [paramOverride, setParamOverride] = useState<
+    Partial<Record<keyof SpreadParams, string>> | undefined
+  >(undefined);
+  const [analysis, setAnalysis] = useState<{
+    id: string;
+    legs: string;
+    result: PremiumAnalysis;
+  } | null>(null);
+  const [confirmDisableAll, setConfirmDisableAll] = useState(false);
 
   const openNew = () => {
     setEditing(null);
-    setSelectedKind(null);
     setParamOverride(undefined);
-    setFormStep("type");
     s.resetSymbols();
-    setFormKey((k) => k + 1);
-    setFormOpen(true);
+    setDrawerOpen(true);
   };
 
-  const openEdit = (v: StrategyView, override?: Partial<Record<keyof SpreadParams, string>>) => {
+  const openEdit = (
+    v: StrategyView,
+    override?: Partial<Record<keyof SpreadParams, string>>,
+  ) => {
     setEditing(v);
-    setSelectedKind(v.kind);
     setParamOverride(override);
-    setFormStep("config");
     s.resetSymbols();
-    setFormKey((k) => k + 1);
-    setFormOpen(true);
+    setDrawerOpen(true);
   };
 
-  /** Fill the form's midline / upper / lower from an analysis (no auto-save). */
-  const onFillParams = (v: StrategyView, r: PremiumAnalysis) =>
-    openEdit(v, { midlineBps: String(r.midline), upperBps: String(r.upper), lowerBps: String(r.lower) });
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    setEditing(null);
+    setParamOverride(undefined);
+  };
 
   const handleAnalyze = async (v: StrategyView) => {
     const result = await s.analyze(v);
     if (result) {
-      setAnalysis({ id: v.id, legs: `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`, result });
+      const legs =
+        v.mode === "auto"
+          ? v.activeSymbol
+            ? displaySymbol(v.activeSymbol)
+            : "自动选币"
+          : `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
+      setAnalysis({ id: v.id, legs, result });
     }
   };
 
-  const closeForm = () => {
-    setFormOpen(false);
-    setEditing(null);
-  };
+  const register = useShellActions((x) => x.register);
+  const unregister = useShellActions((x) => x.unregister);
+  const hasEnabled = s.instances.some((i) => i.enabled);
 
-  const formProps = {
-    tradable: s.tradable,
-    accounts: s.accounts,
-    symbolOptions: s.symbolOptions,
-    symbolsLoading: s.symbolsLoading,
-    loadSymbols: s.loadSymbols,
-    maxLeverage: s.maxLeverage,
-    save: s.save,
-    saving: s.saving,
-  };
+  useLayoutEffect(() => {
+    register("strategy", {
+      right: (
+        <>
+          <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
+          <Button
+            variant="danger"
+            disabled={!hasEnabled || s.disablingAll}
+            loading={s.disablingAll}
+            onClick={() => setConfirmDisableAll(true)}
+          >
+            全部停止
+          </Button>
+          <Button onClick={openNew}>新建策略</Button>
+        </>
+      ),
+    });
+    return () => unregister("strategy");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading]);
 
   return (
     <div>
-      {formOpen && formStep === "type" && !editing && (
-        <KindPicker
-          onSelect={(kind) => {
-            setSelectedKind(kind);
-            setFormStep("config");
-          }}
-          onCancel={closeForm}
-        />
-      )}
-      {formOpen && formStep === "config" && selectedKind === "spread_instant" ? (
-        <InstantForm
-          key={formKey}
-          instance={editing}
-          onSaved={closeForm}
-          onCancel={closeForm}
-          {...formProps}
-        />
-      ) : formOpen && formStep === "config" ? (
-        <SpreadForm
-          key={formKey}
-          instance={editing}
-          paramOverride={paramOverride}
-          onSaved={closeForm}
-          onCancel={closeForm}
-          {...formProps}
-        />
-      ) : null}
       <StrategyList
         data={s.listData}
         loading={s.listLoading}
         error={s.listError}
         onRetry={s.refreshList}
-        formOpen={formOpen}
         onNew={openNew}
         togglingId={s.togglingId}
         onToggle={(v, next) => void s.toggle(v, next)}
@@ -131,16 +100,53 @@ export default function StrategyPage() {
         names={s.names}
         accounts={s.accounts}
       />
-      {analysis && (
-        <AnalyzePanel
-          analysis={analysis}
-          onClose={() => setAnalysis(null)}
-          onFillParams={() => {
-            const v = s.instances.find((x) => x.id === analysis.id);
-            if (v) onFillParams(v, analysis.result);
-          }}
-        />
-      )}
+
+      <StrategyDrawer
+        open={drawerOpen}
+        instance={editing}
+        paramOverride={paramOverride}
+        onSaved={closeDrawer}
+        onClose={closeDrawer}
+        onAnalyze={(v) => void handleAnalyze(v)}
+        analyzing={editing != null && s.analyzingId === editing.id}
+        strategySchemas={s.strategySchemas}
+        tradable={s.tradable}
+        accounts={s.accounts}
+        rankedSymbols={s.rankedSymbols}
+        symbolsLoading={s.symbolsLoading}
+        loadRankedSymbols={s.loadRankedSymbols}
+        save={s.save}
+        saving={s.saving}
+      />
+
+      <AnalyzePanel
+        analysis={analysis}
+        onClose={() => setAnalysis(null)}
+        onFillParams={() => {
+          if (!analysis) return;
+          const v = s.instances.find((x) => x.id === analysis.id);
+          setAnalysis(null);
+          if (v) {
+            openEdit(v, {
+              midlineBps: String(analysis.result.midline),
+              upperBps: String(analysis.result.upper),
+              lowerBps: String(analysis.result.lower),
+            });
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmDisableAll}
+        title="确认全部停止策略"
+        confirmText="确认全部停止"
+        message="将停用全部策略实例并撤销策略挂出的活动委托；已有持仓不受影响，请在交易页处理。"
+        onCancel={() => setConfirmDisableAll(false)}
+        onConfirm={async () => {
+          await s.disableAll();
+          setConfirmDisableAll(false);
+        }}
+      />
     </div>
   );
 }

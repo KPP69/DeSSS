@@ -283,6 +283,7 @@ impl Venue for LighterVenue {
             trading: true,
             trigger_orders: false,
             account_ws: false,
+            set_leverage: false,
         }
     }
 

@@ -261,7 +261,7 @@ pub fn evaluate(
         st.clear();
         return None;
     }
-    let fees_bps = p.fee_bps_a + p.fee_bps_b;
+    let fees_bps = p.effective_fee_a() + p.effective_fee_b();
     let (prem_sell, prem_buy) = premiums(a, b);
     let dir = prem_sell
         .filter(|prem| *prem > p.midline_bps + p.upper_bps + fees_bps)
@@ -326,8 +326,8 @@ pub fn evaluate(
         Dir::SellA => (p.midline_bps + p.upper_bps) / 10_000.0,
         Dir::BuyA => (p.lower_bps - p.midline_bps) / 10_000.0,
     };
-    let fee_a = p.fee_bps_a / 10_000.0;
-    let fee_b = p.fee_bps_b / 10_000.0;
+    let fee_a = p.effective_fee_a() / 10_000.0;
+    let fee_b = p.effective_fee_b() / 10_000.0;
     let accum = executable_qty(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
     if accum <= 0.0 {
         return None;

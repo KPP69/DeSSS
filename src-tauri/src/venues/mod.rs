@@ -31,6 +31,7 @@ pub struct VenueCapabilities {
     pub trading: bool,
     pub trigger_orders: bool,
     pub account_ws: bool,
+    pub set_leverage: bool,
 }
 
 /// One credential field, shared by the frontend form and the backend
@@ -166,6 +167,7 @@ pub trait Venue: Send + Sync {
             trading: self.supports_trading(),
             trigger_orders: false,
             account_ws: false,
+            set_leverage: false,
         }
     }
     /// Validate the credentials and build a connected account's
@@ -261,6 +263,10 @@ pub trait ExchangeAdapter: Send + Sync {
     /// Default: the exchange does not support ordering yet.
     async fn query_fills(&self, _account_id: &str, _cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         Err(VenueError::unsupported("查询成交"))
+    }
+    /// Set leverage for one symbol. Default: unsupported.
+    async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> VenueResult<()> {
+        Err(VenueError::Unsupported("set_leverage"))
     }
     /// Long-running read loop (WS + REST polling). Default is a no-op; real
     /// adapters override it. The caller spawns it once after connect().
@@ -468,8 +474,10 @@ mod tests {
         assert_eq!(v[0]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["triggerOrders"], true);
         assert_eq!(v[0]["capabilities"]["accountWs"], true);
+        assert_eq!(v[0]["capabilities"]["setLeverage"], true);
         assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[2]["capabilities"]["triggerOrders"], false);
         assert_eq!(v[2]["capabilities"]["accountWs"], false);
+        assert_eq!(v[2]["capabilities"]["setLeverage"], false);
     }
 }

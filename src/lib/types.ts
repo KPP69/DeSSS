@@ -36,6 +36,7 @@ export type VenueCapabilities = {
   trading: boolean;
   triggerOrders: boolean;
   accountWs: boolean;
+  setLeverage?: boolean;
 };
 
 /** One venue's form definition from `get_venue_schemas`. */
@@ -137,23 +138,41 @@ export type QuoteVenueResult = { exchangeId: string; ok: boolean; rows: number; 
 export type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
 export type CatalogStatus = { venues: VenueCatalogStatus[]; logDir: string; dataDir: string };
 
-/** Risk gateway config: kill switch + hard limits (phase 5A §3). */
-export type RiskConfig = {
-  killSwitch: boolean;
-  maxOrderNotionalUsd: number;
-  maxPositionUsd: number;
-  maxDrawdownPct: number;
-  allowedSides: "both" | "long_only" | "short_only";
-  autoPauseAfterFailures: number;
+/** Ranked common symbol across two exchanges (`rank_common_symbols`). */
+export type CommonSymbolRank = {
+  baseSymbol: string;
+  symbolA: string;
+  symbolB: string;
+  spreadBps: number;
+  maxLeverageA: number | null;
+  maxLeverageB: number | null;
+  maxLeverage: number | null;
+  priceA: number | null;
+  priceB: number | null;
+  volume24hUsd: number;
 };
 
-/** Drawdown snapshot: session initial equity, high-water mark, latest
- * sampled equity and current drawdown against the high. */
-export type DrawdownStatus = {
-  initialEquity: number | null;
-  sessionHigh: number;
-  lastEquity: number | null;
-  drawdownPct: number;
+/** One configurable field in a strategy schema (`get_strategy_schemas`). */
+export type StrategyFieldSchema = {
+  key: string;
+  label: string;
+  group: string;
+  fieldType: "number" | "boolean";
+  defaultValue: unknown;
+  unit?: string | null;
+  min?: number | null;
+  max?: number | null;
+  optional: boolean;
+  hint?: string | null;
+};
+
+/** Backend-declared strategy plugin schema (`get_strategy_schemas`). */
+export type StrategySchema = {
+  kind: string;
+  name: string;
+  description: string;
+  supportsCalibration: boolean;
+  fields: StrategyFieldSchema[];
 };
 
 /** Canonical order status (snake_case wire names). */
@@ -241,6 +260,8 @@ export type SpreadParams = {
   profitTargetPct: number;
   /** % of the position to close on the profit target (0, 100]. */
   profitClosePct: number;
+  /** Auto-disable this strategy after N consecutive order failures (0 = off). */
+  maxConsecutiveFailures?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -272,6 +293,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   pairs: 1,
   profitTargetPct: 0,
   profitClosePct: 100,
+  maxConsecutiveFailures: 3,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -296,6 +318,8 @@ export const toNativeSymbol = (exchangeId: string, display: string) =>
 export type StrategyInstance = {
   id: string;
   kind: string;
+  mode?: "manual" | "auto";
+  activeSymbol?: string | null;
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
@@ -317,6 +341,7 @@ export type StrategyView = StrategyInstance & {
 export type SaveStrategyInput = {
   id?: string | null;
   kind: string;
+  mode?: "manual" | "auto";
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
@@ -345,6 +370,7 @@ export type SaveStrategyResult = { instance: StrategyInstance; warning: string |
 export type StrategyFormValues = {
   id: string | null;
   kind: string;
+  mode: "manual" | "auto";
   legA: LegForm;
   legB: LegForm;
   params: Record<keyof SpreadParams, string>;

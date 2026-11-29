@@ -27,6 +27,10 @@ fn id_str(v: &Value) -> String {
         .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
 }
 
+fn leverage_params(symbol: &str, leverage: u32) -> String {
+    format!("symbol={symbol}&leverage={leverage}")
+}
+
 fn order_side(s: &str) -> String {
     s.to_ascii_lowercase()
 }
@@ -244,6 +248,19 @@ impl AsterdexAdapter {
             .signed_order_v3(reqwest::Method::GET, "/fapi/v3/order", &params)
             .await?;
         Ok(self.parse_order_info(&v))
+    }
+    /// POST /fapi/v3/leverage: set target leverage for a symbol via V3 EIP-712.
+    pub(crate) async fn set_leverage_v3(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.check_cool()?;
+        if symbol.is_empty() {
+            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+        }
+        if leverage == 0 {
+            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+        }
+        let params = leverage_params(symbol, leverage);
+        self.signed_post_v3("/fapi/v3/leverage", &params).await?;
+        Ok(())
     }
     /// GET /fapi/v3/userTrades?symbol&orderId (order §二.11): the
     /// cloid is resolved to its order first (userTrades has no cloid).
@@ -471,5 +488,11 @@ mod tests {
             format!("0x{}", hex::encode(&hash[12..])).to_lowercase(),
             agent
         );
+    }
+
+    #[test]
+    fn leverage_params_format_and_validation() {
+        assert_eq!(leverage_params("BTCUSDT", 10), "symbol=BTCUSDT&leverage=10");
+        assert_eq!(leverage_params("ETHUSDT", 5), "symbol=ETHUSDT&leverage=5");
     }
 }

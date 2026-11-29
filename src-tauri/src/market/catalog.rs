@@ -135,6 +135,22 @@ pub struct QuoteVenueResult {
     pub error: Option<String>,
 }
 
+/// Cross-exchange common symbol ranking row (Auto-mode strategy selection).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommonSymbolRank {
+    pub base_symbol: String,
+    pub symbol_a: String,
+    pub symbol_b: String,
+    pub spread_bps: f64,
+    pub max_leverage_a: Option<u32>,
+    pub max_leverage_b: Option<u32>,
+    pub max_leverage: Option<u32>,
+    pub price_a: Option<f64>,
+    pub price_b: Option<f64>,
+    pub volume_24h_usd: f64,
+}
+
 pub struct MarketCatalog {
     http: reqwest::Client,
     bus: EventBus,
@@ -850,6 +866,116 @@ impl MarketCatalog {
     pub fn len(&self) -> usize {
         self.data.read().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// Match active instruments available on both `exchange_a` and `exchange_b`
+    /// by normalized base symbol, compute cross-venue spread in bps, effective
+    /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
+    /// descending by `|spread_bps|` then `volume_24h_usd`.
+    pub fn rank_common_symbols(
+        &self,
+        exchange_a: &str,
+        exchange_b: &str,
+        _kind: &str,
+    ) -> Vec<CommonSymbolRank> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
+        let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
+        for row in data.values() {
+            let base = crate::core::symbol::normalize_base_symbol(&row.symbol);
+            if base.is_empty() {
+                continue;
+            }
+            if row.exchange_id == exchange_a {
+                let replace = map_a
+                    .get(&base)
+                    .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
+                    .unwrap_or(true);
+                if replace {
+                    map_a.insert(base, row);
+                }
+            } else if row.exchange_id == exchange_b {
+                let replace = map_b
+                    .get(&base)
+                    .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
+                    .unwrap_or(true);
+                if replace {
+                    map_b.insert(base, row);
+                }
+            }
+        }
+
+        fn best_price(row: &MarketInfo) -> Option<f64> {
+            match (row.bid_px, row.ask_px) {
+                (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some((b + a) * 0.5),
+                _ => row
+                    .mid_px
+                    .filter(|p| *p > 0.0)
+                    .or_else(|| row.mark_px.filter(|p| *p > 0.0)),
+            }
+        }
+
+        fn lev_u32(v: Option<f64>) -> Option<u32> {
+            v.filter(|x| x.is_finite() && *x >= 1.0)
+                .map(|x| x.floor() as u32)
+        }
+
+        let mut out = Vec::new();
+        for (base, row_a) in map_a {
+            let Some(row_b) = map_b.get(&base) else {
+                continue;
+            };
+            let price_a = best_price(row_a);
+            let price_b = best_price(row_b);
+            let spread_bps = match (price_a, price_b) {
+                (Some(pa), Some(pb)) => {
+                    let mid = (pa + pb) * 0.5;
+                    if mid > 0.0 {
+                        ((pa - pb) / mid) * 10_000.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            let max_leverage_a = lev_u32(row_a.max_leverage);
+            let max_leverage_b = lev_u32(row_b.max_leverage);
+            let max_leverage = match (max_leverage_a, max_leverage_b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let volume_24h_usd = row_a
+                .volume_24h_usd
+                .unwrap_or(0.0)
+                .min(row_b.volume_24h_usd.unwrap_or(0.0));
+            out.push(CommonSymbolRank {
+                base_symbol: base,
+                symbol_a: row_a.symbol.clone(),
+                symbol_b: row_b.symbol.clone(),
+                spread_bps,
+                max_leverage_a,
+                max_leverage_b,
+                max_leverage,
+                price_a,
+                price_b,
+                volume_24h_usd,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.spread_bps
+                .abs()
+                .partial_cmp(&a.spread_bps.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.volume_24h_usd
+                        .partial_cmp(&a.volume_24h_usd)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.base_symbol.cmp(&b.base_symbol))
+        });
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1322,5 +1448,40 @@ mod tests {
         assert!(!skipped.ok);
         assert_eq!(skipped.rows, 0);
         assert!(skipped.error.as_deref().unwrap().contains("退避"));
+    }
+
+    #[test]
+    fn rank_common_symbols_matches_base_and_sorts_by_spread() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mut hl_btc = quote_row("BTC", 100_100.0, 1);
+        hl_btc.max_leverage = Some(40.0);
+        hl_btc.volume_24h_usd = Some(5_000_000.0);
+        let mut hl_eth = quote_row("ETH", 3_000.0, 1);
+        hl_eth.max_leverage = Some(25.0);
+        hl_eth.volume_24h_usd = Some(2_000_000.0);
+        catalog.store("hyperliquid", vec![hl_btc, hl_eth]);
+
+        let mut as_btc = quote_row("BTCUSDT", 100_000.0, 1);
+        as_btc.exchange_id = "asterdex".into();
+        as_btc.base_symbol = "BTC".into();
+        as_btc.max_leverage = Some(20.0);
+        as_btc.volume_24h_usd = Some(3_000_000.0);
+        let mut as_eth = quote_row("ETHUSDT", 2_985.0, 1);
+        as_eth.exchange_id = "asterdex".into();
+        as_eth.base_symbol = "ETH".into();
+        as_eth.max_leverage = None;
+        as_eth.volume_24h_usd = Some(1_000_000.0);
+        catalog.store("asterdex", vec![as_btc, as_eth]);
+
+        let ranked = catalog.rank_common_symbols("hyperliquid", "asterdex", "spread");
+        assert_eq!(ranked.len(), 2);
+        // ETH has ~50 bps spread vs BTC ~10 bps -> ETH ranks first.
+        assert_eq!(ranked[0].base_symbol, "ETH");
+        assert_eq!(ranked[0].symbol_a, "ETH");
+        assert_eq!(ranked[0].symbol_b, "ETHUSDT");
+        assert_eq!(ranked[0].max_leverage, Some(25));
+        assert_eq!(ranked[1].base_symbol, "BTC");
+        assert_eq!(ranked[1].max_leverage, Some(20));
+        assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
     }
 }

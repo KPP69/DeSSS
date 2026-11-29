@@ -47,6 +47,19 @@ impl ArcusSigner {
     pub fn sign_hex(&self, msg: &[u8]) -> String {
         hex::encode(self.sign(msg))
     }
+
+    /// Scheme 2 legacy signing (e.g. `setLeverage`): Ed25519 sign of
+    /// `"{ts_ns}{action}{body_json}"` where `body_json` is canonical
+    /// key-sorted compact JSON.
+    pub fn sign_legacy_action(&self, ts_ns: i64, action: &str, body_json: &str) -> String {
+        let msg = legacy_action_message(ts_ns, action, body_json);
+        self.sign_hex(msg.as_bytes())
+    }
+}
+
+/// Build the Scheme 2 legacy signing payload: `"{ts_ns}{action}{body_json}"`.
+pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> String {
+    format!("{ts_ns}{action}{body_json}")
 }
 
 /// Decode the API signing key the user pastes: 64 hex chars
@@ -201,5 +214,30 @@ mod tests {
             assert!(next > prev, "expected {next} > {prev}");
             prev = next;
         }
+    }
+
+    #[test]
+    fn legacy_action_signing_message_format() {
+        let body = canonical_json(&[
+            ("marketId", json!(1)),
+            ("leverage", json!(10)),
+            ("isolated", json!(false)),
+            ("address", json!("0x1111111111111111111111111111111111111111")),
+            ("accountIndex", json!(0)),
+        ]);
+        assert_eq!(
+            body,
+            r#"{"accountIndex":0,"address":"0x1111111111111111111111111111111111111111","isolated":false,"leverage":10,"marketId":1}"#
+        );
+        let ts = 1795588490732000000i64;
+        let msg = legacy_action_message(ts, "setLeverage", &body);
+        assert_eq!(
+            msg,
+            r#"1795588490732000000setLeverage{"accountIndex":0,"address":"0x1111111111111111111111111111111111111111","isolated":false,"leverage":10,"marketId":1}"#
+        );
+        let signer = ArcusSigner::from_seed(&[0x11; 32]).expect("keypair");
+        let sig = signer.sign_legacy_action(ts, "setLeverage", &body);
+        assert_eq!(sig, signer.sign_hex(msg.as_bytes()));
+        assert_eq!(sig.len(), 128);
     }
 }

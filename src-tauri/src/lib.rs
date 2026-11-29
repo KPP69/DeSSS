@@ -8,7 +8,6 @@ pub mod logging;
 pub mod market;
 pub mod net;
 pub mod portable;
-pub mod risk;
 pub mod store;
 pub mod strategy;
 pub mod vault;
@@ -21,7 +20,6 @@ use bus::EventBus;
 use market::catalog::MarketCatalog;
 use market::sync::SyncManager;
 use portable::PortablePaths;
-use risk::{RiskConfig, RiskGateway};
 use store::orders::OrderStore;
 
 pub struct AppState {
@@ -32,9 +30,8 @@ pub struct AppState {
     pub sync: Arc<SyncManager>,
     pub catalog: Arc<MarketCatalog>,
     pub streams: Arc<data_engine::realtime::RealtimeEngine>,
-    pub risk: Arc<RiskGateway>,
-    /// In-memory order records + fills (the execution engine owns
-    /// it; the exchange is the source of truth).
+    /// Order records + fills (memory cache + SQLite `order_history`
+    /// for terminal orders; the exchange is the source of truth).
     pub orders: Arc<OrderStore>,
     /// Per-instance strategy runtime stats (memory only; the runner
     /// writes them, `list_strategies` reads them).
@@ -53,10 +50,9 @@ pub fn run() {
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
     let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
-    // Premium minutes (mean-reversion calibration): drop rows older
-    // than 90 days at startup. Best-effort — a failure only leaves
-    // old rows behind.
+    // Premium minutes + order history retention (90 days at startup).
     let _ = crate::strategy::premium::prune_old(&db);
+    db.prune_order_history(90);
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -74,11 +70,7 @@ pub fn run() {
         catalog.clone(),
         Some(sync.clone()),
     ));
-    // Risk config loads from SQLite `settings` (a kill switch left on
-    // stays on across restarts); the gateway is the single source of
-    // truth while the app runs.
-    let risk = Arc::new(RiskGateway::new(RiskConfig::load(&db)));
-    let orders = Arc::new(OrderStore::new());
+    let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let state = Arc::new(AppState {
         paths,
@@ -88,12 +80,10 @@ pub fn run() {
         sync,
         catalog,
         streams,
-        risk,
         orders,
         strategy_stats,
     });
     let s2 = state.clone();
-    let sampler_state = state.clone();
     let sync_state = state.clone();
     let catalog_state = state.clone();
     let strategy_state = state.clone();
@@ -101,43 +91,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
-            // Drawdown sampler (spec §3 §4): every 10s, record total equity
-            // across connected accounts so the session high-water mark tracks
-            // the live state, not just order attempts. The order path also
-            // records a fresh sample right before each risk check.
-            // Spawned here — NOT in `run()` — via `tauri::async_runtime::spawn`:
-            // `run()` executes on a plain sync thread with no Tokio context,
-            // so `tokio::spawn` there panics ("there is no reactor running",
-            // real-machine crash 2026-11-26, lib.rs:85). `setup` runs with the
-            // app runtime up, and `tauri::async_runtime::spawn` works from
-            // any thread. Same rule everywhere: no production `tokio::spawn`.
-            {
-                let state = sampler_state.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(10));
-                    loop {
-                        tick.tick().await;
-                        let total: f64 = state.sync.total_equity();
-                        if total > 0.0 {
-                            state.risk.record_equity(total);
-                        }
-                    }
-                });
-            }
-            // Open-orders sync (phase 5A §4 follow-up, real-machine
-            // 2026-11-26): reconcile each connected Hyperliquid /
-            // Entropy account's open orders with the exchange (see
-            // `execution::sync_open_orders`). The exchange's live list
-            // is the only source of truth: orders canceled on the
-            // website disappear from the store, website-placed orders
-            // appear and become cancellable. Best-effort — a failure
-            // is retried next cycle, and the account poll loop already
-            // surfaces REST failures, so this task logs nothing itself.
-            // Phase 3.3 cadence: degraded → every 10s (REST fallback);
-            // healthy → every 60s (pure reconciliation — the account
-            // WS merges its openOrders frames live). Same spawn rule
-            // as the sampler above: `tauri::async_runtime::spawn`
-            // inside `setup`, never `tokio::spawn`.
+            // Open-orders sync: reconcile each connected trading venue's
+            // open orders with the exchange (see `execution::sync_open_orders`).
+            // Cadence: degraded → every 10s (REST fallback); healthy → every 60s.
             {
                 let state = sync_state.clone();
                 tauri::async_runtime::spawn(async move {
@@ -147,7 +103,6 @@ pub fn run() {
                     loop {
                         tick.tick().await;
                         let deps = crate::execution::ExecDeps {
-                            risk: state.risk.clone(),
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
                             streams: state.streams.clone(),
@@ -158,7 +113,7 @@ pub fn run() {
                             let trading = crate::venues::all()
                                 .iter()
                                 .find(|v| v.id() == exchange_id.as_str())
-                                .map(|v| v.supports_trading())
+                                .map(|v| v.capabilities().trading)
                                 .unwrap_or(false);
                             if !trading {
                                 continue;
@@ -224,7 +179,6 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let deps = crate::strategy::runner::RunnerDeps::new(
                         crate::execution::ExecDeps {
-                            risk: state.risk.clone(),
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
                             streams: state.streams.clone(),
@@ -259,10 +213,7 @@ pub fn run() {
             commands::market::get_venue_schemas,
             commands::market::set_stream_symbols,
             commands::market::list_venue_symbols,
-            commands::risk::get_risk_config,
-            commands::risk::set_risk_config,
-            commands::risk::set_kill_switch,
-            commands::risk::get_drawdown_status,
+            commands::market::rank_common_symbols,
             commands::orders::place_order,
             commands::orders::cancel_order,
             commands::orders::list_open_orders,
@@ -272,7 +223,9 @@ pub fn run() {
             commands::strategy::save_strategy,
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
-            commands::strategy::analyze_premium
+            commands::strategy::analyze_premium,
+            commands::strategy::disable_all_strategies,
+            commands::strategy::get_strategy_schemas
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeSSS")

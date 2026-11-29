@@ -3,43 +3,14 @@ import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import type { AccountView, CredentialMap, VenueSchemaField } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { toast } from "../store/useToastStore";
-import { Button, Input, Modal, SelectDropdown } from "./ui";
+import { Button, Drawer, Input, SelectDropdown } from "./ui";
 
 type Props = {
   open: boolean;
-  /** null = add mode, otherwise the account being edited. */
   editing: AccountView | null;
   onClose: () => void;
 };
 
-/**
- * Add / edit account modal, built on the shared Modal + SelectDropdown
- * + Input (F3).
- *
- * The form is rendered entirely from the backend venue schemas
- * (Phase 2, I10): field order, required flag, number bounds,
- * forbidden values and hints all come from `get_venue_schemas`.
- * There is no per-exchange table left on the frontend — a field
- * added in Rust shows up here with no frontend change. Validation
- * is the frontend's basic intercept only (required + number bounds);
- * the backend re-checks everything.
- *
- * Errors: client-side validation shows under the field it belongs
- * to. A backend failure is mapped to the field whose label the
- * backend's own text names ("缺少必填项：主钱包地址" → the wallet
- * field, "账户名不能为空" → the name field); anything unmappable
- * shows at the bottom of the form. Every backend failure also
- * toasts verbatim.
- *
- * Security notes (unchanged from phase 2):
- * - Secret inputs live only in this component's local state and are wiped
- *   on close, cancel and successful submit. They are never written to a
- *   store, localStorage or the console.
- * - In edit mode the exchange selector is disabled (greyed out) and the
- *   backend rejects exchange changes as well.
- * - In edit mode, leaving every credential field empty keeps the stored
- *   credentials; filling any field requires the full set for that exchange.
- */
 function validateField(field: VenueSchemaField, raw: string): string | null {
   const value = raw.trim();
   if (field.required && value === "") return `请填写${field.label}`;
@@ -54,16 +25,13 @@ function validateField(field: VenueSchemaField, raw: string): string | null {
   return null;
 }
 
-/** Map a backend error to the field it names, if any. */
-function fieldForBackendError(
-  message: string,
-  fields: VenueSchemaField[],
-): string | null {
+function fieldForBackendError(message: string, fields: VenueSchemaField[]): string | null {
   if (message.includes("账户名")) return "label";
   const hit = fields.find((f) => message.includes(f.label));
   return hit ? hit.key : null;
 }
 
+/** Add / edit account right-side Drawer (480px), schema-driven. */
 export default function AccountModal({ open, editing, onClose }: Props) {
   const create = useAccountStore((s) => s.create);
   const update = useAccountStore((s) => s.update);
@@ -77,8 +45,6 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // The selected schema; in add mode an empty selection falls back to
-  // the first schema once they arrive (schemas load once at startup).
   const def = useMemo(
     () =>
       schemas?.find((e) => e.id === exchangeId) ??
@@ -107,14 +73,14 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   }, [open, editing?.id]);
 
   function close() {
-    reset(); // wipe any typed secrets before unmounting
+    reset();
     onClose();
   }
 
   function pickExchange(id: string) {
-    if (isEdit) return; // locked in edit mode (selector is disabled anyway)
+    if (isEdit) return;
     setExchangeId(id);
-    setValues({}); // never reuse field values across exchanges
+    setValues({});
     setFieldErrors({});
   }
 
@@ -131,7 +97,6 @@ export default function AccountModal({ open, editing, onClose }: Props) {
     let credentials: CredentialMap | null = null;
 
     if (!isEdit || filled.length > 0) {
-      // Create always needs the full set; edit needs it once anything is typed.
       for (const f of fields) {
         const err = validateField(f, values[f.key] ?? "");
         if (err) errors[f.key] = err;
@@ -160,7 +125,6 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       : await create(label.trim(), def.id, credentials ?? {});
     setSubmitting(false);
     if (ok) {
-      toast.success(isEdit ? "账户已保存" : "账户已添加");
       close();
     } else {
       const backendError = useAccountStore.getState().error ?? "保存失败";
@@ -174,16 +138,16 @@ export default function AccountModal({ open, editing, onClose }: Props) {
     }
   }
 
-  const labelCls = "block text-xs text-ds-text-2 mb-1";
+  const labelCls = "block text-xs text-ds-text-2 mb-1.5";
 
   return (
-    <Modal
+    <Drawer
       open={open}
       title={isEdit ? "编辑账户" : "添加账户"}
       onClose={close}
       footer={
         <>
-          <Button variant="secondary" onClick={close}>
+          <Button variant="secondary" onClick={close} disabled={submitting}>
             取消
           </Button>
           <Button onClick={submit} loading={submitting} disabled={!def}>
@@ -192,52 +156,49 @@ export default function AccountModal({ open, editing, onClose }: Props) {
         </>
       }
     >
-      <div className="grid grid-cols-2 gap-6">
-        {/* Left column: label + exchange (stable size, dropdown overlays) */}
-        <div className="space-y-4 min-w-0">
-          <div>
-            <label className={labelCls}>账户名</label>
-            <Input
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="例如：主账户"
-              error={fieldErrors.label}
-            />
-          </div>
-          <div>
-            <label className={labelCls}>交易所</label>
-            <SelectDropdown
-              options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
-              value={exchangeId || def?.id || ""}
-              onChange={pickExchange}
-              disabled={isEdit || schemasLoading}
-            />
-            {isEdit ? (
-              <p className="text-xs text-ds-text-3 mt-1">
-                交易所创建后不可修改；如需更换，请删除后重新创建。
-              </p>
-            ) : (
-              def?.note && <p className="text-xs text-ds-text-3 mt-1">{def.note}</p>
-            )}
-          </div>
-          {isEdit && (
-            <div className="text-xs text-ds-text-3 space-y-1">
-              <p>
-                标识：<span className="num text-ds-text-2">{editing.maskedIdentifier}</span>
-              </p>
-              <p>
-                凭证状态：
-                <span className="text-ds-text-2">
-                  {editing.credentialConfigured ? "已配置" : "未配置"}
-                </span>
-              </p>
-              <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
-            </div>
+      <div className="space-y-4">
+        <div>
+          <label className={labelCls}>账户名</label>
+          <Input
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="例如：主账户"
+            error={fieldErrors.label}
+          />
+        </div>
+        <div>
+          <label className={labelCls}>交易所</label>
+          <SelectDropdown
+            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
+            value={exchangeId || def?.id || ""}
+            onChange={pickExchange}
+            disabled={isEdit || schemasLoading}
+          />
+          {isEdit ? (
+            <p className="text-xs text-ds-text-3 mt-1.5">
+              交易所创建后不可修改；如需更换，请删除后重新创建。
+            </p>
+          ) : (
+            def?.note && <p className="text-xs text-ds-text-3 mt-1.5">{def.note}</p>
           )}
         </div>
 
-        {/* Right column: per-exchange credential form, schema-driven */}
-        <div className="space-y-4 min-w-0">
+        {isEdit && (
+          <div className="rounded-lg border border-ds-line bg-ds-panel-2/60 p-3 text-xs text-ds-text-3 space-y-1">
+            <p>
+              标识：<span className="num text-ds-text-2">{editing.maskedIdentifier}</span>
+            </p>
+            <p>
+              凭证状态：
+              <span className="text-ds-text-2">
+                {editing.credentialConfigured ? "已配置" : "未配置"}
+              </span>
+            </p>
+            <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
+          </div>
+        )}
+
+        <div className="border-t border-ds-line pt-4 space-y-4">
           {schemasError && !schemas ? (
             <div>
               <p className="text-xs text-ds-down leading-relaxed">
@@ -277,13 +238,13 @@ export default function AccountModal({ open, editing, onClose }: Props) {
             凭证只会加密保存在本机 ./data/vault.enc，不会上传或写入数据库明文。
           </p>
         </div>
-      </div>
 
-      {formError && (
-        <div className="mt-4 text-ds-down bg-ds-panel border border-ds-line rounded px-3 py-2">
-          {formError}
-        </div>
-      )}
-    </Modal>
+        {formError && (
+          <div className="text-xs text-ds-down bg-ds-panel-2 border border-ds-down/40 rounded-lg px-3 py-2">
+            {formError}
+          </div>
+        )}
+      </div>
+    </Drawer>
   );
 }

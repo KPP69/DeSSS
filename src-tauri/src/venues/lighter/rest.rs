@@ -307,9 +307,8 @@ impl LighterAdapter {
         }
         let started = Instant::now();
         match self.fetch_account().await {
-            Ok((snap, balance)) => {
+            Ok((snap, _)) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
-                self.bus.publish(AppEvent::Balance(balance));
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {

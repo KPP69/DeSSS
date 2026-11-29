@@ -24,7 +24,10 @@ use super::instant::{self, InstantDir};
 use super::premium::{self, RecorderState};
 use super::rescue;
 use super::spread::{self, BookSnapshot, MarketSpec, PlaceIntent as SpreadIntent, SpreadState};
-use super::{load_strategies, set_strategy_enabled, LegRef, StrategyInstance, StrategyStatsMap};
+use super::{
+    load_strategies, set_strategy_enabled, update_active_symbol, LegRef, StrategyInstance,
+    StrategyStatsMap,
+};
 
 /// A protection order younger than this is left alone by the cleanup
 /// below: it may predate the position snapshot, which can lag a fresh
@@ -113,13 +116,213 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     // Run instances concurrently so a slow maker-hedge wait on one
     // instant strategy never starves other instances in the round.
     join_all(enabled.into_iter().map(|inst| async move {
-        maybe_take_profit(deps, &inst, now).await;
-        match inst.kind.as_str() {
-            "spread_instant" => run_instant_instance(deps, &inst, now).await,
-            _ => run_instance(deps, &inst, now).await,
+        let Some(effective) = resolve_auto_instance(deps, &inst, now) else {
+            return;
+        };
+        maybe_take_profit(deps, &effective, now).await;
+        match effective.kind.as_str() {
+            "spread_instant" => run_instant_instance(deps, &effective, now).await,
+            _ => run_instance(deps, &effective, now).await,
         }
     }))
     .await;
+}
+
+fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
+    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+    stats.entry(inst_id.to_string()).or_default().status_note = note;
+}
+
+/// Track per-strategy consecutive order failures and auto-disable ONLY
+/// this strategy when `max_consecutive_failures` is reached.
+fn record_strategy_outcome(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    success: bool,
+    reason: &str,
+) {
+    let tripped = {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = stats.entry(inst.id.clone()).or_default();
+        if success {
+            entry.consecutive_failures = 0;
+            false
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            let limit = inst.params.max_consecutive_failures;
+            limit > 0 && entry.consecutive_failures >= limit
+        }
+    };
+    if tripped {
+        disable_instance(
+            deps,
+            inst,
+            &format!(
+                "连续 {} 次下单失败自动停用（最近错误：{reason}）",
+                inst.params.max_consecutive_failures
+            ),
+        );
+    }
+}
+
+/// Resolve an auto-mode strategy's active symbol, rolling midline (for
+/// `spread`), and auto-leverage. Manual-mode strategies pass straight
+/// through unchanged.
+fn resolve_auto_instance(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+) -> Option<StrategyInstance> {
+    if inst.mode != "auto" {
+        return Some(inst.clone());
+    }
+    // Check whether an existing auto-locked symbol still holds a position.
+    if inst.active_symbol.is_some()
+        && !inst.leg_a.symbol.is_empty()
+        && !inst.leg_b.symbol.is_empty()
+    {
+        let holding_a = live_of(&deps.exec, &inst.leg_a.account_id)
+            .and_then(|l| {
+                let step = spec_for(&deps.exec, &inst.leg_a)
+                    .map(|s| s.step_size)
+                    .unwrap_or(0.0);
+                Some(net_qty(&l, &inst.leg_a.symbol).abs() >= step.max(1e-12))
+            })
+            .unwrap_or(false);
+        let holding_b = live_of(&deps.exec, &inst.leg_b.account_id)
+            .and_then(|l| {
+                let step = spec_for(&deps.exec, &inst.leg_b)
+                    .map(|s| s.step_size)
+                    .unwrap_or(0.0);
+                Some(net_qty(&l, &inst.leg_b.symbol).abs() >= step.max(1e-12))
+            })
+            .unwrap_or(false);
+        if holding_a || holding_b {
+            let mut locked = inst.clone();
+            if locked.params.leverage_a <= 0.0 {
+                locked.params.leverage_a = 1.0;
+            }
+            if locked.params.leverage_b <= 0.0 {
+                locked.params.leverage_b = 1.0;
+            }
+            if locked.kind == "spread" {
+                let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
+                if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
+                    locked.params.midline_bps = mid;
+                }
+            }
+            set_status_note(
+                deps,
+                &inst.id,
+                locked
+                    .active_symbol
+                    .as_ref()
+                    .map(|s| format!("持仓锁定：{s}")),
+            );
+            return Some(locked);
+        }
+        // Flat again: release lock.
+        let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
+    }
+
+    let ranked = deps.exec.catalog.rank_common_symbols(
+        &inst.leg_a.exchange_id,
+        &inst.leg_b.exchange_id,
+        &inst.kind,
+    );
+    if ranked.is_empty() {
+        set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
+        skip(deps, inst, "自动模式：双边交易所暂无共同标的");
+        return None;
+    }
+
+    let apply_candidate = |base: &StrategyInstance,
+                           cand: &crate::market::catalog::CommonSymbolRank,
+                           midline: Option<f64>| {
+        let mut out = base.clone();
+        out.active_symbol = Some(cand.base_symbol.clone());
+        out.leg_a.symbol = cand.symbol_a.clone();
+        out.leg_b.symbol = cand.symbol_b.clone();
+        if let Some(m) = midline {
+            out.params.midline_bps = m;
+        }
+        let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
+        if out.params.leverage_a <= 0.0 {
+            out.params.leverage_a = auto_lev;
+        }
+        if out.params.leverage_b <= 0.0 {
+            out.params.leverage_b = auto_lev;
+        }
+        out
+    };
+
+    if inst.kind == "spread" {
+        let books = deps.exec.bus.snapshot_books();
+        let top5: Vec<_> = ranked.iter().take(5).collect();
+        let mut chosen: Option<StrategyInstance> = None;
+        for cand in &top5 {
+            let la = LegRef {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: cand.symbol_a.clone(),
+            };
+            let lb = LegRef {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: cand.symbol_b.clone(),
+            };
+            deps.exec
+                .streams
+                .ensure_wanted((la.exchange_id.clone(), la.symbol.clone()));
+            deps.exec
+                .streams
+                .ensure_wanted((lb.exchange_id.clone(), lb.symbol.clone()));
+            let pk = premium::pair_key(&la, &lb);
+            if let (Some(ba), Some(bb)) = (find_book(&books, &la), find_book(&books, &lb)) {
+                if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
+                    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+                }
+            }
+            if chosen.is_none() {
+                if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
+                    chosen = Some(apply_candidate(inst, cand, Some(mid)));
+                }
+            }
+        }
+        if let Some(sel) = chosen {
+            set_status_note(
+                deps,
+                &inst.id,
+                sel.active_symbol
+                    .as_ref()
+                    .map(|s| format!("自动优选：{s}")),
+            );
+            return Some(sel);
+        }
+        let top = top5[0];
+        let pk = format!(
+            "{}|{}|{}|{}",
+            inst.leg_a.exchange_id, top.symbol_a, inst.leg_b.exchange_id, top.symbol_b
+        );
+        let mins = premium::recent_minute_count(&deps.db, &pk, 24);
+        let note = format!("录制中 {mins}/30 分钟");
+        set_status_note(deps, &inst.id, Some(note.clone()));
+        skip(deps, inst, &note);
+        return None;
+    }
+
+    // `spread_instant` auto mode: pick top ranked common symbol directly.
+    let top = &ranked[0];
+    let sel = apply_candidate(inst, top, None);
+    set_status_note(
+        deps,
+        &inst.id,
+        sel.active_symbol
+            .as_ref()
+            .map(|s| format!("自动优选：{s}")),
+    );
+    Some(sel)
 }
 
 /// Skip this round for one instance, logging only when the reason
@@ -664,6 +867,21 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     } else {
         "买A卖B"
     };
+    // Ensure per-leg leverage is configured on the exchange before opening.
+    tokio::join!(
+        execution::ensure_leverage(
+            &deps.exec,
+            &inst.leg_a.account_id,
+            &inst.leg_a.symbol,
+            inst.params.leverage_a.round().max(1.0) as u32,
+        ),
+        execution::ensure_leverage(
+            &deps.exec,
+            &inst.leg_b.account_id,
+            &inst.leg_b.symbol,
+            inst.params.leverage_b.round().max(1.0) as u32,
+        ),
+    );
     // (c) both legs concurrently: the order of the two sends is not
     // guaranteed, and must not matter.
     let (ra, rb) = tokio::join!(
@@ -685,15 +903,25 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let fill_a = filled_of(&ra);
     let fill_b = filled_of(&rb);
     if let (Err(ea), Err(eb)) = (&ra, &rb) {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = stats.entry(inst.id.clone()).or_default();
-        entry.last_error = Some(format!("下单失败：A {ea} / B {eb}"));
-        log(
-            deps,
-            "error",
-            format!("策略 {} 下单失败：A {ea} / B {eb}", inst.id),
-        );
+        let err_msg = format!("下单失败：A {ea} / B {eb}");
+        {
+            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = stats.entry(inst.id.clone()).or_default();
+            entry.last_error = Some(err_msg.clone());
+        }
+        log(deps, "error", format!("策略 {} {err_msg}", inst.id));
+        record_strategy_outcome(deps, inst, false, &err_msg);
         return;
+    }
+    record_strategy_outcome(deps, inst, true, "");
+    if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
+        let _ = update_active_symbol(
+            &deps.db,
+            &inst.id,
+            inst.active_symbol.clone(),
+            Some(inst.leg_a.symbol.clone()),
+            Some(inst.leg_b.symbol.clone()),
+        );
     }
     let (prem_sell, prem_buy) = spread::premiums(&snap_a, &snap_b);
     let prem = if ia.side == "sell" {
@@ -869,17 +1097,37 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         }
         ReadyResult::Ready(ctx) => ctx,
     };
+    let snap_a = BookSnapshot::from_order_book(&book_a);
+    let snap_b = BookSnapshot::from_order_book(&book_b);
+    let ref_px = snap_a
+        .best_bid()
+        .or_else(|| snap_a.best_ask())
+        .unwrap_or(0.0);
+    let size_base = if p.size_base > 0.0 {
+        p.size_base
+    } else if ref_px > 0.0 && inst.params.leverage_a > 0.0 && spec_a.step_size > 0.0 {
+        let raw = inst.params.margin_per_leg_usd * inst.params.leverage_a / ref_px;
+        (raw / spec_a.step_size).floor() * spec_a.step_size
+    } else {
+        0.0
+    };
+    if size_base <= 0.0 {
+        return skip(deps, inst, "计算下单数量为 0，请增大保证金或单次数量");
+    }
+    let max_position_base = if p.max_position_base > 0.0 {
+        p.max_position_base
+    } else {
+        inst.params.pairs * size_base
+    };
     // (9) Net exposure: a residual over 2 × size_base disables.
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
-    if net.abs() > 2.0 * p.size_base {
+    if net.abs() > 2.0 * size_base {
         return disable_instance(
             deps,
             inst,
-            &format!("净敞口超限：{net}（上限 {}）", 2.0 * p.size_base),
+            &format!("净敞口超限：{net}（上限 {}）", 2.0 * size_base),
         );
     }
-    let snap_a = BookSnapshot::from_order_book(&book_a);
-    let snap_b = BookSnapshot::from_order_book(&book_b);
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.entry(inst.id.clone()).or_default().last_eval_ms = Some(now);
@@ -890,15 +1138,15 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     let is_long = dir == InstantDir::Long;
     // (6) Position gate on the maker leg.
     let pos_a = net_qty(&live_a, &inst.leg_a.symbol);
-    if is_long && pos_a >= p.max_position_base {
+    if is_long && pos_a >= max_position_base {
         return skip(deps, inst, "挂单腿仓位已达上限");
     }
-    if !is_long && pos_a <= -p.max_position_base {
+    if !is_long && pos_a <= -max_position_base {
         return skip(deps, inst, "挂单腿仓位已达上限");
     }
     // (16) Pairs cap: the maker leg holds at most `pairs` units of
     // size_base in one direction.
-    let pairs_cap = inst.params.pairs * p.size_base;
+    let pairs_cap = inst.params.pairs * size_base;
     if is_long && pos_a >= pairs_cap {
         return skip(deps, inst, "挂单腿已达配对上限");
     }
@@ -913,7 +1161,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
         return skip(deps, inst, "杠杆配置无效");
     }
-    let maker_margin = p.size_base * maker_price / inst.params.leverage_a;
+    let maker_margin = size_base * maker_price / inst.params.leverage_a;
     match live_a.available_usd {
         None => {
             return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
@@ -932,7 +1180,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     } else {
         snap_b.best_ask().unwrap_or(maker_price)
     };
-    let hedge_margin = p.size_base * hedge_price / inst.params.leverage_b;
+    let hedge_margin = size_base * hedge_price / inst.params.leverage_b;
     match live_b.available_usd {
         None => {
             return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
@@ -946,7 +1194,21 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         }
         _ => {}
     }
-    let qty = if is_long { p.size_base } else { -p.size_base };
+    tokio::join!(
+        execution::ensure_leverage(
+            &deps.exec,
+            &inst.leg_a.account_id,
+            &inst.leg_a.symbol,
+            inst.params.leverage_a.round().max(1.0) as u32,
+        ),
+        execution::ensure_leverage(
+            &deps.exec,
+            &inst.leg_b.account_id,
+            &inst.leg_b.symbol,
+            inst.params.leverage_b.round().max(1.0) as u32,
+        ),
+    );
+    let qty = if is_long { size_base } else { -size_base };
     let origin = format!("strategy:{}", inst.id);
     let outcome = maker::place_maker_then_hedge(
         &deps.exec,
@@ -964,6 +1226,16 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     match outcome {
         MakerHedgeOutcome::FilledAndHedged { .. } | MakerHedgeOutcome::CanceledPartial { .. } => {
             clear_skip(deps, inst);
+            record_strategy_outcome(deps, inst, true, "");
+            if inst.mode == "auto" {
+                let _ = update_active_symbol(
+                    &deps.db,
+                    &inst.id,
+                    inst.active_symbol.clone(),
+                    Some(inst.leg_a.symbol.clone()),
+                    Some(inst.leg_b.symbol.clone()),
+                );
+            }
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = stats.get_mut(&inst.id) {
                 entry.last_error = None;
@@ -982,6 +1254,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));
+            record_strategy_outcome(deps, inst, false, &err);
         }
     }
 }
@@ -995,7 +1268,6 @@ mod tests {
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
-    use crate::risk::{RiskConfig, RiskGateway};
     use crate::store::orders::OrderStore;
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
     use std::collections::HashMap;
@@ -1114,7 +1386,6 @@ mod tests {
         }
         let deps = RunnerDeps::new(
             ExecDeps {
-                risk: Arc::new(RiskGateway::new(RiskConfig::default())),
                 orders: Arc::new(OrderStore::new()),
                 sync: sync.clone(),
                 streams: streams.clone(),
@@ -2095,7 +2366,6 @@ mod tests {
         }
         let deps = RunnerDeps::new(
             ExecDeps {
-                risk: Arc::new(RiskGateway::new(RiskConfig::default())),
                 orders: Arc::new(OrderStore::new()),
                 sync: sync.clone(),
                 streams: streams.clone(),
@@ -2422,5 +2692,31 @@ mod tests {
         assert_eq!(placed(&h.fake_a).len(), 1, "no repeat close on A");
         assert_eq!(placed(&h.fake_b).len(), 1, "no repeat close on B");
         assert!(instance_enabled(&h.deps, &h.inst_id));
+    }
+
+    #[tokio::test]
+    async fn consecutive_failures_auto_disables_only_this_strategy() {
+        let now = now_ms();
+        let h = harness(now).await;
+        h.fake_a
+            .fail_accounts
+            .lock()
+            .unwrap()
+            .insert("acc-a".to_string());
+        h.fake_b
+            .fail_accounts
+            .lock()
+            .unwrap()
+            .insert("acc-b".to_string());
+        // Default max_consecutive_failures = 3: first 2 keep enabled, 3rd disables.
+        run_round(&h.deps, now).await;
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+        run_round(&h.deps, now).await;
+        assert!(instance_enabled(&h.deps, &h.inst_id));
+        run_round(&h.deps, now).await;
+        assert!(
+            !instance_enabled(&h.deps, &h.inst_id),
+            "3rd consecutive failure must auto-disable strategy"
+        );
     }
 }

@@ -515,6 +515,30 @@ impl ArcusAdapter {
         Ok(())
     }
 
+    /// POST /v1/setLeverage (Scheme 2 legacy signing): set target cross
+    /// leverage for a market.
+    pub(crate) async fn set_leverage_arcus(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.check_cool()?;
+        if symbol.is_empty() {
+            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+        }
+        if leverage == 0 {
+            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+        }
+        let market = self.market_row(symbol).await?;
+        let body_json = sign::canonical_json(&[
+            ("accountIndex", json!(0)),
+            ("address", json!(self.address.to_lowercase())),
+            ("isolated", json!(false)),
+            ("leverage", json!(leverage)),
+            ("marketId", json!(market.market_id)),
+        ]);
+        let ts = sign::now_ns();
+        self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
+            .await?;
+        Ok(())
+    }
+
     /// One order object → the canonical record (openOrders, order,
     /// and 200 place responses share the shape).
     fn parse_order_object(&self, v: &Value) -> OrderInfo {

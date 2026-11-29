@@ -16,7 +16,6 @@
 pub mod accounts;
 pub mod market;
 pub mod orders;
-pub mod risk;
 pub mod strategy;
 pub mod system;
 

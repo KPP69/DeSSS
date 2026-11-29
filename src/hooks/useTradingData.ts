@@ -192,6 +192,7 @@ export function validateProtect(
 
 export function useTradingData() {
   const live = useLiveStore((s) => s.live);
+  const ordersVersion = useLiveStore((s) => s.ordersVersion);
   const accounts = useAccountStore((s) => s.accounts);
   const positions: PositionRow[] = Object.values(live).flatMap((a) =>
     a.positions.map((p) => ({ ...p, accountId: a.accountId, adapterId: a.adapterId, currency: a.currency })),
@@ -263,6 +264,12 @@ export function useTradingData() {
         (v.legA.accountId === accountId && v.legA.symbol === symbol) ||
         (v.legB.accountId === accountId && v.legB.symbol === symbol),
     ) ?? null;
+
+  // Immediate refresh whenever `order://update` pushes from the backend.
+  useEffect(() => {
+    if (ordersVersion > 0) lists.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ordersVersion]);
 
   useEffect(() => {
     const t = setInterval(() => {

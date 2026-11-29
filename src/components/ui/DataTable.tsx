@@ -2,26 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import PageState from "../PageState";
 import { computeWindow } from "../../lib/virtualWindow";
 
-/**
- * Centered data table with a horizontal-scroll wrapper. Headers and
- * cells are center-aligned by default; pass `aligns` to right-align
- * numeric columns (amounts, counts) — header and cells follow the
- * same alignment. Pass body rows as `rows`, or children <tbody> for
- * full control (pinned rows). Header: text-xs text-2, line-strong
- * bottom border. Body rows are keyboard-reachable (tabIndex 0,
- * focus-visible background — a ring does not render reliably on <tr>).
- * Empty state is PageState. No sorting this round (F4). Numbers use
- * tabular numerals (`.num`); alignment stays centered per the
- * existing API unless `aligns` says otherwise.
- *
- * Virtual scrolling (F4): when the table holds more than 200 row
- * groups, only the rows around the viewport (plus a 5-row overscan)
- * stay in the DOM; spacer rows above and below reserve the space of
- * the hidden rows. Row heights are measured after render and fall
- * back to an estimate until measured, so an expanded detail row
- * (Data page) gets its real height. The header sticks to the top of
- * the scroll viewport while virtualized.
- */
 export type ColumnAlign = "left" | "center" | "right";
 
 const alignCls: Record<ColumnAlign, string> = {
@@ -30,15 +10,11 @@ const alignCls: Record<ColumnAlign, string> = {
   right: "text-right",
 };
 
-/** Row groups above this count switch to virtual scrolling. */
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
+const ROW_ESTIMATE = 36;
 
-/** Tag the first <tr> of one row group with its absolute index so
- * the measurement pass can attribute DOM heights to groups. A
- * Fragment group (Data page: row + optional detail row) is tagged
- * on its first child; a plain <tr> group is tagged directly. */
 function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
   if (!React.isValidElement(node)) return node;
   const el = node as React.ReactElement<Record<string, unknown>>;
@@ -55,43 +31,37 @@ function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
   return React.cloneElement(el, { "data-vgroup": i } as Record<string, unknown>);
 }
 
+/**
+ * Unified DataTable: single comfortable density (36px rows, px-3, 13px body),
+ * tabular monospace ONLY on numeric (right-aligned) columns, virtualized
+ * above 200 rows without resetting scrollTop when row count changes.
+ */
 export default function DataTable({
   headers,
   rows,
   emptyText,
-  minWidth = 720,
+  minWidth = 680,
   children,
-  compact = false,
-  dense = false,
   colWidths,
   aligns,
   onRowClick,
   onRowKeyDown,
 }: {
-  headers: string[];
+  headers: React.ReactNode[];
   rows?: React.ReactNode[][];
   emptyText?: string;
   minWidth?: number;
   children?: React.ReactNode;
-  /** Compact rows: tighter padding and smaller text (e.g. account list). */
+  /** Kept optional for backwards compatibility; table uses one unified density. */
   compact?: boolean;
-  /** Dense: 16px column spacing (px-2 each side) instead of compact's
-   * 24px — the Data page (F4.3). Only affects header + rows-path cells;
-   * hand-built children rows use their own cell classes. */
   dense?: boolean;
-  /** Fixed column widths (px or CSS length), one per header. */
   colWidths?: (number | string)[];
-  /** Per-column alignment, one per header; defaults to center. */
   aligns?: ColumnAlign[];
-  /** Rows-path only: row click (index is the absolute row index). */
   onRowClick?: (index: number) => void;
-  /** Rows-path only: row keydown, e.g. Enter to expand. */
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
   const isEmpty = !children && (!rows || rows.length === 0);
 
-  // One entry per row group: a `rows` row, or one top-level child
-  // (a <tr>, or a Fragment holding a row + its detail row).
   const rowElements: React.ReactNode[] = rows
     ? rows.map((cells, i) => (
         <tr
@@ -99,42 +69,39 @@ export default function DataTable({
           tabIndex={0}
           onClick={onRowClick ? () => onRowClick(i) : undefined}
           onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(i, e) : undefined}
-          className="border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
+          className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
         >
-          {cells.map((cell, j) => (
-            <td
-              key={j}
-              className={`num ${alignCls[aligns?.[j] ?? "center"]} text-ds-text-1 ${compact ? (dense ? "px-2 py-1.5 text-[13px]" : "px-3 py-1.5 text-[13px]") : "px-4 py-3"}`}
-            >
-              {cell}
-            </td>
-          ))}
+          {cells.map((cell, j) => {
+            const align = aligns?.[j] ?? "center";
+            return (
+              <td
+                key={j}
+                className={`${align === "right" ? "num " : ""}${alignCls[align]} px-3 py-2 text-[13px] text-ds-text-1`}
+              >
+                {cell}
+              </td>
+            );
+          })}
         </tr>
       ))
     : React.Children.toArray(children);
 
-  const virtualized = rowElements.length > VIRTUAL_THRESHOLD;
+  const count = rowElements.length;
+  const virtualized = count > VIRTUAL_THRESHOLD;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const heightsRef = useRef(new Map<number, number>());
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(VIEWPORT_MAX_H);
   const [, setMeasureTick] = useState(0);
-  // Estimate until measured: compact rows are one line of 13px text
-  // with py-1.5 (~34px); normal rows carry buttons or 14px text
-  // with py-3 (~46px).
-  const estimate = compact ? 34 : 46;
-  const heightAt = (i: number) => heightsRef.current.get(i) ?? estimate;
 
-  // A new dataset (different row count) invalidates measured
-  // heights and scrolls back to the top.
-  const count = rowElements.length;
+  const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
+
+  // Prune stale height entries beyond the new count without resetting scrollTop.
   useEffect(() => {
-    heightsRef.current.clear();
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    setScrollTop(0);
-    setMeasureTick((t) => t + 1);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    for (const k of [...heightsRef.current.keys()]) {
+      if (k >= count) heightsRef.current.delete(k);
+    }
   }, [count]);
 
   const win = virtualized
@@ -145,13 +112,9 @@ export default function DataTable({
     ? visibleGroups.map((g, k) => tagGroup(g, win.start + k))
     : visibleGroups;
 
-  // Measure the rendered groups' real heights from the DOM: walk
-  // the tbody's <tr>s in order, attributing each run of rows to the
-  // group whose tagged <tr> starts it. A changed height re-renders
-  // so the window and spacers use real numbers.
   useLayoutEffect(() => {
     if (!virtualized || !tbodyRef.current) return;
-    const next = new Map<number, number>();
+    const next = new Map(heightsRef.current);
     let current: number | null = null;
     let acc = 0;
     const flush = () => {
@@ -181,8 +144,6 @@ export default function DataTable({
     }
   }, [virtualized, count, win?.start, win?.end]);
 
-  // Scroll updates are rAF-throttled so a fast wheel drag renders
-  // at most one window per frame.
   const rafRef = useRef(0);
   const onScroll = () => {
     const el = scrollRef.current;
@@ -215,10 +176,10 @@ export default function DataTable({
           <tr className="border-b border-ds-line-strong">
             {headers.map((h, i) => (
               <th
-                key={h}
-                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap ${
-                  compact ? (dense ? "px-2 py-1.5 text-xs" : "px-3 py-1.5 text-xs") : "px-4 py-3 text-xs"
-                } ${virtualized ? "sticky top-0 bg-ds-panel z-10" : ""}`}
+                key={i}
+                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap px-3 py-2 text-xs ${
+                  virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
+                }`}
               >
                 {h}
               </th>
@@ -250,15 +211,10 @@ export default function DataTable({
   );
 }
 
-/** Shared centered cell classes for hand-built rows inside DataTable. */
-export const tdCls = "num text-center px-4 py-3 text-ds-text-1";
-/** Right-aligned variant, for amount columns in hand-built rows. */
-export const tdClsRight = "num text-right px-4 py-3 text-ds-text-1";
+export const tdCls = "text-center px-3 py-2 text-[13px] text-ds-text-1";
+export const tdClsRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
 export const trCls =
-  "border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
-/** Compact variant: tighter padding and smaller text for dense lists. */
-export const tdClsCompact = "num text-center px-3 py-1.5 text-[13px] text-ds-text-1";
-/** Compact right-aligned variant, for amount columns in dense lists. */
-export const tdClsCompactRight = "num text-right px-3 py-1.5 text-[13px] text-ds-text-1";
-/** Compact left-aligned variant, for identifier columns in dense lists (spec §4.1). */
-export const tdClsCompactLeft = "num text-left px-3 py-1.5 text-[13px] text-ds-text-1";
+  "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
+export const tdClsCompact = "text-center px-3 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactLeft = "text-left px-3 py-2 text-[13px] text-ds-text-1";

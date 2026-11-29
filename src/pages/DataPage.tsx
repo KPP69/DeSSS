@@ -1,197 +1,107 @@
-import React, { useEffect, useLayoutEffect, useRef } from "react";
-import { Button, DataTable, Input, MultiSelectDropdown, RefreshButton, SegmentedControl, Tooltip, trCls } from "../components/ui";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Button,
+  DataTable,
+  MultiSelectDropdown,
+  RefreshButton,
+  SearchInput,
+  Tooltip,
+  tdClsCompactLeft,
+  tdClsCompactRight,
+  trCls,
+} from "../components/ui";
 import PageState from "../components/PageState";
 import { useMarketSearch } from "../hooks/useMarketSearch";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import { displaySymbol } from "../lib/symbol";
-import { fmtClock } from "../lib/format";
+import { fmtClock, fmtPct, fmtPrice, fmtQty, fmtTime, fmtUsdCompact } from "../lib/format";
 import type { MarketInfo, OrderBook } from "../lib/types";
-import { useDataUiStore, type DataView } from "../store/useDataUiStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-/** A streamed book counts as live for 5s; older than that the row's
- * bid/ask read 无实时数据 (F4.3 — the old REST fallback is gone). */
 const LIVE_MS = 5000;
-/** A quote (mark/funding, from quote_at) counts as live for 15s
- * (PR-B1); older than that the row's mark/funding read 无实时数据. */
 const QUOTE_STALE_MS = 15_000;
 
-/**
- * Data page: on-demand symbol search over the bulk market catalog (phase 4).
- * The search lifecycle lives in `useMarketSearch` (Phase 2, I11); this
- * file only renders. Books come from the live store — the App root is
- * the only subscriber (the page's own `market://book` subscription is
- * gone, the store already throttles frames to 150ms). The view toggle
- * lives in this page's toolbar registration (useShellActions); the tool
- * row below is absolutely static — the cache time lives in the results footer,
- * never in the row, so nothing ever shifts the controls.
- */
-
-/** Decimals to show for a price, derived from the market's tick size. */
-function priceDecimals(tick: number | null): number {
-  if (!tick || tick <= 0) return 2;
-  return Math.max(0, Math.min(8, -Math.floor(Math.log10(tick))));
-}
-
-function fmtPrice(px: number | null, tick: number | null): string {
-  if (px == null || px === 0) return "—";
-  return trimZeros(px.toFixed(priceDecimals(tick)));
-}
-
-/** Trim trailing zeros after the decimal point (F4.1): 90000.00 →
- * 90000, 0.0100 → 0.01. Applied before any % suffix is added. */
-function trimZeros(s: string): string {
-  if (!s.includes(".")) return s;
-  return s.replace(/0+$/, "").replace(/\.$/, "");
-}
-
-/** F4.3: 16px column spacing (px-2 each side) for the data table. */
-const TD = "num text-left px-2 py-1.5 text-[13px] text-ds-text-1";
-const TD_RIGHT = "num text-right px-2 py-1.5 text-[13px] text-ds-text-1";
-
-/** Step / notional values print without scientific notation. */
-function fmtStep(n: number | null): string {
-  if (n == null) return "—";
-  return parseFloat(n.toFixed(8)).toString();
-}
-
-function fmtTime(ms: number | null): string {
-  if (ms == null) return "—";
-  return new Date(ms).toLocaleString("zh-CN", { hour12: false });
-}
-
-/** Compact USD amount: $3.41B / $913.79M / $12.5K / $480. */
-function fmtUsdCompact(v: number | null): string {
-  if (v == null) return "—";
-  const abs = Math.abs(v);
-  if (abs >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
-  if (abs >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
-  if (abs >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
-  return `$${v.toFixed(0)}`;
-}
-
-const HEADERS = [
-  "交易所",
-  "品种",
-  "标记价",
-  "买/卖",
-  "资金费 / 年化",
-  "杠杆",
-];
-// Fixed column ratios, summing to 100 (960x640-safe, horizontal scroll).
-const COL_WIDTHS = ["12%", "16%", "16%", "24%", "22%", "10%"];
-// Numbers right-aligned (header and cells alike); identifiers left.
+const COL_WIDTHS = ["13%", "16%", "16%", "24%", "21%", "10%"];
 const COL_ALIGNS = ["left", "left", "right", "right", "right", "right"] as const;
 
-/** One fragment per market (row + optional detail row), returned as
- * an array so DataTable sees each market as one row group — that is
- * what lets the table virtualize past 200 results. Rows are
- * keyboard reachable: Tab to a row, Enter expands it. */
+function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
+  const quoteFresh = m.quoteAt != null && Date.now() - m.quoteAt <= QUOTE_STALE_MS;
+  if (quoteFresh && m.markPx != null && m.markPx > 0) return m.markPx;
+  const book = books[`${m.exchangeId}:${m.symbol}`];
+  if (book != null && Date.now() - book.ts <= LIVE_MS) {
+    const bid = book.bids[0]?.[0];
+    const ask = book.asks[0]?.[0];
+    if (bid != null && ask != null) return (bid + ask) / 2;
+    if (bid != null) return bid;
+    if (ask != null) return ask;
+  }
+  return m.markPx ?? -1;
+}
+
 function marketRowNodes({
   rows,
   books,
   expandedKey,
   onToggle,
   venueName,
-  firstSeenAt,
 }: {
   rows: MarketInfo[];
   books: Record<string, OrderBook>;
   expandedKey: string | null;
   onToggle: (key: string) => void;
   venueName: (id: string) => string;
-  /** When each row first appeared on screen (F4.3): a row with no WS
-   * frame yet reads 载入中 for its first 5s, then 无实时数据. */
-  firstSeenAt: Map<string, number>;
 }): React.ReactNode[] {
   return rows.map((m) => {
     const key = `${m.exchangeId}:${m.symbol}`;
     const book = books[key];
     const liveFresh = book != null && Date.now() - book.ts <= LIVE_MS;
-    // F4.3 three states for the live columns (bid/ask + funding):
-    // live = a WS frame within 5s; loading = no frame yet and the row
-    // appeared under 5s ago; stale = a frame that went quiet, or no
-    // frame at all for 5s+. The REST bid/ask snapshot is never shown.
-    const seenAt = firstSeenAt.get(key);
-    const liveState: "loading" | "live" | "stale" = liveFresh
-      ? "live"
-      : book != null || (seenAt != null && Date.now() - seenAt >= LIVE_MS)
-        ? "stale"
-        : "loading";
     const bidPx = liveFresh ? (book.bids[0]?.[0] ?? null) : null;
     const askPx = liveFresh ? (book.asks[0]?.[0] ?? null) : null;
-    // PR-B1: mark/funding freshness from quote_at (15s), not the WS
-    // book: a known-old quote_at reads 无实时数据 at once; a row that
-    // never had a quote write reads 载入中 for its first 15s.
     const quoteFresh = m.quoteAt != null && Date.now() - m.quoteAt <= QUOTE_STALE_MS;
-    const quoteState: "loading" | "live" | "stale" = quoteFresh
-      ? "live"
-      : m.quoteAt != null || (seenAt != null && Date.now() - seenAt >= QUOTE_STALE_MS)
-        ? "stale"
-        : "loading";
-    const quoteStateText = (
-      <span className="text-ds-text-3">{quoteState === "loading" ? "载入中" : "无实时数据"}</span>
-    );
+
     const rateCls =
-      m.funding1h == null
-        ? ""
+      !quoteFresh || m.funding1h == null
+        ? "text-ds-text-3"
         : m.funding1h > 0
           ? "text-ds-up"
           : m.funding1h < 0
             ? "text-ds-down"
             : "";
     const aprCls =
-      m.fundingApr == null
-        ? ""
+      !quoteFresh || m.fundingApr == null
+        ? "text-ds-text-3"
         : m.fundingApr > 0
           ? "text-ds-up"
           : m.fundingApr < 0
             ? "text-ds-down"
             : "";
-    const fundingText =
-      m.funding1h == null
-        ? "—"
-        : `${m.funding1h >= 0 ? "+" : ""}${trimZeros((m.funding1h * 100).toFixed(4))}%`;
-    const aprText =
-      m.fundingApr == null
-        ? "—"
-        : `${m.fundingApr >= 0 ? "+" : ""}${trimZeros(m.fundingApr.toFixed(2))}%`;
-    // 2x7 detail fields (F4.1 order): block 1 — 指数价 / 中间价 /
-    // 资金费率 / 价格步长 / 数量步长 / 结算币种 / 目录更新; block 2 —
-    // 持仓量 / 成交额 / 下次结算 / 最小名义 / 最大杠杆 / 费率周期 /
-    // 盘口更新. Mid is always (bid + ask) / 2 from the live book —
-    // never the catalog midPx, which no longer carries a value.
+
     const detail: [string, React.ReactNode][] = [
-      ["指数价", quoteState === "live" ? fmtPrice(m.indexPx, m.tickSize) : quoteStateText],
+      ["指数价", quoteFresh ? fmtPrice(m.indexPx, m.tickSize) : "—"],
       [
         "中间价",
-        liveFresh && book.bids[0]?.[0] != null && book.asks[0]?.[0] != null
-          ? fmtPrice((book.bids[0][0] + book.asks[0][0]) / 2, m.tickSize)
-          : "—",
+        bidPx != null && askPx != null ? fmtPrice((bidPx + askPx) / 2, m.tickSize) : "—",
       ],
       [
         "资金费率",
-        quoteState === "live"
-          ? m.fundingRateRaw == null
-            ? "—"
-            : `${m.fundingRateRaw >= 0 ? "+" : ""}${trimZeros((m.fundingRateRaw * 100).toFixed(4))}%`
-          : quoteStateText,
+        quoteFresh && m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
       ],
-      ["价格步长", fmtStep(m.tickSize)],
-      ["数量步长", fmtStep(m.stepSize)],
+      ["价格步长", fmtQty(m.tickSize)],
+      ["数量步长", fmtQty(m.stepSize)],
       ["结算币种", m.settlementCurrency],
       ["目录更新", fmtClock(m.updatedAt)],
-      ["持仓量", quoteState === "live" ? fmtUsdCompact(m.openInterestUsd) : quoteStateText],
-      ["成交额", quoteState === "live" ? fmtUsdCompact(m.volume24hUsd) : quoteStateText],
-      ["下次结算", quoteState === "live" ? fmtTime(m.nextFundingTime) : quoteStateText],
-      ["最小名义", m.minNotional == null ? "—" : `$${fmtStep(m.minNotional)}`],
+      ["持仓量", quoteFresh ? fmtUsdCompact(m.openInterestUsd) : "—"],
+      ["成交额", quoteFresh ? fmtUsdCompact(m.volume24hUsd) : "—"],
+      ["下次结算", quoteFresh ? fmtTime(m.nextFundingTime) : "—"],
+      ["最小名义", m.minNotional == null ? "—" : `$${fmtQty(m.minNotional)}`],
       ["最大杠杆", m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`],
       ["费率周期", m.fundingIntervalHours == null ? "—" : `${m.fundingIntervalHours}h`],
       ["盘口更新", liveFresh ? fmtClock(book.ts) : "—"],
     ];
+
     return (
       <React.Fragment key={key}>
         <tr
@@ -205,60 +115,62 @@ function marketRowNodes({
             }
           }}
         >
-          <td className={TD}>{venueName(m.exchangeId)}</td>
-          <td className={TD}>
+          <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
+          <td className={tdClsCompactLeft}>
             <Tooltip content={displaySymbol(m.symbol)}>
-              <span className="inline-block max-w-[90px] truncate align-middle num">
+              <span className="inline-block max-w-[110px] truncate align-middle num">
                 {displaySymbol(m.symbol)}
               </span>
             </Tooltip>
           </td>
-          <td className={`${TD_RIGHT} whitespace-nowrap`}>
-            {quoteState === "live" ? fmtPrice(m.markPx, m.tickSize) : quoteStateText}
+          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+            {quoteFresh ? fmtPrice(m.markPx, m.tickSize) : <span className="text-ds-text-3">—</span>}
           </td>
-          <td className={`${TD_RIGHT} whitespace-nowrap`}>
-            {liveState === "live" ? (
+          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+            {liveFresh && (bidPx != null || askPx != null) ? (
               <>
                 <span className="text-ds-up">{fmtPrice(bidPx, m.tickSize)}</span>
                 {" / "}
                 <span className="text-ds-down">{fmtPrice(askPx, m.tickSize)}</span>
               </>
             ) : (
-              <span className="text-ds-text-3">
-                {liveState === "loading" ? "载入中" : "无实时数据"}
-              </span>
+              <span className="text-ds-text-3">—</span>
             )}
           </td>
-          <td className={`${TD_RIGHT} whitespace-nowrap`}>
-            {quoteState === "live" ? (
+          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+            {quoteFresh ? (
               <>
-                <span className={rateCls}>{fundingText}</span>
+                <span className={rateCls}>
+                  {m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
+                </span>
                 {" / "}
-                <span className={aprCls}>{aprText}</span>
+                <span className={aprCls}>
+                  {m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
+                </span>
               </>
             ) : (
-              quoteStateText
+              <span className="text-ds-text-3">—</span>
             )}
           </td>
-          <td className={`${TD_RIGHT} whitespace-nowrap`}>
+          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
             {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
           </td>
         </tr>
         {expandedKey === key && (
           <tr className="border-t border-ds-line bg-ds-panel-2/50">
-            <td colSpan={HEADERS.length} className="px-4 py-3 text-left">
-              {/* F4.3: label row + value row per block (two blocks of 7
-                  columns); block 1 values primary, block 2 secondary. */}
-              <div className="space-y-3 text-xs num">
+            <td colSpan={6} className="px-4 py-3 text-left">
+              <div className="space-y-3 text-xs">
                 {[detail.slice(0, 7), detail.slice(7)].map((block, b) => (
                   <div key={b} className="grid grid-cols-7 gap-x-2 gap-y-1">
                     {block.map(([label]) => (
-                      <div key={label} className="text-ds-text-3">{label}</div>
+                      <div key={label} className="text-ds-text-3">
+                        {label}
+                      </div>
                     ))}
                     {block.map(([label, value]) => (
                       <div
                         key={label}
-                        className={`min-w-0 break-words ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}
+                        className={`min-w-0 break-words num ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}
                       >
                         {value}
                       </div>
@@ -275,13 +187,12 @@ function marketRowNodes({
 }
 
 export default function DataPage() {
-  const view = useDataUiStore((s) => s.view);
-  const setView = useDataUiStore((s) => s.setView);
   const search = useMarketSearch();
   const books = useLiveStore((s) => s.books);
   const { schemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
+  const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
 
   const {
     query,
@@ -301,29 +212,21 @@ export default function DataPage() {
     expandedKey,
     setExpandedKey,
     searchNow,
+    clearSearch,
     onRefresh,
   } = search;
 
-  // First-seen times for the three-state rows (F4.3): a row with no
-  // WS frame reads 载入中 for its first 5s, then 无实时数据.
-  const firstSeenRef = useRef(new Map<string, number>());
-  useEffect(() => {
-    const now = Date.now();
-    const seen = firstSeenRef.current;
-    for (const r of results) {
-      const k = `${r.exchangeId}:${r.symbol}`;
-      if (!seen.has(k)) seen.set(k, now);
-    }
-    for (const k of [...seen.keys()]) {
-      if (!results.some((r) => `${r.exchangeId}:${r.symbol}` === k)) seen.delete(k);
-    }
-  }, [results]);
+  // Sort by price descending by default; header click toggles desc/asc.
+  const sortedResults = useMemo(() => {
+    const dir = priceSort === "desc" ? -1 : 1;
+    return [...results].sort((a, b) => {
+      const pa = sortPriceOf(a, books);
+      const pb = sortPriceOf(b, books);
+      if (pa === pb) return a.exchangeId.localeCompare(b.exchangeId);
+      return (pa - pb) * dir;
+    });
+  }, [results, books, priceSort]);
 
-  // Refresh failures surface as a toast (F4.3): the refresh runs in
-  // the background and only reports through the venue status, so the
-  // error is toasted when it first appears (or changes) — a
-  // persisting error is never re-toasted, and success stays silent.
-  // The first observation is recorded without toasting.
   const prevVenueErrors = useRef<Map<string, string | null> | null>(null);
   useEffect(() => {
     if (!venueStatus) return;
@@ -340,115 +243,82 @@ export default function DataPage() {
     }
   }, [venueStatus, venueName]);
 
-  // Toolbar (F1): view toggle + exchange filter + refresh on the
-  // left (F4.4: the catalog-update status on the right is gone). The
-  // dropdown menus render through a fixed portal, so the toolbar
-  // never clips them.
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
   useLayoutEffect(() => {
     register("data", {
-      actions: (
-        <>
-          <SegmentedControl
-            ariaLabel="视图切换"
-            options={[
-              { value: "signals", label: "自定义信号" },
-              { value: "search", label: "标的查询" },
-            ]}
-            value={view}
-            onChange={(v) => setView(v as DataView)}
+      left: (
+        <div className="w-48 shrink-0">
+          <MultiSelectDropdown
+            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
+            values={checked}
+            onChange={setChecked}
+            label="交易所"
           />
-          <div className="w-44 shrink-0">
-            <MultiSelectDropdown
-              options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
-              values={checked}
-              onChange={setChecked}
-              label="交易所"
-            />
-          </div>
-          <RefreshButton onClick={onRefresh} loading={refreshing} />
-        </>
+        </div>
       ),
+      right: <RefreshButton onClick={onRefresh} loading={refreshing} />,
     });
     return () => unregister("data");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, view, refreshing, onRefresh, setView, schemas, checked, setChecked]);
+  }, [register, unregister, refreshing, onRefresh, schemas, checked, setChecked]);
+
+  const headers: React.ReactNode[] = [
+    "交易所",
+    "品种",
+    <Button
+      key="price-sort"
+      variant="ghost"
+      size="sm"
+      onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
+      className="!px-1 !py-0 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
+    >
+      标记价 {priceSort === "desc" ? "↓" : "↑"}
+    </Button>,
+    "买/卖",
+    "资金费 / 年化",
+    "杠杆",
+  ];
 
   return (
     <div>
-      {view === "signals" ? (
-        <PageState empty>自定义信号尚未接入 — 下一阶段将支持信号规则创建。</PageState>
-      ) : (
-        <>
-          {/* Search row (F4.4): submit-style — typing only edits the
-              input; Enter / the magnifier button submits. The button
-              is the same height as the input (h-8) and disabled while
-              the input is empty. */}
-          <div className="flex items-center gap-2 mb-3">
-            <Button
-              onClick={searchNow}
-              disabled={!query.trim()}
-              aria-label="搜索"
-              className="shrink-0 px-2.5"
-            >
-              <svg
-                className="h-4 w-4"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.5" />
-                <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            </Button>
-            <div className="flex-1 min-w-0">
-              <Input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") searchNow();
-                }}
-                placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据"
-              />
-            </div>
-          </div>
+      <div className="mb-3">
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          onSubmit={searchNow}
+          onClear={clearSearch}
+          placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称，按 Enter 或点击搜索"
+        />
+      </div>
 
-          {!searched && !searching ? (
-            <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>
-          ) : searching && results.length === 0 ? (
-            <PageState loading loadingText="搜索中…" />
-          ) : notReady ? (
-            <PageState empty>目录未就绪，正在拉取…</PageState>
-          ) : searchError ? (
-            <PageState error={`搜索失败：${searchError}`} onRetry={retrySearch} />
-          ) : results.length === 0 ? (
-            <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
-          ) : (
-            <div className="mb-6">
-              {/* Reserved line: searching must not push the table down
-                  when it appears (F4.1 jitter fix). */}
-              <div className="text-xs text-ds-text-3 mb-2 h-4">
-                {searching ? "搜索中…" : ""}
-              </div>
-              <DataTable headers={HEADERS} minWidth={680} colWidths={COL_WIDTHS} aligns={[...COL_ALIGNS]} compact dense>
-                {marketRowNodes({
-                  rows: results,
-                  books,
-                  expandedKey,
-                  onToggle: (key) => setExpandedKey((cur) => (cur === key ? null : key)),
-                  venueName,
-                  firstSeenAt: firstSeenRef.current,
-                })}
-              </DataTable>
-              <div className="text-xs text-ds-text-3 mt-2">
-                共 {results.length} 个交易所结果
-                {cacheUpdatedAt != null && <> · 缓存更新于 {fmtClock(cacheUpdatedAt)}</>}
-                {" · "}点击行查看完整规则详情 · 费率正值（多头付费）为绿，负值为红
-              </div>
-            </div>
-          )}
-        </>
+      {!searched && !searching ? (
+        <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>
+      ) : searching && results.length === 0 ? (
+        <PageState loading loadingText="搜索中…" />
+      ) : notReady ? (
+        <PageState empty>目录未就绪，正在拉取…</PageState>
+      ) : searchError ? (
+        <PageState error={`搜索失败：${searchError}`} onRetry={retrySearch} />
+      ) : results.length === 0 ? (
+        <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
+      ) : (
+        <div className="mb-6">
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} aligns={[...COL_ALIGNS]}>
+            {marketRowNodes({
+              rows: sortedResults,
+              books,
+              expandedKey,
+              onToggle: (key) => setExpandedKey((cur) => (cur === key ? null : key)),
+              venueName,
+            })}
+          </DataTable>
+          <div className="text-xs text-ds-text-3 mt-2">
+            共 {sortedResults.length} 个交易所结果
+            {cacheUpdatedAt != null && <> · 缓存更新于 {fmtClock(cacheUpdatedAt)}</>}
+            {" · "}点击行查看完整规则详情 · 费率正值（多头付费）为绿，负值为红
+          </div>
+        </div>
       )}
     </div>
   );

@@ -111,6 +111,26 @@ pub(crate) fn cancel_by_cloid_action_json(asset: u32, cloid: &str) -> Value {
     })
 }
 
+/// The `updateLeverage` L1 action (`Exchange.update_leverage` in the
+/// official Python SDK): key order `type`, `asset`, `isCross`, `leverage`.
+pub(crate) fn update_leverage_action_mp(asset: u32, is_cross: bool, leverage: u32) -> Mp<'static> {
+    Mp::Map(vec![
+        ("type", Mp::Str("updateLeverage")),
+        ("asset", Mp::UInt(asset as u64)),
+        ("isCross", Mp::Bool(is_cross)),
+        ("leverage", Mp::UInt(leverage as u64)),
+    ])
+}
+
+pub(crate) fn update_leverage_action_json(asset: u32, is_cross: bool, leverage: u32) -> Value {
+    serde_json::json!({
+        "type": "updateLeverage",
+        "asset": asset,
+        "isCross": is_cross,
+        "leverage": leverage,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +167,48 @@ mod tests {
         assert_eq!(
             cancel_by_cloid_action_json(0, "0x1234567890abcdef1234567890abcdef"),
             serde_json::json!({"type": "cancelByCloid", "cancels": [{"asset": 0, "cloid": "0x1234567890abcdef1234567890abcdef"}]})
+        );
+    }
+
+    #[test]
+    fn update_leverage_action_msgpack_and_json_shape() {
+        // Main dex (cross = true, asset 0, leverage 10)
+        let mut out = Vec::new();
+        signing::encode_msgpack(&update_leverage_action_mp(0, true, 10), &mut out);
+        assert_eq!(
+            hex::encode(&out),
+            "84a474797065ae7570646174654c65766572616765a5617373657400a7697343726f7373c3a86c657665726167650a"
+        );
+        assert_eq!(
+            update_leverage_action_json(0, true, 10),
+            serde_json::json!({
+                "type": "updateLeverage",
+                "asset": 0,
+                "isCross": true,
+                "leverage": 10,
+            })
+        );
+        // Entropy / HIP-3 builder dex (isCross = false)
+        let mut iso = Vec::new();
+        signing::encode_msgpack(&update_leverage_action_mp(200_000, false, 5), &mut iso);
+        // Verify signing succeeds and JSON carries isCross: false
+        let secret = [0x11u8; 32];
+        let sig = signing::sign_l1_action(
+            &secret,
+            &update_leverage_action_mp(200_000, false, 5),
+            1_700_000_000_000,
+        )
+        .expect("sign updateLeverage");
+        assert!(sig.r.starts_with("0x"));
+        assert!(sig.s.starts_with("0x"));
+        assert_eq!(
+            update_leverage_action_json(200_000, false, 5),
+            serde_json::json!({
+                "type": "updateLeverage",
+                "asset": 200_000,
+                "isCross": false,
+                "leverage": 5,
+            })
         );
     }
 }

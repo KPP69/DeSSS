@@ -416,7 +416,6 @@ mod tests {
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
-    use crate::risk::{RiskConfig, RiskGateway};
     use crate::store::orders::OrderStore;
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
     use std::sync::Arc;
@@ -515,7 +514,6 @@ mod tests {
         );
         Harness {
             deps: ExecDeps {
-                risk: Arc::new(RiskGateway::new(RiskConfig::default())),
                 orders: Arc::new(OrderStore::new()),
                 sync,
                 streams,

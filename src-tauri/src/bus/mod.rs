@@ -1,4 +1,4 @@
-use crate::core::types::*;
+use crate::core::types::{AccountLive, OrderBook, OrderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -6,39 +6,30 @@ use tokio::sync::broadcast;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AppEvent {
-    Tick(Tick),
-    Balance(Balance),
-    Position(Position),
     Book(OrderBook),
     AccountLive(AccountLive),
-    OrderUpdate(Order),
-    Log {
-        level: String,
-        source: String,
-        message: String,
-        ts: i64,
-    },
+    OrderUpdate(OrderInfo),
+    Log(LogEntry),
     /// The market catalog stored new rows (background refresh or
     /// staleness fallback): the Data page re-searches once.
     CatalogUpdated,
-    System {
-        message: String,
-    },
 }
 /// One runtime log line (console drawer). Kept in the bus so a refresh
 /// can restore the recent console via the runtime snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LogLine {
+pub struct LogEntry {
     pub level: String,
     pub source: String,
     pub message: String,
     pub ts: i64,
 }
+/// Backwards-compatible alias for [`LogEntry`].
+pub type LogLine = LogEntry;
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<AppEvent>,
     latest_books: std::sync::Arc<Mutex<HashMap<String, OrderBook>>>,
-    recent_logs: std::sync::Arc<Mutex<std::collections::VecDeque<LogLine>>>,
+    recent_logs: std::sync::Arc<Mutex<std::collections::VecDeque<LogEntry>>>,
 }
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
@@ -68,7 +59,7 @@ impl EventBus {
     /// `crate::net::redact_url_query`).
     pub fn log(&self, level: &str, source: &str, message: String) {
         let message = crate::net::redact_url_query(&message);
-        let line = LogLine {
+        let line = LogEntry {
             level: level.to_string(),
             source: source.to_string(),
             message,
@@ -80,12 +71,7 @@ impl EventBus {
                 logs.pop_front();
             }
         }
-        self.publish(AppEvent::Log {
-            level: line.level,
-            source: line.source,
-            message: line.message,
-            ts: line.ts,
-        });
+        self.publish(AppEvent::Log(line));
     }
     /// Latest book per market, for the runtime snapshot after a refresh.
     pub fn snapshot_books(&self) -> Vec<OrderBook> {
@@ -95,7 +81,7 @@ impl EventBus {
             .unwrap_or_default()
     }
     /// Recent log lines, newest first, for the runtime snapshot.
-    pub fn snapshot_logs(&self) -> Vec<LogLine> {
+    pub fn snapshot_logs(&self) -> Vec<LogEntry> {
         self.recent_logs
             .lock()
             .map(|logs| logs.iter().rev().cloned().collect())

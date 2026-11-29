@@ -14,36 +14,30 @@ body {
   margin: 0;
   background: rgb(var(--ds-bg));
   color: rgb(var(--ds-text-1));
-  /* System UI font stack, no bundled fonts. */
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  /* Type scale: top-bar title 18px / section title 13px semibold /
-     body & tables 13px / helper & table headers 12px / badges & timestamps 11px. */
-  font-size: 13px;
+  /* Comfortable long-session typography: base 14px, tables 13px, secondary >= 12px. */
+  font-size: 14px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
-/* Theme preview swatches (sidebar switcher): plain classes, not
-   Tailwind arbitrary values, so no `rgb(` appears in components. */
 .sw-warm-panel { background: rgb(var(--preview-warm-panel)); }
 .sw-warm-bg { background: rgb(var(--preview-warm-bg)); }
 .sw-dark-panel { background: rgb(var(--preview-dark-panel)); }
 .sw-dark-bg { background: rgb(var(--preview-dark-bg)); }
 
-/* All numeric readouts (amounts, prices, quantities, latency) use the
-   system monospace stack + tabular figures so live updates never jitter
-   horizontally. */
+/* Tabular monospace strictly for numeric cells/readouts — never Chinese prose. */
 .num {
   font-variant-numeric: tabular-nums;
   font-family: "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
 }
 
-/* Slim scrollbars that follow the current theme. */
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgb(var(--ds-text-3) / 0.45);
+  background: rgb(var(--ds-text-3) / 0.4);
   border-radius: 4px;
 }
 *::-webkit-scrollbar-track {

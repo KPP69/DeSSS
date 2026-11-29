@@ -204,6 +204,7 @@ impl Venue for AsterdexVenue {
             trading: true,
             trigger_orders: false,
             account_ws: false,
+            set_leverage: true,
         }
     }
 

@@ -34,25 +34,45 @@ use rust_decimal::Decimal;
 
 use crate::bus::{AppEvent, EventBus};
 use crate::core::error::{VenueError, UNKNOWN_OID};
-use crate::core::precision::{align_down, align_price_for_side, to_decimal};
+use crate::core::precision::{align_down, align_price_for_side, is_aligned, to_decimal};
 use crate::core::signing;
 use crate::core::types::{OrderInfo, OrderRequest, OrderStatus};
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
-use crate::risk::{RiskCheckContext, RiskGateway};
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 
 /// Everything the engine needs, passed explicitly so the pipeline
 /// stays testable without the whole app state.
 pub struct ExecDeps {
-    pub risk: Arc<RiskGateway>,
     pub orders: Arc<OrderStore>,
     pub sync: Arc<SyncManager>,
     pub streams: Arc<RealtimeEngine>,
     pub catalog: Arc<MarketCatalog>,
     pub bus: EventBus,
+}
+
+/// Best-effort leverage setup before opening a position. Venues that do
+/// not support `set_leverage` return `VenueError::Unsupported`, which is
+/// silently ignored; other errors are logged as warnings.
+pub async fn ensure_leverage(deps: &ExecDeps, account_id: &str, symbol: &str, leverage: u32) {
+    if leverage == 0 {
+        return;
+    }
+    let Some(adapter) = deps.sync.adapter(account_id) else {
+        return;
+    };
+    match adapter.set_leverage(symbol, leverage).await {
+        Ok(()) | Err(VenueError::Unsupported(_)) => {}
+        Err(e) => {
+            log(
+                deps,
+                "warn",
+                format!("设置 {symbol} 杠杆 {leverage}x 失败（{account_id}）：{e}"),
+            );
+        }
+    }
 }
 
 /// A manual order intent from the Trading page.
@@ -289,55 +309,29 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         return Err(err);
     }
 
-    // Fresh equity sample for the drawdown check (the 10s sampler
-    // covers the steady state; the order attempt samples now).
+    // Non-configurable hard safety invariants: account connected, fresh
+    // book (for non-reduce-only orders), and positive aligned price/qty.
     let live = live_of(deps, &intent.account_id);
     let connected = live
         .as_ref()
         .map(|s| s.status == "connected")
         .unwrap_or(false);
-    let available = live.as_ref().and_then(|s| s.available_usd);
-    let total_equity = deps.sync.total_equity();
-    if total_equity > 0.0 {
-        deps.risk.record_equity(total_equity);
-    }
-    let current_position_notional: Decimal = live
-        .as_ref()
-        .map(|s| {
-            s.positions
-                .iter()
-                .map(|p| to_decimal(p.qty.abs()) * to_decimal(p.mark_price))
-                .sum()
-        })
-        .unwrap_or(Decimal::ZERO);
-    // F5: the signed net position of this symbol (long +, short -),
-    // matched by the native symbol (identical on both sides since
-    // F1), for the reduce exemption in the max-position check.
-    let position_qty_signed = live
-        .as_ref()
-        .and_then(|s| s.positions.iter().find(|p| p.symbol == symbol))
-        .map(|p| if p.side == "short" { -p.qty } else { p.qty })
-        .unwrap_or(0.0);
-    let ctx = RiskCheckContext {
-        account_connected: connected,
-        book_stale: deps
+    let safety_err = if !connected {
+        Some("账户未连接，无法下单".to_string())
+    } else if !intent.reduce_only
+        && deps
             .streams
-            .is_stale(&(exchange_id.clone(), symbol.clone())),
-        side: intent.side.clone(),
-        notional_usd: aligned_price * aligned_qty,
-        current_position_notional_usd: current_position_notional,
-        available_usd: available.map(to_decimal),
-        qty: aligned_qty,
-        position_qty_signed,
-        price: Some(aligned_price),
-        tick_size: tick,
-        step_size: step,
-        reduce_only: intent.reduce_only,
-        leverage: None,
+            .is_stale(&(exchange_id.clone(), symbol.clone()))
+    {
+        Some("行情已过期（超过 5 秒未更新），禁止下单".to_string())
+    } else if aligned_qty <= Decimal::ZERO || !is_aligned(aligned_qty, step) {
+        Some(format!("数量 {aligned_qty} 未按步长 {step} 对齐"))
+    } else if aligned_price <= Decimal::ZERO || !is_aligned(aligned_price, tick) {
+        Some(format!("价格 {aligned_price} 未按步长 {tick} 对齐"))
+    } else {
+        None
     };
-    // A gateway rejection is the gateway working — it does not count
-    // toward auto-pause, and the record is Rejected, not Failed.
-    if let Err(e) = deps.risk.check_order(&ctx) {
+    if let Some(e) = safety_err {
         info.transition(OrderStatus::Rejected, crate::core::util::now_ms())
             .ok();
         info.error = Some(e.clone());
@@ -371,7 +365,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     info.transition(OrderStatus::Open, crate::core::util::now_ms())
                         .ok();
                     deps.orders.insert(info.clone());
-                    deps.risk.record_order_outcome(true);
                     log(
                         deps,
                         "info",
@@ -398,7 +391,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     // so the userFills copy is recognised, not
                     // re-applied. No order-status query: the snapshot
                     // corrects within 5s if this disagrees.
-                    deps.risk.record_order_outcome(true);
                     let oid = order.order_id.parse::<u64>().unwrap_or(0);
                     let fresh =
                         deps.orders
@@ -465,7 +457,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     info.client_order_id
                 ),
             );
-            deps.risk.record_order_outcome(false);
             Ok(reconcile_order(deps, &adapter, &info).await)
         }
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
@@ -474,7 +465,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 .ok();
             info.error = Some(msg.clone());
             deps.orders.insert(info.clone());
-            deps.risk.record_order_outcome(false);
             Err(msg)
         }
         Err(e @ VenueError::Unsupported(_)) => {
@@ -484,7 +474,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 .ok();
             info.error = Some(e.to_string());
             deps.orders.insert(info.clone());
-            deps.risk.record_order_outcome(false);
             Err(e.to_string())
         }
         Err(VenueError::NotConnected) => {
@@ -624,7 +613,9 @@ pub async fn cancel_order(
         .as_ref()
         .map(|s| s.status == "connected")
         .unwrap_or(false);
-    deps.risk.check_cancel(connected)?;
+    if !connected {
+        return Err("账户未连接，无法撤单".to_string());
+    }
 
     // Prefer the cloid when we know the order: cancelByCloid is the
     // stable path for an order we track; the open-orders list only
@@ -820,7 +811,6 @@ mod tests {
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
-    use crate::risk::{RiskConfig, RiskGateway};
     use async_trait::async_trait;
     use std::collections::HashMap;
 
@@ -828,7 +818,6 @@ mod tests {
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         ExecDeps {
-            risk: Arc::new(RiskGateway::new(RiskConfig::default())),
             orders: store,
             sync,
             streams: Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None)),
@@ -929,7 +918,6 @@ mod tests {
         use crate::data_engine::realtime::RealtimeEngine;
         use crate::market::catalog::MarketCatalog;
         use crate::market::sync::SyncManager;
-        use crate::risk::{RiskConfig, RiskGateway};
         use crate::venues::hyperliquid::HyperliquidAdapter;
 
         let bus = EventBus::new(16);
@@ -949,7 +937,6 @@ mod tests {
         ));
         sync.insert("acc-1".to_string(), adapter);
         let deps = ExecDeps {
-            risk: Arc::new(RiskGateway::new(RiskConfig::default())),
             orders: Arc::new(OrderStore::new()),
             sync: sync.clone(),
             streams: Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None)),
@@ -1102,7 +1089,6 @@ mod tests {
             },
         );
         let deps = ExecDeps {
-            risk: Arc::new(RiskGateway::new(RiskConfig::default())),
             orders: Arc::new(OrderStore::new()),
             sync: sync.clone(),
             streams: streams.clone(),
@@ -1326,7 +1312,6 @@ mod tests {
         bus: &EventBus,
     ) -> ExecDeps {
         ExecDeps {
-            risk: Arc::new(RiskGateway::new(RiskConfig::default())),
             orders: store,
             sync: sync.clone(),
             streams: streams.clone(),
@@ -1588,7 +1573,6 @@ mod tests {
         use crate::data_engine::realtime::RealtimeEngine;
         use crate::market::catalog::MarketCatalog;
         use crate::market::sync::SyncManager;
-        use crate::risk::{RiskConfig, RiskGateway};
 
         // Local records: A (oid "1", Open) will be missing from the
         // exchange list — the fake query says Canceled. B (oid "2",
@@ -1626,7 +1610,6 @@ mod tests {
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let deps = ExecDeps {
-            risk: Arc::new(RiskGateway::new(RiskConfig::default())),
             orders: store.clone(),
             sync: sync.clone(),
             streams: Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None)),

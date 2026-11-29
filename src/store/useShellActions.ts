@@ -3,12 +3,15 @@ import { create } from "zustand";
 import type { PageKey } from "./useAppStore";
 
 /**
- * The page-to-toolbar channel (F1): the current page registers its
- * toolbar actions (left side only, F4.4 — the right-side status text
- * is gone) in a useEffect and unregisters on unmount. AppShell only
- * renders what is registered — no page state is lifted to App.
+ * Page-to-toolbar channel: every page registers its 48px AppShell
+ * toolbar left/right content in useLayoutEffect and unregisters on unmount.
  */
-export type ShellContent = { actions?: ReactNode };
+export type ShellContent = {
+  left?: ReactNode;
+  right?: ReactNode;
+  /** Legacy alias for left-aligned actions. */
+  actions?: ReactNode;
+};
 
 type S = {
   byPage: Partial<Record<PageKey, ShellContent>>;

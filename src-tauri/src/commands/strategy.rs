@@ -6,10 +6,50 @@
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
 use crate::strategy::premium::PremiumAnalysis;
-use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
+use crate::strategy::{
+    SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategySchema, StrategyView,
+};
 use crate::AppState;
 use std::sync::Arc;
 use tauri::State;
+
+/// Self-describing schemas for all built-in strategy plugins.
+#[tauri::command]
+pub fn get_strategy_schemas() -> Vec<StrategySchema> {
+    crate::strategy::strategy_schemas()
+}
+
+/// Emergency stop for all strategies: disables every enabled strategy
+/// in SQLite, releases their pinned streams, and cancels any open
+/// `strategy:*` orders (leaving existing positions untouched).
+#[tauri::command]
+pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
+    let deps = crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    };
+    for o in state.orders.list_open() {
+        if !o.origin.starts_with("strategy:") {
+            continue;
+        }
+        let cancel_ref = if o.order_id.is_empty() {
+            o.client_order_id.as_str()
+        } else {
+            o.order_id.as_str()
+        };
+        let _ = crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol).await;
+    }
+    state.bus.log(
+        "warn",
+        "strategy",
+        format!("已全部停止策略（共停用 {count} 个），并撤销在途策略委托"),
+    );
+    Ok(count)
+}
 
 /// All persisted strategy instances with their runtime stats (the
 /// page refreshes this after every save / enable toggle).

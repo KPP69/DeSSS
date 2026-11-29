@@ -1,32 +1,28 @@
 import { create } from "zustand";
 
-export type ThemeName = "warm" | "dark";
+export type ThemeName = "dark" | "warm";
 
 const KEY = "desss.theme";
 
-/** Read the persisted theme; default is warm. A stored "light"
- * (removed in F1) maps to warm and is written back, so the old
- * value never resurfaces. */
+/** Read the persisted theme; default is dark for long-session comfort. */
 function readInitial(): ThemeName {
   try {
     const v = localStorage.getItem(KEY);
-    if (v === "warm" || v === "dark") return v;
+    if (v === "dark" || v === "warm") return v;
     if (v === "light") {
       try {
         localStorage.setItem(KEY, "warm");
       } catch {
-        // Keep the in-memory theme even if persistence fails.
+        // ignore storage errors
       }
       return "warm";
     }
   } catch {
-    // Private mode / storage unavailable: fall through to the default.
+    // ignore storage errors
   }
-  return "warm";
+  return "dark";
 }
 
-/** The single place that touches the DOM: the theme lives on
- * `document.documentElement.dataset.theme`, which tokens.css reads. */
 function apply(t: ThemeName) {
   document.documentElement.dataset.theme = t;
 }
@@ -45,7 +41,7 @@ export const useThemeStore = create<S>((set) => {
       try {
         localStorage.setItem(KEY, theme);
       } catch {
-        // Keep the in-memory theme even if persistence fails.
+        // ignore storage errors
       }
       apply(theme);
       set({ theme });

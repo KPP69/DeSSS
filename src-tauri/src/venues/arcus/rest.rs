@@ -184,10 +184,9 @@ impl ArcusAdapter {
         }
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, balance)) => {
+            Ok((snap, _)) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.bus.publish(AppEvent::Balance(balance));
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
@@ -294,6 +293,63 @@ impl ArcusAdapter {
             return Err(map_order_error(status, &body));
         }
         Ok(v)
+    }
+
+    /// One Scheme 2 legacy signed POST (e.g. `/v1/setLeverage`): signs
+    /// `"{ts_ns}{action}{body_json}"` and posts with `?address=<lower>`.
+    pub(crate) async fn signed_legacy_post(
+        &self,
+        path: &str,
+        action: &str,
+        body_json: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Value> {
+        let signature = self.signer.sign_legacy_action(ts_ns, action, body_json);
+        let url = format!(
+            "{ARCUS_REST_URL}{path}?address={}",
+            self.address.to_lowercase()
+        );
+        let req = self
+            .http
+            .post(&url)
+            .header("X-API-Key", self.signer.public_key_hex())
+            .header("X-Timestamp", ts_ns.to_string())
+            .header("X-Signature", signature)
+            .header("Content-Type", "application/json")
+            .body(body_json.to_string());
+        let resp = crate::net::send_write(req)
+            .await
+            .map_err(|e| {
+                VenueError::UnknownOutcome(format!(
+                    "Arcus {path} 请求失败：{}",
+                    crate::net::http_error(&e)
+                ))
+            })?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 || status.is_server_error() {
+            *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_secs(120));
+            *self.cool_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(status.as_u16() as i64);
+            let msg = if status.as_u16() == 429 {
+                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
+            } else {
+                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
+            };
+            self.log("error", msg);
+        }
+        if !status.is_success() {
+            return Err(match map_order_error(status, &body) {
+                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                other => other,
+            });
+        }
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))
     }
 
     /// One unsigned read (openOrders / order / fills): `?address=`
@@ -414,6 +470,10 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         self.query_fills_arcus(cloid).await
+    }
+
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_arcus(symbol, leverage).await
     }
 
     async fn run(&self) {

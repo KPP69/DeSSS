@@ -1,21 +1,27 @@
-//! In-memory order records + fills (the execution engine owns
-//! them; the exchange is the source of truth, and the store is
-//! rebuilt from it on demand). Nothing here is persisted.
+//! Order records + fills: in-memory cache with optional SQLite persistence
+//! for terminal orders (`order_history`) and live `AppEvent::OrderUpdate`
+//! push over the `EventBus`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use crate::bus::{AppEvent, EventBus};
 use crate::core::types::{Order, OrderInfo, OrderStatus, TradeInfo};
+use crate::data_engine::DataEngine;
+
+/// Maximum number of terminal orders retained in RAM before evicting oldest.
+const MAX_TERMINAL_ORDERS: usize = 500;
 
 /// D10: one applied fill — (exchange order id, filled-size bits,
 /// exchange time). Size is stored as bits because f64 has no Eq.
 type AppliedFillKey = (u64, u64, i64);
 
-/// In-memory order store: the execution engine owns it. Orders are
-/// keyed by client order id (cloid); fills are kept per cloid.
-/// Nothing here is persisted — the exchange is the source of truth,
-/// and the store is rebuilt from it on demand.
+/// Order store: the execution engine owns it. Orders are keyed by client
+/// order id (cloid); fills are kept per cloid. When constructed with
+/// [`OrderStore::with_runtime`], terminal orders are persisted to SQLite
+/// `order_history` (hydrated up to 500 on startup) and every order mutation
+/// emits `AppEvent::OrderUpdate` on the bus.
 pub struct OrderStore {
     orders: RwLock<HashMap<String, OrderInfo>>,
     fills: RwLock<HashMap<String, Vec<TradeInfo>>>,
@@ -31,6 +37,8 @@ pub struct OrderStore {
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
+    db: Option<Arc<DataEngine>>,
+    bus: Option<EventBus>,
 }
 
 impl OrderStore {
@@ -41,6 +49,60 @@ impl OrderStore {
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
+            db: None,
+            bus: None,
+        }
+    }
+
+    /// Runtime constructor: hydrates up to 500 recent terminal orders from
+    /// SQLite `order_history` and enables persistence + `OrderUpdate` push.
+    pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
+        let mut initial = HashMap::new();
+        for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
+            initial.insert(o.client_order_id.clone(), o);
+        }
+        Self {
+            orders: RwLock::new(initial),
+            fills: RwLock::new(HashMap::new()),
+            unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
+            applied_fills: std::sync::Mutex::new(HashMap::new()),
+            last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
+            db: Some(db),
+            bus: Some(bus),
+        }
+    }
+
+    /// Emit `OrderUpdate` on the bus, persist terminal orders to SQLite,
+    /// and cap terminal orders in RAM at [`MAX_TERMINAL_ORDERS`].
+    /// Must be called without holding `self.orders` lock.
+    fn after_order_change(&self, order: &OrderInfo) {
+        if let Some(bus) = &self.bus {
+            bus.publish(AppEvent::OrderUpdate(order.clone()));
+        }
+        if order.status.is_terminal() {
+            if let Some(db) = &self.db {
+                db.save_order_history(order);
+            }
+            self.evict_old_terminal_orders();
+        }
+    }
+
+    fn evict_old_terminal_orders(&self) {
+        let Ok(mut m) = self.orders.write() else {
+            return;
+        };
+        let mut terminal: Vec<(String, i64)> = m
+            .iter()
+            .filter(|(_, o)| o.status.is_terminal())
+            .map(|(k, o)| (k.clone(), o.updated_at))
+            .collect();
+        if terminal.len() <= MAX_TERMINAL_ORDERS {
+            return;
+        }
+        terminal.sort_by_key(|(_, ts)| *ts);
+        let to_drop = terminal.len() - MAX_TERMINAL_ORDERS;
+        for (key, _) in terminal.into_iter().take(to_drop) {
+            m.remove(&key);
         }
     }
 
@@ -86,8 +148,9 @@ impl OrderStore {
 
     pub fn insert(&self, info: OrderInfo) {
         if let Ok(mut m) = self.orders.write() {
-            m.insert(info.client_order_id.clone(), info);
+            m.insert(info.client_order_id.clone(), info.clone());
         }
+        self.after_order_change(&info);
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
@@ -305,7 +368,7 @@ impl OrderStore {
     /// the store has no such order (placed outside this app) it is
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
-        if let Ok(mut m) = self.orders.write() {
+        let result = if let Ok(mut m) = self.orders.write() {
             if let Some(stored) = m.get_mut(&queried.client_order_id) {
                 // Keep the original intent's price/qty when the query
                 // cannot see them (unknownOid never reaches here).
@@ -332,10 +395,91 @@ impl OrderStore {
                     self.clear_unknown_oid(&queried.client_order_id);
                 }
                 *stored = merged.clone();
-                return merged;
+                merged
+            } else {
+                m.insert(queried.client_order_id.clone(), queried.clone());
+                queried.clone()
             }
-            m.insert(queried.client_order_id.clone(), queried.clone());
+        } else {
+            queried.clone()
+        };
+        self.after_order_change(&result);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portable::PortablePaths;
+
+    fn sample_order(cloid: &str, status: OrderStatus, updated_at: i64) -> OrderInfo {
+        OrderInfo {
+            order_id: format!("oid-{cloid}"),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: Some(90_000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "manual".to_string(),
+            created_at: updated_at,
+            updated_at,
         }
-        queried.clone()
+    }
+
+    #[test]
+    fn runtime_store_persists_terminal_emits_updates_and_caps_ram() {
+        let root = std::env::temp_dir().join(format!("desss-orders-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("desss.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = Arc::new(DataEngine::open(paths).expect("open db"));
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let store = OrderStore::with_runtime(db.clone(), bus.clone());
+
+        // Insert a terminal order: emits OrderUpdate and persists to SQLite.
+        let o = sample_order("cloid-1", OrderStatus::Filled, 1_700_000_000_000);
+        store.insert(o);
+        match rx.try_recv() {
+            Ok(AppEvent::OrderUpdate(ev)) => assert_eq!(ev.client_order_id, "cloid-1"),
+            other => panic!("expected OrderUpdate, got {other:?}"),
+        }
+
+        // Reopen a fresh store: hydrates persisted terminal order from SQLite.
+        let store2 = OrderStore::with_runtime(db.clone(), bus.clone());
+        assert!(store2.get("cloid-1").is_some());
+
+        // Insert 505 terminal orders into a plain store and verify RAM cap at 500.
+        let capped = OrderStore::new();
+        for i in 0..505 {
+            capped.insert(sample_order(
+                &format!("t-{i}"),
+                OrderStatus::Canceled,
+                1_000 + i as i64,
+            ));
+        }
+        assert_eq!(capped.list().len(), MAX_TERMINAL_ORDERS);
+        assert!(capped.get("t-0").is_none(), "oldest terminal order evicted");
+        assert!(capped.get("t-504").is_some(), "newest terminal order kept");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

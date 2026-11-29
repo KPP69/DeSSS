@@ -8,7 +8,6 @@ import AccountPage from "./pages/AccountPage";
 import StrategyPage from "./pages/StrategyPage";
 import TradingPage from "./pages/TradingPage";
 import DataPage from "./pages/DataPage";
-import RiskPage from "./pages/RiskPage";
 import SystemPage from "./pages/SystemPage";
 import UiShowcasePage from "./pages/UiShowcasePage";
 
@@ -17,28 +16,19 @@ const PAGE_TITLES: Record<PageKey, string> = {
   strategy: "策略",
   trading: "交易",
   data: "数据",
-  risk: "风控",
   system: "系统",
   _ui: "组件一览",
 };
 
-const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "risk", "system", "_ui"];
+const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system", "_ui"];
 
-/** Shell + wiring. The current page is synced to the URL hash so a
- * refresh stays on the same page, and the runtime snapshot restores
- * books, account states and recent logs instantly (0 delay).
- * Each page registers its own toolbar (actions + status) via
- * useShellActions; App owns none of it. */
 export default function App() {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
 
-  // The app's only event subscriptions (Phase 2, I11) + the one-time
-  // venue-schema fetch, both at the root; pages only read stores.
   useLiveStream();
   useVenueSchemas();
 
-  // Current page <-> URL hash (#/account, #/trading, ...).
   useEffect(() => {
     const fromHash = () => {
       const h = window.location.hash.replace(/^#\/?/, "");
@@ -48,6 +38,7 @@ export default function App() {
     window.addEventListener("hashchange", fromHash);
     return () => window.removeEventListener("hashchange", fromHash);
   }, [setPage]);
+
   useEffect(() => {
     window.history.replaceState(null, "", `#/${page}`);
   }, [page]);
@@ -59,7 +50,6 @@ export default function App() {
         {page === "strategy" && <StrategyPage />}
         {page === "trading" && <TradingPage />}
         {page === "data" && <DataPage />}
-        {page === "risk" && <RiskPage />}
         {page === "system" && <SystemPage />}
         {page === "_ui" && <UiShowcasePage />}
       </AppShell>

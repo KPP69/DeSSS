@@ -1,7 +1,7 @@
-import React from "react";
-import { Badge, Button, DataTable, EmptyState } from "../ui";
+import React, { useState } from "react";
+import { Badge, Button, ConfirmDialog, DataTable, EmptyState } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
-import { fmtPrice } from "../../lib/format";
+import { fmtPrice, fmtQty } from "../../lib/format";
 import type { OrderBook, OrderInfo, StrategyView } from "../../lib/types";
 import {
   bookFresh,
@@ -12,18 +12,6 @@ import {
   type PositionRow,
 } from "../../hooks/useTradingData";
 
-/**
- * Positions segment: the live position table plus the expanded
- * protection-orders table for one position. Rows are keyboard
- * reachable (tabIndex 0, focus-visible background) — click a row or
- * press Enter on it to expand its protection orders; the 平仓 /
- * 保护 buttons stop the row click so they never expand by accident.
- * Amounts are right-aligned, header and cells alike. Above 200
- * positions the table virtualizes (DataTable). F4.1: the first
- * column shows the strategy (or 手动) plus the exchange pair, the
- * mark price shares the entry-price column, and the table fits the
- * 960px window without horizontal scrolling (minWidth 680).
- */
 export default function PositionsSection({
   positions,
   openOrders,
@@ -44,7 +32,6 @@ export default function PositionsSection({
   openOrders: OrderInfo[];
   books: Record<string, OrderBook>;
   tradable: Set<string>;
-  /** True while any account's WS is down: its rows are REST fallback. */
   degraded: boolean;
   labelOf: (accountId: string) => string;
   venueName: (id: string) => string;
@@ -56,13 +43,16 @@ export default function PositionsSection({
   cancelingId: string | null;
   onCancelOrder: (o: OrderInfo) => void;
 }) {
+  const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
+
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
-  const canAct = (p: PositionRow) =>
+  const canTrade = (p: PositionRow) =>
     tradable.has(p.adapterId) &&
     Math.abs(p.qty) > 0 &&
     bookFresh(books[`${p.adapterId}:${p.symbol}`]);
 
-  const expanded = expandedKey != null ? positions.find((x) => positionKey(x) === expandedKey) : undefined;
+  const expanded =
+    expandedKey != null ? positions.find((x) => positionKey(x) === expandedKey) : undefined;
 
   return (
     <div>
@@ -84,12 +74,12 @@ export default function PositionsSection({
         }}
         rows={positions.map((p) => {
           const prot = protectionFor(p.accountId, p.symbol, openOrders, p);
-          const act = canAct(p);
+          const act = canTrade(p);
           const key = positionKey(p);
           const strategy = strategyFor(p.accountId, p.symbol);
           const parts: string[] = [];
-          if (prot.tp != null) parts.push(`止盈 ${prot.tp}${prot.tpCount > 1 ? ` ×${prot.tpCount}` : ""}`);
-          if (prot.sl != null) parts.push(`止损 ${prot.sl}${prot.slCount > 1 ? ` ×${prot.slCount}` : ""}`);
+          if (prot.tp != null) parts.push(`止盈 ${fmtPrice(prot.tp)}${prot.tpCount > 1 ? ` ×${prot.tpCount}` : ""}`);
+          if (prot.sl != null) parts.push(`止损 ${fmtPrice(prot.sl)}${prot.slCount > 1 ? ` ×${prot.slCount}` : ""}`);
           const protectionText = parts.length > 0 ? parts.join(" / ") : "无";
           return [
             <span key="a">
@@ -108,19 +98,19 @@ export default function PositionsSection({
                 {p.side === "long" ? "多" : "空"}
               </Badge>
             </span>,
-            <span key="q" className="num">{p.qty}</span>,
-            <span key="px" className="num">
+            <span key="q">{fmtQty(p.qty)}</span>,
+            <span key="px">
               <span className="block">{fmtPrice(p.entryPrice)}</span>
               <span className="block text-xs text-ds-text-2">{fmtPrice(p.markPrice)}</span>
             </span>,
             <span
               key="p"
-              className={`num ${p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : ""}`}
+              className={p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : ""}
             >
               {p.unrealizedPnl > 0 ? "+" : ""}
               {p.unrealizedPnl.toFixed(2)} {p.currency}
             </span>,
-            <span key="prot" className="num text-ds-text-2">{protectionText}</span>,
+            <span key="prot" className="text-ds-text-2">{protectionText}</span>,
             <span key="ops" className="flex gap-1 justify-center" onClick={(e) => e.stopPropagation()}>
               <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
                 平仓
@@ -128,27 +118,22 @@ export default function PositionsSection({
               <Button variant="ghost" size="sm" disabled={!act} onClick={() => onProtect(p)}>
                 保护
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!act}
-                onClick={() => onToggleExpand(key)}
-              >
+              <Button variant="ghost" size="sm" onClick={() => onToggleExpand(key)}>
                 {expandedKey === key ? "收起" : "展开"}
               </Button>
             </span>,
           ];
         })}
       />
-      <div className="mt-2 text-[12px] text-ds-text-2">
-        平仓按盘口反向 2 bps 的 IOC 限价单发出（仅减仓）；保护挂止盈 / 止损触发单（市价触发、仅减仓）。
-        盘口过期、持仓为 0 或交易所不可交易时，三个按钮不可用。
+      <div className="mt-2 text-xs text-ds-text-3">
+        平仓按盘口反向 2 bps 的 IOC 限价单发出（支持部分减仓、仅减仓）；保护挂止盈 / 止损触发单（仅减仓）。
       </div>
+
       {expanded && (
-        <div className="mt-3">
-          <div className="font-semibold text-ds-text-1 mb-2">
+        <div className="mt-4">
+          <div className="font-semibold text-[13px] text-ds-text-1 mb-2">
             保护单 · {labelOf(expanded.accountId)} {displaySymbol(expanded.symbol)}
-            （{expanded.side === "long" ? "多" : "空"} {Math.abs(expanded.qty)}）
+            （{expanded.side === "long" ? "多" : "空"} {fmtQty(Math.abs(expanded.qty))}）
           </div>
           {(() => {
             const prot = protectionFor(expanded.accountId, expanded.symbol, openOrders, expanded);
@@ -167,8 +152,8 @@ export default function PositionsSection({
                       {tpslLabel(o, expanded) === "tp" ? "止盈" : "止损"}
                     </Badge>
                   </span>,
-                  <span key="px" className="num">{o.triggerPx ?? "—"}</span>,
-                  <span key="q" className="num">{o.quantity}</span>,
+                  <span key="px">{fmtPrice(o.triggerPx)}</span>,
+                  <span key="q">{fmtQty(o.quantity)}</span>,
                   <span key="st">
                     <Badge tone={statusTone(o.status)}>
                       {STATUS_LABEL[o.status] ?? o.status}
@@ -179,7 +164,7 @@ export default function PositionsSection({
                       variant="ghost"
                       size="sm"
                       disabled={cancelingId === (o.orderId || o.clientOrderId)}
-                      onClick={() => onCancelOrder(o)}
+                      onClick={() => setPendingCancel(o)}
                     >
                       {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
                     </Button>
@@ -188,9 +173,32 @@ export default function PositionsSection({
               />
             );
           })()}
-          <div className="mt-2 text-xs text-ds-text-3">策略监控：未设置</div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingCancel != null}
+        title="确认撤单"
+        confirmText="确认撤单"
+        message={
+          pendingCancel && (
+            <div className="space-y-1 text-[13px]">
+              <div>
+                {displaySymbol(pendingCancel.symbol)} · 保护单 触发价 {fmtPrice(pendingCancel.triggerPx)}
+              </div>
+              <div className="text-ds-warn text-xs">撤单后该仓位将失去此笔保护。</div>
+            </div>
+          )
+        }
+        onConfirm={() => {
+          if (pendingCancel) {
+            const o = pendingCancel;
+            setPendingCancel(null);
+            onCancelOrder(o);
+          }
+        }}
+        onCancel={() => setPendingCancel(null)}
+      />
     </div>
   );
 }

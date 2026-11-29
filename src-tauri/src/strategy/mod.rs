@@ -39,6 +39,96 @@ pub struct LegRef {
     pub symbol: String,
 }
 
+fn default_max_failures() -> u32 {
+    3
+}
+
+fn default_mode() -> String {
+    "manual".to_string()
+}
+
+/// One configurable field in a strategy's schema (rendered dynamically
+/// by the Strategy Drawer).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyFieldSchema {
+    pub key: String,
+    pub label: String,
+    pub group: String,
+    /// `"number"` | `"boolean"`.
+    pub field_type: String,
+    pub default_value: serde_json::Value,
+    pub unit: Option<String>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub optional: bool,
+    pub hint: Option<String>,
+}
+
+/// Self-describing strategy plugin metadata (StrategyPage renders
+/// strategy-specific signal fields from this list).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategySchema {
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub supports_calibration: bool,
+    pub fields: Vec<StrategyFieldSchema>,
+}
+
+/// Built-in strategy schemas (`spread` and `spread_instant`).
+pub fn strategy_schemas() -> Vec<StrategySchema> {
+    let num = |key: &str,
+               label: &str,
+               group: &str,
+               default: f64,
+               unit: Option<&str>,
+               min: Option<f64>,
+               max: Option<f64>,
+               optional: bool,
+               hint: Option<&str>| StrategyFieldSchema {
+        key: key.to_string(),
+        label: label.to_string(),
+        group: group.to_string(),
+        field_type: "number".to_string(),
+        default_value: serde_json::json!(default),
+        unit: unit.map(str::to_string),
+        min,
+        max,
+        optional,
+        hint: hint.map(str::to_string),
+    };
+    vec![
+        StrategySchema {
+            kind: "spread".to_string(),
+            name: "价差均值回归".to_string(),
+            description: "监控双腿盘口溢价，偏离中轴并持续设定时间后双腿 IOC 同步开平仓。".to_string(),
+            supports_calibration: true,
+            fields: vec![
+                num("midlineBps", "中轴溢价", "signal", 0.0, Some("bps"), None, None, false, Some("手动模式可先录数据校准；自动模式由 24h 滚动中位数自动计算")),
+                num("upperBps", "上轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("卖 A 买 B 触发阈值（不含手续费）")),
+                num("lowerBps", "下轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("买 A 卖 B 触发阈值（不含手续费）")),
+                num("persistSec", "持续时间", "signal", 0.0, Some("秒"), Some(0.0), None, false, Some("信号需连续保持该时长才触发")),
+                num("takeFraction", "吃单比例", "signal", 0.5, None, Some(0.01), Some(1.0), false, Some("按盘口可成交深度的该比例下单")),
+            ],
+        },
+        StrategySchema {
+            kind: "spread_instant".to_string(),
+            name: "即时价差套利".to_string(),
+            description: "A 腿 Post-Only 挂单，成交后 B 腿立即 IOC 对冲吃单。".to_string(),
+            supports_calibration: false,
+            fields: vec![
+                num("enterBps", "触发净价差", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("扣除双腿手续费后的最小套利空间")),
+                num("fillTimeoutMs", "挂单超时", "signal", 1500.0, Some("ms"), Some(100.0), None, false, Some("Post-Only 挂单最长等待时间，超时即撤")),
+                num("slippageBps", "对冲滑点保护", "signal", 50.0, Some("bps"), Some(0.0), None, false, Some("B 腿 IOC 对冲的最大滑点容忍")),
+                num("sizeBase", "单次数量（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按保证金 × 杠杆 / 价格自动换算")),
+                num("maxPositionBase", "最大持仓（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按配对数 × 单次数量自动计算")),
+            ],
+        },
+    ]
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +144,11 @@ pub struct SpreadParams {
     pub max_notional_usd: f64,
     pub fee_bps_a: f64,
     pub fee_bps_b: f64,
+    /// Optional unified fee aliases (fall back to `fee_bps_a`/`fee_bps_b`).
+    #[serde(default)]
+    pub fee_a_bps: Option<f64>,
+    #[serde(default)]
+    pub fee_b_bps: Option<f64>,
     /// Take-profit / stop-loss distance from the fill price, in bps.
     /// 0 = disabled (no protection order for that side).
     pub tp_bps: f64,
@@ -62,10 +157,10 @@ pub struct SpreadParams {
     /// strategy kinds; the per-order notional is margin * leverage.
     #[serde(default)]
     pub margin_per_leg_usd: f64,
-    /// Leverage for leg A (>= 1).
+    /// Leverage for leg A (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_a: f64,
-    /// Leverage for leg B (>= 1).
+    /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
     /// How many pairs may be open at once (>= 1).
@@ -80,6 +175,9 @@ pub struct SpreadParams {
     /// Percent of the position to close when the profit target hits.
     #[serde(default)]
     pub profit_close_pct: f64,
+    /// Consecutive order failures that auto-disable this strategy (0 = off).
+    #[serde(default = "default_max_failures")]
+    pub max_consecutive_failures: u32,
 }
 
 impl SpreadParams {
@@ -92,6 +190,14 @@ impl SpreadParams {
     pub fn per_leg_notional_cap(&self, leverage: f64) -> f64 {
         self.margin_per_leg_usd * leverage * self.pairs
     }
+
+    pub fn effective_fee_a(&self) -> f64 {
+        self.fee_a_bps.unwrap_or(self.fee_bps_a)
+    }
+
+    pub fn effective_fee_b(&self) -> f64 {
+        self.fee_b_bps.unwrap_or(self.fee_bps_b)
+    }
 }
 
 /// One persisted strategy instance.
@@ -100,6 +206,12 @@ impl SpreadParams {
 pub struct StrategyInstance {
     pub id: String,
     pub kind: String,
+    /// `"manual"` (user picks legs) | `"auto"` (runner picks top ranked common symbol).
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// Locked base symbol in auto mode while holding a position.
+    #[serde(default)]
+    pub active_symbol: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
@@ -123,6 +235,8 @@ pub struct StrategyInstance {
 pub struct SaveStrategyInput {
     pub id: Option<String>,
     pub kind: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
@@ -155,6 +269,8 @@ pub struct StrategyStats {
     pub last_error: Option<String>,
     pub last_skip: Option<String>,
     pub profit_taken: bool,
+    pub consecutive_failures: u32,
+    pub status_note: Option<String>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -167,6 +283,8 @@ pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
 pub struct StrategyView {
     pub id: String,
     pub kind: String,
+    pub mode: String,
+    pub active_symbol: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
@@ -177,6 +295,7 @@ pub struct StrategyView {
     pub created_at: i64,
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub status_note: Option<String>,
     pub orders_placed: usize,
 }
 
@@ -197,6 +316,7 @@ pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String>
             let mut changed = false;
             for inst in &mut list {
                 let p = &mut inst.params;
+                let is_auto = inst.mode == "auto";
                 if p.margin_per_leg_usd == 0.0 && p.max_notional_usd > 0.0 {
                     if p.leverage_a == 0.0 {
                         p.leverage_a = 1.0;
@@ -207,11 +327,11 @@ pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String>
                     p.margin_per_leg_usd = p.max_notional_usd / p.leverage_a;
                     changed = true;
                 }
-                if p.leverage_a == 0.0 {
+                if !is_auto && p.leverage_a == 0.0 {
                     p.leverage_a = 1.0;
                     changed = true;
                 }
-                if p.leverage_b == 0.0 {
+                if !is_auto && p.leverage_b == 0.0 {
                     p.leverage_b = 1.0;
                     changed = true;
                 }
@@ -237,7 +357,7 @@ fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), St
     db.set_setting(SETTINGS_KEY, &raw)
 }
 
-fn validate_params(p: &SpreadParams) -> Result<(), String> {
+fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     for (v, name) in [
         (p.midline_bps, "midline_bps"),
         (p.upper_bps, "upper_bps"),
@@ -258,6 +378,13 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
+        }
+    }
+    for (opt, name) in [(p.fee_a_bps, "fee_a_bps"), (p.fee_b_bps, "fee_b_bps")] {
+        if let Some(v) = opt {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{name} 必须为非负有限数值"));
+            }
         }
     }
     if p.upper_bps <= 0.0 {
@@ -283,7 +410,13 @@ fn validate_params(p: &SpreadParams) -> Result<(), String> {
     if p.margin_per_leg_usd <= 0.0 {
         return Err("保证金必须大于 0".to_string());
     }
-    if p.leverage_a < 1.0 || p.leverage_b < 1.0 {
+    if mode == "auto" {
+        if (p.leverage_a != 0.0 && p.leverage_a < 1.0)
+            || (p.leverage_b != 0.0 && p.leverage_b < 1.0)
+        {
+            return Err("自动模式下杠杆可填 0（自动最大）或 >= 1".to_string());
+        }
+    } else if p.leverage_a < 1.0 || p.leverage_b < 1.0 {
         return Err("杠杆必须大于等于 1".to_string());
     }
     if p.pairs < 1.0 {
@@ -312,11 +445,11 @@ fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
             return Err(format!("{name} 必须是有限数值"));
         }
     }
-    if p.size_base <= 0.0 {
-        return Err("size_base 必须大于 0".to_string());
+    if p.size_base < 0.0 {
+        return Err("size_base 不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
     }
-    if p.max_position_base <= 0.0 {
-        return Err("max_position_base 必须大于 0，否则不下单".to_string());
+    if p.max_position_base < 0.0 {
+        return Err("max_position_base 不能小于 0（0 表示按配对数自动计算）".to_string());
     }
     if p.enter_bps <= 0.0 {
         return Err("enter_bps 必须大于 0".to_string());
@@ -372,13 +505,21 @@ pub fn save_strategy(
     sync: &SyncManager,
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
+    let mode = if input.mode.is_empty() {
+        "manual".to_string()
+    } else {
+        input.mode.clone()
+    };
+    if mode != "manual" && mode != "auto" {
+        return Err(format!("未知策略模式：{mode}（仅支持 manual 或 auto）"));
+    }
     match input.kind.as_str() {
-        "spread" => validate_params(&input.params)?,
+        "spread" => validate_params(&input.params, &mode)?,
         "spread_instant" => {
             // The shared left-column fields (margin / leverage /
             // pairs / profit) live in `params` for both kinds; the
             // spread-only fields sit at their defaults for instant.
-            validate_params(&input.params)?;
+            validate_params(&input.params, &mode)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -389,20 +530,19 @@ pub fn save_strategy(
     validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
     let mut list = load_strategies(db)?;
     let now = now_ms();
-    let (id, created_at) = match &input.id {
+    let (id, created_at, prev_active) = match &input.id {
         Some(id) if !id.is_empty() => {
-            let created = list
-                .iter()
-                .find(|s| &s.id == id)
-                .map(|s| s.created_at)
-                .unwrap_or(now);
-            (id.clone(), created)
+            let prev = list.iter().find(|s| &s.id == id);
+            (
+                id.clone(),
+                prev.map(|s| s.created_at).unwrap_or(now),
+                prev.and_then(|s| s.active_symbol.clone()),
+            )
         }
-        _ => (uuid::Uuid::new_v4().to_string(), now),
+        _ => (uuid::Uuid::new_v4().to_string(), now, None),
     };
-    let warning = if input.params.midline_bps == 0.0
-        && (input.params.fee_bps_a + input.params.fee_bps_b) > 0.0
-    {
+    let fees = input.params.effective_fee_a() + input.params.effective_fee_b();
+    let warning = if mode == "manual" && input.params.midline_bps == 0.0 && fees > 0.0 {
         Some("midline 未标定，建议先录数据校准".to_string())
     } else {
         None
@@ -410,6 +550,8 @@ pub fn save_strategy(
     let instance = StrategyInstance {
         id,
         kind: input.kind,
+        mode,
+        active_symbol: prev_active,
         leg_a: input.leg_a,
         leg_b: input.leg_b,
         params: input.params,
@@ -469,6 +611,71 @@ pub fn residual_position_warn(
     } else {
         None
     }
+}
+
+/// Persist the locked active symbol for an auto-mode strategy.
+pub fn update_active_symbol(
+    db: &DataEngine,
+    id: &str,
+    active_symbol: Option<String>,
+    leg_a_symbol: Option<String>,
+    leg_b_symbol: Option<String>,
+) -> Result<(), String> {
+    let mut list = load_strategies(db)?;
+    let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    if slot.active_symbol != active_symbol {
+        slot.active_symbol = active_symbol;
+        changed = true;
+    }
+    if let Some(sa) = leg_a_symbol {
+        if slot.leg_a.symbol != sa {
+            slot.leg_a.symbol = sa;
+            changed = true;
+        }
+    }
+    if let Some(sb) = leg_b_symbol {
+        if slot.leg_b.symbol != sb {
+            slot.leg_b.symbol = sb;
+            changed = true;
+        }
+    }
+    if changed {
+        store_strategies(db, &list)?;
+    }
+    Ok(())
+}
+
+/// Disable all enabled strategy instances in SQLite and release their
+/// pinned streams. Returns the number of instances disabled.
+pub fn disable_all_strategies_in_db(
+    db: &DataEngine,
+    streams: &RealtimeEngine,
+) -> Result<usize, String> {
+    let mut list = load_strategies(db)?;
+    let mut count = 0usize;
+    let mut to_release = Vec::new();
+    for inst in &mut list {
+        if inst.enabled {
+            inst.enabled = false;
+            count += 1;
+            if !inst.leg_a.symbol.is_empty() {
+                to_release.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
+            }
+            if !inst.leg_b.symbol.is_empty() {
+                to_release.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
+            }
+        }
+    }
+    if count > 0 {
+        store_strategies(db, &list)?;
+        if !to_release.is_empty() {
+            streams.release_pinned(to_release);
+        }
+    }
+    Ok(count)
 }
 
 /// Flip one instance's enabled flag (what the runner's disable path
@@ -538,6 +745,8 @@ pub fn list_strategy_views(
             StrategyView {
                 id: s.id.clone(),
                 kind: s.kind.clone(),
+                mode: s.mode.clone(),
+                active_symbol: s.active_symbol.clone(),
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
@@ -547,6 +756,7 @@ pub fn list_strategy_views(
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
+                status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
             }
         })
@@ -853,6 +1063,8 @@ pub(crate) mod testkit {
             max_notional_usd: 5000.0,
             fee_bps_a: 0.0,
             fee_bps_b: 0.0,
+            fee_a_bps: None,
+            fee_b_bps: None,
             tp_bps: 0.0,
             sl_bps: 0.0,
             margin_per_leg_usd: 5000.0,
@@ -861,6 +1073,7 @@ pub(crate) mod testkit {
             pairs: 1.0,
             profit_target_pct: 0.0,
             profit_close_pct: 100.0,
+            max_consecutive_failures: 3,
         }
     }
 
@@ -868,6 +1081,7 @@ pub(crate) mod testkit {
         SaveStrategyInput {
             id: None,
             kind: "spread".to_string(),
+            mode: "manual".to_string(),
             leg_a: LegRef {
                 account_id: "acc-a".to_string(),
                 exchange_id: "hyperliquid".to_string(),
@@ -1116,6 +1330,8 @@ mod tests {
         let inst = StrategyInstance {
             id: "strat-del".to_string(),
             kind: input.kind,
+            mode: "manual".to_string(),
+            active_symbol: None,
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
@@ -1192,5 +1408,35 @@ mod tests {
         assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
         let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
         assert!(raw.contains("marginPerLegUsd"), "{raw}");
+    }
+
+    #[test]
+    fn strategy_schemas_exposes_spread_and_instant_without_skew() {
+        let schemas = strategy_schemas();
+        assert_eq!(schemas.len(), 2);
+        let spread = schemas.iter().find(|s| s.kind == "spread").unwrap();
+        assert!(spread.supports_calibration);
+        let instant = schemas.iter().find(|s| s.kind == "spread_instant").unwrap();
+        assert!(!instant.supports_calibration);
+        for s in &schemas {
+            assert!(
+                s.fields.iter().all(|f| !f.key.to_lowercase().contains("skew")),
+                "no inventory skew field allowed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_all_strategies_disables_and_releases_streams() {
+        let (db, _dir) = testkit::temp_db();
+        let sync = connected_sync(&db);
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        save_strategy(&db, &sync, testkit::input()).unwrap();
+        save_strategy(&db, &sync, testkit::instant_input()).unwrap();
+        let disabled = disable_all_strategies_in_db(&db, &streams).unwrap();
+        assert_eq!(disabled, 2);
+        assert!(load_strategies(&db).unwrap().iter().all(|s| !s.enabled));
     }
 }

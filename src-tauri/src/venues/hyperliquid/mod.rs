@@ -222,6 +222,7 @@ impl Venue for HyperliquidVenue {
             trading: true,
             trigger_orders: true,
             account_ws: true,
+            set_leverage: true,
         }
     }
 

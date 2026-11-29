@@ -412,10 +412,9 @@ impl AsterdexAdapter {
         }
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, balance)) => {
+            Ok((snap, _)) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.bus.publish(AppEvent::Balance(balance));
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
@@ -525,6 +524,9 @@ impl ExchangeAdapter for AsterdexAdapter {
     }
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         self.query_fills_v3(cloid).await
+    }
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_v3(symbol, leverage).await
     }
 
     async fn run(&self) {
@@ -847,5 +849,19 @@ mod tests {
         );
         assert!(matches!(e, VenueError::Transport(_)));
         assert!(!e.pre_send());
+        // Leverage param error (-4028) → Rejected{code, msg}.
+        let e = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":-4028,"msg":"Leverage 200 is not valid"}"#,
+            "/fapi/v3/leverage",
+        );
+        assert_eq!(
+            e,
+            VenueError::Rejected {
+                code: Some(-4028),
+                msg: "Leverage 200 is not valid".to_string(),
+            }
+        );
+        assert!(e.pre_send());
     }
 }

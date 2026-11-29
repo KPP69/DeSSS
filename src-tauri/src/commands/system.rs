@@ -38,30 +38,21 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         loop {
             match rx.recv().await {
                 Ok(ev) => match ev {
-                    crate::bus::AppEvent::Tick(t) => {
-                        let _ = handle.emit("market://tick", t);
-                    }
-                    crate::bus::AppEvent::Balance(b) => {
-                        let _ = handle.emit("account://balance", b);
-                    }
                     crate::bus::AppEvent::Book(b) => {
                         let _ = handle.emit("market://book", b);
                     }
                     crate::bus::AppEvent::AccountLive(a) => {
                         let _ = handle.emit("account://live", a);
                     }
-                    crate::bus::AppEvent::Log {
-                        level,
-                        source,
-                        message,
-                        ts,
-                    } => {
-                        let _=handle.emit("app://log", serde_json::json!({"level":level,"source":source,"message":message,"ts":ts}));
+                    crate::bus::AppEvent::OrderUpdate(o) => {
+                        let _ = handle.emit("order://update", o);
+                    }
+                    crate::bus::AppEvent::Log(line) => {
+                        let _ = handle.emit("app://log", line);
                     }
                     crate::bus::AppEvent::CatalogUpdated => {
                         let _ = handle.emit("catalog://updated", ());
                     }
-                    _ => {}
                 },
                 // A burst (book flood) must lag the forwarder, never kill
                 // it: dropping the loop here used to silence the console

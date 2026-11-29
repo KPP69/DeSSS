@@ -22,8 +22,15 @@ impl DataEngine {
         )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-             CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, symbol TEXT, side TEXT, qty REAL, status TEXT, ts INTEGER);
-             CREATE TABLE IF NOT EXISTS ticks(symbol TEXT, last REAL, ts INTEGER);
+             CREATE TABLE IF NOT EXISTS order_history(
+               id TEXT PRIMARY KEY,
+               account_id TEXT NOT NULL,
+               exchange_id TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               updated_at INTEGER NOT NULL,
+               payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_order_history_updated ON order_history(updated_at DESC);
              CREATE TABLE IF NOT EXISTS instruments(
                exchange_id TEXT NOT NULL,
                symbol TEXT NOT NULL,
@@ -115,5 +122,66 @@ impl DataEngine {
         )
         .map_err(|e| format!("保存设置失败：{e}"))?;
         Ok(())
+    }
+
+    /// Persist (upsert) one order record into `order_history`. Best-effort:
+    /// logs a warning on failure rather than disrupting order execution.
+    pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
+        let Ok(payload) = serde_json::to_string(o) else {
+            return;
+        };
+        let conn = self.lock();
+        if let Err(e) = conn.execute(
+            "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               account_id = excluded.account_id,
+               exchange_id = excluded.exchange_id,
+               symbol = excluded.symbol,
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json",
+            params![
+                o.client_order_id,
+                o.account_id,
+                o.exchange_id,
+                o.symbol,
+                o.updated_at,
+                payload
+            ],
+        ) {
+            tracing::warn!("[order_history] save failed for {}: {e}", o.client_order_id);
+        }
+    }
+
+    /// Load up to `limit` most recently updated order records from SQLite.
+    pub fn load_order_history(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
+        let conn = self.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            if let Ok(info) = serde_json::from_str::<crate::core::types::OrderInfo>(&row) {
+                out.push(info);
+            }
+        }
+        out
+    }
+
+    /// Delete `order_history` rows older than `keep_days`.
+    pub fn prune_order_history(&self, keep_days: i64) {
+        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let conn = self.lock();
+        if let Err(e) = conn.execute(
+            "DELETE FROM order_history WHERE updated_at < ?1",
+            params![cutoff],
+        ) {
+            tracing::warn!("[order_history] prune failed: {e}");
+        }
     }
 }
