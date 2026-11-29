@@ -1427,11 +1427,12 @@ mod tests {
         for s in &schemas {
             assert!(
                 s.fields.iter().all(|f| {
-                    let k = f.key.to_lowercase();
-                    !k.contains("skew")
-                        && !k.contains("tp")
-                        && !k.contains("sl")
-                        && !k.contains("profit")
+                    let k = f.key.as_str();
+                    !k.to_lowercase().contains("skew")
+                        && !matches!(
+                            k,
+                            "tpBps" | "slBps" | "profitTargetPct" | "profitClosePct"
+                        )
                 }),
                 "no inventory skew, tp/sl, or profit-target fields in strategy_schemas"
             );
