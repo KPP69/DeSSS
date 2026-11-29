@@ -48,3 +48,5 @@ jobs:
       - run: python scripts/gen_icon.py
       - run: npm run build
       - run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
