@@ -32,6 +32,17 @@ body {
   font-family: "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
 }
 
+/* Remove browser default up/down spin arrows on number inputs. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
