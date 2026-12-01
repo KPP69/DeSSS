@@ -34,6 +34,12 @@ pub struct OrderStore {
     /// userFills copy of the same execution is recognised by
     /// (oid, size, 0). Cleared by the next snapshot (§5).
     applied_fills: std::sync::Mutex<HashMap<String, HashSet<AppliedFillKey>>>,
+    /// C6: trade-id fill dedup per account: (order_id, trade_id).
+    /// Cleared on `note_snapshot`.
+    applied_fill_ids: std::sync::Mutex<HashMap<String, HashSet<(String, String)>>>,
+    /// C6: monotonic cumulative filled qty per (account_id, order_id)
+    /// for non-numeric order IDs and partial fills. Cleared on `note_snapshot`.
+    applied_cum_fills: std::sync::Mutex<HashMap<(String, String), f64>>,
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
@@ -48,6 +54,8 @@ impl OrderStore {
             fills: RwLock::new(HashMap::new()),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
+            applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
+            applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             db: None,
             bus: None,
@@ -66,6 +74,8 @@ impl OrderStore {
             fills: RwLock::new(HashMap::new()),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
+            applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
+            applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             db: Some(db),
             bus: Some(bus),
@@ -88,21 +98,33 @@ impl OrderStore {
     }
 
     fn evict_old_terminal_orders(&self) {
-        let Ok(mut m) = self.orders.write() else {
-            return;
+        let evicted: Vec<String> = {
+            let Ok(mut m) = self.orders.write() else {
+                return;
+            };
+            let mut terminal: Vec<(String, i64)> = m
+                .iter()
+                .filter(|(_, o)| o.status.is_terminal())
+                .map(|(k, o)| (k.clone(), o.updated_at))
+                .collect();
+            if terminal.len() <= MAX_TERMINAL_ORDERS {
+                return;
+            }
+            terminal.sort_by_key(|(_, ts)| *ts);
+            let to_drop = terminal.len() - MAX_TERMINAL_ORDERS;
+            let mut dropped = Vec::with_capacity(to_drop);
+            for (key, _) in terminal.into_iter().take(to_drop) {
+                m.remove(&key);
+                dropped.push(key);
+            }
+            dropped
         };
-        let mut terminal: Vec<(String, i64)> = m
-            .iter()
-            .filter(|(_, o)| o.status.is_terminal())
-            .map(|(k, o)| (k.clone(), o.updated_at))
-            .collect();
-        if terminal.len() <= MAX_TERMINAL_ORDERS {
-            return;
-        }
-        terminal.sort_by_key(|(_, ts)| *ts);
-        let to_drop = terminal.len() - MAX_TERMINAL_ORDERS;
-        for (key, _) in terminal.into_iter().take(to_drop) {
-            m.remove(&key);
+        if !evicted.is_empty() {
+            if let Ok(mut f) = self.fills.write() {
+                for key in evicted {
+                    f.remove(&key);
+                }
+            }
         }
     }
 
@@ -126,6 +148,37 @@ impl OrderStore {
         true
     }
 
+    /// C6: dedup a fill by `(order_id, trade_id)` for `account_id`.
+    /// Returns true on first sight, false on duplicate. Cleared on `note_snapshot`.
+    pub fn note_applied_fill_id(&self, account_id: &str, order_id: &str, trade_id: &str) -> bool {
+        let Ok(mut m) = self.applied_fill_ids.lock() else {
+            return false;
+        };
+        m.entry(account_id.to_string())
+            .or_default()
+            .insert((order_id.to_string(), trade_id.to_string()))
+    }
+
+    /// C6: track monotonic cumulative filled qty per `(account_id, order_id)`
+    /// and return the newly filled increment `(cum_qty - prev).max(0.0)`.
+    /// Cleared on `note_snapshot`.
+    pub fn note_applied_cum_fill(&self, account_id: &str, order_id: &str, cum_qty: f64) -> f64 {
+        if !cum_qty.is_finite() || cum_qty <= 0.0 {
+            return 0.0;
+        }
+        let Ok(mut m) = self.applied_cum_fills.lock() else {
+            return 0.0;
+        };
+        let entry = m
+            .entry((account_id.to_string(), order_id.to_string()))
+            .or_insert(0.0);
+        let delta = (cum_qty - *entry).max(0.0);
+        if delta > 0.0 {
+            *entry = cum_qty;
+        }
+        delta
+    }
+
     /// D10 §4: only apply fills received after the latest snapshot.
     /// A fill received before it is already inside it.
     pub fn fill_fresh(&self, account_id: &str, now: Instant) -> bool {
@@ -141,16 +194,32 @@ impl OrderStore {
         if let Ok(mut m) = self.applied_fills.lock() {
             m.remove(account_id);
         }
+        if let Ok(mut m) = self.applied_fill_ids.lock() {
+            m.remove(account_id);
+        }
+        if let Ok(mut m) = self.applied_cum_fills.lock() {
+            m.retain(|(acc, _), _| acc != account_id);
+        }
         if let Ok(mut m) = self.last_snapshot_at.lock() {
             m.insert(account_id.to_string(), now);
         }
     }
 
     pub fn insert(&self, info: OrderInfo) {
+        let mut updated = false;
         if let Ok(mut m) = self.orders.write() {
-            m.insert(info.client_order_id.clone(), info.clone());
+            let blocked = m
+                .get(&info.client_order_id)
+                .map(|existing| existing.status.is_terminal())
+                .unwrap_or(false);
+            if !blocked {
+                m.insert(info.client_order_id.clone(), info.clone());
+                updated = true;
+            }
         }
-        self.after_order_change(&info);
+        if updated {
+            self.after_order_change(&info);
+        }
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
@@ -368,42 +437,49 @@ impl OrderStore {
     /// the store has no such order (placed outside this app) it is
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
-        let result = if let Ok(mut m) = self.orders.write() {
+        let (result, changed) = if let Ok(mut m) = self.orders.write() {
             if let Some(stored) = m.get_mut(&queried.client_order_id) {
-                // Keep the original intent's price/qty when the query
-                // cannot see them (unknownOid never reaches here).
-                let mut merged = queried.clone();
-                if merged.quantity == 0.0 {
-                    merged.quantity = stored.quantity;
+                // C5: terminal state is immutable — never overwrite a terminal record.
+                if stored.status.is_terminal() {
+                    (stored.clone(), false)
+                } else {
+                    // Keep the original intent's price/qty when the query
+                    // cannot see them (unknownOid never reaches here).
+                    let mut merged = queried.clone();
+                    if merged.quantity == 0.0 {
+                        merged.quantity = stored.quantity;
+                    }
+                    // Origin is local bookkeeping, never exchange state:
+                    // a query result must not overwrite it (a strategy
+                    // order stays "strategy:<id>" after reconciliation).
+                    merged.origin = stored.origin.clone();
+                    // Same for the trigger fields: the exchange may not
+                    // report tp/sl (plain openOrders gives "Trigger
+                    // Market"), but the placement intent knew them.
+                    if merged.trigger_px.is_none() {
+                        merged.trigger_px = stored.trigger_px;
+                    }
+                    if merged.tpsl.is_none() {
+                        merged.tpsl = stored.tpsl.clone();
+                    }
+                    // F4: leaving Unresolved for a terminal state clears
+                    // the strike entry, whatever path applied the update.
+                    if stored.status == OrderStatus::Unresolved && merged.status.is_terminal() {
+                        self.clear_unknown_oid(&queried.client_order_id);
+                    }
+                    *stored = merged.clone();
+                    (merged, true)
                 }
-                // Origin is local bookkeeping, never exchange state:
-                // a query result must not overwrite it (a strategy
-                // order stays "strategy:<id>" after reconciliation).
-                merged.origin = stored.origin.clone();
-                // Same for the trigger fields: the exchange may not
-                // report tp/sl (plain openOrders gives "Trigger
-                // Market"), but the placement intent knew them.
-                if merged.trigger_px.is_none() {
-                    merged.trigger_px = stored.trigger_px;
-                }
-                if merged.tpsl.is_none() {
-                    merged.tpsl = stored.tpsl.clone();
-                }
-                // F4: leaving Unresolved for a terminal state clears
-                // the strike entry, whatever path applied the update.
-                if stored.status == OrderStatus::Unresolved && merged.status.is_terminal() {
-                    self.clear_unknown_oid(&queried.client_order_id);
-                }
-                *stored = merged.clone();
-                merged
             } else {
                 m.insert(queried.client_order_id.clone(), queried.clone());
-                queried.clone()
+                (queried.clone(), true)
             }
         } else {
-            queried.clone()
+            (queried.clone(), false)
         };
-        self.after_order_change(&result);
+        if changed {
+            self.after_order_change(&result);
+        }
         result
     }
 }
@@ -481,5 +557,53 @@ mod tests {
         assert!(capped.get("t-504").is_some(), "newest terminal order kept");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_orders_are_immutable_and_fills_evict_with_orders() {
+        let store = OrderStore::new();
+        let filled = sample_order("ord-1", OrderStatus::Filled, 100);
+        store.insert(filled);
+        // Attempt to overwrite terminal Filled with Open via insert or apply_query -> ignored.
+        let open_again = sample_order("ord-1", OrderStatus::Open, 200);
+        store.insert(open_again.clone());
+        assert_eq!(store.get("ord-1").unwrap().status, OrderStatus::Filled);
+        let res = store.apply_query(&open_again);
+        assert_eq!(res.status, OrderStatus::Filled);
+
+        // Fill dedup by trade_id and monotonic cumulative fill qty.
+        assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
+        assert!(!store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
+        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.4), 0.4);
+        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.4), 0.0);
+        assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.0) - 0.6).abs() < 1e-12);
+        store.note_snapshot("acc-1", Instant::now());
+        assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
+        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.2), 0.2);
+
+        // Eviction also removes associated fills.
+        let capped = OrderStore::new();
+        for i in 0..505 {
+            let cloid = format!("e-{i}");
+            capped.record_fills(
+                &cloid,
+                vec![TradeInfo {
+                    trade_id: format!("tr-{i}"),
+                    exchange_id: "hyperliquid".into(),
+                    order_id: format!("oid-{i}"),
+                    client_order_id: cloid.clone(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    price: 90_000.0,
+                    quantity: 0.1,
+                    fee: Some(0.0),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: 1_000 + i as i64,
+                }],
+            );
+            capped.insert(sample_order(&cloid, OrderStatus::Filled, 1_000 + i as i64));
+        }
+        assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
     }
 }

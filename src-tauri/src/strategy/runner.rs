@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 
-use crate::core::precision::to_decimal;
-use crate::core::types::OrderInfo;
+use crate::core::precision::{is_flat, to_decimal};
+use crate::core::types::{OrderInfo, ShutdownBarrier};
 use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
@@ -53,6 +53,8 @@ pub struct RunnerDeps {
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
     pub active_instant: Arc<Mutex<HashSet<String>>>,
+    /// Graceful shutdown barrier (drained on `RunEvent::Exit`).
+    pub shutdown: Arc<ShutdownBarrier>,
 }
 
 impl RunnerDeps {
@@ -65,6 +67,7 @@ impl RunnerDeps {
             last_success: Default::default(),
             recorder: Default::default(),
             active_instant: Default::default(),
+            shutdown: ShutdownBarrier::new(),
         }
     }
 }
@@ -94,7 +97,13 @@ pub async fn run(deps: RunnerDeps) {
     let mut tick = tokio::time::interval(Duration::from_millis(ROUND_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if deps.shutdown.is_stopping() {
+            break;
+        }
         tick.tick().await;
+        if deps.shutdown.is_stopping() {
+            break;
+        }
         run_round(&deps, now_ms()).await;
     }
 }
@@ -102,6 +111,9 @@ pub async fn run(deps: RunnerDeps) {
 /// One round over all enabled spread instances. Testable directly:
 /// the tests drive this with a fake adapter and injected books.
 pub async fn run_round(deps: &RunnerDeps, now: i64) {
+    if deps.shutdown.is_stopping() {
+        return;
+    }
     let instances = match load_strategies(&deps.db) {
         Ok(v) => v,
         Err(e) => {
@@ -116,6 +128,9 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     // Run instances concurrently so a slow maker-hedge wait on one
     // instant strategy never starves other instances in the round.
     join_all(enabled.into_iter().map(|inst| async move {
+        let Some(_inflight) = deps.shutdown.enter() else {
+            return;
+        };
         let Some(effective) = resolve_auto_instance(deps, &inst, now) else {
             return;
         };
@@ -181,33 +196,65 @@ fn resolve_auto_instance(
         return Some(inst.clone());
     }
     // Check whether an existing auto-locked symbol still holds a position.
+    // Never treat unreadable / disconnected / degraded / stale accounts as flat!
     if inst.active_symbol.is_some()
         && !inst.leg_a.symbol.is_empty()
         && !inst.leg_b.symbol.is_empty()
     {
-        let holding_a = live_of(&deps.exec, &inst.leg_a.account_id)
-            .and_then(|l| {
-                let step = spec_for(&deps.exec, &inst.leg_a)
-                    .map(|s| s.step_size)
-                    .unwrap_or(0.0);
-                Some(net_qty(&l, &inst.leg_a.symbol).abs() >= step.max(1e-12))
-            })
-            .unwrap_or(false);
-        let holding_b = live_of(&deps.exec, &inst.leg_b.account_id)
-            .and_then(|l| {
-                let step = spec_for(&deps.exec, &inst.leg_b)
-                    .map(|s| s.step_size)
-                    .unwrap_or(0.0);
-                Some(net_qty(&l, &inst.leg_b.symbol).abs() >= step.max(1e-12))
-            })
-            .unwrap_or(false);
+        let (Some(live_a), Some(live_b)) = (
+            live_of(&deps.exec, &inst.leg_a.account_id),
+            live_of(&deps.exec, &inst.leg_b.account_id),
+        ) else {
+            skip(deps, inst, "自动模式：账户快照不可读，保持标的锁定");
+            return None;
+        };
+        if live_a.status != "connected"
+            || live_b.status != "connected"
+            || live_a.degraded
+            || live_b.degraded
+            || now - live_a.ts > POSITION_STALE_MS
+            || now - live_b.ts > POSITION_STALE_MS
+        {
+            skip(deps, inst, "自动模式：账户未就绪或持仓陈旧，保持标的锁定");
+            return None;
+        }
+        let step_a = spec_for(&deps.exec, &inst.leg_a)
+            .map(|s| s.step_size)
+            .unwrap_or(0.0);
+        let step_b = spec_for(&deps.exec, &inst.leg_b)
+            .map(|s| s.step_size)
+            .unwrap_or(0.0);
+        let holding_a = !is_flat(net_qty(&live_a, &inst.leg_a.symbol), step_a);
+        let holding_b = !is_flat(net_qty(&live_b, &inst.leg_b.symbol), step_b);
         if holding_a || holding_b {
             let mut locked = inst.clone();
+            let auto_lev = {
+                let lev_a = deps
+                    .exec
+                    .catalog
+                    .search(&locked.leg_a.symbol, std::slice::from_ref(&locked.leg_a.exchange_id))
+                    .into_iter()
+                    .find(|r| r.symbol == locked.leg_a.symbol)
+                    .and_then(|r| r.max_leverage);
+                let lev_b = deps
+                    .exec
+                    .catalog
+                    .search(&locked.leg_b.symbol, std::slice::from_ref(&locked.leg_b.exchange_id))
+                    .into_iter()
+                    .find(|r| r.symbol == locked.leg_b.symbol)
+                    .and_then(|r| r.max_leverage);
+                match (lev_a, lev_b) {
+                    (Some(a), Some(b)) => a.min(b).max(1.0),
+                    (Some(a), None) => a.max(1.0),
+                    (None, Some(b)) => b.max(1.0),
+                    (None, None) => 1.0,
+                }
+            };
             if locked.params.leverage_a <= 0.0 {
-                locked.params.leverage_a = 1.0;
+                locked.params.leverage_a = auto_lev;
             }
             if locked.params.leverage_b <= 0.0 {
-                locked.params.leverage_b = 1.0;
+                locked.params.leverage_b = auto_lev;
             }
             if locked.kind == "spread" {
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
@@ -225,7 +272,7 @@ fn resolve_auto_instance(
             );
             return Some(locked);
         }
-        // Flat again: release lock.
+        // Confirmed flat on both healthy legs: release lock.
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
     }
 
@@ -260,9 +307,54 @@ fn resolve_auto_instance(
         out
     };
 
+    // Guard against async `Unresolved` fills escaping the auto lock:
+    // if either account already holds a non-flat position on any ranked
+    // common symbol, lock onto that symbol immediately instead of re-ranking.
+    if let (Some(live_a), Some(live_b)) = (
+        live_of(&deps.exec, &inst.leg_a.account_id),
+        live_of(&deps.exec, &inst.leg_b.account_id),
+    ) {
+        if let Some(existing) = ranked.iter().find(|cand| {
+            !is_flat(net_qty(&live_a, &cand.symbol_a), 0.0)
+                || !is_flat(net_qty(&live_b, &cand.symbol_b), 0.0)
+        }) {
+            let pk = format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+            );
+            let mid = if inst.kind == "spread" {
+                premium::rolling_midline(&deps.db, &pk, 24, 30).map(|(m, _)| m)
+            } else {
+                None
+            };
+            let locked = apply_candidate(inst, existing, mid);
+            let _ = update_active_symbol(
+                &deps.db,
+                &inst.id,
+                locked.active_symbol.clone(),
+                Some(locked.leg_a.symbol.clone()),
+                Some(locked.leg_b.symbol.clone()),
+            );
+            set_status_note(
+                deps,
+                &inst.id,
+                Some(format!("持仓锁定：{}", existing.base_symbol)),
+            );
+            return Some(locked);
+        }
+    }
+
     if inst.kind == "spread" {
         let books = deps.exec.bus.snapshot_books();
         let top5: Vec<_> = ranked.iter().take(5).collect();
+        let owner = format!("strategy:{}", inst.id);
+        let mut top5_keys = Vec::with_capacity(top5.len() * 2);
+        for cand in &top5 {
+            top5_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+            top5_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
+        }
+        deps.exec.streams.ensure_wanted_for(&owner, top5_keys);
+
         let mut chosen: Option<StrategyInstance> = None;
         for cand in &top5 {
             let la = LegRef {
@@ -275,12 +367,6 @@ fn resolve_auto_instance(
                 exchange_id: inst.leg_b.exchange_id.clone(),
                 symbol: cand.symbol_b.clone(),
             };
-            deps.exec
-                .streams
-                .ensure_wanted((la.exchange_id.clone(), la.symbol.clone()));
-            deps.exec
-                .streams
-                .ensure_wanted((lb.exchange_id.clone(), lb.symbol.clone()));
             let pk = premium::pair_key(&la, &lb);
             if let (Some(ba), Some(bb)) = (find_book(&books, &la), find_book(&books, &lb)) {
                 if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
@@ -554,6 +640,9 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         );
         return;
     }
+    deps.exec
+        .streams
+        .release_all_for(&format!("strategy:{}", inst.id));
     deps.exec.streams.release_pinned(vec![
         (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
         (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
@@ -757,6 +846,12 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // A record-only instance never holds protection, so this is a
     // no-op for it.
     cleanup_protection(deps, inst, now).await;
+    let last_trade_ts = deps
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .and_then(|s| s.last_trade_ts);
     let guard::ReadyContext {
         book_a,
         book_b,
@@ -764,7 +859,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         live_b,
         spec_a,
         spec_b,
-    } = match guard::check_ready(&deps.exec, inst, now) {
+    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -917,7 +1012,20 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         record_strategy_outcome(deps, inst, false, &err_msg);
         return;
     }
-    record_strategy_outcome(deps, inst, true, "");
+    if ra.is_err() || rb.is_err() {
+        let err_msg = format!(
+            "单腿下单失败：A={:?} / B={:?}",
+            ra.as_ref().err(),
+            rb.as_ref().err()
+        );
+        record_strategy_outcome(deps, inst, false, &err_msg);
+    } else {
+        record_strategy_outcome(deps, inst, true, "");
+    }
+    if fill_a > 0.0 || fill_b > 0.0 {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.entry(inst.id.clone()).or_default().last_trade_ts = Some(book_a.ts.max(book_b.ts));
+    }
     if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
         let _ = update_active_symbol(
             &deps.db,
@@ -1082,6 +1190,12 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         set: deps.active_instant.clone(),
         id: inst.id.clone(),
     };
+    let last_trade_ts = deps
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .and_then(|s| s.last_trade_ts);
     let guard::ReadyContext {
         book_a,
         book_b,
@@ -1089,7 +1203,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         live_b,
         spec_a,
         spec_b: _,
-    } = match guard::check_ready(&deps.exec, inst, now) {
+    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -1231,6 +1345,11 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         MakerHedgeOutcome::FilledAndHedged { .. } | MakerHedgeOutcome::CanceledPartial { .. } => {
             clear_skip(deps, inst);
             record_strategy_outcome(deps, inst, true, "");
+            {
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.entry(inst.id.clone()).or_default().last_trade_ts =
+                    Some(book_a.ts.max(book_b.ts));
+            }
             if inst.mode == "auto" {
                 let _ = update_active_symbol(
                     &deps.db,
@@ -1772,9 +1891,9 @@ mod tests {
         assert_eq!(placed_a[0].side, "sell");
         assert!(placed_a[0].trigger_px.is_none());
         for (req, tpsl, want_trigger, want_px) in [
-            (&placed_a[1], "tp", 90072.0, 90072.0),
-            // SL p is the D8 buffer: trigger 92801 x 1.03 -> 95585.
-            (&placed_a[2], "sl", 92801.0, 95585.0),
+            (&placed_a[1], "tp", 90071.0, 90071.0),
+            // SL p is the D8 buffer: trigger 92800 x 1.03 -> 95584 (A sold IOC @ 90981).
+            (&placed_a[2], "sl", 92800.0, 95584.0),
         ] {
             assert_eq!(req.order_type, "trigger", "{tpsl}");
             assert!(req.reduce_only, "{tpsl} must be reduce-only");
@@ -1821,20 +1940,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         let placed_a = placed(&h.fake_a);
         assert_eq!(placed_a.len(), 4, "the close fires past resting protection");
         assert_eq!(placed_a[3].side, "buy", "the close buys back the short A");
@@ -1864,7 +1983,7 @@ mod tests {
         assert_eq!(placed_b.len(), 1);
         assert_eq!(placed_a[0].order_type, "ioc");
         assert_eq!(placed_b[0].order_type, "ioc");
-        assert_eq!(placed_a[0].price, Some(90982.0));
+        assert_eq!(placed_a[0].price, Some(90981.0));
         assert_eq!(placed_b[0].price, Some(90018.0));
     }
 
@@ -2008,20 +2127,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         assert_eq!(placed(&h.fake_a).len(), 4, "the close fired");
         // 20s later the books are stale, but cleanup runs first and
         // cancels the now-stale protection orders (the exchange is
@@ -2629,20 +2748,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         assert_eq!(placed(&h.fake_a).len(), 1, "closing fire still allowed");
         assert_eq!(placed(&h.fake_a)[0].side, "buy");
     }

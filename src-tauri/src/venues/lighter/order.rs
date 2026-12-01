@@ -20,7 +20,8 @@
 //! `supports_trading()` stays false until a real-machine minimal
 //! order passes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -47,6 +48,27 @@ pub const ORDER_EXPIRY_IOC: i64 = 0;
 pub const ORDER_EXPIRY_GTT: i64 = -1;
 /// 429/5xx cool-down (same as Arcus).
 pub const COOL_DOWN_SECS: u64 = 120;
+
+/// Process-wide monotonic nonce tracker keyed by `(chain_id, account_index, api_key_index)`.
+/// Prevents back-to-back writes from reusing nonce `K` while the sequencer mempool lags.
+static LAST_NONCES: OnceLock<Mutex<HashMap<(u64, u64, i32), i64>>> = OnceLock::new();
+
+fn last_nonces() -> &'static Mutex<HashMap<(u64, u64, i32), i64>> {
+    LAST_NONCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Monotonic nonce progression: never reuse or regress below `last + 1`.
+fn next_monotonic_nonce(fetched: i64, last: Option<i64>) -> i64 {
+    match last {
+        Some(prev) => fetched.max(prev + 1),
+        None => fetched,
+    }
+}
+
+/// True when Lighter rejected a tx specifically for an invalid/stale nonce.
+fn is_invalid_nonce_err(err: &VenueError) -> bool {
+    matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
+}
 
 /// One market's order precision, from `GET /api/v1/orderBookDetails`.
 /// Cached on the adapter for the session (decimals are static).
@@ -238,6 +260,38 @@ impl LighterAdapter {
             .ok_or_else(|| VenueError::transport("Lighter nextNonce 响应缺少 nonce".to_string()))
     }
 
+    fn nonce_key(&self) -> (u64, u64, i32) {
+        (
+            self.network.chain_id(),
+            self.account_index,
+            self.api_key_index,
+        )
+    }
+
+    async fn allocate_nonce(&self) -> VenueResult<i64> {
+        let fetched = self.next_nonce().await?;
+        let last = last_nonces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.nonce_key())
+            .copied();
+        Ok(next_monotonic_nonce(fetched, last))
+    }
+
+    fn record_nonce(&self, nonce: i64) {
+        last_nonces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.nonce_key(), nonce);
+    }
+
+    fn reset_nonce(&self) {
+        last_nonces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.nonce_key());
+    }
+
     /// One order object → the canonical record. `cloid` is the
     /// store key to use (the place/query path's cloid); when empty
     /// the response's own client order id is used (open-orders
@@ -422,7 +476,7 @@ impl LighterAdapter {
         // place/cancel calls never collide on the same nonce.
         {
             let _write_guard = self.write_lock.lock().await;
-            let nonce = self.next_nonce().await?;
+            let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
                 .sign_create_order(
@@ -442,7 +496,17 @@ impl LighterAdapter {
             // sendTx returns only a tx hash, never the order index;
             // the tx hash itself is not stored (no field for it) — the
             // accepted tx is the order.
-            self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                Ok(_) => self.record_nonce(nonce),
+                Err(e) => {
+                    if is_invalid_nonce_err(&e) {
+                        self.reset_nonce();
+                    } else if !e.pre_send() {
+                        self.record_nonce(nonce);
+                    }
+                    return Err(e);
+                }
+            }
         }
         // Best-effort oid resolution (see resolve_order_index).
         let order_id = self
@@ -506,12 +570,22 @@ impl LighterAdapter {
         let precision = self.market_precision(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
-            let nonce = self.next_nonce().await?;
+            let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
                 .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
                 .map_err(VenueError::rejected)?;
-            self.post_send_tx(signed.tx_type, &signed.tx_info).await?;
+            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                Ok(_) => self.record_nonce(nonce),
+                Err(e) => {
+                    if is_invalid_nonce_err(&e) {
+                        self.reset_nonce();
+                    } else if !e.pre_send() {
+                        self.record_nonce(nonce);
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -949,5 +1023,25 @@ mod tests {
         });
         let info = a.parse_order_object(&v, "0xabc");
         assert_eq!(info.symbol, "SOL");
+    }
+
+    #[test]
+    fn monotonic_nonce_progression_and_invalid_nonce_detection() {
+        assert_eq!(next_monotonic_nonce(10, None), 10);
+        // Server mempool lag returns 10 again after we sent 10 → must advance to 11.
+        assert_eq!(next_monotonic_nonce(10, Some(10)), 11);
+        // Server lags further (returns 9) → still advances to 11.
+        assert_eq!(next_monotonic_nonce(9, Some(10)), 11);
+        // Server jumped ahead to 15 → use 15.
+        assert_eq!(next_monotonic_nonce(15, Some(10)), 15);
+        // Invalid nonce detection triggers reset.
+        assert!(is_invalid_nonce_err(&VenueError::Rejected {
+            code: Some(21104),
+            msg: "invalid nonce".to_string(),
+        }));
+        assert!(!is_invalid_nonce_err(&VenueError::Rejected {
+            code: Some(400),
+            msg: "insufficient margin".to_string(),
+        }));
     }
 }

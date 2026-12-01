@@ -96,14 +96,26 @@ pub fn fresh_unresolved(exec: &ExecDeps, inst_id: &str, now: i64) -> Option<(Str
 }
 
 /// Unified readiness gate used by both `spread` and `spread_instant`.
-pub fn check_ready(exec: &ExecDeps, inst: &StrategyInstance, now: i64) -> ReadyResult {
+/// When `last_trade_ts` is `Some(ts)`, both books must have a strictly
+/// newer timestamp (`book.ts > ts`) to prevent double-firing on the
+/// same pre-trade book frame.
+pub fn check_ready(
+    exec: &ExecDeps,
+    inst: &StrategyInstance,
+    now: i64,
+    last_trade_ts: Option<i64>,
+) -> ReadyResult {
     let books = exec.bus.snapshot_books();
+    let owner = format!("strategy:{}", inst.id);
+    let mut missing = Vec::new();
     for leg in [&inst.leg_a, &inst.leg_b] {
         let fresh = find_book(&books, leg).map(|b| now - b.ts <= BOOK_STALE_MS);
         if fresh != Some(true) {
-            exec.streams
-                .ensure_wanted((leg.exchange_id.clone(), leg.symbol.clone()));
+            missing.push((leg.exchange_id.clone(), leg.symbol.clone()));
         }
+    }
+    if !missing.is_empty() {
+        exec.streams.ensure_wanted_for(&owner, missing);
     }
     let Some(book_a) = find_book(&books, &inst.leg_a) else {
         return ReadyResult::Skip("A 腿盘口尚未就绪".to_string());
@@ -119,6 +131,11 @@ pub fn check_ready(exec: &ExecDeps, inst: &StrategyInstance, now: i64) -> ReadyR
     }
     if inst.record_only {
         return ReadyResult::RecordOnly { book_a, book_b };
+    }
+    if let Some(ts) = last_trade_ts {
+        if book_a.ts <= ts || book_b.ts <= ts {
+            return ReadyResult::Skip("等待成交后的新盘口帧".to_string());
+        }
     }
 
     let Some(live_a) = live_of(exec, &inst.leg_a.account_id) else {
@@ -273,23 +290,38 @@ mod tests {
     fn check_ready_blocks_degraded_and_stale_position_and_record_only() {
         let now = now_ms();
         let (exec, mut inst) = setup(now);
-        assert!(matches!(check_ready(&exec, &inst, now), ReadyResult::Ready(_)));
+        assert!(matches!(
+            check_ready(&exec, &inst, now, None),
+            ReadyResult::Ready(_)
+        ));
+        // Anti-stale-book-after-trade gate: book.ts == last_trade_ts must skip.
+        assert!(matches!(
+            check_ready(&exec, &inst, now, Some(now)),
+            ReadyResult::Skip(_)
+        ));
+        assert!(matches!(
+            check_ready(&exec, &inst, now, Some(now - 1)),
+            ReadyResult::Ready(_)
+        ));
 
         // Degraded leg skips.
         exec.sync.live_map().write().unwrap().get_mut("acc-a").unwrap().degraded = true;
-        assert!(matches!(check_ready(&exec, &inst, now), ReadyResult::Skip(_)));
+        assert!(matches!(
+            check_ready(&exec, &inst, now, None),
+            ReadyResult::Skip(_)
+        ));
         exec.sync.live_map().write().unwrap().get_mut("acc-a").unwrap().degraded = false;
 
         // Stale position (>3s) skips.
         assert!(matches!(
-            check_ready(&exec, &inst, now + POSITION_STALE_MS + 1),
+            check_ready(&exec, &inst, now + POSITION_STALE_MS + 1, None),
             ReadyResult::Skip(_)
         ));
 
         // Record-only returns RecordOnly even if position is degraded.
         inst.record_only = true;
         assert!(matches!(
-            check_ready(&exec, &inst, now),
+            check_ready(&exec, &inst, now, None),
             ReadyResult::RecordOnly { .. }
         ));
     }

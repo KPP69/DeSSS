@@ -17,9 +17,10 @@
 //! export — a fifth FFI, added because the four signing FFIs alone
 //! cannot support order queries at all.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
@@ -230,27 +231,60 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
 
 #[derive(Clone, Copy)]
 struct LoadedFns {
+    create_client: CreateClientFn,
     sign_create_order: SignCreateOrderFn,
     sign_cancel_order: SignCancelOrderFn,
     create_auth_token: CreateAuthTokenFn,
     free_fn: FreeFn,
 }
 
-struct SignerState {
+/// Process-wide Go DLL state: on Windows `Library::new` returns the same
+/// process-global `HMODULE`, and the Go DLL keeps a global client map keyed
+/// by `(account_index, api_key_index)`. Holding this mutex across
+/// `CreateClient` + `Sign*`/`CreateAuthToken` ensures running `lighter`
+/// (chain 304) and `lighter_robinhood` (chain 466324) concurrently in one
+/// process never corrupts each other's chain_id / key.
+struct GlobalDllState {
     lib: Option<Library>,
     fns: Option<LoadedFns>,
+    active_clients: HashMap<(i64, i32), (i32, String)>,
+}
+
+static GLOBAL_DLL: OnceLock<Mutex<GlobalDllState>> = OnceLock::new();
+
+fn global_dll() -> &'static Mutex<GlobalDllState> {
+    GLOBAL_DLL.get_or_init(|| {
+        Mutex::new(GlobalDllState {
+            lib: None,
+            fns: None,
+            active_clients: HashMap::new(),
+        })
+    })
+}
+
+/// True when `CreateClient` must be (re-)invoked for `(account_index, api_key_index)`
+/// because no client is registered yet or its `chain_id` / `api_key` differs.
+fn needs_client_reinit(
+    active: &HashMap<(i64, i32), (i32, String)>,
+    account_index: i64,
+    api_key_index: i32,
+    chain_id: i32,
+    api_key: &str,
+) -> bool {
+    match active.get(&(account_index, api_key_index)) {
+        Some((active_chain, active_key)) => *active_chain != chain_id || active_key != api_key,
+        None => true,
+    }
 }
 
 /// The lazily loaded Lighter signer. Created in `Venue::build`
-/// (no DLL touch); the DLL is loaded on the first
-/// [`ensure_loaded`](Self::ensure_loaded) call — first order,
-/// cancel, or authenticated order query.
+/// (no DLL touch); the DLL is loaded on the first FFI call and
+/// synchronized process-wide via `GLOBAL_DLL`.
 pub struct LighterSigner {
     chain_id: i32,
     api_key_index: i32,
     account_index: i64,
     api_key_private_key: String,
-    state: Mutex<SignerState>,
 }
 
 impl LighterSigner {
@@ -265,97 +299,99 @@ impl LighterSigner {
             api_key_index,
             account_index,
             api_key_private_key,
-            state: Mutex::new(SignerState {
-                lib: None,
-                fns: None,
-            }),
         }
     }
 
-    /// Load the sidecar (SHA256-verified) and create the signing
-    /// client, once. Returns the resolved function pointers. A
-    /// failure leaves no partial state, so a later call retries
-    /// from scratch. The error is user-visible.
-    fn ensure_loaded(&self) -> Result<LoadedFns, String> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fns) = state.fns {
-            return Ok(fns);
-        }
-        let path = resolve_dll_path()?;
-        verify_dll_sha256(&path)?;
-        let lib = unsafe { Library::new(&path) }.map_err(|_| {
-            // libloading's message is generic ("LoadLibraryExW
-            // failed"); the thread's last OS error still holds the
-            // Win32 code — grab it immediately after the call.
-            let os_err = std::io::Error::last_os_error();
-            let code = os_err
-                .raw_os_error()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".to_string());
-            dll_load_failed_msg(&code, &os_err.to_string())
-        })?;
-        let free_fn: FreeFn = unsafe {
-            let f: Symbol<FreeFn> = lib
-                .get(b"Free\0")
-                .map_err(|e| format!("Lighter 签名库缺少 Free 导出：{e}"))?;
-            *f
-        };
-        let create_client: CreateClientFn = unsafe {
-            let f: Symbol<CreateClientFn> = lib
-                .get(b"CreateClient\0")
-                .map_err(|e| format!("Lighter 签名库缺少 CreateClient 导出：{e}"))?;
-            *f
-        };
-        let sign_create_order: SignCreateOrderFn = unsafe {
-            let f: Symbol<SignCreateOrderFn> = lib
-                .get(b"SignCreateOrder\0")
-                .map_err(|e| format!("Lighter 签名库缺少 SignCreateOrder 导出：{e}"))?;
-            *f
-        };
-        let sign_cancel_order: SignCancelOrderFn = unsafe {
-            let f: Symbol<SignCancelOrderFn> = lib
-                .get(b"SignCancelOrder\0")
-                .map_err(|e| format!("Lighter 签名库缺少 SignCancelOrder 导出：{e}"))?;
-            *f
-        };
-        let create_auth_token: CreateAuthTokenFn = unsafe {
-            let f: Symbol<CreateAuthTokenFn> = lib
-                .get(b"CreateAuthToken\0")
-                .map_err(|e| format!("Lighter 签名库缺少 CreateAuthToken 导出：{e}"))?;
-            *f
-        };
-        // CreateClient with an empty URL: signing uses an explicit
-        // nonce (skipNonce=1), so the client never makes a network
-        // call. A NULL url is what the probe used; an empty string
-        // is the same call without the NULL.
-        let url = CString::new("").expect("empty url");
-        let key = CString::new(self.api_key_private_key.clone())
-            .map_err(|_| "API Key 私钥含有非法字符".to_string())?;
-        let err = unsafe {
-            take_string(
-                create_client(
-                    url.as_ptr() as *mut c_char,
-                    key.as_ptr() as *mut c_char,
-                    self.chain_id,
-                    self.api_key_index,
-                    self.account_index,
-                ),
+    /// Ensure the sidecar DLL is loaded (SHA256-verified) and that the Go
+    /// DLL's client entry for `(self.account_index, self.api_key_index)`
+    /// matches `self.chain_id` and `self.api_key_private_key`. Caller holds
+    /// the `GLOBAL_DLL` mutex across this call and the subsequent FFI call.
+    fn ensure_client_ready(&self, state: &mut GlobalDllState) -> Result<LoadedFns, String> {
+        let fns = if let Some(fns) = state.fns {
+            fns
+        } else {
+            let path = resolve_dll_path()?;
+            verify_dll_sha256(&path)?;
+            let lib = unsafe { Library::new(&path) }.map_err(|_| {
+                let os_err = std::io::Error::last_os_error();
+                let code = os_err
+                    .raw_os_error()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                dll_load_failed_msg(&code, &os_err.to_string())
+            })?;
+            let free_fn: FreeFn = unsafe {
+                let f: Symbol<FreeFn> = lib
+                    .get(b"Free\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 Free 导出：{e}"))?;
+                *f
+            };
+            let create_client: CreateClientFn = unsafe {
+                let f: Symbol<CreateClientFn> = lib
+                    .get(b"CreateClient\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 CreateClient 导出：{e}"))?;
+                *f
+            };
+            let sign_create_order: SignCreateOrderFn = unsafe {
+                let f: Symbol<SignCreateOrderFn> = lib
+                    .get(b"SignCreateOrder\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 SignCreateOrder 导出：{e}"))?;
+                *f
+            };
+            let sign_cancel_order: SignCancelOrderFn = unsafe {
+                let f: Symbol<SignCancelOrderFn> = lib
+                    .get(b"SignCancelOrder\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 SignCancelOrder 导出：{e}"))?;
+                *f
+            };
+            let create_auth_token: CreateAuthTokenFn = unsafe {
+                let f: Symbol<CreateAuthTokenFn> = lib
+                    .get(b"CreateAuthToken\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 CreateAuthToken 导出：{e}"))?;
+                *f
+            };
+            let fns = LoadedFns {
+                create_client,
+                sign_create_order,
+                sign_cancel_order,
+                create_auth_token,
                 free_fn,
-            )
+            };
+            state.lib = Some(lib);
+            state.fns = Some(fns);
+            fns
         };
-        if let Some(e) = err {
-            return Err(format!("Lighter 签名客户端创建失败：{e}"));
+
+        if needs_client_reinit(
+            &state.active_clients,
+            self.account_index,
+            self.api_key_index,
+            self.chain_id,
+            &self.api_key_private_key,
+        ) {
+            let url = CString::new("").expect("empty url");
+            let key = CString::new(self.api_key_private_key.clone())
+                .map_err(|_| "API Key 私钥含有非法字符".to_string())?;
+            let err = unsafe {
+                take_string(
+                    (fns.create_client)(
+                        url.as_ptr() as *mut c_char,
+                        key.as_ptr() as *mut c_char,
+                        self.chain_id,
+                        self.api_key_index,
+                        self.account_index,
+                    ),
+                    fns.free_fn,
+                )
+            };
+            if let Some(e) = err {
+                return Err(format!("Lighter 签名客户端创建失败：{e}"));
+            }
+            state.active_clients.insert(
+                (self.account_index, self.api_key_index),
+                (self.chain_id, self.api_key_private_key.clone()),
+            );
         }
-        // CreateClient is called here, once — it is not stored:
-        // the client is created at load time and never re-created.
-        let fns = LoadedFns {
-            sign_create_order,
-            sign_cancel_order,
-            create_auth_token,
-            free_fn,
-        };
-        state.lib = Some(lib);
-        state.fns = Some(fns);
         Ok(fns)
     }
 
@@ -377,7 +413,8 @@ impl LighterSigner {
         order_expiry: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let fns = self.ensure_loaded()?;
+        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
+        let fns = self.ensure_client_ready(&mut state)?;
         let raw = unsafe {
             (fns.sign_create_order)(
                 market_index,
@@ -431,7 +468,8 @@ impl LighterSigner {
         order_index: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let fns = self.ensure_loaded()?;
+        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
+        let fns = self.ensure_client_ready(&mut state)?;
         let raw = unsafe {
             (fns.sign_cancel_order)(
                 market_index,
@@ -467,7 +505,8 @@ impl LighterSigner {
     /// wrapper's default). A fresh token per call: it is a local
     /// signing operation, no network, so no cache/expiry bookkeeping.
     pub fn auth_token(&self) -> Result<String, String> {
-        let fns = self.ensure_loaded()?;
+        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
+        let fns = self.ensure_client_ready(&mut state)?;
         let raw = unsafe { (fns.create_auth_token)(0, self.api_key_index, self.account_index) };
         let (token, err) = unsafe {
             (
@@ -617,5 +656,18 @@ mod tests {
         assert_eq!(to_price_int(3000.25, 2), Ok(300025));
         // Zero quantity is an exact 0 (the caller rejects qty <= 0).
         assert_eq!(to_base_amount(0.0, 5), Ok(0));
+    }
+
+    #[test]
+    fn dll_client_reinit_detects_chain_or_key_switch() {
+        let mut active = HashMap::new();
+        assert!(needs_client_reinit(&active, 10, 4, 304, "0xaaa"));
+        active.insert((10, 4), (304, "0xaaa".to_string()));
+        // Same (account_index, api_key_index, chain_id, key) → no reinit.
+        assert!(!needs_client_reinit(&active, 10, 4, 304, "0xaaa"));
+        // Switching to Robinhood (chain 466324) with same indices → reinit required.
+        assert!(needs_client_reinit(&active, 10, 4, 466324, "0xaaa"));
+        // Different key on same chain → reinit required.
+        assert!(needs_client_reinit(&active, 10, 4, 304, "0xbbb"));
     }
 }

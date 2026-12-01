@@ -34,7 +34,9 @@ use rust_decimal::Decimal;
 
 use crate::bus::{AppEvent, EventBus};
 use crate::core::error::{VenueError, UNKNOWN_OID};
-use crate::core::precision::{align_down, align_price_for_side, is_aligned, to_decimal};
+use crate::core::precision::{
+    align_down, align_price_for_order_type, align_price_for_side, is_aligned, to_decimal,
+};
 use crate::core::signing;
 use crate::core::types::{OrderInfo, OrderRequest, OrderStatus};
 use crate::data_engine::realtime::RealtimeEngine;
@@ -217,9 +219,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     } else {
         price_dec
     };
-    // Align first (buy rounds down, sell rounds up); the gateway
-    // re-verifies alignment, so a bug here is caught, not shipped.
-    let aligned_price = align_price_for_side(price_dec, tick, intent.side == "buy");
+    // Align price directionally by order type: taker ("ioc"/"market")
+    // rounds aggressively (buy UP, sell DOWN) so slippage protection is
+    // never wiped out; maker ("limit"/"post_only") rounds passively
+    // (buy DOWN, sell UP).
+    let aligned_price =
+        align_price_for_order_type(price_dec, tick, intent.side == "buy", &intent.order_type);
     // (3.1.2) a trigger price is a price too: align it the same way,
     // so a computed (or typed) trigger like 90072.18 on a tick-1
     // market is not rejected by the exchange. The stored trigger_px
@@ -284,11 +289,25 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     };
     deps.orders.insert(info.clone());
 
-    // The stream must be wanted before the freshness check means
-    // anything; the Trading page also subscribes on selection, so
-    // by the time the user clicks, the book is usually live.
+    // Pin the stream only for the duration of this order's readiness
+    // wait, scoped to `order:<cloid>`, and release it on exit so manual
+    // orders never permanently leak WS stream refcounts.
+    struct OrderPinGuard {
+        streams: Arc<RealtimeEngine>,
+        owner: String,
+    }
+    impl Drop for OrderPinGuard {
+        fn drop(&mut self) {
+            self.streams.release_all_for(&self.owner);
+        }
+    }
+    let pin_owner = format!("order:{cloid}");
     deps.streams
-        .ensure_wanted((exchange_id.clone(), symbol.clone()));
+        .ensure_wanted_for(&pin_owner, vec![(exchange_id.clone(), symbol.clone())]);
+    let _pin_guard = OrderPinGuard {
+        streams: deps.streams.clone(),
+        owner: pin_owner,
+    };
 
     // F6: cold start — a freshly subscribed stream has no frame
     // yet. Wait up to 3s for the first one before the risk check
@@ -391,11 +410,17 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     // so the userFills copy is recognised, not
                     // re-applied. No order-status query: the snapshot
                     // corrects within 5s if this disagrees.
-                    let oid = order.order_id.parse::<u64>().unwrap_or(0);
-                    let fresh =
-                        deps.orders
-                            .note_applied_fill(&info.account_id, oid, order.quantity, 0);
-                    if fresh
+                    let order_key = if !order.order_id.is_empty() {
+                        order.order_id.as_str()
+                    } else {
+                        info.client_order_id.as_str()
+                    };
+                    let fill_delta = deps.orders.note_applied_cum_fill(
+                        &info.account_id,
+                        order_key,
+                        order.quantity,
+                    );
+                    if fill_delta > 0.0
                         && deps
                             .orders
                             .fill_fresh(&info.account_id, std::time::Instant::now())
@@ -404,7 +429,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             &info.account_id,
                             &info.symbol,
                             &info.side,
-                            order.quantity,
+                            fill_delta,
                             order.price.unwrap_or(0.0),
                         ) {
                             deps.bus.publish(AppEvent::AccountLive(live));
@@ -704,13 +729,18 @@ async fn reconcile_unresolved(
                 if queried.status.is_terminal() {
                     deps.orders.clear_unknown_oid(&record.client_order_id);
                 }
-                let delta = (merged.filled_quantity - prev_filled).max(0.0);
-                if delta > 0.0 {
-                    let oid = merged.order_id.parse::<u64>().unwrap_or(0);
-                    let fresh = deps
-                        .orders
-                        .note_applied_fill(&record.account_id, oid, delta, 0);
-                    if fresh
+                if merged.filled_quantity > prev_filled {
+                    let order_key = if !merged.order_id.is_empty() {
+                        merged.order_id.as_str()
+                    } else {
+                        record.client_order_id.as_str()
+                    };
+                    let delta = deps.orders.note_applied_cum_fill(
+                        &record.account_id,
+                        order_key,
+                        merged.filled_quantity,
+                    );
+                    if delta > 0.0
                         && deps
                             .orders
                             .fill_fresh(&record.account_id, std::time::Instant::now())

@@ -29,19 +29,26 @@ impl Side {
     }
 
     fn replace(&mut self, levels: &[(f64, f64)]) {
-        self.levels = levels.to_vec();
+        self.levels = levels
+            .iter()
+            .copied()
+            .filter(|&(p, q)| p.is_finite() && p > 0.0 && q.is_finite() && q > 0.0)
+            .collect();
         self.sort();
     }
 
     fn apply(&mut self, levels: &[(f64, f64)]) {
         for &(px, qty) in levels {
+            if !px.is_finite() || px <= 0.0 || !qty.is_finite() || qty < 0.0 {
+                continue;
+            }
             if let Some(pos) = self.levels.iter().position(|(p, _)| *p == px) {
                 if qty == 0.0 {
                     self.levels.remove(pos);
                 } else {
                     self.levels[pos].1 = qty;
                 }
-            } else if qty != 0.0 {
+            } else if qty > 0.0 {
                 self.levels.push((px, qty));
             }
         }
@@ -50,11 +57,9 @@ impl Side {
 
     fn sort(&mut self) {
         if self.desc {
-            self.levels
-                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            self.levels.sort_by(|a, b| b.0.total_cmp(&a.0));
         } else {
-            self.levels
-                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            self.levels.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
     }
 
@@ -228,5 +233,38 @@ mod tests {
         assert!(b
             .apply_delta(&[(100.0, 1.0)], &[], Some(5), Some(6))
             .is_ok());
+    }
+
+    #[test]
+    fn filters_non_finite_and_non_positive_levels() {
+        let mut b = state();
+        b.apply_snapshot(
+            &[
+                (f64::NAN, 1.0),
+                (f64::INFINITY, 1.0),
+                (-10.0, 1.0),
+                (100.0, 0.0),
+                (100.0, -2.0),
+                (99.0, 2.5),
+            ],
+            &[(101.0, f64::NAN), (102.0, 1.5)],
+        );
+        let book = b.to_book("hl", "BTC", 10, 0);
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.bids[0].0, 99.0);
+        assert_eq!(book.asks.len(), 1);
+        assert_eq!(book.asks[0].0, 102.0);
+
+        // Delta ignores NaN / negative qty, removes on qty == 0.0.
+        b.apply_delta(
+            &[(f64::NAN, 1.0), (99.0, -1.0), (99.0, 0.0)],
+            &[(103.0, f64::INFINITY)],
+            None,
+            None,
+        )
+        .expect("delta");
+        let book2 = b.to_book("hl", "BTC", 10, 0);
+        assert!(book2.bids.is_empty());
+        assert_eq!(book2.asks.len(), 1);
     }
 }

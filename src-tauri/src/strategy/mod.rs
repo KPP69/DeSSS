@@ -277,6 +277,9 @@ pub struct StrategyStats {
     pub profit_taken: bool,
     pub consecutive_failures: u32,
     pub status_note: Option<String>,
+    /// Book timestamp of the last filled trade; the next round requires
+    /// strictly newer books (`book.ts > last_trade_ts`).
+    pub last_trade_ts: Option<i64>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -663,10 +666,12 @@ pub fn disable_all_strategies_in_db(
     let mut list = load_strategies(db)?;
     let mut count = 0usize;
     let mut to_release = Vec::new();
+    let mut owners = Vec::new();
     for inst in &mut list {
         if inst.enabled {
             inst.enabled = false;
             count += 1;
+            owners.push(format!("strategy:{}", inst.id));
             if !inst.leg_a.symbol.is_empty() {
                 to_release.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
             }
@@ -677,6 +682,9 @@ pub fn disable_all_strategies_in_db(
     }
     if count > 0 {
         store_strategies(db, &list)?;
+        for owner in owners {
+            streams.release_all_for(&owner);
+        }
         if !to_release.is_empty() {
             streams.release_pinned(to_release);
         }
@@ -717,6 +725,7 @@ pub fn delete_strategy(
     };
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
+    streams.release_all_for(&format!("strategy:{id}"));
     streams.release_pinned(vec![
         (
             removed.leg_a.exchange_id.clone(),

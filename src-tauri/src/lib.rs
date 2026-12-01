@@ -36,6 +36,8 @@ pub struct AppState {
     /// Per-instance strategy runtime stats (memory only; the runner
     /// writes them, `list_strategies` reads them).
     pub strategy_stats: crate::strategy::StrategyStatsMap,
+    /// Graceful shutdown barrier for the strategy runner (C17).
+    pub runner_shutdown: Arc<crate::core::types::ShutdownBarrier>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -72,6 +74,7 @@ pub fn run() {
     ));
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
+    let runner_shutdown = crate::core::types::ShutdownBarrier::new();
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -82,6 +85,7 @@ pub fn run() {
         streams,
         orders,
         strategy_stats,
+        runner_shutdown,
     });
     let s2 = state.clone();
     let sync_state = state.clone();
@@ -189,7 +193,7 @@ pub fn run() {
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let deps = crate::strategy::runner::RunnerDeps::new(
+                    let mut deps = crate::strategy::runner::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
@@ -200,6 +204,7 @@ pub fn run() {
                         state.db.clone(),
                         state.strategy_stats.clone(),
                     );
+                    deps.shutdown = state.runner_shutdown.clone();
                     crate::strategy::runner::run(deps).await;
                 });
             }
@@ -245,6 +250,12 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    // C17: stop strategy runner and drain in-flight rounds
+                    // before aborting/disconnecting venue sync adapters.
+                    state.runner_shutdown.request_stop();
+                    tauri::async_runtime::block_on(
+                        state.runner_shutdown.wait_drained(Duration::from_secs(7)),
+                    );
                     for (account_id, _) in state.sync.connected_accounts() {
                         state.sync.abort_task(&account_id);
                         if let Some(adapter) = state.sync.remove(&account_id) {

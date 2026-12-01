@@ -89,14 +89,30 @@ pub fn evaluate(
     if long_px > 0.0 {
         let long_edge = (market_bid - long_px) / mid * 10_000.0 - fees;
         if long_edge > p.enter_bps {
-            return Some((InstantDir::Long, long_px));
+            let crossable: f64 = market
+                .bids
+                .iter()
+                .take_while(|&&(px, _)| (px - long_px) / mid * 10_000.0 - fees > p.enter_bps)
+                .map(|&(_, q)| q)
+                .sum();
+            if p.size_base <= 0.0 || crossable >= p.size_base {
+                return Some((InstantDir::Long, long_px));
+            }
         }
     }
     let short_px = (to_decimal(maker_bid) + tick_dec).to_f64()?;
     if short_px > 0.0 {
         let short_edge = (short_px - market_ask) / mid * 10_000.0 - fees;
         if short_edge > p.enter_bps {
-            return Some((InstantDir::Short, short_px));
+            let crossable: f64 = market
+                .asks
+                .iter()
+                .take_while(|&&(px, _)| (short_px - px) / mid * 10_000.0 - fees > p.enter_bps)
+                .map(|&(_, q)| q)
+                .sum();
+            if p.size_base <= 0.0 || crossable >= p.size_base {
+                return Some((InstantDir::Short, short_px));
+            }
         }
     }
     None
@@ -195,5 +211,18 @@ mod tests {
         assert_eq!(evaluate(&maker, &market, 0.0, &p), None);
         assert_eq!(evaluate(&maker, &market, -0.1, &p), None);
         assert_eq!(evaluate(&maker, &market, f64::NAN, &p), None);
+    }
+
+    #[test]
+    fn insufficient_hedge_depth_blocks_signal() {
+        let p = params(); // size_base = 0.05
+        let maker = book(9965.0, 10000.0);
+        // Market bid clears enter_bps, but depth is only 0.02 < 0.05.
+        let thin_market = BookSnapshot {
+            bids: vec![(10020.0, 0.02), (9990.0, 10.0)],
+            asks: vec![(10025.0, 10.0)],
+            last_update_ms: 0,
+        };
+        assert_eq!(evaluate(&maker, &thin_market, 1.0, &p), None);
     }
 }

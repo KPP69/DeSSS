@@ -13,7 +13,11 @@
 //! The returned intents are `[leg-A intent, leg-B intent]` in that
 //! order; the runner attaches the account / exchange / symbol.
 
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+
 use crate::core::market::MarketInfo;
+use crate::core::precision::{align_down, is_flat, to_decimal};
 use crate::core::types::OrderBook;
 
 use super::SpreadParams;
@@ -148,18 +152,19 @@ pub fn premiums(a: &BookSnapshot, b: &BookSnapshot) -> (Option<f64>, Option<f64>
     (sell_a, buy_a)
 }
 
-/// Quantity executable at the required premium: walk both books level
-/// by level, accumulating `min(remaining)` while the post-fee prices
-/// still clear the threshold by θ. `sell_a` selects the sides
-/// (sell A at its bids / buy B at its asks, or the mirror).
-fn executable_qty(
+/// Walk both books level by level, accumulating `min(remaining)` while
+/// the post-fee prices still clear the required band. Returns
+/// `(total_qty, Some((worst_px_a, worst_px_b)))` where `worst_px_*` are
+/// the marginal prices of the deepest consumed level pair (used to price
+/// multi-level IOC orders so deeper levels remain reachable).
+fn walk_depth(
     a: &BookSnapshot,
     b: &BookSnapshot,
     fee_a: f64,
     fee_b: f64,
     theta: f64,
     sell_a: bool,
-) -> f64 {
+) -> (f64, Option<(f64, f64)>) {
     let (levels_a, levels_b) = if sell_a {
         (&a.bids, &b.asks)
     } else {
@@ -170,6 +175,7 @@ fn executable_qty(
     let mut rem_a = 0.0f64;
     let mut rem_b = 0.0f64;
     let mut accum = 0.0f64;
+    let mut worst: Option<(f64, f64)> = None;
     loop {
         if rem_a <= 0.0 {
             let Some(l) = levels_a.get(i) else { break };
@@ -181,13 +187,7 @@ fn executable_qty(
             rem_b = l.1;
             j += 1;
         }
-        // Prices of the levels being consumed: A-side level i-1,
-        // B-side level j-1.
         let (px_a, px_b) = (levels_a[i - 1].0, levels_b[j - 1].0);
-        // The executable price on the A side, net of its fee, must
-        // still beat the B side's price, grossed up by its fee and
-        // the protection θ — otherwise this depth is not really
-        // there at the required premium.
         let (net_a, gross_b) = if sell_a {
             (px_a * (1.0 - fee_a), px_b * (1.0 + fee_b) * (1.0 + theta))
         } else {
@@ -197,36 +197,57 @@ fn executable_qty(
             break;
         }
         let take = rem_a.min(rem_b);
-        accum += take;
+        if take > 0.0 {
+            accum += take;
+            worst = Some((px_a, px_b));
+        }
         rem_a -= take;
         rem_b -= take;
     }
-    accum
+    (accum, worst)
 }
 
-/// Align a quantity down to a multiple of both steps. Steps for one
-/// asset across venues are equal or decimal multiples, so aligning to
-/// the coarser step is already a multiple of the finer one; the loop
-/// steps down by the coarse step until it is, and gives up (0.0)
-/// when no such multiple exists.
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let a = a.normalize();
+    let b = b.normalize();
+    if a <= Decimal::ZERO || b <= Decimal::ZERO {
+        return None;
+    }
+    let scale = a.scale().max(b.scale());
+    let scale_pow = |diff: u32| -> Option<u128> { 10u128.checked_pow(diff) };
+    let ia = (a.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - a.scale())?)?;
+    let ib = (b.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - b.scale())?)?;
+    let g = gcd_u128(ia, ib);
+    if g == 0 {
+        return None;
+    }
+    let lcm_int = (ia / g).checked_mul(ib)?;
+    let lcm_i128 = i128::try_from(lcm_int).ok()?;
+    Some(Decimal::from_i128_with_scale(lcm_i128, scale).normalize())
+}
+
+/// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in
+/// `Decimal` (zero binary float drift such as `0.3 / 0.1 = 2.9999...`).
 fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
-    if qty <= 0.0 || step_a <= 0.0 || step_b <= 0.0 {
+    let q = to_decimal(qty);
+    let sa = to_decimal(step_a);
+    let sb = to_decimal(step_b);
+    if q <= Decimal::ZERO || sa <= Decimal::ZERO || sb <= Decimal::ZERO {
         return 0.0;
     }
-    let coarse = step_a.max(step_b);
-    let fine = step_a.min(step_b);
-    let mut aligned = (qty / coarse).floor() * coarse;
-    for _ in 0..1000 {
-        if aligned <= 0.0 {
-            return 0.0;
-        }
-        let rem = aligned / fine;
-        if (rem - rem.round()).abs() < 1e-9 * rem.abs().max(1.0) {
-            return aligned;
-        }
-        aligned -= coarse;
-    }
-    0.0
+    let Some(lcm) = lcm_decimal(sa, sb) else {
+        return 0.0;
+    };
+    align_down(q, lcm).to_f64().unwrap_or(0.0)
 }
 
 /// Evaluate one spread instance. Returns the two leg intents
@@ -294,7 +315,7 @@ pub fn evaluate(
             0.0
         }
     };
-    let allowed = if net_qty.abs() < spec_a.step_size {
+    let allowed = if is_flat(net_qty, spec_a.step_size) {
         true
     } else if net_qty < 0.0 {
         dir == Dir::BuyA || (dir == Dir::SellA && pairs_open + 1e-9 < p.pairs)
@@ -328,7 +349,10 @@ pub fn evaluate(
     };
     let fee_a = p.effective_fee_a() / 10_000.0;
     let fee_b = p.effective_fee_b() / 10_000.0;
-    let accum = executable_qty(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
+    let (accum, worst) = walk_depth(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
+    let Some((worst_px_a, worst_px_b)) = worst else {
+        return None;
+    };
     if accum <= 0.0 {
         return None;
     }
@@ -372,10 +396,9 @@ pub fn evaluate(
         }
     }
     st.clear();
-    // (f) limits: sell at the bid less protection, buy at the ask
-    // plus protection. The price is the worst acceptable price, and
-    // the order is IOC (D9): a resting entry can fill later with no
-    // protection attached, so entries must never rest.
+    // (f) limits: price off the deepest walked marginal level on each
+    // leg (not L1 only) so multi-level IOCs can actually fill the
+    // walked depth.
     let prot = PROTECTION_BPS / 10_000.0;
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (
@@ -383,13 +406,13 @@ pub fn evaluate(
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: a.best_bid().unwrap() * (1.0 - prot),
+                price: worst_px_a * (1.0 - prot),
             },
             PlaceIntent {
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: b.best_ask().unwrap() * (1.0 + prot),
+                price: worst_px_b * (1.0 + prot),
             },
         ),
         Dir::BuyA => (
@@ -397,13 +420,13 @@ pub fn evaluate(
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: a.best_ask().unwrap() * (1.0 + prot),
+                price: worst_px_a * (1.0 + prot),
             },
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: b.best_bid().unwrap() * (1.0 - prot),
+                price: worst_px_b * (1.0 - prot),
             },
         ),
     };
@@ -818,5 +841,36 @@ mod tests {
         // 0.002 / 0.005 steps: 0.015 is not a multiple of 0.002,
         // the walk steps down to 0.01.
         assert!((align_qty(0.015, 0.002, 0.005) - 0.01).abs() < 1e-12);
+        // Decimal exactness: 0.3 / 0.1 must stay 0.3 (not float-drifted 0.2).
+        assert!((align_qty(0.3, 0.1, 0.1) - 0.3).abs() < 1e-12);
+        // LCM(0.02, 0.03) = 0.06 -> 0.5 aligns down to 0.48.
+        assert!((align_qty(0.5, 0.02, 0.03) - 0.48).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multi_level_depth_prices_off_deepest_walked_level() {
+        let a = book(&[(91000.0, 0.01), (90950.0, 0.05)], &[(91010.0, 1.0)], 1000);
+        let b = book(&[(89990.0, 1.0)], &[(90000.0, 0.1)], 1000);
+        let mut p = params();
+        p.margin_per_leg_usd = 100_000.0;
+        let mut st = SpreadState::default();
+        let intents = evaluate(
+            &a,
+            &b,
+            &spec(0.001, None),
+            &spec(0.001, None),
+            &p,
+            &mut st,
+            0.0,
+            1000,
+        )
+        .expect("fires across both levels");
+        assert!((intents[0].quantity - 0.06).abs() < 1e-12);
+        // Sell limit must price off deepest walked level (90950), not L1 (91000).
+        assert!(
+            (intents[0].price - 90950.0 * 0.9998).abs() < 1e-9,
+            "got {}",
+            intents[0].price
+        );
     }
 }

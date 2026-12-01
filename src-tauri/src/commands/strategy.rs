@@ -25,6 +25,9 @@ pub fn get_strategy_schemas() -> Vec<StrategySchema> {
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
+    // Give any mid-flight `run_round` a brief window to finish recording
+    // newly submitted orders in `OrderStore` before sweeping cancels.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let deps = crate::execution::ExecDeps {
         orders: state.orders.clone(),
         sync: state.sync.clone(),
@@ -84,6 +87,7 @@ pub fn set_strategy_enabled(
         {
             state.bus.log("warn", "strategy", w);
         }
+        state.streams.release_all_for(&format!("strategy:{id}"));
         state.streams.release_pinned(vec![
             (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
             (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),

@@ -122,6 +122,18 @@ impl WsState {
     }
 }
 
+/// True when a Hyperliquid coin belongs to `dex`:
+/// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
+/// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
+pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
+    if dex.is_empty() {
+        !coin.contains(':')
+    } else {
+        coin.strip_prefix(dex)
+            .is_some_and(|rest| rest.starts_with(':'))
+    }
+}
+
 /// One `clearinghouseState` frame: `(dex, snapshot)`. The frame data
 /// is `{dex, user, clearinghouseState: {...}}` — the inner object is
 /// the REST shape, parsed by the same function.
@@ -479,7 +491,11 @@ impl HyperliquidAdapter {
     /// 3.3 §5). The Trading page polls the store, so the update shows
     /// there on its next refresh.
     fn on_order_updates_frame(&self, data: &Value) {
-        let updates = parse_order_updates_frame(data, &self.id, &self.account_id);
+        let dex = self.dex_name();
+        let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)
+            .into_iter()
+            .filter(|info| coin_matches_dex(&info.symbol, dex))
+            .collect();
         if updates.is_empty() {
             return;
         }
@@ -496,9 +512,13 @@ impl HyperliquidAdapter {
     /// never moves positions — the fills it replays are already in the
     /// base. The fill record itself is always appended.
     fn on_user_fills_frame(&self, data: &Value) {
-        let fills = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
+        let dex = self.dex_name();
+        let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
             self.orders.get_by_oid(oid).map(|o| o.client_order_id)
-        });
+        })
+        .into_iter()
+        .filter(|f| coin_matches_dex(&f.symbol, dex))
+        .collect();
         if fills.is_empty() {
             return;
         }
@@ -984,5 +1004,73 @@ mod tests {
         }
         assert_eq!(subs[0]["subscription"]["dex"], "");
         assert_eq!(subs[1]["subscription"]["dex"], "io");
+    }
+
+    #[test]
+    fn coin_matches_dex_filters_main_vs_hip3() {
+        assert!(coin_matches_dex("BTC", ""));
+        assert!(coin_matches_dex("ETH", ""));
+        assert!(!coin_matches_dex("io:BTC", ""));
+        assert!(!coin_matches_dex("xyz:NVDA", ""));
+        assert!(coin_matches_dex("io:BTC", "io"));
+        assert!(coin_matches_dex("io:NVDA", "io"));
+        assert!(!coin_matches_dex("BTC", "io"));
+        assert!(!coin_matches_dex("xyz:NVDA", "io"));
+    }
+
+    #[test]
+    fn hl_ignores_io_updates_and_fills_and_entropy_ignores_main() {
+        let (hl, _, hl_orders) = adapter();
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let entropy_orders = Arc::new(OrderStore::new());
+        let entropy = Arc::new(HyperliquidAdapter::new(
+            "entropy",
+            Some("io"),
+            "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
+            "acc-io".to_string(),
+            EventBus::new(16),
+            sync.live_map(),
+            sync.reconcile_state(),
+            None,
+            entropy_orders.clone(),
+            sync,
+        ));
+
+        let mixed_updates = serde_json::json!([
+            {
+                "order": {"coin":"BTC","side":"B","limitPx":"90000.0","sz":"0.0","oid":2001,"timestamp":1795766763000i64,"origSz":"0.01","cloid":"0x1111","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            },
+            {
+                "order": {"coin":"io:BTC","side":"B","limitPx":"90000.0","sz":"0.0","oid":2002,"timestamp":1795766763000i64,"origSz":"0.01","cloid":"0x2222","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            }
+        ]);
+        let mixed_fills = serde_json::json!({
+            "isSnapshot": true,
+            "fills": [
+                {"coin":"BTC","px":"90000.0","sz":"0.01","side":"B","time":1795766764000i64,"oid":2001,"fee":"0.01","tid":3001,"feeToken":"USDC"},
+                {"coin":"io:BTC","px":"90000.0","sz":"0.01","side":"B","time":1795766764000i64,"oid":2002,"fee":"0.01","tid":3002,"feeToken":"USDC"}
+            ]
+        });
+
+        hl.on_order_updates_frame(&mixed_updates);
+        hl.on_user_fills_frame(&mixed_fills);
+        entropy.on_order_updates_frame(&mixed_updates);
+        entropy.on_user_fills_frame(&mixed_fills);
+
+        // HL only kept main-dex "BTC" order and fill; ignored "io:BTC".
+        assert!(hl_orders.get("0x1111").is_some());
+        assert!(hl_orders.get("0x2222").is_none());
+        assert_eq!(hl_orders.list_fills().len(), 1);
+        assert_eq!(hl_orders.list_fills()[0].symbol, "BTC");
+
+        // Entropy only kept "io:BTC" order and fill; ignored "BTC".
+        assert!(entropy_orders.get("0x2222").is_some());
+        assert!(entropy_orders.get("0x1111").is_none());
+        assert_eq!(entropy_orders.list_fills().len(), 1);
+        assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
     }
 }

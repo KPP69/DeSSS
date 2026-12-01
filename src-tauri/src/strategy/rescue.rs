@@ -1,13 +1,16 @@
 //! Orphan-leg rescue:
 //! 1. `rescue_orphan`: flatten an unmatched fill excess on one leg with a
-//!    reduce-only IOC order priced aggressively off the latest live book.
+//!    4-step escalating-slippage IOC ladder (`[20, 50, 100, 150]` bps,
+//!    `reduce_only: true`), re-reading the latest live book each attempt.
 //! 2. `check_holding_orphan`: built-in holding-period 孤腿平仓 — detects a
-//!    naked single leg during normal holding, performs two-step confirmation
-//!    (wake_sync + 500ms re-check) to prevent transient-zero false positives,
-//!    then flattens the naked leg and disables the strategy instance.
+//!    naked single leg or same-direction double exposure during normal
+//!    holding, performs two-step confirmation (`wake_sync` + 500ms +
+//!    re-checking health/staleness/in-flight/5s grace), then flattens and
+//!    disables the strategy instance.
 
 use std::time::Duration;
 
+use crate::core::precision::is_flat;
 use crate::core::types::{OrderBook, OrderInfo};
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps, PlaceIntent};
@@ -18,8 +21,8 @@ use super::guard::{
 use super::runner::{disable_instance, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
-/// Aggressive IOC slippage buffer for orphan rescue (20 bps).
-pub const RESCUE_SLIPPAGE_BPS: f64 = 20.0;
+/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 150 bps).
+pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [20.0, 50.0, 100.0, 150.0];
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
 const ORPHAN_CONFIRM_DELAY_MS: u64 = 500;
 
@@ -47,7 +50,8 @@ pub fn aggressive_rescue_price(
 }
 
 /// Flatten `excess` on `leg` (opposite of `original_side`) using a
-/// reduce-only IOC priced from the freshest live book snapshot.
+/// 4-step escalating-slippage reduce-only IOC ladder (`20 → 50 → 100 → 150` bps),
+/// re-reading the freshest live book on each attempt until `remaining` is flat.
 pub async fn rescue_orphan(
     exec: &ExecDeps,
     leg: &LegRef,
@@ -61,39 +65,91 @@ pub async fn rescue_orphan(
     } else {
         "sell"
     };
-    let latest_books = exec.bus.snapshot_books();
-    let latest_book = find_book(&latest_books, leg);
-    let price = aggressive_rescue_price(
-        latest_book.as_ref(),
-        rescue_side,
-        fallback_px,
-        RESCUE_SLIPPAGE_BPS,
-    );
-    execution::place_order(
-        exec,
-        PlaceIntent {
-            account_id: leg.account_id.clone(),
-            symbol: leg.symbol.clone(),
-            side: rescue_side.to_string(),
-            order_type: "ioc".to_string(),
-            quantity: excess,
-            price,
-            reduce_only: true,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            origin: origin.to_string(),
-        },
-    )
-    .await
+    let step_size = spec_for(exec, leg).map(|s| s.step_size).unwrap_or(0.0);
+    let mut remaining = excess;
+    let mut last_order: Option<OrderInfo> = None;
+    let mut last_err: Option<String> = None;
+
+    for &slip_bps in &RESCUE_SLIPPAGE_LADDER_BPS {
+        if is_flat(remaining, step_size) {
+            break;
+        }
+        let latest_books = exec.bus.snapshot_books();
+        let latest_book = find_book(&latest_books, leg);
+        let price = aggressive_rescue_price(
+            latest_book.as_ref(),
+            rescue_side,
+            fallback_px,
+            slip_bps,
+        );
+        match execution::place_order(
+            exec,
+            PlaceIntent {
+                account_id: leg.account_id.clone(),
+                symbol: leg.symbol.clone(),
+                side: rescue_side.to_string(),
+                order_type: "ioc".to_string(),
+                quantity: remaining,
+                price,
+                reduce_only: true,
+                trigger_px: None,
+                tpsl: None,
+                is_market: None,
+                origin: origin.to_string(),
+            },
+        )
+        .await
+        {
+            Ok(info) => {
+                remaining = (remaining - info.filled_quantity).max(0.0);
+                last_order = Some(info);
+                if is_flat(remaining, step_size) {
+                    return Ok(last_order.unwrap());
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if is_flat(remaining, step_size) {
+        if let Some(info) = last_order {
+            return Ok(info);
+        }
+    }
+    Err(format!(
+        "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
+        last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
+    ))
 }
 
-/// Built-in holding-period 孤腿平仓: detects a naked single leg on an
-/// enabled strategy (one leg flat while the other holds a position),
-/// confirms after `wake_sync()` + 500ms, then flattens the naked leg
-/// with an aggressive reduce-only IOC and disables the strategy.
-/// Returns `true` if an orphan was confirmed and handled so the caller
-/// skips normal trading for this round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExposureAnomaly {
+    AZeroBOpen,
+    BZeroAOpen,
+    SameDirection,
+}
+
+fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<ExposureAnomaly> {
+    let flat_a = is_flat(net_a, step_a);
+    let flat_b = is_flat(net_b, step_b);
+    if flat_a && !flat_b {
+        Some(ExposureAnomaly::AZeroBOpen)
+    } else if flat_b && !flat_a {
+        Some(ExposureAnomaly::BZeroAOpen)
+    } else if !flat_a && !flat_b && net_a * net_b > 0.0 {
+        Some(ExposureAnomaly::SameDirection)
+    } else {
+        None
+    }
+}
+
+/// Built-in holding-period 孤腿平仓: detects a naked single leg or
+/// same-direction double exposure on an enabled strategy, confirms
+/// after `wake_sync()` + 500ms (re-verifying connectivity, staleness,
+/// non-degraded, no in-flight/unresolved orders, and outside 5s grace),
+/// then flattens and disables the strategy.
 pub async fn check_holding_orphan(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -114,10 +170,10 @@ async fn check_holding_orphan_with_delay(
         return false;
     }
     let now = now_ms();
-    let Some(live_a) = live_of(&deps.exec, &leg_a.account_id) else {
-        return false;
-    };
-    let Some(live_b) = live_of(&deps.exec, &leg_b.account_id) else {
+    let (Some(live_a), Some(live_b)) = (
+        live_of(&deps.exec, &leg_a.account_id),
+        live_of(&deps.exec, &leg_b.account_id),
+    ) else {
         return false;
     };
     if live_a.status != "connected"
@@ -139,84 +195,155 @@ async fn check_holding_orphan_with_delay(
         return false;
     }
 
-    let eps_a = spec_for(&deps.exec, leg_a)
-        .map(|s| s.step_size)
-        .unwrap_or(0.0)
-        .max(1e-12);
-    let eps_b = spec_for(&deps.exec, leg_b)
-        .map(|s| s.step_size)
-        .unwrap_or(0.0)
-        .max(1e-12);
+    let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
+    let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
 
     let net_a = net_qty(&live_a, &leg_a.symbol);
     let net_b = net_qty(&live_b, &leg_b.symbol);
-    let a_zero_b_open = net_a.abs() <= eps_a && net_b.abs() > eps_b;
-    let b_zero_a_open = net_b.abs() <= eps_b && net_a.abs() > eps_a;
-    if !a_zero_b_open && !b_zero_a_open {
+    let Some(anomaly1) = detect_anomaly(net_a, step_a, net_b, step_b) else {
         return false;
-    }
-
-    // Two-step confirmation (防闪 0 误判): wake the zero-side adapter,
-    // wait 500ms, and re-read both legs' positions before flattening.
-    let zero_account = if a_zero_b_open {
-        &leg_a.account_id
-    } else {
-        &leg_b.account_id
     };
-    if let Some(adapter) = deps.exec.sync.adapter(zero_account) {
-        adapter.wake_sync();
+
+    // Two-step confirmation (防闪 0 误判): wake the affected adapter(s),
+    // wait 500ms, and re-verify ALL safety guards + both legs' positions.
+    match anomaly1 {
+        ExposureAnomaly::AZeroBOpen => {
+            if let Some(adapter) = deps.exec.sync.adapter(&leg_a.account_id) {
+                adapter.wake_sync();
+            }
+        }
+        ExposureAnomaly::BZeroAOpen => {
+            if let Some(adapter) = deps.exec.sync.adapter(&leg_b.account_id) {
+                adapter.wake_sync();
+            }
+        }
+        ExposureAnomaly::SameDirection => {
+            for acc in [&leg_a.account_id, &leg_b.account_id] {
+                if let Some(adapter) = deps.exec.sync.adapter(acc) {
+                    adapter.wake_sync();
+                }
+            }
+        }
     }
     tokio::time::sleep(Duration::from_millis(confirm_delay_ms)).await;
 
+    let now2 = now_ms();
     let (Some(live_a2), Some(live_b2)) = (
         live_of(&deps.exec, &leg_a.account_id),
         live_of(&deps.exec, &leg_b.account_id),
     ) else {
         return false;
     };
-    let net_a2 = net_qty(&live_a2, &leg_a.symbol);
-    let net_b2 = net_qty(&live_b2, &leg_b.symbol);
-    let still_a_zero_b_open = net_a2.abs() <= eps_a && net_b2.abs() > eps_b;
-    let still_b_zero_a_open = net_b2.abs() <= eps_b && net_a2.abs() > eps_a;
-    if !still_a_zero_b_open && !still_b_zero_a_open {
+    // Re-check health, staleness, in-flight, unresolved, and 5s grace
+    // AFTER waking up — never treat an unreadable/stale leg as 0.0.
+    if live_a2.status != "connected"
+        || live_b2.status != "connected"
+        || live_a2.degraded
+        || live_b2.degraded
+        || now2 - live_a2.ts > POSITION_STALE_MS
+        || now2 - live_b2.ts > POSITION_STALE_MS
+        || has_inflight_order(&deps.exec, &inst.id)
+        || fresh_unresolved(&deps.exec, &inst.id, now2).is_some()
+        || reconcile.in_grace(&leg_a.account_id)
+        || reconcile.in_grace(&leg_b.account_id)
+    {
         return false;
     }
 
-    let (naked_leg, naked_qty, fallback_px) = if still_a_zero_b_open {
-        let px = live_b2
-            .positions
-            .iter()
-            .find(|p| p.symbol == leg_b.symbol)
-            .map(|p| p.mark_price)
-            .unwrap_or(0.0);
-        (leg_b, net_b2, px)
-    } else {
-        let px = live_a2
-            .positions
-            .iter()
-            .find(|p| p.symbol == leg_a.symbol)
-            .map(|p| p.mark_price)
-            .unwrap_or(0.0);
-        (leg_a, net_a2, px)
+    let net_a2 = net_qty(&live_a2, &leg_a.symbol);
+    let net_b2 = net_qty(&live_b2, &leg_b.symbol);
+    let Some(anomaly2) = detect_anomaly(net_a2, step_a, net_b2, step_b) else {
+        return false;
     };
-    let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
-    let origin = format!("strategy:{}", inst.id);
-    let _ = rescue_orphan(
-        &deps.exec,
-        naked_leg,
-        original_side,
-        naked_qty.abs(),
-        fallback_px,
-        &origin,
-    )
-    .await;
 
-    let msg = format!(
-        "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
-        inst.id
-    );
-    deps.exec.bus.log("warn", "strategy", msg.clone());
-    disable_instance(deps, inst, &msg);
+    let origin = format!("strategy:{}", inst.id);
+    let mark_of = |live: &crate::core::types::AccountLive, sym: &str| {
+        live.positions
+            .iter()
+            .find(|p| p.symbol == sym)
+            .map(|p| p.mark_price)
+            .unwrap_or(0.0)
+    };
+
+    match anomaly2 {
+        ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
+            let (naked_leg, naked_qty, fallback_px) = if anomaly2 == ExposureAnomaly::AZeroBOpen {
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+            } else {
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+            };
+            let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
+            match rescue_orphan(
+                &deps.exec,
+                naked_leg,
+                original_side,
+                naked_qty.abs(),
+                fallback_px,
+                &origin,
+            )
+            .await
+            {
+                Ok(_) => {
+                    let msg = format!(
+                        "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
+                        inst.id
+                    );
+                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    disable_instance(deps, inst, &msg);
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "[孤腿平仓失败] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）平仓失败：{e}，已停用策略请立即人工处理",
+                        inst.id
+                    );
+                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    disable_instance(deps, inst, &msg);
+                }
+            }
+        }
+        ExposureAnomaly::SameDirection => {
+            let side_a = if net_a2 > 0.0 { "buy" } else { "sell" };
+            let side_b = if net_b2 > 0.0 { "buy" } else { "sell" };
+            let (ra, rb) = tokio::join!(
+                rescue_orphan(
+                    &deps.exec,
+                    leg_a,
+                    side_a,
+                    net_a2.abs(),
+                    mark_of(&live_a2, &leg_a.symbol),
+                    &origin,
+                ),
+                rescue_orphan(
+                    &deps.exec,
+                    leg_b,
+                    side_b,
+                    net_b2.abs(),
+                    mark_of(&live_b2, &leg_b.symbol),
+                    &origin,
+                ),
+            );
+            match (&ra, &rb) {
+                (Ok(_), Ok(_)) => {
+                    let msg = format!(
+                        "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
+                        inst.id
+                    );
+                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    disable_instance(deps, inst, &msg);
+                }
+                _ => {
+                    let msg = format!(
+                        "[孤腿平仓失败] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）平仓未完全成功（A={:?}, B={:?}），已停用策略请人工核对",
+                        inst.id,
+                        ra.as_ref().err(),
+                        rb.as_ref().err(),
+                    );
+                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    disable_instance(deps, inst, &msg);
+                }
+            }
+        }
+    }
     true
 }
 
@@ -234,7 +361,12 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    fn make_live(account_id: &str, adapter_id: &str, pos: Option<LivePosition>, ts: i64) -> AccountLive {
+    fn make_live(
+        account_id: &str,
+        adapter_id: &str,
+        pos: Option<LivePosition>,
+        ts: i64,
+    ) -> AccountLive {
         AccountLive {
             account_id: account_id.to_string(),
             adapter_id: adapter_id.to_string(),
@@ -340,6 +472,7 @@ mod tests {
     async fn holding_orphan_persistent_flattens_and_disables() {
         let now = now_ms();
         let (deps, inst, fake_a, fake_b) = orphan_harness(now);
+        fake_a.fill_fraction.lock().unwrap().insert("acc-a".into(), 1.0);
         // Leg A holds +0.05 BTC while Leg B is flat (persistent naked leg).
         {
             let map = deps.exec.sync.live_map();
@@ -362,7 +495,8 @@ mod tests {
             );
             m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
         }
-        let handled = check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20).await;
+        let handled =
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20).await;
         assert!(handled, "persistent naked leg must be flattened");
         let placed_a = fake_a.placed.lock().unwrap().clone();
         assert_eq!(placed_a.len(), 1);
@@ -431,5 +565,83 @@ mod tests {
         assert!(fake_b.placed.lock().unwrap().is_empty());
         let saved = crate::strategy::load_strategies(&deps.db).unwrap();
         assert!(saved[0].enabled, "strategy must remain enabled");
+    }
+
+    #[tokio::test]
+    async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
+        let now = now_ms();
+        let (deps, inst, fake_a, _fake_b) = orphan_harness(now);
+        // Connected account, 0 fill fraction so all 4 IOC ladder steps miss.
+        deps.exec
+            .sync
+            .live_map()
+            .write()
+            .unwrap()
+            .insert("acc-a".to_string(), make_live("acc-a", "hyperliquid", None, now));
+        let err = rescue_orphan(&deps.exec, &inst.leg_a, "buy", 0.05, 90000.0, "strategy:test")
+            .await
+            .unwrap_err();
+        assert!(err.contains("4 档滑点"), "{err}");
+        let placed = fake_a.placed.lock().unwrap().clone();
+        assert_eq!(placed.len(), 4, "must escalate through all 4 slippage steps");
+        // Prices must monotonically decrease for aggressive sell rescue.
+        for w in placed.windows(2) {
+            assert!(
+                w[1].price.unwrap() < w[0].price.unwrap(),
+                "sell rescue price must widen downwards: {:?} vs {:?}",
+                w[0].price,
+                w[1].price
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn holding_orphan_detects_same_direction_double_exposure() {
+        let now = now_ms();
+        let (deps, inst, fake_a, fake_b) = orphan_harness(now);
+        fake_a.fill_fraction.lock().unwrap().insert("acc-a".into(), 1.0);
+        fake_b.fill_fraction.lock().unwrap().insert("acc-b".into(), 1.0);
+        {
+            let map = deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".to_string(),
+                make_live(
+                    "acc-a",
+                    "hyperliquid",
+                    Some(LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 0.05,
+                        entry_price: 90000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 0.0,
+                    }),
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                make_live(
+                    "acc-b",
+                    "entropy",
+                    Some(LivePosition {
+                        symbol: "io:BTC".into(),
+                        side: "long".into(),
+                        qty: 0.05,
+                        entry_price: 90000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 0.0,
+                    }),
+                    now,
+                ),
+            );
+        }
+        let handled =
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20).await;
+        assert!(handled, "same-direction exposure must be flattened");
+        assert_eq!(fake_a.placed.lock().unwrap().len(), 1);
+        assert_eq!(fake_b.placed.lock().unwrap().len(), 1);
+        assert!(!crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);
     }
 }

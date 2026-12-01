@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::sign;
 use super::{ArcusAdapter, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
-use crate::core::precision::{align_price_for_side, to_decimal};
+use crate::core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
 
@@ -76,34 +76,56 @@ pub fn tick_for_price(tiers: &[TickTier], price: f64) -> Option<f64> {
     None
 }
 
-/// Directionally align a price to a multiple of `tick` (Decimal math):
-/// buys round down (floor, never pay more / keeps ALO passive), sells
-/// round up (ceil, never accept less / keeps ALO passive).
-pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool) -> f64 {
+/// Directionally align a price to a multiple of `tick` in `Decimal` math
+/// (no `f64` round-trip drift):
+/// - taker (`ioc` / `market`): buys round UP (`ceil`), sells round DOWN (`floor`) to cross.
+/// - maker (`limit` / `post_only`): buys round DOWN (`floor`), sells round UP (`ceil`) to stay passive.
+pub fn align_price_decimal(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> Decimal {
     let p = to_decimal(price);
     let t = to_decimal(tick);
     if t <= Decimal::ZERO {
-        return price;
+        return p;
     }
-    align_price_for_side(p, t, is_buy).to_f64().unwrap_or(price)
+    if is_taker {
+        if is_buy {
+            align_up(p, t)
+        } else {
+            align_down(p, t)
+        }
+    } else {
+        align_price_for_side(p, t, is_buy)
+    }
 }
 
-/// Exact conversion price → integer ticks (order §5: the signed
-/// `p` is `price ÷ tickSize` with no remainder). Errors when the
-/// price is not an exact multiple of the tick.
-pub fn to_ticks(price: f64, tick_size: f64) -> Result<i64, String> {
-    let p = to_decimal(price);
+/// Directionally align a price to a multiple of `tick`, returning `f64`.
+pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> f64 {
+    align_price_decimal(price, tick, is_buy, is_taker)
+        .to_f64()
+        .unwrap_or(price)
+}
+
+/// Exact conversion `Decimal` price → integer ticks (order §5: the signed
+/// `p` is `price ÷ tickSize` with no remainder). Keeping `Decimal` through
+/// this conversion avoids `f64` round-trip drift after tier alignment.
+pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
     let t = to_decimal(tick_size);
     if t <= Decimal::ZERO {
         return Err("tick 必须大于 0".to_string());
     }
     let ticks = p / t;
     if ticks.fract() != Decimal::ZERO {
-        return Err(format!("价格 {price} 不是 tick {tick_size} 的倍数"));
+        return Err(format!("价格 {p} 不是 tick {tick_size} 的倍数"));
     }
     ticks
         .to_i64()
-        .ok_or_else(|| format!("tick 数超出范围：{price} / {tick_size}"))
+        .ok_or_else(|| format!("tick 数超出范围：{p} / {tick_size}"))
+}
+
+/// Exact conversion `f64` price → integer ticks (order §5: the signed
+/// `p` is `price ÷ tickSize` with no remainder). Errors when the
+/// price is not an exact multiple of the tick.
+pub fn to_ticks(price: f64, tick_size: f64) -> Result<i64, String> {
+    to_ticks_decimal(to_decimal(price), tick_size)
 }
 
 /// Exact conversion size → integer quantums (`q` = size ÷
@@ -383,7 +405,9 @@ impl ArcusAdapter {
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
             .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
-        let rounded = round_to_tick_for_side(price, tick, side == 0);
+        let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
+        let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
+        let rounded = rounded_dec.to_f64().unwrap_or(0.0);
         if rounded <= 0.0 {
             return Err(VenueError::rejected(
                 "归整后价格不大于 0，无法下单".to_string(),
@@ -395,7 +419,7 @@ impl ArcusAdapter {
                 "归整后价格偏离标记价超过 10%，无法下单".to_string(),
             ));
         }
-        let p = to_ticks(rounded, market.tick_size).map_err(VenueError::rejected)?;
+        let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
         let cloid = req.client_order_id.clone().unwrap_or_default();
         let ts = sign::now_ns();
@@ -419,7 +443,7 @@ impl ArcusAdapter {
             "orderSide": side_str,
             "orderType": order_type,
             "quantity": dec_str(req.quantity),
-            "price": dec_str(rounded),
+            "price": crate::venues::common::format_decimal(rounded_dec),
             "timeInForce": time_in_force,
             "goodTilTime": good_til.to_string(),
             "timestamp": ts,
@@ -723,14 +747,22 @@ mod tests {
 
     #[test]
     fn round_to_tick_is_directional() {
-        // Buys floor (never pay more / ALO passive); sells ceil (never accept less / ALO passive).
-        assert!((round_to_tick_for_side(60000.06, 0.1, true) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.04, 0.1, false) - 60000.1).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true) - 1_500_000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false) - 1_500_000.5).abs() < 1e-9);
-        // Already a multiple: unchanged in both directions.
-        assert!((round_to_tick_for_side(60000.2, 0.2, true) - 60000.2).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.2, 0.2, false) - 60000.2).abs() < 1e-9);
+        // Maker / passive (limit, post_only): buys floor, sells ceil.
+        assert!((round_to_tick_for_side(60000.06, 0.1, true, false) - 60000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.04, 0.1, false, false) - 60000.1).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true, false) - 1_500_000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false, false) - 1_500_000.5).abs() < 1e-9);
+        // Taker (ioc, market): buys ceil, sells floor (crosses spread).
+        assert!((round_to_tick_for_side(60000.01, 0.1, true, true) - 60000.1).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.09, 0.1, false, true) - 60000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.1, 0.5, true, true) - 1_500_000.5).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.4, 0.5, false, true) - 1_500_000.0).abs() < 1e-9);
+        // Already a multiple: unchanged in all modes.
+        assert!((round_to_tick_for_side(60000.2, 0.2, true, false) - 60000.2).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.2, 0.2, false, true) - 60000.2).abs() < 1e-9);
+        // Decimal pipeline avoids f64 round-trip drift into to_ticks_decimal.
+        let aligned = align_price_decimal(500_000.15, 0.2, true, true);
+        assert_eq!(to_ticks_decimal(aligned, 0.1), Ok(5_000_002));
     }
 
     #[test]
