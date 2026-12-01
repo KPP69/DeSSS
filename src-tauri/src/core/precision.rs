@@ -50,17 +50,6 @@ pub fn align_up(value: Decimal, step: Decimal) -> Decimal {
     }
 }
 
-/// Round `value` to the NEAREST multiple of `step` (ties away from zero).
-pub fn align_nearest(value: Decimal, step: Decimal) -> Decimal {
-    if step <= Decimal::ZERO {
-        return value;
-    }
-    match value.checked_div(step) {
-        Some(q) => q.round().checked_mul(step).unwrap_or(value),
-        None => value,
-    }
-}
-
 /// True when `value` is exactly a whole multiple of `step`.
 pub fn is_aligned(value: Decimal, step: Decimal) -> bool {
     if step <= Decimal::ZERO {
@@ -113,8 +102,6 @@ mod tests {
         let tick = dec!(0.5);
         assert_eq!(align_down(dec!(100.3), tick), dec!(100.0));
         assert_eq!(align_up(dec!(100.3), tick), dec!(100.5));
-        assert_eq!(align_nearest(dec!(100.3), tick), dec!(100.5));
-        assert_eq!(align_nearest(dec!(100.2), tick), dec!(100.0));
         assert!(is_aligned(dec!(100.5), tick));
         assert!(!is_aligned(dec!(100.3), tick));
     }
@@ -124,8 +111,6 @@ mod tests {
         let tick = dec!(5);
         assert_eq!(align_down(dec!(103), tick), dec!(100));
         assert_eq!(align_up(dec!(103), tick), dec!(105));
-        assert_eq!(align_nearest(dec!(102), tick), dec!(100));
-        assert_eq!(align_nearest(dec!(103), tick), dec!(105));
         assert!(is_aligned(dec!(105), tick));
         assert!(!is_aligned(dec!(103), tick));
     }

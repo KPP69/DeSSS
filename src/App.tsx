@@ -9,7 +9,6 @@ import StrategyPage from "./pages/StrategyPage";
 import TradingPage from "./pages/TradingPage";
 import DataPage from "./pages/DataPage";
 import SystemPage from "./pages/SystemPage";
-import UiShowcasePage from "./pages/UiShowcasePage";
 
 const PAGE_TITLES: Record<PageKey, string> = {
   account: "账户",
@@ -17,10 +16,9 @@ const PAGE_TITLES: Record<PageKey, string> = {
   trading: "交易",
   data: "数据",
   system: "系统",
-  _ui: "组件一览",
 };
 
-const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system", "_ui"];
+const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system"];
 
 export default function App() {
   const page = useAppStore((s) => s.page);
@@ -51,7 +49,6 @@ export default function App() {
         {page === "trading" && <TradingPage />}
         {page === "data" && <DataPage />}
         {page === "system" && <SystemPage />}
-        {page === "_ui" && <UiShowcasePage />}
       </AppShell>
     </ErrorBoundary>
   );

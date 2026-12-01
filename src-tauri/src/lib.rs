@@ -232,7 +232,6 @@ pub fn run() {
             commands::market::get_catalog_status,
             commands::market::get_venue_schemas,
             commands::market::set_stream_symbols,
-            commands::market::list_venue_symbols,
             commands::market::rank_common_symbols,
             commands::orders::place_order,
             commands::orders::cancel_order,
@@ -244,8 +243,7 @@ pub fn run() {
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
-            commands::strategy::disable_all_strategies,
-            commands::strategy::get_strategy_schemas
+            commands::strategy::disable_all_strategies
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeSSS")

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type PageKey = "account" | "strategy" | "trading" | "data" | "system" | "_ui";
+export type PageKey = "account" | "strategy" | "trading" | "data" | "system";
 
 type S = {
   page: PageKey;

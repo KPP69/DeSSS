@@ -6,18 +6,10 @@
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
 use crate::strategy::premium::PremiumAnalysis;
-use crate::strategy::{
-    SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategySchema, StrategyView,
-};
+use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
 use std::sync::Arc;
 use tauri::State;
-
-/// Self-describing schemas for all built-in strategy plugins.
-#[tauri::command]
-pub fn get_strategy_schemas() -> Vec<StrategySchema> {
-    crate::strategy::strategy_schemas()
-}
 
 /// Emergency stop for all strategies: disables every enabled strategy
 /// in SQLite, releases their pinned streams, and cancels any open

@@ -1,6 +1,4 @@
-export type Position = { adapterId: string; accountId: string; symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 export type AppInfo = { name: string; version: string; dataDir: string; dbPath: string; portable: boolean };
-export type LegBinding = { legId: string; adapterId: string; accountId: string; symbol: string; ratio: number; side: string; enabled: boolean };
 
 /** Account metadata as returned by the Rust backend. Never contains secrets. */
 export type AccountView = {
@@ -150,29 +148,6 @@ export type CommonSymbolRank = {
   priceA: number | null;
   priceB: number | null;
   volume24hUsd: number;
-};
-
-/** One configurable field in a strategy schema (`get_strategy_schemas`). */
-export type StrategyFieldSchema = {
-  key: string;
-  label: string;
-  group: string;
-  fieldType: "number" | "boolean";
-  defaultValue: unknown;
-  unit?: string | null;
-  min?: number | null;
-  max?: number | null;
-  optional: boolean;
-  hint?: string | null;
-};
-
-/** Backend-declared strategy plugin schema (`get_strategy_schemas`). */
-export type StrategySchema = {
-  kind: string;
-  name: string;
-  description: string;
-  supportsCalibration: boolean;
-  fields: StrategyFieldSchema[];
 };
 
 /** Canonical order status (snake_case wire names). */

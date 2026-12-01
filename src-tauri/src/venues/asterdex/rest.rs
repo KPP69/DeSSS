@@ -24,7 +24,7 @@ use super::{
 use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{
-    AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
+    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
 };
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
@@ -58,25 +58,17 @@ fn dominant_currency(v: &Value) -> String {
 
 /// Parse a V3 `/fapi/v3/account` payload into (equity, available, pnl,
 /// settlement currency). The `total*` fields are USDT-only, so the
-/// per-asset rows win when present; `equity_fallback` is used when there
-/// are none (V3: totalMarginBalance).
-fn parse_account_shaped(
-    v: &Value,
-    equity_fallback: f64,
-) -> Result<(f64, f64, f64, String), String> {
+/// per-asset rows win when non-empty; `totalMarginBalance` is used as fallback.
+fn parse_account_v3(v: &Value) -> Result<(f64, f64, f64, String), String> {
     if v.get("totalWalletBalance").is_none() && v.get("assets").is_none() {
         return Err("账户数据格式异常（缺少 totalWalletBalance 与 assets）".to_string());
     }
-    let equity = sum_assets(v, "marginBalance").unwrap_or(equity_fallback);
+    let equity = sum_assets(v, "marginBalance").unwrap_or_else(|| f64_from(&v["totalMarginBalance"]));
     let available =
         sum_assets(v, "availableBalance").unwrap_or_else(|| f64_from(&v["availableBalance"]));
     let pnl =
         sum_assets(v, "unrealizedProfit").unwrap_or_else(|| f64_from(&v["totalUnrealizedProfit"]));
     Ok((equity, available, pnl, dominant_currency(v)))
-}
-
-fn parse_account_v3(v: &Value) -> Result<(f64, f64, f64, String), String> {
-    parse_account_shaped(v, f64_from(&v["totalMarginBalance"]))
 }
 
 /// Parse a V3 positionRisk payload or the `positions[]` inside a V3
@@ -312,8 +304,7 @@ impl AsterdexAdapter {
             // 418 cool-down (order §三.12): the venue is unavailable
             // for 2 minutes; order calls fail fast until it lapses.
             let msg = "AsterDEX 触发 IP 限流（418），已冷却 2 分钟".to_string();
-            *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Instant::now() + Duration::from_secs(120));
+            self.cool_down.note(Some(418), 120);
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
             self.log("error", msg);
         }
@@ -369,21 +360,14 @@ impl AsterdexAdapter {
     /// 418 cool-down (order §三.12): the venue is unavailable for
     /// 2 minutes; order calls fail fast until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
-        if until.is_some_and(|u| Instant::now() < u) {
-            return Err(VenueError::Rejected {
-                code: Some(418),
-                msg: "AsterDEX 触发 IP 限流（418），冷却中，请 2 分钟后再试".to_string(),
-            });
-        }
-        Ok(())
+        self.cool_down.check("AsterDEX")
     }
     /// One REST read of the account + positions (V3 EIP-712 path). The
     /// account body already carries a `positions[]` array; positionRisk
     /// is fresher, so it refreshes the positions when it succeeds — if
     /// it fails, the account's positions are kept and the failure is
     /// only a warning, not a failed poll.
-    async fn fetch_account_state_v3(&self) -> Result<(Snapshot, Balance), String> {
+    async fn fetch_account_state_v3(&self) -> Result<Snapshot, String> {
         let v = self.signed_get_v3("/fapi/v3/account", "").await?;
         let (equity, available, pnl, currency) = parse_account_v3(&v)?;
         let mut positions = parse_positions(&v["positions"]);
@@ -391,29 +375,18 @@ impl AsterdexAdapter {
             Ok(pv) => positions = parse_positions(&pv),
             Err(e) => self.log("warn", format!("持仓接口读取失败，沿用账户接口的持仓：{e}")),
         }
-        let snap = Snapshot {
+        Ok(Snapshot {
             equity_usd: equity,
             available_usd: available,
             pnl_usd: pnl,
-            currency: currency.clone(),
+            currency,
             positions,
-        };
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: currency,
-            free: available,
-            locked: (equity - available).max(0.0),
-            total: equity,
-            equity_usd: equity,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        })
     }
     /// One REST read of the account + positions (V3 EIP-712 path).
     /// V3 is the only path: USER_DATA authenticates by signer +
     /// signature, there is no API-key read.
-    async fn fetch_account_state(&self) -> Result<(Snapshot, Balance), String> {
+    async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         self.fetch_account_state_v3().await
     }
     async fn poll_account(&self) {
@@ -428,7 +401,7 @@ impl AsterdexAdapter {
         }
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, _)) => {
+            Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
@@ -481,42 +454,6 @@ impl ExchangeAdapter for AsterdexAdapter {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
         Ok(())
-    }
-
-    async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-    async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-
-    async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-        let (_, balance) = self
-            .fetch_account_state()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(vec![balance])
-    }
-
-    async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-        let (snap, _) = self
-            .fetch_account_state()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(snap
-            .positions
-            .iter()
-            .map(|p| Position {
-                adapter_id: self.id.clone(),
-                account_id: self.account_id.clone(),
-                symbol: p.symbol.clone(),
-                side: p.side.clone(),
-                qty: p.qty,
-                entry_price: p.entry_price,
-                mark_price: p.mark_price,
-                unrealized_pnl: p.unrealized_pnl,
-            })
-            .collect())
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {

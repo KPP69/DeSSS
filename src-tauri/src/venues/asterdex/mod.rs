@@ -45,7 +45,7 @@ pub mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -97,7 +97,7 @@ pub struct AsterdexAdapter {
     last_rest_rtt: Mutex<Option<Duration>>,
     /// 418 cool-down: a 418 (IP ban) marks the venue unavailable for
     /// 2 minutes; signed requests fail fast until it lapses.
-    cool_until: Mutex<Option<Instant>>,
+    cool_down: crate::venues::common::CoolDown,
     /// The order store: the only place a cloid's symbol lives, so
     /// `query_order_by_cloid` / `query_order_by_oid` can resolve the
     /// symbol the V3 order endpoints require.
@@ -145,7 +145,7 @@ impl AsterdexAdapter {
             rest_ok: AtomicBool::new(false),
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),
-            cool_until: Mutex::new(None),
+            cool_down: crate::venues::common::CoolDown::new(),
             orders,
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -192,12 +192,6 @@ impl Venue for AsterdexVenue {
 
     fn display_name(&self) -> &'static str {
         "AsterDEX"
-    }
-
-    /// Orders are implemented; enabled by user order 2026-11-28.
-    /// No real-machine minimal order has passed yet.
-    fn supports_trading(&self) -> bool {
-        true
     }
 
     fn capabilities(&self) -> VenueCapabilities {

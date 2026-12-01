@@ -15,9 +15,7 @@ use super::sign::{
 use super::{AssetMeta, HyperliquidAdapter, ASSET_META_TTL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::signing::{self, Mp, NonceAllocator};
-use crate::core::types::{
-    Balance, Order, OrderInfo, OrderRequest, OrderStatus, Position, TradeInfo,
-};
+use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -595,42 +593,6 @@ impl ExchangeAdapter for HyperliquidAdapter {
         self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
-    }
-
-    async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-    async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-
-    async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-        let (_, balance) = self
-            .fetch_account_state()
-            .await
-            .map_err(VenueError::transport)?;
-        Ok(vec![balance])
-    }
-
-    async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-        let (snap, _) = self
-            .fetch_account_state()
-            .await
-            .map_err(VenueError::transport)?;
-        Ok(snap
-            .positions
-            .iter()
-            .map(|p| Position {
-                adapter_id: self.id.clone(),
-                account_id: self.account_id.clone(),
-                symbol: p.symbol.clone(),
-                side: p.side.clone(),
-                qty: p.qty,
-                entry_price: p.entry_price,
-                mark_price: p.mark_price,
-                unrealized_pnl: p.unrealized_pnl,
-            })
-            .collect())
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {

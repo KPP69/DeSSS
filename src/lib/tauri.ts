@@ -17,7 +17,6 @@ import type {
   OrderInfo,
   TradeInfo,
   VenueSchema,
-  StrategySchema,
   StrategyView,
   StrategyInstance,
   SaveStrategyInput,
@@ -76,8 +75,6 @@ export const api = {
   // Market catalog & streaming
   searchMarketInfo: (query: string, exchangeIds: string[]) =>
     invoke<MarketInfo[]>("search_market_info", { query, exchangeIds }),
-  listVenueSymbols: (exchangeId: string) =>
-    invoke<string[]>("list_venue_symbols", { exchangeId }),
   rankCommonSymbols: (exchangeA: string, exchangeB: string, kind: string) =>
     invoke<CommonSymbolRank[]>("rank_common_symbols", { exchangeA, exchangeB, kind }),
   refreshMarketCatalog: (exchangeIds: string[]) =>
@@ -109,7 +106,6 @@ export const api = {
   listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
 
   // Strategies
-  getStrategySchemas: () => invoke<StrategySchema[]>("get_strategy_schemas"),
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),
   saveStrategy: (input: SaveStrategyInput) =>
     invoke<SaveStrategyResult>("save_strategy", { input }),

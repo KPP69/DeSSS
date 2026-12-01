@@ -52,9 +52,6 @@ export default function DataTable({
   emptyText?: string;
   minWidth?: number;
   children?: React.ReactNode;
-  /** Kept optional for backwards compatibility; table uses one unified density. */
-  compact?: boolean;
-  dense?: boolean;
   colWidths?: (number | string)[];
   aligns?: ColumnAlign[];
   onRowClick?: (index: number) => void;
@@ -211,8 +208,6 @@ export default function DataTable({
   );
 }
 
-export const tdCls = "text-center px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
 export const tdClsCompact = "text-center px-3 py-2 text-[13px] text-ds-text-1";

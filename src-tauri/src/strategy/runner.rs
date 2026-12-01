@@ -2289,17 +2289,44 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert("acc-b".to_string(), 1.0);
         let stats = h.deps.stats.clone();
+        let live_map = h.deps.exec.sync.live_map();
+        let shutdown = h.deps.shutdown.clone();
         tokio::spawn(crate::strategy::runner::run(h.deps));
         // Observe rounds via last_eval_ms, which the runner updates
         // on every evaluation — even when the position state machine
         // blocks a re-fire after round 1 fills, so this measures the
-        // loop period, not the firing rate. Real time with the spec's
-        // ±50ms bound (no paused clock: advance() interacts badly
-        // with the engine's 100ms first-frame poll sleeps).
+        // loop period, not the firing rate. Feed fresh book frames
+        // (advancing ts) as a live WS would so the C15 anti-stale-book
+        // gate (`book.ts > last_trade_ts`) does not skip rounds 2..5.
         let mut seen: Vec<std::time::Instant> = Vec::new();
         let mut last_seen: Option<i64> = None;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while seen.len() < 5 && std::time::Instant::now() < deadline {
+            let t = now_ms();
+            for b in [
+                book(
+                    "hyperliquid",
+                    "BTC",
+                    &[(91000.0, 1.0)],
+                    &[(91010.0, 1.0)],
+                    t,
+                ),
+                book(
+                    "entropy",
+                    "io:BTC",
+                    &[(89990.0, 1.0)],
+                    &[(90000.0, 1.0)],
+                    t,
+                ),
+            ] {
+                h.streams
+                    .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+            }
+            if let Ok(mut m) = live_map.write() {
+                for v in m.values_mut() {
+                    v.ts = t;
+                }
+            }
             let cur = stats
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2312,6 +2339,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        shutdown.request_stop();
         assert_eq!(seen.len(), 5, "only {} rounds in 3s", seen.len());
         for w in seen.windows(2) {
             let gap = w[1].duration_since(w[0]);

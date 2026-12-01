@@ -21,6 +21,7 @@ use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
+use crate::venues::common::{format_decimal, id_str, to_ms};
 
 /// Market row cache TTL (keeps mark_price fresh for the 10% deviation guard).
 const MARKET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -269,32 +270,6 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
     })
 }
 
-/// An id field that is a JSON number on the wire (`orderId`,
-/// `tradeId`): render it without quotes, accept a string too.
-fn id_str(v: &Value) -> String {
-    v.as_u64()
-        .map(|n| n.to_string())
-        .or_else(|| v.as_i64().map(|n| n.to_string()))
-        .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
-}
-
-/// Exact decimal string for a body field (no float residue).
-fn dec_str(v: f64) -> String {
-    to_decimal(v).to_string()
-}
-
-/// Arcus timestamps arrive in µs (orders, fills); normalize to ms.
-/// A value already in ms or seconds is converted, not divided blindly.
-fn to_ms(ts: i64) -> i64 {
-    if ts > 100_000_000_000_000 {
-        ts / 1000
-    } else if ts > 100_000_000_000 {
-        ts
-    } else {
-        ts * 1000
-    }
-}
-
 /// The canonical order type from an order object's `type` +
 /// `timeInForce`. FOK has no canonical kind — it reads as ioc.
 fn order_type_of(v: &Value) -> String {
@@ -452,8 +427,8 @@ impl ArcusAdapter {
                 "marketId": market.market_id,
                 "orderSide": side_str,
                 "orderType": order_type,
-                "quantity": dec_str(req.quantity),
-                "price": crate::venues::common::format_decimal(rounded_dec),
+                "quantity": format_decimal(to_decimal(req.quantity)),
+                "price": format_decimal(rounded_dec),
                 "timeInForce": time_in_force,
                 "goodTilTime": good_til.to_string(),
                 "timestamp": ts,

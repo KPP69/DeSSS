@@ -31,6 +31,7 @@ use super::LighterAdapter;
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
+use crate::venues::common::{id_str, to_ms};
 
 /// Lighter order types (lighter-sdk `ORDER_TYPE_*`).
 pub const ORDER_TYPE_LIMIT: u8 = 0;
@@ -196,28 +197,6 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         },
         _ => VenueError::transport(format!("Lighter 接口返回 HTTP {status}")),
     }
-}
-
-/// Lighter timestamps arrive in ms (orders, fills) but a
-/// `transaction_time` is µs; normalize adaptively (same thresholds
-/// as Arcus).
-fn to_ms(ts: i64) -> i64 {
-    if ts > 100_000_000_000_000 {
-        ts / 1000
-    } else if ts > 100_000_000_000 {
-        ts
-    } else {
-        ts * 1000
-    }
-}
-
-/// An id field that is a JSON number on the wire (`order_index`,
-/// `trade_id`): render it without quotes, accept a string too.
-fn id_str(v: &Value) -> String {
-    v.as_u64()
-        .map(|n| n.to_string())
-        .or_else(|| v.as_i64().map(|n| n.to_string()))
-        .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
 }
 
 impl LighterAdapter {

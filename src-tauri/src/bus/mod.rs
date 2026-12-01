@@ -23,8 +23,6 @@ pub struct LogEntry {
     pub message: String,
     pub ts: i64,
 }
-/// Backwards-compatible alias for [`LogEntry`].
-pub type LogLine = LogEntry;
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<AppEvent>,

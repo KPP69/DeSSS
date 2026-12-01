@@ -843,7 +843,7 @@ mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::error::VenueResult;
-    use crate::core::types::{Balance, Order, Position};
+    use crate::core::types::Order;
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
@@ -1510,18 +1510,6 @@ mod tests {
         }
         async fn disconnect(&self) -> VenueResult<()> {
             Ok(())
-        }
-        async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-            Ok(vec![])
-        }
-        async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-            Ok(vec![])
         }
         async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
             Ok(self.open.lock().unwrap_or_else(|e| e.into_inner()).clone())

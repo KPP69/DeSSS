@@ -15,7 +15,6 @@ import type {
   SaveStrategyInput,
   SpreadParams,
   StrategyFormValues,
-  StrategySchema,
   StrategyView,
 } from "../lib/types";
 import { useInvoke } from "./useInvoke";
@@ -53,7 +52,6 @@ const parseNumbers = (
 
 export function useStrategies() {
   const list = useInvoke(() => api.listStrategies(), []);
-  const schemaReq = useInvoke(() => api.getStrategySchemas(), []);
   const { schemas: venueSchemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const accounts = useAccountStore((s) => s.accounts);
@@ -71,7 +69,6 @@ export function useStrategies() {
 
   const tradable = (venueSchemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
   const instances = list.data ?? [];
-  const strategySchemas: StrategySchema[] = schemaReq.data ?? [];
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -256,7 +253,6 @@ export function useStrategies() {
     listLoading: list.loading,
     listError: list.error,
     refreshList: list.refresh,
-    strategySchemas,
     tradable,
     names,
     accounts,

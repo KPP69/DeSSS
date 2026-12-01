@@ -27,8 +27,6 @@ use sha2::{Digest, Sha256};
 
 /// Sidecar file name (exe-adjacent; see [`resolve_dll_path`]).
 pub const LIGHTER_DLL_FILE: &str = "lighter-signer-windows-amd64.dll";
-/// Official lighter-go release the sidecar must come from.
-pub const LIGHTER_DLL_VERSION: &str = "v1.0.13";
 /// Pinned SHA256 of the official v1.0.13 Windows DLL (16,626,801 B).
 pub const PINNED_DLL_SHA256: &str =
     "2ae9cd159641dac7f74106871cf6ee353e4c8edb88a17ad9977be4acd7782aef";
@@ -107,19 +105,11 @@ unsafe fn take_string(ptr: *mut c_char, free_fn: FreeFn) -> Option<String> {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 /// SHA256 of `data`, lowercase hex.
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    hex_encode(&h.finalize())
+    hex::encode(h.finalize())
 }
 
 /// Candidate sidecar locations for one exe directory, in order:
@@ -558,7 +548,6 @@ mod tests {
             PINNED_DLL_SHA256,
             "2ae9cd159641dac7f74106871cf6ee353e4c8edb88a17ad9977be4acd7782aef"
         );
-        assert_eq!(LIGHTER_DLL_VERSION, "v1.0.13");
         assert_eq!(LIGHTER_DLL_FILE, "lighter-signer-windows-amd64.dll");
     }
 

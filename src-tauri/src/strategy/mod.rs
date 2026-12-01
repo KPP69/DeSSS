@@ -53,88 +53,6 @@ fn default_profit_close_pct() -> f64 {
     100.0
 }
 
-/// One configurable field in a strategy's schema (rendered dynamically
-/// by the Strategy Drawer).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StrategyFieldSchema {
-    pub key: String,
-    pub label: String,
-    pub group: String,
-    /// `"number"` | `"boolean"`.
-    pub field_type: String,
-    pub default_value: serde_json::Value,
-    pub unit: Option<String>,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub optional: bool,
-    pub hint: Option<String>,
-}
-
-/// Self-describing strategy plugin metadata (StrategyPage renders
-/// strategy-specific signal fields from this list).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StrategySchema {
-    pub kind: String,
-    pub name: String,
-    pub description: String,
-    pub supports_calibration: bool,
-    pub fields: Vec<StrategyFieldSchema>,
-}
-
-/// Built-in strategy schemas (`spread` and `spread_instant`).
-pub fn strategy_schemas() -> Vec<StrategySchema> {
-    let num = |key: &str,
-               label: &str,
-               group: &str,
-               default: f64,
-               unit: Option<&str>,
-               min: Option<f64>,
-               max: Option<f64>,
-               optional: bool,
-               hint: Option<&str>| StrategyFieldSchema {
-        key: key.to_string(),
-        label: label.to_string(),
-        group: group.to_string(),
-        field_type: "number".to_string(),
-        default_value: serde_json::json!(default),
-        unit: unit.map(str::to_string),
-        min,
-        max,
-        optional,
-        hint: hint.map(str::to_string),
-    };
-    vec![
-        StrategySchema {
-            kind: "spread".to_string(),
-            name: "价差均值回归".to_string(),
-            description: "监控双腿盘口溢价，偏离中轴并持续设定时间后双腿 IOC 同步开平仓。".to_string(),
-            supports_calibration: true,
-            fields: vec![
-                num("midlineBps", "中轴溢价", "signal", 0.0, Some("bps"), None, None, false, Some("手动模式可先录数据校准；自动模式由 24h 滚动中位数自动计算")),
-                num("upperBps", "上轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("卖 A 买 B 触发阈值（不含手续费）")),
-                num("lowerBps", "下轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("买 A 卖 B 触发阈值（不含手续费）")),
-                num("persistSec", "持续时间", "signal", 0.0, Some("秒"), Some(0.0), None, false, Some("信号需连续保持该时长才触发")),
-                num("takeFraction", "吃单比例", "signal", 0.5, None, Some(0.01), Some(1.0), false, Some("按盘口可成交深度的该比例下单")),
-            ],
-        },
-        StrategySchema {
-            kind: "spread_instant".to_string(),
-            name: "即时价差套利".to_string(),
-            description: "A 腿 Post-Only 挂单，成交后 B 腿立即 IOC 对冲吃单。".to_string(),
-            supports_calibration: false,
-            fields: vec![
-                num("enterBps", "触发净价差", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("扣除双腿手续费后的最小套利空间")),
-                num("fillTimeoutMs", "挂单超时", "signal", 1500.0, Some("ms"), Some(100.0), None, false, Some("Post-Only 挂单最长等待时间，超时即撤")),
-                num("slippageBps", "对冲滑点保护", "signal", 50.0, Some("bps"), Some(0.0), None, false, Some("B 腿 IOC 对冲的最大滑点容忍")),
-                num("sizeBase", "单次数量（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按保证金 × 杠杆 / 价格自动换算")),
-                num("maxPositionBase", "最大持仓（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按配对数 × 单次数量自动计算")),
-            ],
-        },
-    ]
-}
-
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -192,11 +110,6 @@ impl SpreadParams {
     /// Per-order notional cap for one leg (one pair): margin * leverage.
     pub fn per_order_notional(&self, leverage: f64) -> f64 {
         self.margin_per_leg_usd * leverage
-    }
-
-    /// Per-leg total notional cap: margin * leverage * pairs.
-    pub fn per_leg_notional_cap(&self, leverage: f64) -> f64 {
-        self.margin_per_leg_usd * leverage * self.pairs
     }
 
     pub fn effective_fee_a(&self) -> f64 {
@@ -796,7 +709,7 @@ pub(crate) mod testkit {
     use super::instant::InstantParams;
     use super::{LegRef, SaveStrategyInput, SpreadParams};
     use crate::core::error::{VenueError, VenueResult};
-    use crate::core::types::{Balance, Order, OrderInfo, OrderRequest, OrderStatus, Position};
+    use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus};
     use crate::venues::ExchangeAdapter;
 
     pub struct FakeStrategyAdapter {
@@ -860,18 +773,6 @@ pub(crate) mod testkit {
         }
         async fn disconnect(&self) -> VenueResult<()> {
             Ok(())
-        }
-        async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-            Ok(vec![])
-        }
-        async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-            Ok(vec![])
         }
         async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>> {
             let wrong = self
@@ -1400,8 +1301,6 @@ mod tests {
         p.pairs = 2.0;
         assert!((p.per_order_notional(p.leverage_a) - 1000.0).abs() < 1e-12);
         assert!((p.per_order_notional(p.leverage_b) - 500.0).abs() < 1e-12);
-        assert!((p.per_leg_notional_cap(p.leverage_a) - 2000.0).abs() < 1e-12);
-        assert!((p.per_leg_notional_cap(p.leverage_b) - 1000.0).abs() < 1e-12);
     }
 
     /// §二-14: an old config (max_notional_usd only, no new fields)
@@ -1425,29 +1324,6 @@ mod tests {
         assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
         let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
         assert!(raw.contains("marginPerLegUsd"), "{raw}");
-    }
-
-    #[test]
-    fn strategy_schemas_exposes_spread_and_instant_without_skew() {
-        let schemas = strategy_schemas();
-        assert_eq!(schemas.len(), 2);
-        let spread = schemas.iter().find(|s| s.kind == "spread").unwrap();
-        assert!(spread.supports_calibration);
-        let instant = schemas.iter().find(|s| s.kind == "spread_instant").unwrap();
-        assert!(!instant.supports_calibration);
-        for s in &schemas {
-            assert!(
-                s.fields.iter().all(|f| {
-                    let k = f.key.as_str();
-                    !k.to_lowercase().contains("skew")
-                        && !matches!(
-                            k,
-                            "tpBps" | "slBps" | "profitTargetPct" | "profitClosePct"
-                        )
-                }),
-                "no inventory skew, tp/sl, or profit-target fields in strategy_schemas"
-            );
-        }
     }
 
     #[tokio::test]

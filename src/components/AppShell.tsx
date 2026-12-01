@@ -26,7 +26,7 @@ export default function AppShell({
   const consoleOpen = useConsoleStore((s) => s.consoleOpen);
   const setConsoleOpen = useConsoleStore((s) => s.setConsoleOpen);
 
-  const left = shell?.left ?? shell?.actions ?? null;
+  const left = shell?.left ?? null;
   const right = shell?.right ?? null;
   const hasToolbar = left != null || right != null;
 

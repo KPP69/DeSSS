@@ -74,11 +74,3 @@ export const useLiveStore = create<S>((set) => {
       set((s) => ({ ordersVersion: s.ordersVersion + 1, lastOrderUpdate: o })),
   };
 });
-
-export function latencyTone(latencyMs: number | null, status: string): "online" | "warn" | "danger" | "offline" {
-  if (status !== "connected") return status === "connecting" ? "warn" : "offline";
-  if (latencyMs === null) return "warn";
-  if (latencyMs < 200) return "online";
-  if (latencyMs < 1000) return "warn";
-  return "danger";
-}

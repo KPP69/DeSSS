@@ -77,7 +77,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
 pub struct RuntimeSnapshot {
     pub books: Vec<crate::core::types::OrderBook>,
     pub live: Vec<crate::core::types::AccountLive>,
-    pub logs: Vec<crate::bus::LogLine>,
+    pub logs: Vec<crate::bus::LogEntry>,
 }
 
 #[tauri::command]

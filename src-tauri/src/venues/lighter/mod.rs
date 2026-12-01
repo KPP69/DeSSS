@@ -30,7 +30,7 @@ pub mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -101,8 +101,6 @@ pub struct LighterAdapter {
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
-    /// symbol ("BTC"/"ETH") -> market_id, resolved from /api/v1/orderBooks.
-    market_ids: Mutex<HashMap<String, u64>>,
     /// market_id -> symbol, for naming positions that carry only a
     /// market id.
     symbols: Mutex<HashMap<u64, String>>,
@@ -120,7 +118,7 @@ pub struct LighterAdapter {
     orders: Arc<OrderStore>,
     /// Cool-down after a 429/5xx: order calls fail fast until it
     /// expires (same as Arcus).
-    cool_until: Mutex<Option<Instant>>,
+    cool_down: crate::venues::common::CoolDown,
     /// Per-symbol order precision, from /api/v1/orderBookDetails
     /// (session cache; decimals are static).
     precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
@@ -153,7 +151,6 @@ impl LighterAdapter {
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
-            market_ids: Mutex::new(HashMap::new()),
             symbols: Mutex::new(HashMap::new()),
             snapshot: Mutex::new(Snapshot::default()),
             rest_ok: AtomicBool::new(false),
@@ -162,7 +159,7 @@ impl LighterAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             orders,
-            cool_until: Mutex::new(None),
+            cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
         }
@@ -269,13 +266,6 @@ impl Venue for LighterVenue {
             LighterNetwork::Mainnet => "Lighter",
             LighterNetwork::Robinhood => "Lighter RH",
         }
-    }
-
-    /// Orders are implemented; enabled by user order 2026-11-28.
-    /// No real-machine minimal order has passed yet. Covers both
-    /// Lighter and Lighter RH (one implementation).
-    fn supports_trading(&self) -> bool {
-        true
     }
 
     fn capabilities(&self) -> VenueCapabilities {

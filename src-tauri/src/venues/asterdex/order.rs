@@ -17,15 +17,7 @@ use super::AsterdexAdapter;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
-
-/// An id field that is a JSON number on the wire (`orderId`, `id`):
-/// render it without quotes, and accept a string too.
-fn id_str(v: &Value) -> String {
-    v.as_u64()
-        .map(|n| n.to_string())
-        .or_else(|| v.as_i64().map(|n| n.to_string()))
-        .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
-}
+use crate::venues::common::id_str;
 
 /// An immediate GTX (Post-Only) reject arrives as HTTP 200 with
 /// `status: "EXPIRED"`. Surface it as `VenueError::Rejected` rather than

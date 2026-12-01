@@ -12,9 +12,7 @@ use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
 use crate::core::stream_kind::StreamKind;
-use crate::core::types::{
-    AccountLive, Balance, Order, OrderInfo, OrderRequest, Position, TradeInfo,
-};
+use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
 use crate::market::reconcile::ReconcileState;
 
 pub mod arcus;
@@ -153,22 +151,14 @@ pub trait Venue: Send + Sync {
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String>;
-    /// Whether this venue can take orders today (the strategy
-    /// runner and the Strategy page only offer trading venues).
-    /// Default false; Hyperliquid / Entropy override to true.
+    /// Whether this venue can take orders today (derived from `capabilities().trading`).
     fn supports_trading(&self) -> bool {
-        false
+        self.capabilities().trading
     }
     /// Capabilities this venue exposes (trading, trigger orders,
-    /// account WS). Defaults to `trading = supports_trading()` and
-    /// `false` for the rest.
+    /// account WS, set_leverage). Defaults to all false.
     fn capabilities(&self) -> VenueCapabilities {
-        VenueCapabilities {
-            trading: self.supports_trading(),
-            trigger_orders: false,
-            account_ws: false,
-            set_leverage: false,
-        }
+        VenueCapabilities::default()
     }
     /// Validate the credentials and build a connected account's
     /// runtime handle.
@@ -217,10 +207,6 @@ pub trait ExchangeAdapter: Send + Sync {
     fn name(&self) -> &str;
     async fn connect(&self) -> VenueResult<()>;
     async fn disconnect(&self) -> VenueResult<()>;
-    async fn subscribe_ticks(&self, symbols: Vec<String>) -> VenueResult<()>;
-    async fn unsubscribe_ticks(&self, symbols: Vec<String>) -> VenueResult<()>;
-    async fn get_balances(&self, account_id: &str) -> VenueResult<Vec<Balance>>;
-    async fn get_positions(&self, account_id: &str) -> VenueResult<Vec<Position>>;
     async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>>;
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order>;
     /// Cancel one order. `order_id` is the exchange oid, or a cloid

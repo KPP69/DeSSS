@@ -13,7 +13,7 @@ use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
 use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{
-    AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
+    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
 };
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
@@ -135,7 +135,7 @@ impl ArcusAdapter {
         self.publish_live();
     }
     /// One REST read of the account (no auth — address only).
-    async fn fetch_account_state(&self) -> Result<(Snapshot, Balance), String> {
+    async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         let url = format!(
             "{ARCUS_REST_URL}/v1/account?address={}&accountIndex=0",
             self.address
@@ -154,23 +154,12 @@ impl ArcusAdapter {
             .await
             .map_err(|e| format!("账户响应解析失败：{e}"))?;
         let (equity, available, pnl, positions) = parse_account(&v)?;
-        let snap = Snapshot {
+        Ok(Snapshot {
             equity_usd: equity,
             available_usd: available,
             pnl_usd: pnl,
             positions,
-        };
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: "USDG".to_string(),
-            free: available,
-            locked: (equity - available).max(0.0),
-            total: equity,
-            equity_usd: equity,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        })
     }
     async fn poll_account(&self) {
         // Post-fill grace (spec §3): a poll landing inside the window
@@ -184,7 +173,7 @@ impl ArcusAdapter {
         }
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, _)) => {
+            Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
@@ -249,10 +238,7 @@ impl ArcusAdapter {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
-            *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Instant::now() + Duration::from_secs(120));
-            *self.cool_code.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(status.as_u16() as i64);
+            self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {
                 "Arcus 触发限流（429），已冷却 2 分钟".to_string()
             } else {
@@ -328,10 +314,7 @@ impl ArcusAdapter {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
-            *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Instant::now() + Duration::from_secs(120));
-            *self.cool_code.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(status.as_u16() as i64);
+            self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {
                 "Arcus 触发限流（429），已冷却 2 分钟".to_string()
             } else {
@@ -378,20 +361,7 @@ impl ArcusAdapter {
     /// 429/5xx cool-down: the venue is unavailable for 2 minutes;
     /// order calls fail fast until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
-        if until.is_some_and(|u| Instant::now() < u) {
-            let code = *self.cool_code.lock().unwrap_or_else(|e| e.into_inner());
-            let (err_code, msg) = if code == Some(429) {
-                (Some(429), "Arcus 触发限流，冷却中，请 2 分钟后再试")
-            } else {
-                (code, "Arcus 服务异常，冷却中，请 2 分钟后再试")
-            };
-            return Err(VenueError::Rejected {
-                code: err_code,
-                msg: msg.to_string(),
-            });
-        }
-        Ok(())
+        self.cool_down.check("Arcus")
     }
 }
 
@@ -413,42 +383,6 @@ impl ExchangeAdapter for ArcusAdapter {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
         Ok(())
-    }
-
-    async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-    async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-
-    async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-        let (_, balance) = self
-            .fetch_account_state()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(vec![balance])
-    }
-
-    async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-        let (snap, _) = self
-            .fetch_account_state()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(snap
-            .positions
-            .iter()
-            .map(|p| Position {
-                adapter_id: self.id.clone(),
-                account_id: self.account_id.clone(),
-                symbol: p.symbol.clone(),
-                side: p.side.clone(),
-                qty: p.qty,
-                entry_price: p.entry_price,
-                mark_price: p.mark_price,
-                unrealized_pnl: p.unrealized_pnl,
-            })
-            .collect())
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -560,8 +494,8 @@ mod tests {
             Arc::new(ReconcileState::new()),
         );
         assert!(a.check_cool().is_ok());
-        *a.cool_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(120));
-        *a.cool_code.lock().unwrap() = Some(429);
+        a.cool_down
+            .set_for_test(Some(Instant::now() + Duration::from_secs(120)), Some(429));
         let e = a.check_cool().unwrap_err();
         assert!(matches!(
             e,
@@ -571,7 +505,8 @@ mod tests {
             }
         ));
         assert!(e.to_string().contains("冷却"));
-        *a.cool_code.lock().unwrap() = Some(503);
+        a.cool_down
+            .set_for_test(Some(Instant::now() + Duration::from_secs(120)), Some(503));
         let e5 = a.check_cool().unwrap_err();
         assert!(matches!(
             e5,
@@ -581,7 +516,8 @@ mod tests {
             }
         ));
         assert!(e5.to_string().contains("服务异常"));
-        *a.cool_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        a.cool_down
+            .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
         assert!(a.check_cool().is_ok());
     }
 }

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
-use crate::core::types::{AccountLive, Balance, LivePosition};
+use crate::core::types::{AccountLive, LivePosition};
 use crate::core::util::{f64_from, live_status, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -65,11 +65,7 @@ pub(crate) fn merge_spot(
         if b.total == 0.0 {
             continue;
         }
-        let entry = if b.total != 0.0 {
-            b.entry_ntl / b.total
-        } else {
-            0.0
-        };
+        let entry = b.entry_ntl / b.total;
         let mid = mark(&b.coin).unwrap_or(entry);
         let value = mid * b.total;
         let upnl = value - b.entry_ntl;
@@ -271,8 +267,8 @@ impl HyperliquidAdapter {
     }
 
     /// One REST read of clearinghouseState for one dex (`None` = mainnet
-    /// perp, `Some("io")` = Entropy). Returns (snapshot, balance).
-    async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<(Snapshot, Balance), String> {
+    /// perp, `Some("io")` = Entropy).
+    async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<Snapshot, String> {
         let mut body = serde_json::json!({
             "type": "clearinghouseState",
             "user": self.address,
@@ -290,18 +286,7 @@ impl HyperliquidAdapter {
             .json()
             .await
             .map_err(|e| format!("账户响应解析失败：{e}"))?;
-        let snap = parse_clearinghouse_state(&v);
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: "USDC".to_string(),
-            free: snap.available_usd,
-            locked: (snap.equity_usd - snap.available_usd).max(0.0),
-            total: snap.equity_usd,
-            equity_usd: snap.equity_usd,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        Ok(parse_clearinghouse_state(&v))
     }
 
     /// One REST read of spotClearinghouseState (mainnet only; the dex
@@ -331,13 +316,13 @@ impl HyperliquidAdapter {
     /// main account). Because both the Hyperliquid and the Entropy
     /// adapters run this same aggregation, the two sides always show the
     /// same available balance and positions.
-    pub(crate) async fn fetch_account_state(&self) -> Result<(Snapshot, Balance), String> {
+    pub(crate) async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         let (main, io, spot) = tokio::join!(
             self.fetch_clearinghouse(None),
             self.fetch_clearinghouse(Some("io")),
             self.fetch_spot_state(),
         );
-        let (mut snap, _) = main?;
+        let mut snap = main?;
         // Phase 3.3: keep the per-leg snapshots for the WS merge —
         // a WS frame replaces one dex leg, the other legs stay as the
         // last REST poll left them. A failed leg keeps its old value,
@@ -345,7 +330,7 @@ impl HyperliquidAdapter {
         {
             let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
             legs.main = Some(snap.clone());
-            if let Ok((io_snap, _)) = &io {
+            if let Ok(io_snap) = &io {
                 legs.io = Some(io_snap.clone());
             }
             if let Ok(rows) = &spot {
@@ -353,7 +338,7 @@ impl HyperliquidAdapter {
             }
         }
         match io {
-            Ok((io_snap, _)) => snap = merge_perp(snap, io_snap),
+            Ok(io_snap) => snap = merge_perp(snap, io_snap),
             Err(e) => {
                 // Ensure an initial `io` REST failure does not block `main` WS publishing.
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
@@ -373,17 +358,7 @@ impl HyperliquidAdapter {
                 self.log("warn", format!("现货账户读取失败，只用永续仓位：{e}"));
             }
         }
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: "USDC".to_string(),
-            free: snap.available_usd,
-            locked: (snap.equity_usd - snap.available_usd).max(0.0),
-            total: snap.equity_usd,
-            equity_usd: snap.equity_usd,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        Ok(snap)
     }
 
     pub(crate) async fn poll_account(&self) {
@@ -398,7 +373,7 @@ impl HyperliquidAdapter {
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((mut snap, _)) => {
+            Ok(mut snap) => {
                 let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut streak = self
                     .empty_pos_streak
