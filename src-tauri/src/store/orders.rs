@@ -319,12 +319,24 @@ impl OrderStore {
     }
 
     /// B6: O(N) read-only check without cloning or sorting all orders.
+    /// Matches non-trigger in-flight orders (`Pending | Submitted | Open |
+    /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection
+    /// orders (`trigger_px.is_some()`) and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
         self.orders
             .read()
             .map(|m| {
-                m.values()
-                    .any(|o| o.origin == origin && !o.status.is_terminal())
+                m.values().any(|o| {
+                    o.origin == origin
+                        && o.trigger_px.is_none()
+                        && matches!(
+                            o.status,
+                            OrderStatus::Pending
+                                | OrderStatus::Submitted
+                                | OrderStatus::Open
+                                | OrderStatus::PartiallyFilled
+                        )
+                })
             })
             .unwrap_or(false)
     }
