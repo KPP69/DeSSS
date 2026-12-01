@@ -49,14 +49,16 @@ export function fmtQty(n: number | null | undefined): string {
   return out;
 }
 
+const USD_FMT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 /** USD amount: `$12,345.67` (with optional explicit `+`/`-` sign). Never outputs `-$0.00`. */
 export function fmtUsd(n: number | null | undefined, signed = false): string {
   if (n == null || !Number.isFinite(n)) return "—";
   if (Math.abs(n) < 0.005) return "$0.00";
-  const abs = Math.abs(n).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const abs = USD_FMT.format(Math.abs(n));
   if (n < 0) return `-$${abs}`;
   if (signed && n > 0) return `+$${abs}`;
   return `$${abs}`;
@@ -88,10 +90,14 @@ export function fmtBps(n: number | null | undefined, decimals = 1, signed = fals
   return `${prefix}${trimZeros(normalized.toFixed(decimals))} bps`;
 }
 
-/** `HH:MM:SS` (zh-CN, 24h); null -> `—`. */
+/** `HH:MM:SS` (24h, direct integer formatting — zero Intl allocation); null -> `—`. */
 export function fmtClock(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";
-  return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
 
 /** Full local date-time (`YYYY/MM/DD HH:MM:SS`, 24h); null -> `—`. */

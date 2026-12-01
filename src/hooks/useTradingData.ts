@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
-import type { OrderBook, OrderInfo, StrategyView } from "../lib/types";
+import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { toast } from "../store/useToastStore";
@@ -192,7 +192,7 @@ export function validateProtect(
 
 export function useTradingData() {
   const live = useLiveStore((s) => s.live);
-  const ordersVersion = useLiveStore((s) => s.ordersVersion);
+  const lastOrderUpdate = useLiveStore((s) => s.lastOrderUpdate);
   const accounts = useAccountStore((s) => s.accounts);
   const positions: PositionRow[] = Object.values(live).flatMap((a) =>
     a.positions.map((p) => ({ ...p, accountId: a.accountId, adapterId: a.adapterId, currency: a.currency })),
@@ -200,8 +200,6 @@ export function useTradingData() {
   const labelOf = (accountId: string) =>
     accounts.find((a) => a.id === accountId)?.label ?? accountId;
 
-  // Open orders come from every connected tradable account; the
-  // backend syncs each list with the exchange.
   const { schemas } = useVenueSchemas();
   const tradable = new Set(
     (schemas ?? [])
@@ -214,18 +212,75 @@ export function useTradingData() {
     const ids = accounts
       .filter((a) => tradable.has(a.exchangeId))
       .map((a) => a.id);
-    const [open, records, fills] = await Promise.all([
+    const [open, records, fills, strategyRecords] = await Promise.all([
       Promise.all(ids.map((id) => api.listOpenOrders(id))).then((l) => l.flat()),
       api.listOrderRecords(),
       api.listOrderFills(),
+      api.listStrategyRecords(200).catch(() => [] as StrategyRecord[]),
     ]);
-    return { open, records, fills };
+    return { open, records, fills, strategyRecords };
   }, [accounts, tradableKey]);
-  const openOrders = lists.data?.open ?? [];
-  const records = lists.data?.records ?? [];
-  const fills = lists.data?.fills ?? [];
-  // Full-page loading only before the first load; a failed refresh
-  // keeps the old data on screen with the error set (useInvoke).
+
+  const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
+  const [records, setRecords] = useState<OrderInfo[]>([]);
+  const [fills, setFills] = useState<TradeInfo[]>([]);
+  const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
+
+  useEffect(() => {
+    if (!lists.data) return;
+    setOpenOrders(lists.data.open);
+    setRecords(lists.data.records);
+    setFills(lists.data.fills);
+    setStrategyRecords(lists.data.strategyRecords);
+  }, [lists.data]);
+
+  // Upsert pushed `order://update` directly in memory (zero IPC storm);
+  // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
+  const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!lastOrderUpdate) return;
+    const o = lastOrderUpdate;
+    const keyOf = (x: OrderInfo) => x.orderId || x.clientOrderId;
+    const targetKey = keyOf(o);
+    const isActive =
+      o.status === "pending" ||
+      o.status === "submitted" ||
+      o.status === "open" ||
+      o.status === "partially_filled";
+
+    setRecords((prev) => {
+      const idx = prev.findIndex((x) => keyOf(x) === targetKey);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = o;
+        return next;
+      }
+      return [o, ...prev];
+    });
+    setOpenOrders((prev) => {
+      const filtered = prev.filter((x) => keyOf(x) !== targetKey);
+      return isActive ? [o, ...filtered] : filtered;
+    });
+
+    if (o.status === "filled" || o.status === "partially_filled") {
+      if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
+      fillTimerRef.current = setTimeout(() => {
+        fillTimerRef.current = null;
+        void Promise.all([
+          api.listOrderFills().then(setFills),
+          api.listStrategyRecords(200).then(setStrategyRecords),
+        ]).catch(() => {});
+      }, 500);
+    }
+  }, [lastOrderUpdate]);
+
+  useEffect(
+    () => () => {
+      if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
+    },
+    [],
+  );
+
   const listsLoading = lists.loading && lists.data == null;
   const listsError = lists.error;
 
@@ -264,12 +319,6 @@ export function useTradingData() {
         (v.legA.accountId === accountId && v.legA.symbol === symbol) ||
         (v.legB.accountId === accountId && v.legB.symbol === symbol),
     ) ?? null;
-
-  // Immediate refresh whenever `order://update` pushes from the backend.
-  useEffect(() => {
-    if (ordersVersion > 0) lists.refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ordersVersion]);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -356,6 +405,7 @@ export function useTradingData() {
     openOrders,
     records,
     fills,
+    strategyRecords,
     books,
     tradable,
     degraded: Object.values(live).some((a) => a.degraded),

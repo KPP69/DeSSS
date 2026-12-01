@@ -7,7 +7,8 @@
 //! skip is logged only when its reason changes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -15,7 +16,7 @@ use futures_util::future::join_all;
 use crate::core::precision::{is_flat, to_decimal};
 use crate::core::types::{OrderInfo, ShutdownBarrier};
 use crate::core::util::now_ms;
-use crate::data_engine::DataEngine;
+use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
@@ -41,6 +42,52 @@ const WARMUP_IDLE_MS: i64 = 60_000;
 const PROFIT_CLOSE_SLIPPAGE_BPS: f64 = 10.0;
 const ROUND_MS: u64 = 200;
 
+/// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
+/// 200ms hot path while keeping parallel test DBs isolated by `db_path`.
+static STRATEGY_CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<StrategyInstance>>>> = OnceLock::new();
+
+fn strategy_cache() -> &'static RwLock<HashMap<PathBuf, Vec<StrategyInstance>>> {
+    STRATEGY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Invalidate the cached strategy list for `db` after any mutation
+/// (`save_strategy`, `set_strategy_enabled`, `delete_strategy`,
+/// `disable_all_strategies`, `disable_instance`, `update_active_symbol`).
+pub fn invalidate_strategy_cache(db: &DataEngine) {
+    if let Ok(mut map) = strategy_cache().write() {
+        map.remove(&db.paths.db_path);
+    }
+}
+
+fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+    if let Ok(map) = strategy_cache().read() {
+        if let Some(list) = map.get(&db.paths.db_path) {
+            return Ok(list.clone());
+        }
+    }
+    let list = load_strategies(db)?;
+    if let Ok(mut map) = strategy_cache().write() {
+        map.insert(db.paths.db_path.clone(), list.clone());
+    }
+    Ok(list)
+}
+
+/// Open trade round tracked per strategy instance for Phase 4
+/// `strategy_records` PnL accounting.
+#[derive(Clone, Debug)]
+pub struct OpenRound {
+    pub opened_at: i64,
+    pub symbol: String,
+    pub exchange_a: String,
+    pub exchange_b: String,
+    pub entry_px_a: f64,
+    pub entry_px_b: f64,
+    pub qty: f64,
+    pub side_a: String,
+    pub notional_usd: f64,
+    pub entry_fee_usd: f64,
+}
+
 pub struct RunnerDeps {
     pub exec: ExecDeps,
     pub db: Arc<DataEngine>,
@@ -53,6 +100,8 @@ pub struct RunnerDeps {
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
     pub active_instant: Arc<Mutex<HashSet<String>>>,
+    /// Active open trade rounds for `strategy_records` PnL tracking.
+    pub open_rounds: Arc<Mutex<HashMap<String, OpenRound>>>,
     /// Graceful shutdown barrier (drained on `RunEvent::Exit`).
     pub shutdown: Arc<ShutdownBarrier>,
 }
@@ -67,9 +116,111 @@ impl RunnerDeps {
             last_success: Default::default(),
             recorder: Default::default(),
             active_instant: Default::default(),
+            open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
         }
     }
+}
+
+pub(crate) fn record_round_open(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    side_a: &str,
+    qty: f64,
+    px_a: f64,
+    px_b: f64,
+    now: i64,
+) {
+    if qty <= 0.0 || px_a <= 0.0 || px_b <= 0.0 {
+        return;
+    }
+    let fee_a = inst.params.effective_fee_a() / 10_000.0;
+    let fee_b = inst.params.effective_fee_b() / 10_000.0;
+    let notional_usd = qty * (px_a + px_b) * 0.5;
+    let entry_fee_usd = qty * px_a * fee_a + qty * px_b * fee_b;
+    let symbol = inst
+        .active_symbol
+        .clone()
+        .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
+    let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+    rounds.insert(
+        inst.id.clone(),
+        OpenRound {
+            opened_at: now,
+            symbol,
+            exchange_a: inst.leg_a.exchange_id.clone(),
+            exchange_b: inst.leg_b.exchange_id.clone(),
+            entry_px_a: px_a,
+            entry_px_b: px_b,
+            qty,
+            side_a: side_a.to_string(),
+            notional_usd,
+            entry_fee_usd,
+        },
+    );
+}
+
+pub(crate) fn record_round_close(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+) {
+    let open = {
+        let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+        rounds.remove(&inst.id)
+    };
+    let Some(open) = open else {
+        return;
+    };
+    let px_a = if exit_px_a > 0.0 {
+        exit_px_a
+    } else {
+        open.entry_px_a
+    };
+    let px_b = if exit_px_b > 0.0 {
+        exit_px_b
+    } else {
+        open.entry_px_b
+    };
+    let pnl_a = if open.side_a == "buy" {
+        (px_a - open.entry_px_a) * open.qty
+    } else {
+        (open.entry_px_a - px_a) * open.qty
+    };
+    let pnl_b = if open.side_a == "buy" {
+        (open.entry_px_b - px_b) * open.qty
+    } else {
+        (px_b - open.entry_px_b) * open.qty
+    };
+    let fee_a = inst.params.effective_fee_a() / 10_000.0;
+    let fee_b = inst.params.effective_fee_b() / 10_000.0;
+    let exit_fee_usd = open.qty * px_a * fee_a + open.qty * px_b * fee_b;
+    let fee_usd = open.entry_fee_usd + exit_fee_usd;
+    let net_pnl_usd = pnl_a + pnl_b - fee_usd;
+    let return_pct = if open.notional_usd > 0.0 {
+        net_pnl_usd / open.notional_usd * 100.0
+    } else {
+        0.0
+    };
+    let rec = StrategyRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        strategy_id: inst.id.clone(),
+        strategy_kind: inst.kind.clone(),
+        symbol: open.symbol,
+        exchange_a: open.exchange_a,
+        exchange_b: open.exchange_b,
+        opened_at: open.opened_at,
+        closed_at: now,
+        notional_usd: open.notional_usd,
+        fee_usd,
+        net_pnl_usd,
+        return_pct,
+        close_reason: close_reason.to_string(),
+    };
+    let _ = deps.db.save_strategy_record(&rec);
 }
 
 struct ActiveInstantGuard {
@@ -114,7 +265,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     if deps.shutdown.is_stopping() {
         return;
     }
-    let instances = match load_strategies(&deps.db) {
+    let instances = match cached_strategies(&deps.db) {
         Ok(v) => v,
         Err(e) => {
             log(deps, "error", format!("策略配置读取失败：{e}"));
@@ -232,16 +383,12 @@ fn resolve_auto_instance(
                 let lev_a = deps
                     .exec
                     .catalog
-                    .search(&locked.leg_a.symbol, std::slice::from_ref(&locked.leg_a.exchange_id))
-                    .into_iter()
-                    .find(|r| r.symbol == locked.leg_a.symbol)
+                    .get_exact(&locked.leg_a.exchange_id, &locked.leg_a.symbol)
                     .and_then(|r| r.max_leverage);
                 let lev_b = deps
                     .exec
                     .catalog
-                    .search(&locked.leg_b.symbol, std::slice::from_ref(&locked.leg_b.exchange_id))
-                    .into_iter()
-                    .find(|r| r.symbol == locked.leg_b.symbol)
+                    .get_exact(&locked.leg_b.exchange_id, &locked.leg_b.symbol)
                     .and_then(|r| r.max_leverage);
                 match (lev_a, lev_b) {
                     (Some(a), Some(b)) => a.min(b).max(1.0),
@@ -274,6 +421,7 @@ fn resolve_auto_instance(
         }
         // Confirmed flat on both healthy legs: release lock.
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
+        invalidate_strategy_cache(&deps.db);
     }
 
     let ranked = deps.exec.catalog.rank_common_symbols(
@@ -335,6 +483,7 @@ fn resolve_auto_instance(
                 Some(locked.leg_a.symbol.clone()),
                 Some(locked.leg_b.symbol.clone()),
             );
+            invalidate_strategy_cache(&deps.db);
             set_status_note(
                 deps,
                 &inst.id,
@@ -345,7 +494,6 @@ fn resolve_auto_instance(
     }
 
     if inst.kind == "spread" {
-        let books = deps.exec.bus.snapshot_books();
         let top5: Vec<_> = ranked.iter().take(5).collect();
         let owner = format!("strategy:{}", inst.id);
         let mut top5_keys = Vec::with_capacity(top5.len() * 2);
@@ -368,7 +516,7 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            if let (Some(ba), Some(bb)) = (find_book(&books, &la), find_book(&books, &lb)) {
+            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
                 if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
                     let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
@@ -640,6 +788,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         );
         return;
     }
+    invalidate_strategy_cache(&deps.db);
     deps.exec
         .streams
         .release_all_for(&format!("strategy:{}", inst.id));
@@ -738,7 +887,6 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
     }
     // Close `profit_close_pct` of each leg, reduce-only IOC, priced
     // aggressively off the opposite top price with a small slippage buffer.
-    let books = deps.exec.bus.snapshot_books();
     let origin = format!("strategy:{}", inst.id);
     let mut legs_needed = 0usize;
     let mut legs_ok = 0usize;
@@ -753,7 +901,7 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
             continue;
         }
         legs_needed += 1;
-        let book = find_book(&books, leg);
+        let book = find_book(&deps.exec, leg);
         let base_price = if qty > 0.0 {
             book.and_then(|b| b.bids.first().map(|l| l.0))
         } else {
@@ -1034,6 +1182,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             Some(inst.leg_a.symbol.clone()),
             Some(inst.leg_b.symbol.clone()),
         );
+        invalidate_strategy_cache(&deps.db);
     }
     let (prem_sell, prem_buy) = spread::premiums(&snap_a, &snap_b);
     let prem = if ia.side == "sell" {
@@ -1119,6 +1268,28 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             Err(e) => {
                 disable_instance(deps, inst, &format!("补平失败：{e}"));
                 return;
+            }
+        }
+    }
+    // Phase 4: record completed round in `strategy_records` when closing,
+    // or track open round when opening from flat.
+    if matched > 0.0 {
+        let px_a = ra
+            .as_ref()
+            .ok()
+            .and_then(|i| i.average_fill_price.or(i.price))
+            .unwrap_or(ia.price);
+        let px_b = rb
+            .as_ref()
+            .ok()
+            .and_then(|i| i.average_fill_price.or(i.price))
+            .unwrap_or(ib.price);
+        if is_flat(net, spec_a.step_size) {
+            record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
+        } else {
+            let closing = (net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy");
+            if closing {
+                record_round_close(deps, inst, px_a, px_b, "signal_close", now);
             }
         }
     }
@@ -1342,13 +1513,34 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     )
     .await;
     match outcome {
-        MakerHedgeOutcome::FilledAndHedged { .. } | MakerHedgeOutcome::CanceledPartial { .. } => {
+        MakerHedgeOutcome::FilledAndHedged { maker_filled, .. }
+        | MakerHedgeOutcome::CanceledPartial { maker_filled, .. } => {
             clear_skip(deps, inst);
             record_strategy_outcome(deps, inst, true, "");
             {
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.entry(inst.id.clone()).or_default().last_trade_ts =
                     Some(book_a.ts.max(book_b.ts));
+            }
+            use rust_decimal::prelude::ToPrimitive;
+            let filled_f = maker_filled.to_f64().unwrap_or(0.0);
+            if filled_f > 0.0 {
+                let side_a = if is_long { "buy" } else { "sell" };
+                if is_flat(pos_a, spec_a.step_size) {
+                    record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
+                } else {
+                    let closing = (pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long);
+                    if closing {
+                        record_round_close(
+                            deps,
+                            inst,
+                            maker_price,
+                            hedge_price,
+                            "instant_close",
+                            now,
+                        );
+                    }
+                }
             }
             if inst.mode == "auto" {
                 let _ = update_active_symbol(
@@ -1358,6 +1550,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
                     Some(inst.leg_a.symbol.clone()),
                     Some(inst.leg_b.symbol.clone()),
                 );
+                invalidate_strategy_cache(&deps.db);
             }
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = stats.get_mut(&inst.id) {
@@ -1708,6 +1901,7 @@ mod tests {
         input.record_only = true;
         crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
             .expect("save record-only");
+        invalidate_strategy_cache(&h.deps.db);
         // The harness books are wide enough to fire — a normal
         // instance would place on both legs.
         run_round(&h.deps, now).await;
@@ -1858,6 +2052,7 @@ mod tests {
         input.params.tp_bps = tp_bps;
         input.params.sl_bps = sl_bps;
         crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save with tp/sl");
+        invalidate_strategy_cache(&deps.db);
     }
 
     fn fill_both(h: &Harness) {
@@ -2706,6 +2901,7 @@ mod tests {
         input.params.profit_target_pct = target;
         input.params.profit_close_pct = close;
         crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save margin");
+        invalidate_strategy_cache(&deps.db);
     }
 
     /// §三-17 (spread): required margin above the account's available

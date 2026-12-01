@@ -43,6 +43,13 @@ pub struct OrderStore {
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
+    /// B1: per-cloid wakeups for maker-then-hedge / fill waiters.
+    order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// B6: secondary index `order_id -> client_order_id` for O(1) `get_by_oid`.
+    oid_to_cloid: RwLock<HashMap<String, String>>,
+    /// B6: count of terminal orders in `self.orders` so eviction only scans
+    /// when `> MAX_TERMINAL_ORDERS`.
+    terminal_count: std::sync::atomic::AtomicUsize,
     db: Option<Arc<DataEngine>>,
     bus: Option<EventBus>,
 }
@@ -57,6 +64,9 @@ impl OrderStore {
             applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
             applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
+            order_notifiers: std::sync::Mutex::new(HashMap::new()),
+            oid_to_cloid: RwLock::new(HashMap::new()),
+            terminal_count: std::sync::atomic::AtomicUsize::new(0),
             db: None,
             bus: None,
         }
@@ -66,7 +76,15 @@ impl OrderStore {
     /// SQLite `order_history` and enables persistence + `OrderUpdate` push.
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
+        let mut oid_idx = HashMap::new();
+        let mut term_count = 0usize;
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
+            if o.status.is_terminal() {
+                term_count += 1;
+            }
+            if !o.order_id.is_empty() {
+                oid_idx.insert(o.order_id.clone(), o.client_order_id.clone());
+            }
             initial.insert(o.client_order_id.clone(), o);
         }
         Self {
@@ -77,15 +95,44 @@ impl OrderStore {
             applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
             applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
+            order_notifiers: std::sync::Mutex::new(HashMap::new()),
+            oid_to_cloid: RwLock::new(oid_idx),
+            terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             db: Some(db),
             bus: Some(bus),
         }
     }
 
-    /// Emit `OrderUpdate` on the bus, persist terminal orders to SQLite,
-    /// and cap terminal orders in RAM at [`MAX_TERMINAL_ORDERS`].
+    /// B1: return (or create) a `Notify` for `cloid`. Call BEFORE checking
+    /// `get(cloid)` so no update between check and `.notified().await` is lost.
+    pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
+        let mut m = self
+            .order_notifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        m.entry(cloid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    /// Emit `OrderUpdate` on the bus, wake any `notifier_for(cloid)` waiters,
+    /// persist terminal orders to SQLite, and cap terminal orders in RAM.
     /// Must be called without holding `self.orders` lock.
     fn after_order_change(&self, order: &OrderInfo) {
+        if !order.order_id.is_empty() {
+            if let Ok(mut idx) = self.oid_to_cloid.write() {
+                idx.insert(order.order_id.clone(), order.client_order_id.clone());
+            }
+        }
+        if let Ok(mut m) = self.order_notifiers.lock() {
+            if order.status.is_terminal() {
+                if let Some(n) = m.remove(&order.client_order_id) {
+                    n.notify_waiters();
+                }
+            } else if let Some(n) = m.get(&order.client_order_id) {
+                n.notify_waiters();
+            }
+        }
         if let Some(bus) = &self.bus {
             bus.publish(AppEvent::OrderUpdate(order.clone()));
         }
@@ -93,12 +140,15 @@ impl OrderStore {
             if let Some(db) = &self.db {
                 db.save_order_history(order);
             }
-            self.evict_old_terminal_orders();
+            if self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
+            {
+                self.evict_old_terminal_orders();
+            }
         }
     }
 
     fn evict_old_terminal_orders(&self) {
-        let evicted: Vec<String> = {
+        let evicted: Vec<(String, String)> = {
             let Ok(mut m) = self.orders.write() else {
                 return;
             };
@@ -107,22 +157,37 @@ impl OrderStore {
                 .filter(|(_, o)| o.status.is_terminal())
                 .map(|(k, o)| (k.clone(), o.updated_at))
                 .collect();
-            if terminal.len() <= MAX_TERMINAL_ORDERS {
+            let total_terminal = terminal.len();
+            self.terminal_count
+                .store(total_terminal, std::sync::atomic::Ordering::Release);
+            if total_terminal <= MAX_TERMINAL_ORDERS {
                 return;
             }
             terminal.sort_by_key(|(_, ts)| *ts);
-            let to_drop = terminal.len() - MAX_TERMINAL_ORDERS;
+            let to_drop = total_terminal - MAX_TERMINAL_ORDERS;
             let mut dropped = Vec::with_capacity(to_drop);
             for (key, _) in terminal.into_iter().take(to_drop) {
-                m.remove(&key);
-                dropped.push(key);
+                if let Some(removed) = m.remove(&key) {
+                    dropped.push((key, removed.order_id));
+                }
             }
+            self.terminal_count.store(
+                total_terminal.saturating_sub(dropped.len()),
+                std::sync::atomic::Ordering::Release,
+            );
             dropped
         };
         if !evicted.is_empty() {
             if let Ok(mut f) = self.fills.write() {
-                for key in evicted {
-                    f.remove(&key);
+                for (cloid, _) in &evicted {
+                    f.remove(cloid);
+                }
+            }
+            if let Ok(mut idx) = self.oid_to_cloid.write() {
+                for (_, oid) in &evicted {
+                    if !oid.is_empty() {
+                        idx.remove(oid);
+                    }
                 }
             }
         }
@@ -208,11 +273,15 @@ impl OrderStore {
     pub fn insert(&self, info: OrderInfo) {
         let mut updated = false;
         if let Ok(mut m) = self.orders.write() {
-            let blocked = m
+            let was_terminal = m
                 .get(&info.client_order_id)
                 .map(|existing| existing.status.is_terminal())
                 .unwrap_or(false);
-            if !blocked {
+            if !was_terminal {
+                if info.status.is_terminal() {
+                    self.terminal_count
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 m.insert(info.client_order_id.clone(), info.clone());
                 updated = true;
             }
@@ -226,13 +295,38 @@ impl OrderStore {
         self.orders.read().ok().and_then(|m| m.get(cloid).cloned())
     }
 
+    /// O(1) lookup by exchange `order_id` via `oid_to_cloid` index.
     pub fn get_by_oid(&self, oid: &str) -> Option<OrderInfo> {
+        if oid.is_empty() {
+            return None;
+        }
+        if let Some(cloid) = self
+            .oid_to_cloid
+            .read()
+            .ok()
+            .and_then(|idx| idx.get(oid).cloned())
+        {
+            if let Some(order) = self.get(&cloid) {
+                return Some(order);
+            }
+        }
         self.orders
             .read()
             .ok()?
             .values()
             .find(|o| !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
+    }
+
+    /// B6: O(N) read-only check without cloning or sorting all orders.
+    pub fn has_active_for_origin(&self, origin: &str) -> bool {
+        self.orders
+            .read()
+            .map(|m| {
+                m.values()
+                    .any(|o| o.origin == origin && !o.status.is_terminal())
+            })
+            .unwrap_or(false)
     }
 
     /// All records, newest first.
@@ -467,10 +561,18 @@ impl OrderStore {
                     if stored.status == OrderStatus::Unresolved && merged.status.is_terminal() {
                         self.clear_unknown_oid(&queried.client_order_id);
                     }
+                    if merged.status.is_terminal() {
+                        self.terminal_count
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
                     *stored = merged.clone();
                     (merged, true)
                 }
             } else {
+                if queried.status.is_terminal() {
+                    self.terminal_count
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 m.insert(queried.client_order_id.clone(), queried.clone());
                 (queried.clone(), true)
             }

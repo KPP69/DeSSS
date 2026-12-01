@@ -18,7 +18,7 @@ use crate::execution::{self, ExecDeps, PlaceIntent};
 use super::guard::{
     find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for, POSITION_STALE_MS,
 };
-use super::runner::{disable_instance, RunnerDeps};
+use super::runner::{disable_instance, record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
 /// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 150 bps).
@@ -74,10 +74,9 @@ pub async fn rescue_orphan(
         if is_flat(remaining, step_size) {
             break;
         }
-        let latest_books = exec.bus.snapshot_books();
-        let latest_book = find_book(&latest_books, leg);
+        let latest_book = find_book(exec, leg);
         let price = aggressive_rescue_price(
-            latest_book.as_ref(),
+            latest_book.as_deref(),
             rescue_side,
             fallback_px,
             slip_bps,
@@ -283,7 +282,18 @@ async fn check_holding_orphan_with_delay(
             )
             .await
             {
-                Ok(_) => {
+                Ok(info) => {
+                    let exit_a = if anomaly2 == ExposureAnomaly::BZeroAOpen {
+                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
+                    } else {
+                        mark_of(&live_a2, &leg_a.symbol)
+                    };
+                    let exit_b = if anomaly2 == ExposureAnomaly::AZeroBOpen {
+                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
+                    } else {
+                        mark_of(&live_b2, &leg_b.symbol)
+                    };
+                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
                         inst.id
@@ -323,7 +333,16 @@ async fn check_holding_orphan_with_delay(
                 ),
             );
             match (&ra, &rb) {
-                (Ok(_), Ok(_)) => {
+                (Ok(ia), Ok(ib)) => {
+                    let exit_a = ia
+                        .average_fill_price
+                        .or(ia.price)
+                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.symbol));
+                    let exit_b = ib
+                        .average_fill_price
+                        .or(ib.price)
+                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
+                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
                         inst.id

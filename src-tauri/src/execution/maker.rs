@@ -10,6 +10,7 @@
 //! exposure", never `Unresolved`. Positions flow through the D10 chain;
 //! this only checks the two legs match within one step.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rust_decimal::prelude::ToPrimitive;
@@ -23,8 +24,6 @@ use super::{cancel_order, place_order, ExecDeps, PlaceIntent};
 
 /// Both legs' books must be this fresh (same threshold as the runner).
 const BOOK_STALE_MS: i64 = 5_000;
-/// Poll interval while waiting for the maker fill.
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Quantity comparison tolerance (fills are step-aligned; this only
 /// absorbs f64 → Decimal conversion noise). `Decimal::new` is not a
 /// const fn in this rust_decimal version, so this is a function.
@@ -84,26 +83,18 @@ enum WaitExit {
     Timeout,
 }
 
-fn find_book(books: &[OrderBook], leg: &LegRef) -> Option<OrderBook> {
-    books
-        .iter()
-        .find(|b| b.adapter_id == leg.exchange_id && b.symbol == leg.symbol)
-        .cloned()
+fn find_book(deps: &ExecDeps, leg: &LegRef) -> Option<Arc<OrderBook>> {
+    deps.bus.get_book(&leg.exchange_id, &leg.symbol)
 }
 
-/// (tick, step) for a leg from the catalog, mirroring the pipeline's
-/// own lookup (canonical symbol, case-insensitive match).
+/// (tick, step) for a leg from the catalog (O(1) exact lookup).
 fn spec_for(deps: &ExecDeps, leg: &LegRef) -> Option<(Decimal, Decimal)> {
-    let row = deps
-        .catalog
-        .search(&leg.symbol, std::slice::from_ref(&leg.exchange_id))
-        .into_iter()
-        .find(|r| r.symbol.eq_ignore_ascii_case(&leg.symbol))?;
-    let tick = row
+    let ins = deps.catalog.get_exact(&leg.exchange_id, &leg.symbol)?;
+    let tick = ins
         .tick_size
         .map(to_decimal)
         .filter(|t| *t > Decimal::ZERO)?;
-    let step = row
+    let step = ins
         .step_size
         .map(to_decimal)
         .filter(|s| *s > Decimal::ZERO)?;
@@ -121,8 +112,7 @@ fn counter_price(
     widen_ticks: i64,
 ) -> Option<Decimal> {
     let now = crate::core::util::now_ms();
-    let books = deps.bus.snapshot_books();
-    let book = find_book(&books, leg)?;
+    let book = find_book(deps, leg)?;
     if now - book.ts > BOOK_STALE_MS {
         return None;
     }
@@ -212,9 +202,8 @@ pub async fn place_maker_then_hedge(
 
     // 1) Pre-check: both books fresh, qty/price already aligned.
     let now = crate::core::util::now_ms();
-    let books = deps.bus.snapshot_books();
     let fresh = |leg: &LegRef| {
-        find_book(&books, leg)
+        find_book(deps, leg)
             .map(|b| now - b.ts <= BOOK_STALE_MS)
             .unwrap_or(false)
     };
@@ -260,10 +249,17 @@ pub async fn place_maker_then_hedge(
     };
     let cloid = placed.client_order_id.clone();
 
-    // 3) Wait for the fill, polling the order record every 200ms.
+    // 3) Wait for the fill via event-driven `OrderStore::notifier_for`
+    // (<1ms wakeup instead of 200ms polling), bounded by `deadline`.
     let deadline = Instant::now() + params.fill_timeout;
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let notifier = deps.orders.notifier_for(&cloid);
     let mut latest = placed.clone();
     let exit = loop {
+        // Register the waiter BEFORE checking `orders.get` so a fill
+        // arriving between check and await cannot be missed.
+        let notified = notifier.notified();
+        tokio::pin!(notified);
         if let Some(rec) = deps.orders.get(&cloid) {
             latest = rec;
         }
@@ -280,7 +276,19 @@ pub async fn place_maker_then_hedge(
         if Instant::now() >= deadline {
             break WaitExit::Timeout;
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(tokio_deadline) => {
+                if let Some(rec) = deps.orders.get(&cloid) {
+                    latest = rec;
+                }
+                let filled = to_decimal(latest.filled_quantity);
+                if filled + qty_eps() >= qty {
+                    break WaitExit::Filled;
+                }
+                break WaitExit::Timeout;
+            }
+        }
     };
 
     // 4) Timeout with the order still resting: cancel it. A cancel

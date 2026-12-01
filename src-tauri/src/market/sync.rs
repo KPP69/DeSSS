@@ -184,6 +184,14 @@ impl SyncManager {
             .unwrap_or_default()
     }
 
+    /// B6: O(1) lookup of one account's live snapshot without cloning all accounts.
+    pub fn get_live(&self, account_id: &str) -> Option<AccountLive> {
+        self.live
+            .read()
+            .ok()
+            .and_then(|m| m.get(account_id).cloned())
+    }
+
     pub fn is_running(&self, account_id: &str) -> bool {
         self.running
             .lock()

@@ -32,7 +32,7 @@ export default function SegmentedControl({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className="flex rounded-lg border border-ds-line bg-ds-panel p-0.5"
+      className="inline-flex h-8 items-center rounded-lg border border-ds-line bg-ds-panel p-0.5"
     >
       {options.map((o, i) => {
         const selected = o.value === value;
@@ -58,7 +58,7 @@ export default function SegmentedControl({
                 onChange(o.value);
               }
             }}
-            className={`px-3 py-1 rounded-lg text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
+            className={`h-full px-3 rounded-[6px] text-[13px] inline-flex items-center whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
               selected
                 ? "bg-ds-accent text-ds-accent-contrast"
                 : "text-ds-text-2 hover:text-ds-text-1"

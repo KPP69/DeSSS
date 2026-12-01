@@ -4,6 +4,8 @@
 //! fresh, both accounts are connected and non-degraded, catalog specs exist,
 //! and no in-flight or fresh-unresolved strategy order is pending.
 
+use std::sync::Arc;
+
 use crate::core::types::{AccountLive, OrderBook, OrderStatus};
 use crate::execution::ExecDeps;
 
@@ -19,8 +21,8 @@ pub const UNRESOLVED_GATE_MS: i64 = 60_000;
 
 /// Verified inputs for one strategy evaluation round.
 pub struct ReadyContext {
-    pub book_a: OrderBook,
-    pub book_b: OrderBook,
+    pub book_a: Arc<OrderBook>,
+    pub book_b: Arc<OrderBook>,
     pub live_a: AccountLive,
     pub live_b: AccountLive,
     pub spec_a: MarketSpec,
@@ -31,24 +33,18 @@ pub struct ReadyContext {
 pub enum ReadyResult {
     Ready(ReadyContext),
     RecordOnly {
-        book_a: OrderBook,
-        book_b: OrderBook,
+        book_a: Arc<OrderBook>,
+        book_b: Arc<OrderBook>,
     },
     Skip(String),
 }
 
-pub fn find_book(books: &[OrderBook], leg: &LegRef) -> Option<OrderBook> {
-    books
-        .iter()
-        .find(|b| b.adapter_id == leg.exchange_id && b.symbol == leg.symbol)
-        .cloned()
+pub fn find_book(exec: &ExecDeps, leg: &LegRef) -> Option<Arc<OrderBook>> {
+    exec.bus.get_book(&leg.exchange_id, &leg.symbol)
 }
 
 pub fn live_of(exec: &ExecDeps, account_id: &str) -> Option<AccountLive> {
-    exec.sync
-        .live_states()
-        .into_iter()
-        .find(|s| s.account_id == account_id)
+    exec.sync.get_live(account_id)
 }
 
 /// Signed net position of one symbol in a live snapshot (long +, short -).
@@ -61,28 +57,19 @@ pub fn net_qty(live: &AccountLive, symbol: &str) -> f64 {
 }
 
 pub fn spec_for(exec: &ExecDeps, leg: &LegRef) -> Option<MarketSpec> {
-    let row = exec
-        .catalog
-        .search(&leg.symbol, std::slice::from_ref(&leg.exchange_id))
-        .into_iter()
-        .find(|r| r.symbol == leg.symbol)?;
-    MarketSpec::from_row(&row)
+    let ins = exec.catalog.get_exact(&leg.exchange_id, &leg.symbol)?;
+    let step = ins.step_size.filter(|s| *s > 0.0)?;
+    Some(MarketSpec {
+        tick_size: ins.tick_size.unwrap_or(0.0),
+        step_size: step,
+        min_notional: ins.min_notional,
+    })
 }
 
-/// True while this instance has a non-terminal, non-trigger order in flight.
+/// True while this instance has a non-terminal, non-trigger order in flight (O(1) scan).
 pub fn has_inflight_order(exec: &ExecDeps, inst_id: &str) -> bool {
     let origin = format!("strategy:{inst_id}");
-    exec.orders.list().iter().any(|o| {
-        o.origin == origin
-            && o.trigger_px.is_none()
-            && matches!(
-                o.status,
-                OrderStatus::Pending
-                    | OrderStatus::Submitted
-                    | OrderStatus::Open
-                    | OrderStatus::PartiallyFilled
-            )
-    })
+    exec.orders.has_active_for_origin(&origin)
 }
 
 /// First Unresolved strategy order younger than 60s, with its age in seconds.
@@ -105,22 +92,23 @@ pub fn check_ready(
     now: i64,
     last_trade_ts: Option<i64>,
 ) -> ReadyResult {
-    let books = exec.bus.snapshot_books();
     let owner = format!("strategy:{}", inst.id);
+    let book_a_opt = find_book(exec, &inst.leg_a);
+    let book_b_opt = find_book(exec, &inst.leg_b);
     let mut missing = Vec::new();
-    for leg in [&inst.leg_a, &inst.leg_b] {
-        let fresh = find_book(&books, leg).map(|b| now - b.ts <= BOOK_STALE_MS);
-        if fresh != Some(true) {
-            missing.push((leg.exchange_id.clone(), leg.symbol.clone()));
-        }
+    if book_a_opt.as_ref().map(|b| now - b.ts <= BOOK_STALE_MS) != Some(true) {
+        missing.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
+    }
+    if book_b_opt.as_ref().map(|b| now - b.ts <= BOOK_STALE_MS) != Some(true) {
+        missing.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
     }
     if !missing.is_empty() {
         exec.streams.ensure_wanted_for(&owner, missing);
     }
-    let Some(book_a) = find_book(&books, &inst.leg_a) else {
+    let Some(book_a) = book_a_opt else {
         return ReadyResult::Skip("A 腿盘口尚未就绪".to_string());
     };
-    let Some(book_b) = find_book(&books, &inst.leg_b) else {
+    let Some(book_b) = book_b_opt else {
         return ReadyResult::Skip("B 腿盘口尚未就绪".to_string());
     };
     if now - book_a.ts > BOOK_STALE_MS {

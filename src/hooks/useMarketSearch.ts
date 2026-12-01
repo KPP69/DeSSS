@@ -136,14 +136,7 @@ export function useMarketSearch() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runSearch]);
 
-  // 2s local tick while a query is active.
-  useEffect(() => {
-    if (!submittedQuery.trim()) return;
-    const t = setInterval(() => void runSearch(submittedQuery, checked, "tick"), 2000);
-    return () => clearInterval(t);
-  }, [submittedQuery, checked, runSearch]);
-
-  // Per-venue batch quote refresh (5s / 15s).
+  // Per-venue batch quote refresh (5s / 15s); re-reads local SQLite catalog once quotes land.
   const lastQuoteAt = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     if (!submittedQuery.trim()) return;
@@ -155,10 +148,16 @@ export function useMarketSearch() {
       });
       if (due.length === 0) return;
       for (const id of due) lastQuoteAt.current.set(id, now);
-      void api.refreshQuotes(due, false).catch(() => {});
+      void api
+        .refreshQuotes(due, false)
+        .then(() => {
+          const s = useDataUiStore.getState();
+          if (s.submittedQuery.trim()) void runSearch(s.submittedQuery, s.checked, "tick");
+        })
+        .catch(() => {});
     }, 5000);
     return () => clearInterval(t);
-  }, [submittedQuery, checked]);
+  }, [submittedQuery, checked, runSearch]);
 
   // Reconcile WS streams ONLY when the serialized sorted key set actually changes.
   useEffect(() => {

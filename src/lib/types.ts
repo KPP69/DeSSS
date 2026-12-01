@@ -328,6 +328,23 @@ export type SaveStrategyInput = {
 
 export type TriggerTier = { bandwidth: number; perDay: number };
 
+/** Completed strategy round record (`list_strategy_records`). */
+export type StrategyRecord = {
+  id: string;
+  strategyId: string;
+  strategyKind: string;
+  symbol: string;
+  exchangeA: string;
+  exchangeB: string;
+  openedAt: number;
+  closedAt: number;
+  notionalUsd: number;
+  feeUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  closeReason: string;
+};
+
 /** Mean-reversion calibration result (analyze_premium). */
 export type PremiumAnalysis = {
   minutes: number;

@@ -32,7 +32,7 @@ export default function StatCard({
       }`}
     >
       <div className="text-xs text-ds-text-2 text-center">{title}</div>
-      <div className={`num font-semibold text-center ${compact ? "text-[15px] mt-1" : "text-base mt-1"} ${valueColor}`}>{value}</div>
+      <div className={`num font-semibold text-center ${compact ? "text-base mt-1" : "text-lg mt-1"} ${valueColor}`}>{value}</div>
       {change && (
         <div className={`num text-xs mt-1 ${change.tone === "up" ? "text-ds-up" : "text-ds-down"}`}>
           {change.text}

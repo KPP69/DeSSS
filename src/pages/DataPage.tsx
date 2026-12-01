@@ -152,7 +152,7 @@ function marketRowNodes({
           <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
           <td className={tdClsCompactLeft}>
             <Tooltip content={displaySymbol(m.symbol)}>
-              <span className="inline-block max-w-[110px] truncate align-middle num">
+              <span className="block truncate num">
                 {displaySymbol(m.symbol)}
               </span>
             </Tooltip>
@@ -195,7 +195,7 @@ function marketRowNodes({
             <td colSpan={6} className="px-4 py-3 text-left">
               <div className="space-y-3 text-xs">
                 {[detail.slice(0, 7), detail.slice(7)].map((block, b) => (
-                  <div key={b} className="grid grid-cols-7 gap-x-2 gap-y-1">
+                  <div key={b} className="grid grid-cols-4 lg:grid-cols-7 gap-x-2 gap-y-1">
                     {block.map(([label]) => (
                       <div key={label} className="text-ds-text-3">
                         {label}
@@ -306,7 +306,7 @@ export default function DataPage() {
       left: (
         <>
           <RefreshButton onClick={onRefresh} loading={refreshing} />
-          <Button variant="secondary" size="sm" onClick={clearSearch}>
+          <Button variant="secondary" size="md" onClick={clearSearch}>
             重置
           </Button>
         </>

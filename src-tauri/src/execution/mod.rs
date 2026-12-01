@@ -107,10 +107,7 @@ fn log(deps: &ExecDeps, level: &str, message: String) {
 }
 
 fn live_of(deps: &ExecDeps, account_id: &str) -> Option<crate::core::types::AccountLive> {
-    deps.sync
-        .live_states()
-        .into_iter()
-        .find(|s| s.account_id == account_id)
+    deps.sync.get_live(account_id)
 }
 
 /// D8: stop-loss slippage buffer, in basis points (3%). For a market
@@ -175,27 +172,29 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         deps.catalog.ensure_exchange_loaded(&exchange_id).await;
     }
 
-    // Tick / step from the catalog (case-insensitive symbol match).
-    // The order cannot be aligned without them.
-    let row = deps
-        .catalog
-        .search(query, std::slice::from_ref(&exchange_id))
-        .into_iter()
-        .find(|r| r.symbol.eq_ignore_ascii_case(query))
-        .ok_or_else(|| format!("{query} 不在 {exchange_id} 的品种目录中"))?;
-    // Canonical symbol from here on: the row's, verbatim.
-    let symbol = row.symbol.clone();
-    let tick = row
-        .tick_size
+    // Tick / step from the catalog: O(1) exact lookup first, falling
+    // back to case-insensitive search for manual inputs like "btc".
+    let (symbol, tick_opt, step_opt, min_notional_opt) =
+        if let Some(ins) = deps.catalog.get_exact(&exchange_id, query) {
+            (ins.symbol, ins.tick_size, ins.step_size, ins.min_notional)
+        } else {
+            let row = deps
+                .catalog
+                .search(query, std::slice::from_ref(&exchange_id))
+                .into_iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(query))
+                .ok_or_else(|| format!("{query} 不在 {exchange_id} 的品种目录中"))?;
+            (row.symbol, row.tick_size, row.step_size, row.min_notional)
+        };
+    let tick = tick_opt
         .map(to_decimal)
         .filter(|t| *t > Decimal::ZERO)
         .ok_or_else(|| format!("{symbol} 没有可用的 tick 数据，无法对齐价格"))?;
-    let step = row
-        .step_size
+    let step = step_opt
         .map(to_decimal)
         .filter(|s| *s > Decimal::ZERO)
         .ok_or_else(|| format!("{symbol} 没有可用的 step 数据，无法对齐数量"))?;
-    let min_notional = row.min_notional.map(to_decimal);
+    let min_notional = min_notional_opt.map(to_decimal);
 
     // `to_decimal` maps NaN / infinity to zero, so the > 0 check
     // below is also the validity check.

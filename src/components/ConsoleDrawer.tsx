@@ -24,13 +24,8 @@ function Row({ log }: { log: LogEntry }) {
   );
 }
 
-export default function ConsoleDrawer({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
+/** Mounted only when open so hidden drawer never subscribes to `logs`. */
+function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const logs = useConsoleStore((s) => s.logs);
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
@@ -44,11 +39,8 @@ export default function ConsoleDrawer({
 
   return (
     <div
-      className={`fixed inset-x-0 bottom-0 z-40 flex flex-col bg-ds-panel border-t border-ds-line shadow-lg transition-transform duration-200 ${
-        open ? "translate-y-0" : "translate-y-full pointer-events-none"
-      }`}
+      className="fixed inset-x-0 bottom-0 z-40 flex flex-col bg-ds-panel border-t border-ds-line shadow-lg"
       style={{ height: 300 }}
-      aria-hidden={!open}
     >
       <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-ds-line">
         <span className="text-[13px] font-semibold text-ds-text-1">控制台</span>
@@ -82,4 +74,15 @@ export default function ConsoleDrawer({
       </div>
     </div>
   );
+}
+
+export default function ConsoleDrawer({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  if (!open) return null;
+  return <ConsoleDrawerBody onClose={onClose} />;
 }

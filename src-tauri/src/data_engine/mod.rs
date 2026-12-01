@@ -1,9 +1,29 @@
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 pub mod realtime;
 
 use crate::portable::PortablePaths;
+
+/// Persisted closed-round PnL & execution summary for a strategy instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyRecord {
+    pub id: String,
+    pub strategy_id: String,
+    pub strategy_kind: String,
+    pub symbol: String,
+    pub exchange_a: String,
+    pub exchange_b: String,
+    pub opened_at: i64,
+    pub closed_at: i64,
+    pub notional_usd: f64,
+    pub fee_usd: f64,
+    pub net_pnl_usd: f64,
+    pub return_pct: f64,
+    pub close_reason: String,
+}
 
 pub struct DataEngine {
     pub conn: Mutex<Connection>,
@@ -66,7 +86,23 @@ impl DataEngine {
                sell_edge_max_bps REAL NOT NULL, buy_edge_max_bps REAL NOT NULL,
                samples INTEGER NOT NULL,
                PRIMARY KEY (pair_key, minute_ts)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS strategy_records(
+               id TEXT PRIMARY KEY,
+               strategy_id TEXT NOT NULL,
+               strategy_kind TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               exchange_a TEXT NOT NULL,
+               exchange_b TEXT NOT NULL,
+               opened_at INTEGER NOT NULL,
+               closed_at INTEGER NOT NULL,
+               notional_usd REAL NOT NULL,
+               fee_usd REAL NOT NULL,
+               net_pnl_usd REAL NOT NULL,
+               return_pct REAL NOT NULL,
+               close_reason TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_strategy_records_closed ON strategy_records(closed_at DESC);",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -183,5 +219,84 @@ impl DataEngine {
         ) {
             tracing::warn!("[order_history] prune failed: {e}");
         }
+    }
+
+    /// Persist (upsert) one closed strategy round into `strategy_records`.
+    pub fn save_strategy_record(&self, rec: &StrategyRecord) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO strategy_records(
+               id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
+               opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
+               return_pct, close_reason
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                rec.id,
+                rec.strategy_id,
+                rec.strategy_kind,
+                rec.symbol,
+                rec.exchange_a,
+                rec.exchange_b,
+                rec.opened_at,
+                rec.closed_at,
+                rec.notional_usd,
+                rec.fee_usd,
+                rec.net_pnl_usd,
+                rec.return_pct,
+                rec.close_reason,
+            ],
+        )
+        .map_err(|e| format!("保存策略盈亏记录失败：{e}"))?;
+        Ok(())
+    }
+
+    /// Load up to `limit` most recently closed strategy records (newest first).
+    pub fn list_strategy_records(&self, limit: usize) -> Result<Vec<StrategyRecord>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
+                        opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
+                        return_pct, close_reason
+                 FROM strategy_records
+                 ORDER BY closed_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("查询策略盈亏记录失败：{e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(StrategyRecord {
+                    id: r.get(0)?,
+                    strategy_id: r.get(1)?,
+                    strategy_kind: r.get(2)?,
+                    symbol: r.get(3)?,
+                    exchange_a: r.get(4)?,
+                    exchange_b: r.get(5)?,
+                    opened_at: r.get(6)?,
+                    closed_at: r.get(7)?,
+                    notional_usd: r.get(8)?,
+                    fee_usd: r.get(9)?,
+                    net_pnl_usd: r.get(10)?,
+                    return_pct: r.get(11)?,
+                    close_reason: r.get(12)?,
+                })
+            })
+            .map_err(|e| format!("读取策略盈亏记录失败：{e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("解析策略盈亏记录失败：{e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Delete `strategy_records` rows older than `keep_days`; returns rows removed.
+    pub fn prune_strategy_records(&self, keep_days: i64) -> Result<usize, String> {
+        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM strategy_records WHERE closed_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("清理策略盈亏记录失败：{e}"))
     }
 }

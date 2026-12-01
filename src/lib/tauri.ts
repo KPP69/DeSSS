@@ -19,6 +19,7 @@ import type {
   VenueSchema,
   StrategyView,
   StrategyInstance,
+  StrategyRecord,
   SaveStrategyInput,
   SaveStrategyResult,
   PremiumAnalysis,
@@ -107,6 +108,8 @@ export const api = {
 
   // Strategies
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),
+  listStrategyRecords: (limit?: number) =>
+    invoke<StrategyRecord[]>("list_strategy_records", limit != null ? { limit } : {}),
   saveStrategy: (input: SaveStrategyInput) =>
     invoke<SaveStrategyResult>("save_strategy", { input }),
   setStrategyEnabled: (id: string, enabled: boolean) =>

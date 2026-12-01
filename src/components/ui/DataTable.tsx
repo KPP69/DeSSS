@@ -73,7 +73,7 @@ export default function DataTable({
             return (
               <td
                 key={j}
-                className={`${align === "right" ? "num " : ""}${alignCls[align]} px-3 py-2 text-[13px] text-ds-text-1`}
+                className={`${alignCls[align]} px-2.5 py-2 text-[13px] text-ds-text-1`}
               >
                 {cell}
               </td>
@@ -174,7 +174,7 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap px-3 py-2 text-xs ${
+                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
                   virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
                 }`}
               >
@@ -210,6 +210,6 @@ export default function DataTable({
 
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
-export const tdClsCompact = "text-center px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactLeft = "text-left px-3 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompact = "text-center px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-right px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

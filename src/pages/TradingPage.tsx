@@ -9,6 +9,7 @@ import CloseConfirm from "../components/trading/CloseConfirm";
 import OrdersSection from "../components/trading/OrdersSection";
 import PositionsSection from "../components/trading/PositionsSection";
 import ProtectionModal from "../components/trading/ProtectionModal";
+import StrategyRecordsSection from "../components/trading/StrategyRecordsSection";
 import TradesSection from "../components/trading/TradesSection";
 import { fmtUsd } from "../lib/format";
 import { useShellActions } from "../store/useShellActions";
@@ -18,7 +19,7 @@ type Segment = "positions" | "open" | "records" | "fills";
 const SEGMENTS: { value: Segment; label: string }[] = [
   { value: "positions", label: "持仓" },
   { value: "open", label: "委托" },
-  { value: "records", label: "订单记录" },
+  { value: "records", label: "策略记录" },
   { value: "fills", label: "成交" },
 ];
 
@@ -61,9 +62,17 @@ export default function TradingPage() {
         fillCount++;
       }
     }
+    let realized = 0;
+    let roundCount = 0;
+    for (const r of data.strategyRecords) {
+      if (r.closedAt >= startMs) {
+        realized += r.netPnlUsd;
+        roundCount++;
+      }
+    }
     const unrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
-    return { volume, fees, fillCount, unrealized };
-  }, [data.fills, data.positions]);
+    return { volume, fees, fillCount, realized, roundCount, unrealized };
+  }, [data.fills, data.strategyRecords, data.positions]);
 
   const askClose = (p: PositionRow) => setCloseTarget(data.askClose(p));
 
@@ -78,9 +87,9 @@ export default function TradingPage() {
         />
         <StatCard
           title="今日已实现盈亏"
-          value="—"
-          sub={`当前未实现 ${fmtUsd(stats.unrealized, true)}`}
-          tone={stats.unrealized > 0 ? "profit" : stats.unrealized < 0 ? "loss" : "default"}
+          value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
+          sub={`今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`}
+          tone={stats.realized > 0 ? "profit" : stats.realized < 0 ? "loss" : "default"}
           compact
         />
         <StatCard
@@ -110,9 +119,9 @@ export default function TradingPage() {
         />
       )}
 
-      {(segment === "open" || segment === "records") && (
+      {segment === "open" && (
         <OrdersSection
-          mode={segment}
+          mode="open"
           openOrders={data.openOrders}
           records={data.records}
           tradeAccounts={data.tradeAccounts}
@@ -124,6 +133,16 @@ export default function TradingPage() {
           cancelingId={data.cancelingId}
           onCancel={data.cancel}
           cancelResult={data.cancelResult}
+        />
+      )}
+
+      {segment === "records" && (
+        <StrategyRecordsSection
+          records={data.strategyRecords}
+          loading={data.listsLoading}
+          error={data.listsError}
+          onRetry={data.refresh}
+          venueName={data.venueName}
         />
       )}
 

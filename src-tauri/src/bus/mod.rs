@@ -1,7 +1,7 @@
 use crate::core::types::{AccountLive, OrderBook, OrderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -26,8 +26,8 @@ pub struct LogEntry {
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<AppEvent>,
-    latest_books: std::sync::Arc<Mutex<HashMap<String, OrderBook>>>,
-    recent_logs: std::sync::Arc<Mutex<std::collections::VecDeque<LogEntry>>>,
+    latest_books: Arc<RwLock<HashMap<(String, String), Arc<OrderBook>>>>,
+    recent_logs: Arc<Mutex<std::collections::VecDeque<LogEntry>>>,
 }
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
@@ -40,14 +40,22 @@ impl EventBus {
     }
     pub fn publish(&self, e: AppEvent) {
         if let AppEvent::Book(b) = &e {
-            if let Ok(mut m) = self.latest_books.lock() {
-                m.insert(format!("{}:{}", b.adapter_id, b.symbol), b.clone());
+            if let Ok(mut m) = self.latest_books.write() {
+                m.insert(
+                    (b.adapter_id.clone(), b.symbol.clone()),
+                    Arc::new(b.clone()),
+                );
             }
         }
         let _ = self.tx.send(e);
     }
     pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
         self.tx.subscribe()
+    }
+    /// O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
+    pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
+        let m = self.latest_books.read().ok()?;
+        m.get(&(adapter_id.to_string(), symbol.to_string())).cloned()
     }
     /// One runtime log line for the in-app console drawer (level:
     /// "info" | "warn" | "error"). Retained (newest 300) so a refresh
@@ -74,8 +82,8 @@ impl EventBus {
     /// Latest book per market, for the runtime snapshot after a refresh.
     pub fn snapshot_books(&self) -> Vec<OrderBook> {
         self.latest_books
-            .lock()
-            .map(|m| m.values().cloned().collect())
+            .read()
+            .map(|m| m.values().map(|b| (**b).clone()).collect())
             .unwrap_or_default()
     }
     /// Recent log lines, newest first, for the runtime snapshot.

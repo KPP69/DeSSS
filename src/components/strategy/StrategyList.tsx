@@ -26,11 +26,11 @@ function legCell(
         : "自动选币"
       : displaySymbol(leg.symbol);
   return (
-    <div>
-      <div>
+    <div className="min-w-0">
+      <div className="truncate">
         {names[leg.exchangeId] ?? leg.exchangeId} <span className="num">{sym}</span>
       </div>
-      <div className="text-ds-text-2 text-xs">{account?.label ?? leg.accountId}</div>
+      <div className="text-ds-text-2 text-xs truncate">{account?.label ?? leg.accountId}</div>
     </div>
   );
 }
@@ -89,7 +89,8 @@ export default function StrategyList({
     <>
       <DataTable
         headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
-        colWidths={["7%", "17%", "17%", "17%", "9%", "13%", "7%", "13%"]}
+        minWidth={840}
+        colWidths={["6%", "16%", "16%", "18%", "9%", "12%", "7%", "16%"]}
         aligns={["center", "left", "left", "center", "right", "center", "right", "center"]}
         rows={instances.map((v) => [
           <Switch
@@ -105,29 +106,29 @@ export default function StrategyList({
           legCell(v.legA, v.mode, v.activeSymbol, names, accounts),
           legCell(v.legB, v.mode, v.activeSymbol, names, accounts),
           <div key="sum" className="space-y-0.5">
-            <div className="flex items-center justify-center gap-1">
+            <div className="flex items-center justify-center gap-1 flex-wrap">
               <Badge tone="neutral">{kindName(v.kind)}</Badge>
               {v.mode === "auto" && <Badge tone="info">自动</Badge>}
               {v.recordOnly && <Badge tone="warn">试运行</Badge>}
             </div>
-            <div className="num text-xs text-ds-text-2">
+            <div className="num text-xs text-ds-text-2 whitespace-nowrap">
               {v.kind === "spread_instant" && v.instantParams
                 ? `保证金 $${v.params.marginPerLegUsd} · 门槛 ${v.instantParams.enterBps} bps`
                 : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`}
             </div>
           </div>,
-          <span key="ev">{fmtClock(v.lastEvalMs)}</span>,
+          <span key="ev" className="num whitespace-nowrap">{fmtClock(v.lastEvalMs)}</span>,
           v.lastError ? (
             <Tooltip key="err" content={v.lastError}>
-              <span className="inline-block max-w-40 truncate align-middle text-ds-down text-xs">
+              <span className="block truncate text-ds-down text-xs">
                 {v.lastError}
               </span>
             </Tooltip>
           ) : (
             "—"
           ),
-          <span key="ord">{v.ordersPlaced}</span>,
-          <span key="ops" className="flex items-center justify-center gap-1">
+          <span key="ord" className="num whitespace-nowrap">{v.ordersPlaced}</span>,
+          <span key="ops" className="flex items-center justify-center gap-1 whitespace-nowrap">
             {v.kind !== "spread_instant" && (
               <Button
                 size="sm"

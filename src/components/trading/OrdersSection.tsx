@@ -11,18 +11,16 @@ export function AccountCell({
   exchangeId,
   labelOf,
   venueName,
-  maxW = "max-w-[160px]",
 }: {
   accountId: string;
   exchangeId: string;
   labelOf: (accountId: string) => string;
   venueName: (id: string) => string;
-  maxW?: string;
 }) {
   const text = `${labelOf(accountId)} · ${venueName(exchangeId)}`;
   return (
     <Tooltip content={text}>
-      <span className={`inline-block ${maxW} truncate align-middle`}>{text}</span>
+      <span className="block w-full truncate">{text}</span>
     </Tooltip>
   );
 }
@@ -79,30 +77,29 @@ export default function OrdersSection({
           ) : (
             <DataTable
               headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "状态", "来源", "操作"]}
-              minWidth={680}
-              colWidths={["11%", "18%", "10%", "6%", "10%", "11%", "9%", "13%", "12%"]}
+              minWidth={840}
+              colWidths={["10%", "18%", "10%", "7%", "10%", "11%", "10%", "12%", "12%"]}
               aligns={["right", "left", "left", "center", "right", "right", "center", "left", "center"]}
               rows={openOrders.map((o) => [
-                <span key="t">{fmtClock(o.createdAt)}</span>,
+                <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
                 <AccountCell
                   key="a"
                   accountId={o.accountId}
                   exchangeId={o.exchangeId}
                   labelOf={labelOf}
                   venueName={venueName}
-                  maxW="max-w-[90px]"
                 />,
-                <span key="s" className="num">{displaySymbol(o.symbol)}</span>,
-                <span key="d">
+                <span key="s" className="block truncate num">{displaySymbol(o.symbol)}</span>,
+                <span key="d" className="whitespace-nowrap">
                   <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
                 </span>,
-                <span key="q">{fmtQty(o.quantity)}</span>,
-                <span key="p">{fmtPrice(o.price)}</span>,
-                <span key="st">
+                <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
+                <span key="p" className="num whitespace-nowrap">{fmtPrice(o.price)}</span>,
+                <span key="st" className="whitespace-nowrap">
                   <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
                 </span>,
-                <span key="o">{originLabel(o.origin)}</span>,
-                <span key="c">
+                <span key="o" className="block truncate">{originLabel(o.origin)}</span>,
+                <span key="c" className="whitespace-nowrap">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -138,24 +135,23 @@ export default function OrdersSection({
         ) : (
           <DataTable
             headers={["时间", "账户 · 交易所", "交易对", "方向", "数量 / 已成交", "价格", "状态", "来源", "说明"]}
-            minWidth={680}
-            colWidths={["9%", "19%", "8%", "6%", "14%", "10%", "8%", "11%", "15%"]}
+            minWidth={840}
+            colWidths={["9%", "18%", "9%", "7%", "14%", "10%", "10%", "10%", "13%"]}
             aligns={["right", "left", "left", "center", "right", "right", "center", "left", "left"]}
             rows={records.map((o) => [
-              <span key="t">{fmtClock(o.createdAt)}</span>,
+              <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
               <AccountCell
                 key="a"
                 accountId={o.accountId}
                 exchangeId={o.exchangeId}
                 labelOf={labelOf}
                 venueName={venueName}
-                maxW="max-w-[104px]"
               />,
-              <span key="s" className="num">{displaySymbol(o.symbol)}</span>,
-              <span key="d">
+              <span key="s" className="block truncate num">{displaySymbol(o.symbol)}</span>,
+              <span key="d" className="whitespace-nowrap">
                 <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
               </span>,
-              <span key="q">
+              <span key="q" className="num whitespace-nowrap">
                 <span className="block">{fmtQty(o.quantity)}</span>
                 <span className="block text-xs text-ds-text-2">
                   {o.filledQuantity > 0
@@ -163,12 +159,12 @@ export default function OrdersSection({
                     : "—"}
                 </span>
               </span>,
-              <span key="p">{fmtPrice(o.price)}</span>,
-              <span key="st">
+              <span key="p" className="num whitespace-nowrap">{fmtPrice(o.price)}</span>,
+              <span key="st" className="whitespace-nowrap">
                 <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
               </span>,
-              <span key="o">{originLabel(o.origin)}</span>,
-              <span key="e" className="text-ds-text-2">{o.error ?? ""}</span>,
+              <span key="o" className="block truncate">{originLabel(o.origin)}</span>,
+              <span key="e" className="block truncate text-ds-text-2">{o.error ?? ""}</span>,
             ])}
           />
         )

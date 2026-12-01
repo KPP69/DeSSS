@@ -55,9 +55,6 @@ pub fn run() {
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
     let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
-    // Premium minutes + order history retention (90 days at startup).
-    let _ = crate::strategy::premium::prune_old(&db);
-    db.prune_order_history(90);
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -98,6 +95,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
+            // Defer 90-day SQLite retention pruning off the main thread so
+            // window creation is never blocked on startup.
+            {
+                let prune_db = s2.db.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::strategy::premium::prune_old(&prune_db);
+                        prune_db.prune_order_history(90);
+                        let _ = prune_db.prune_strategy_records(90);
+                    })
+                    .await;
+                });
+            }
             // Open-orders sync: reconcile each connected trading venue's
             // open orders with the exchange (see `execution::sync_open_orders`).
             // Cadence: degraded → every 10s (REST fallback); healthy → every 60s.
@@ -243,7 +253,8 @@ pub fn run() {
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
-            commands::strategy::disable_all_strategies
+            commands::strategy::disable_all_strategies,
+            commands::strategy::list_strategy_records
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeSSS")

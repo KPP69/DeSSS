@@ -52,11 +52,11 @@ pub fn reset_http_client() {
 fn build_shared_client() -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        // 15s idle pool: a proxy that drops idle connections sooner than
-        // reqwest's default surfaces as spurious `UnexpectedEof` on the
-        // next request; a short pool timeout retires idle connections
-        // before the proxy kills them.
-        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .tcp_nodelay(true)
+        .tcp_keepalive(std::time::Duration::from_secs(60))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(std::time::Duration::from_secs(75))
         .user_agent("DeSSS/0.1.0");
     if let Some(url) = proxy::resolve_proxy() {
         match reqwest::Proxy::all(&url) {

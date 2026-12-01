@@ -211,8 +211,8 @@ export default function AccountPage() {
         </div>
         <DataTable
           headers={HEADERS}
-          minWidth={680}
-          colWidths={["14%", "12%", "20%", "14%", "12%", "11%", "17%"]}
+          minWidth={760}
+          colWidths={["14%", "12%", "17%", "13%", "12%", "11%", "21%"]}
           aligns={["left", "left", "left", "center", "right", "right", "center"]}
         >
           {accounts.map((a) => {
@@ -246,7 +246,7 @@ export default function AccountPage() {
                   <span className="block truncate">{a.maskedIdentifier}</span>
                 </td>
                 <td className={tdClsCompact}>
-                  <div className="flex flex-col items-center gap-1">
+                  <div className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap">
                     {lv ? (
                       <Badge tone={STATUS_TONE[lv.status] ?? "neutral"}>
                         {STATUS_LABEL[lv.status] ?? lv.status}
@@ -254,11 +254,11 @@ export default function AccountPage() {
                     ) : (
                       <Badge tone="neutral">{isSyncable ? "未连接" : "暂不支持"}</Badge>
                     )}
-                    {lv && lv.degraded && lv.status === "connected" && (
-                      <Badge tone="warn">数据降级</Badge>
-                    )}
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
                       <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
+                    )}
+                    {lv && lv.degraded && lv.status === "connected" && (
+                      <Badge tone="warn">降级</Badge>
                     )}
                   </div>
                 </td>

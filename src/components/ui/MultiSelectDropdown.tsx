@@ -118,16 +118,16 @@ export default function MultiSelectDropdown({
         onKeyDown={onTriggerKey}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`w-full text-left h-8 px-3 rounded-lg border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
+        className={`w-full h-8 px-3 rounded-lg border flex items-center justify-between gap-2 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
           disabled
             ? "bg-ds-panel/50 border-ds-control-line text-ds-text-3 cursor-not-allowed"
             : "bg-ds-panel border-ds-control-line text-ds-text-1 hover:border-ds-text-3"
         }`}
       >
-        <span className="whitespace-nowrap">
+        <span className="truncate whitespace-nowrap">
           {label} ({values.length}/{options.length})
         </span>
-        {!disabled && <span className="float-right text-ds-text-3">▾</span>}
+        {!disabled && <span className="shrink-0 text-ds-text-3">▾</span>}
       </button>
       {open &&
         !disabled &&

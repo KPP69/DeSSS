@@ -118,6 +118,8 @@ pub struct RealtimeEngine {
     /// Last `failed:` log per key (F4.4): a dial that keeps failing
     /// with the same error logs once, not on every retry.
     last_failed: Mutex<HashMap<StreamKey, String>>,
+    /// B9: instant wakeup for `wait_for_first_frame` when any frame lands.
+    first_frame_notify: tokio::sync::Notify,
 }
 
 impl RealtimeEngine {
@@ -132,6 +134,7 @@ impl RealtimeEngine {
             sync,
             dropped: Mutex::new(HashSet::new()),
             last_failed: Mutex::new(HashMap::new()),
+            first_frame_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -314,19 +317,20 @@ impl RealtimeEngine {
             .and_then(|m| m.get(key).copied())
     }
 
-    /// Wait for the first frame of `key`, up to `timeout` (F6:
-    /// cold-start guard for place_order — a freshly subscribed
-    /// stream has no frame yet). Returns false on timeout; never
-    /// touches `STREAM_STALE_MS` or `is_stale`.
+    /// Wait for the first frame of `key`, up to `timeout` (F6/B9:
+    /// event-driven via `Notify`, <1ms wakeup instead of 100ms polling).
     pub async fn wait_for_first_frame(&self, key: &StreamKey, timeout: Duration) -> bool {
-        let start = std::time::Instant::now();
-        while self.last_update_at(key).is_none() {
-            if start.elapsed() >= timeout {
-                return false;
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.first_frame_notify.notified();
+                if self.last_update_at(key).is_some() {
+                    return;
+                }
+                notified.await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        true
+        })
+        .await
+        .is_ok()
     }
 
     /// Resolve the dial plan for a key. Lighter needs the numeric market
@@ -584,6 +588,7 @@ impl RealtimeEngine {
         if let Ok(mut m) = self.last_update.write() {
             m.insert(key.clone(), book.ts);
         }
+        self.first_frame_notify.notify_waiters();
         self.bus.publish(AppEvent::Book(book));
     }
 
