@@ -13,6 +13,11 @@ const QUOTE_INTERVAL_MS: Record<string, number> = {
   arcus: 5_000,
 };
 
+/** Canonical order-invariant signature for deduplicating `setStreamSymbols` IPC calls. */
+export function streamSignature(keys: { exchangeId: string; symbol: string }[]): string {
+  return [...new Set(keys.map((k) => `${k.exchangeId}:${k.symbol}`))].sort().join(",");
+}
+
 /**
  * Data page manual search state:
  * - Typing edits `query` only; `searchNow()` submits explicitly.
@@ -161,10 +166,7 @@ export function useMarketSearch() {
       !submittedQuery.trim()
         ? []
         : results.map((r) => ({ exchangeId: r.exchangeId, symbol: r.symbol }));
-    const sig = keys
-      .map((k) => `${k.exchangeId}:${k.symbol}`)
-      .sort()
-      .join(",");
+    const sig = streamSignature(keys);
     if (sig === lastStreamSigRef.current) return;
     lastStreamSigRef.current = sig;
     void api.setStreamSymbols(keys).catch(() => {});

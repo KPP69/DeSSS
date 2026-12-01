@@ -24,13 +24,58 @@ import { useVenueStore } from "../store/useVenueStore";
 const COL_WIDTHS = ["13%", "16%", "16%", "24%", "21%", "10%"];
 const COL_ALIGNS = ["left", "left", "right", "right", "right", "right"] as const;
 
-function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
+export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
   const book = books[`${m.exchangeId}:${m.symbol}`];
   const bid = book?.bids[0]?.[0] ?? m.bidPx;
   const ask = book?.asks[0]?.[0] ?? m.askPx;
   if (bid != null && ask != null) return (bid + ask) / 2;
   return bid ?? ask ?? -1;
+}
+
+export function computeLockedOrder(
+  results: MarketInfo[],
+  books: Record<string, OrderBook>,
+  priceSort: "desc" | "asc",
+): { keys: string[]; allMissing: boolean } {
+  const dir = priceSort === "desc" ? -1 : 1;
+  let allMissing = results.length > 0;
+  const sorted = [...results].sort((a, b) => {
+    const pa = sortPriceOf(a, books);
+    const pb = sortPriceOf(b, books);
+    if (pa >= 0 || pb >= 0) allMissing = false;
+    if (pa === pb) return a.exchangeId.localeCompare(b.exchangeId);
+    return (pa - pb) * dir;
+  });
+  if (results.length === 1 && sortPriceOf(results[0], books) >= 0) {
+    allMissing = false;
+  }
+  return {
+    keys: sorted.map((r) => `${r.exchangeId}:${r.symbol}`),
+    allMissing,
+  };
+}
+
+export function applyLockedOrder(
+  results: MarketInfo[],
+  orderedKeys: string[],
+): MarketInfo[] {
+  const byKey = new Map<string, MarketInfo>();
+  for (const r of results) byKey.set(`${r.exchangeId}:${r.symbol}`, r);
+  const out: MarketInfo[] = [];
+  const seen = new Set<string>();
+  for (const k of orderedKeys) {
+    const item = byKey.get(k);
+    if (item) {
+      out.push(item);
+      seen.add(k);
+    }
+  }
+  for (const r of results) {
+    const k = `${r.exchangeId}:${r.symbol}`;
+    if (!seen.has(k)) out.push(r);
+  }
+  return out;
 }
 
 function marketRowNodes({
@@ -184,6 +229,7 @@ export default function DataPage() {
 
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
+  const lockedWithoutPricesRef = useRef(false);
 
   const {
     query,
@@ -209,38 +255,33 @@ export default function DataPage() {
   } = search;
 
   // Lock row order ONLY on fresh search (`searchGen`) or explicit header sort toggle (`priceSort`).
-  // Live WS price updates never re-sort or jump rows.
   useEffect(() => {
-    const dir = priceSort === "desc" ? -1 : 1;
-    const snapBooks = useLiveStore.getState().books;
-    const sorted = [...results].sort((a, b) => {
-      const pa = sortPriceOf(a, snapBooks);
-      const pb = sortPriceOf(b, snapBooks);
-      if (pa === pb) return a.exchangeId.localeCompare(b.exchangeId);
-      return (pa - pb) * dir;
-    });
-    setOrderedKeys(sorted.map((r) => `${r.exchangeId}:${r.symbol}`));
+    const { keys, allMissing } = computeLockedOrder(
+      results,
+      useLiveStore.getState().books,
+      priceSort,
+    );
+    lockedWithoutPricesRef.current = allMissing;
+    setOrderedKeys(keys);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchGen, priceSort]);
 
-  const orderedResults = useMemo(() => {
-    const byKey = new Map<string, MarketInfo>();
-    for (const r of results) byKey.set(`${r.exchangeId}:${r.symbol}`, r);
-    const out: MarketInfo[] = [];
-    const seen = new Set<string>();
-    for (const k of orderedKeys) {
-      const item = byKey.get(k);
-      if (item) {
-        out.push(item);
-        seen.add(k);
-      }
+  // C31: If initial lock ran on cold start while all rows had missing prices (-1),
+  // automatically re-lock once as soon as real prices arrive on first quote hydration.
+  useEffect(() => {
+    if (!lockedWithoutPricesRef.current || results.length === 0) return;
+    const snapBooks = useLiveStore.getState().books;
+    if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
+      const { keys } = computeLockedOrder(results, snapBooks, priceSort);
+      lockedWithoutPricesRef.current = false;
+      setOrderedKeys(keys);
     }
-    for (const r of results) {
-      const k = `${r.exchangeId}:${r.symbol}`;
-      if (!seen.has(k)) out.push(r);
-    }
-    return out;
-  }, [results, orderedKeys]);
+  }, [results, priceSort]);
+
+  const orderedResults = useMemo(
+    () => applyLockedOrder(results, orderedKeys),
+    [results, orderedKeys],
+  );
 
   const prevVenueErrors = useRef<Map<string, string | null> | null>(null);
   useEffect(() => {

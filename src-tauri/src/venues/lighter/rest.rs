@@ -340,6 +340,19 @@ impl LighterAdapter {
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
+            if self
+                .symbols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                if let Err(e) = self.fetch_markets().await {
+                    self.log(
+                        "warn",
+                        format!("市场列表重试读取失败，持仓可能显示 market-id：{e}"),
+                    );
+                }
+            }
             self.poll_account().await;
         }
     }
@@ -490,6 +503,7 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
         Ok(())
     }
 

@@ -1,8 +1,18 @@
 //! AsterDEX account reads (PR-1.3 commit 2): V3 EIP-712 agent
 //! wallets only. Moved verbatim from `adapters/asterdex.rs`.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Process-wide strictly increasing microsecond nonce per agent `signer`
+/// address, so two accounts sharing the same agent wallet never collide.
+static SIGNER_NONCES: OnceLock<Mutex<HashMap<String, u128>>> = OnceLock::new();
+
+fn signer_nonces() -> &'static Mutex<HashMap<String, u128>> {
+    SIGNER_NONCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -163,9 +173,10 @@ impl AsterdexAdapter {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros())
             .unwrap_or(0);
-        let mut last = self.last_nonce.lock().unwrap_or_else(|e| e.into_inner());
-        let n = next_nonce_value(*last, now);
-        *last = n;
+        let mut map = signer_nonces().lock().unwrap_or_else(|e| e.into_inner());
+        let last = map.get(&self.agent.signer).copied().unwrap_or(0);
+        let n = next_nonce_value(last, now);
+        map.insert(self.agent.signer.clone(), n);
         n
     }
     /// Latency is always one measured round-trip: the last REST request
@@ -266,6 +277,11 @@ impl AsterdexAdapter {
         path: &str,
         params: &str,
     ) -> Result<(reqwest::StatusCode, String), String> {
+        let _write_guard = if method != reqwest::Method::GET {
+            Some(self.write_lock.lock().await)
+        } else {
+            None
+        };
         let (msg, signature) = self.sign_params(params)?;
         let base = format!("{ASTER_REST_URL}{path}");
         let resp = if method == reqwest::Method::POST {
@@ -463,6 +479,7 @@ impl ExchangeAdapter for AsterdexAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
         Ok(())
     }
 

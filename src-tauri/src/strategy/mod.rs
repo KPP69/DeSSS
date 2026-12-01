@@ -26,6 +26,8 @@ pub mod instant;
 pub mod premium;
 pub mod rescue;
 pub mod runner;
+#[cfg(test)]
+mod sim_props;
 pub mod spread;
 
 /// One leg of a spread: which account, on which exchange, which

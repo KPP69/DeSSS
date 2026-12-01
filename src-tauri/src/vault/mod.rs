@@ -102,10 +102,23 @@ fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create(tmp)
 }
 
-/// Write `bytes` to `path` via a temp file + atomic rename, so a crash
-/// mid-write can never corrupt the previous good file.
+/// Zeroize sensitive bytes in memory using volatile writes + a compiler fence
+/// so the optimizer cannot elide the wipe.
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Write `bytes` to `path` via a distinct temp file (`<path>.tmp`) + atomic
+/// rename, so a crash mid-write can never corrupt the previous good file and
+/// `vault.key` / `vault.enc` never share the same temp filename.
 fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
-    let tmp = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
     {
         let mut f = create_tmp_file(&tmp)?;
         f.write_all(bytes)?;
@@ -142,6 +155,12 @@ pub struct VaultStore {
     store: Mutex<HashMap<String, Value>>,
 }
 
+impl Drop for VaultStore {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
+}
+
 impl VaultStore {
     /// Open (or first-time initialize) the vault under `paths.data_dir`.
     ///
@@ -173,9 +192,11 @@ impl VaultStore {
                 let key = read_key_file(&paths.vault_key_path)?;
                 let map = if enc_exists {
                     let raw = std::fs::read(&paths.vault_enc_path)?;
-                    let plain = decrypt_bytes(&key, &raw)?;
-                    serde_json::from_slice::<HashMap<String, Value>>(&plain)
-                        .map_err(|_| VaultError::DecryptFailed)?
+                    let mut plain = decrypt_bytes(&key, &raw)?;
+                    let parsed = serde_json::from_slice::<HashMap<String, Value>>(&plain)
+                        .map_err(|_| VaultError::DecryptFailed);
+                    zeroize_bytes(&mut plain);
+                    parsed?
                 } else {
                     HashMap::new()
                 };
@@ -202,9 +223,10 @@ impl VaultStore {
     }
 
     fn persist_locked(&self, map: &HashMap<String, Value>) -> VaultResult<()> {
-        let plain = serde_json::to_vec(map)?;
-        let sealed = encrypt_bytes(&self.key, &plain)?;
-        atomic_write(&self.paths.vault_enc_path, &sealed)
+        let mut plain = serde_json::to_vec(map)?;
+        let sealed = encrypt_bytes(&self.key, &plain);
+        zeroize_bytes(&mut plain);
+        atomic_write(&self.paths.vault_enc_path, &sealed?)
     }
 
     pub fn has(&self, account_id: &str) -> bool {

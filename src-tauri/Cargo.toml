@@ -55,3 +55,4 @@ winreg = "0.52"
 # TLS WebSocket integration test (net/ws.rs).
 [dev-dependencies]
 rcgen = "0.13"
+proptest = "1"

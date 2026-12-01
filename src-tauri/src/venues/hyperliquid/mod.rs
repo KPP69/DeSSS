@@ -119,6 +119,9 @@ pub struct HyperliquidAdapter {
     /// Last REST poll that actually fetched (not a grace skip): the
     /// 60s healthy cadence counts from here.
     last_poll: Mutex<Option<Instant>>,
+    /// Consecutive empty `assetPositions` REST responses while a previous
+    /// non-zero position snapshot existed (flash-0 stickiness: require 2).
+    empty_pos_streak: Mutex<u8>,
 }
 
 /// Cached `meta` universe for one dex: symbol order IS the asset
@@ -157,7 +160,7 @@ impl HyperliquidAdapter {
         Self {
             id: id.to_string(),
             dex: dex.map(|d| d.to_string()),
-            address,
+            address: address.to_lowercase(),
             account_id,
             http: crate::net::shared_http_client(),
             bus,
@@ -178,6 +181,7 @@ impl HyperliquidAdapter {
             ws_legs: Mutex::new(WsLegs::default()),
             ws_state: Mutex::new(WsState::default()),
             last_poll: Mutex::new(None),
+            empty_pos_streak: Mutex::new(0),
         }
     }
 

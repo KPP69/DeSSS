@@ -289,9 +289,10 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     };
     deps.orders.insert(info.clone());
 
-    // Pin the stream only for the duration of this order's readiness
-    // wait, scoped to `order:<cloid>`, and release it on exit so manual
-    // orders never permanently leak WS stream refcounts.
+    // Only pin the stream temporarily when it is currently stale/cold;
+    // if a live book is already fresh (UI, strategy, or test inject),
+    // leave the stream untouched so dropping the guard never tears down
+    // an active book or clears `last_update`.
     struct OrderPinGuard {
         streams: Arc<RealtimeEngine>,
         owner: String,
@@ -301,12 +302,17 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             self.streams.release_all_for(&self.owner);
         }
     }
-    let pin_owner = format!("order:{cloid}");
-    deps.streams
-        .ensure_wanted_for(&pin_owner, vec![(exchange_id.clone(), symbol.clone())]);
-    let _pin_guard = OrderPinGuard {
-        streams: deps.streams.clone(),
-        owner: pin_owner,
+    let stream_key = (exchange_id.clone(), symbol.clone());
+    let _pin_guard = if deps.streams.is_stale(&stream_key) {
+        let pin_owner = format!("order:{cloid}");
+        deps.streams
+            .ensure_wanted_for(&pin_owner, vec![stream_key.clone()]);
+        Some(OrderPinGuard {
+            streams: deps.streams.clone(),
+            owner: pin_owner,
+        })
+    } else {
+        None
     };
 
     // F6: cold start — a freshly subscribed stream has no frame

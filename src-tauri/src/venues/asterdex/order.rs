@@ -27,6 +27,18 @@ fn id_str(v: &Value) -> String {
         .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
 }
 
+/// An immediate GTX (Post-Only) reject arrives as HTTP 200 with
+/// `status: "EXPIRED"`. Surface it as `VenueError::Rejected` rather than
+/// returning `Ok(Order { status: Expired })`.
+pub(crate) fn check_gtx_place_status(tif: Option<&str>, info: &OrderInfo) -> VenueResult<()> {
+    if tif == Some("GTX") && info.status == OrderStatus::Expired {
+        return Err(VenueError::rejected(
+            "AsterDEX GTX Post-Only 挂单被立即拒绝（EXPIRED）".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn leverage_params(symbol: &str, leverage: u32) -> String {
     format!("symbol={symbol}&leverage={leverage}")
 }
@@ -194,7 +206,9 @@ impl AsterdexAdapter {
             params.push_str(&format!("&price={price_str}"));
         }
         let v = self.signed_post_v3("/fapi/v3/order", &params).await?;
-        Ok(Order::from(&self.parse_order_info(&v)))
+        let info = self.parse_order_info(&v);
+        check_gtx_place_status(tif, &info)?;
+        Ok(Order::from(&info))
     }
     /// DELETE /fapi/v3/order (order §二.8): exactly one of
     /// origClientOrderId (`0x…` cloid) or orderId (numeric oid).
@@ -494,5 +508,33 @@ mod tests {
     fn leverage_params_format_and_validation() {
         assert_eq!(leverage_params("BTCUSDT", 10), "symbol=BTCUSDT&leverage=10");
         assert_eq!(leverage_params("ETHUSDT", 5), "symbol=ETHUSDT&leverage=5");
+    }
+
+    #[test]
+    fn gtx_expired_place_response_maps_to_rejected() {
+        let a = adapter_with_order();
+        let info = a.parse_order_info(&order_json("EXPIRED", "0", "0"));
+        let err = check_gtx_place_status(Some("GTX"), &info).unwrap_err();
+        assert!(matches!(err, VenueError::Rejected { .. }));
+        assert!(check_gtx_place_status(Some("IOC"), &info).is_ok());
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use rust_decimal::Decimal;
+
+        proptest! {
+            #[test]
+            fn prop_asterdex_format_f64_decimal_no_scientific_and_exact(
+                v in 1e-6f64..1e7f64,
+            ) {
+                let s = crate::venues::common::format_f64_decimal(v).unwrap();
+                prop_assert!(!s.contains('e') && !s.contains('E'));
+                let parsed: Decimal = s.parse().unwrap();
+                let expected = Decimal::try_from(v).unwrap().normalize();
+                prop_assert_eq!(parsed, expected);
+            }
+        }
     }
 }

@@ -89,6 +89,9 @@ pub struct ArcusAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
+    /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
+    /// writes never arrive out of order at Arcus.
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
 impl ArcusAdapter {
@@ -121,6 +124,7 @@ impl ArcusAdapter {
             markets: Mutex::new(HashMap::new()),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 }

@@ -187,6 +187,14 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     if reason == "ORDER_NOT_FOUND" {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
+    if reason == "FILL_WILL_EXCEED_TRADING_BOUND"
+        || msg.contains("FILL_WILL_EXCEED_TRADING_BOUND")
+    {
+        return VenueError::Rejected {
+            code: None,
+            msg: "超出 Arcus 盘后交易价格限制（FILL_WILL_EXCEED_TRADING_BOUND）".to_string(),
+        };
+    }
     if status.as_u16() == 404 {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
@@ -422,41 +430,45 @@ impl ArcusAdapter {
         let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
         let cloid = req.client_order_id.clone().unwrap_or_default();
-        let ts = sign::now_ns();
-        let good_til = sign::good_til_us();
-        let msg = Self::place_canonical(
-            &self.address,
-            market.market_id,
-            side,
-            tif,
-            p,
-            q,
-            req.reduce_only,
-            &cloid,
-            ts,
-            good_til,
-        );
-        let mut body = json!({
-            "address": self.address,
-            "accountIndex": 0,
-            "marketId": market.market_id,
-            "orderSide": side_str,
-            "orderType": order_type,
-            "quantity": dec_str(req.quantity),
-            "price": crate::venues::common::format_decimal(rounded_dec),
-            "timeInForce": time_in_force,
-            "goodTilTime": good_til.to_string(),
-            "timestamp": ts,
-            "reduceOnly": req.reduce_only,
-        });
-        if cloid.starts_with("0x") {
-            body["clientId"] = json!(cloid);
-        }
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
-        let v = self
-            .signed_post("/v1/placeOrder", &msg, &body_str, ts)
-            .await?;
+        let (ts, v) = {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            let good_til = sign::good_til_us();
+            let msg = Self::place_canonical(
+                &self.address,
+                market.market_id,
+                side,
+                tif,
+                p,
+                q,
+                req.reduce_only,
+                &cloid,
+                ts,
+                good_til,
+            );
+            let mut body = json!({
+                "address": self.address,
+                "accountIndex": 0,
+                "marketId": market.market_id,
+                "orderSide": side_str,
+                "orderType": order_type,
+                "quantity": dec_str(req.quantity),
+                "price": crate::venues::common::format_decimal(rounded_dec),
+                "timeInForce": time_in_force,
+                "goodTilTime": good_til.to_string(),
+                "timestamp": ts,
+                "reduceOnly": req.reduce_only,
+            });
+            if cloid.starts_with("0x") {
+                body["clientId"] = json!(cloid);
+            }
+            let body_str = serde_json::to_string(&body)
+                .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
+            let v = self
+                .signed_post("/v1/placeOrder", &msg, &body_str, ts)
+                .await?;
+            (ts, v)
+        };
         Ok(Order::from(
             &self.parse_place_response(&v, &req, rounded, ts),
         ))
@@ -513,29 +525,32 @@ impl ArcusAdapter {
             CancelId::Order => ("id", "orderId"),
         };
         let market = self.market_row(symbol).await?;
-        let ts = sign::now_ns();
-        let msg = sign::canonical_json(&[
-            ("ad", json!(self.address.to_lowercase())),
-            ("ai", json!(0)),
-            (signed_key, json!(order_id)),
-            ("ct", json!(ts)),
-            ("m", json!(market.market_id)),
-            ("op", json!(2)),
-            ("v", json!(1)),
-        ]);
-        let mut body = json!({
-            "address": self.address,
-            "accountIndex": 0,
-            "marketId": market.market_id,
-            "kind": kind,
-            "timestamp": ts,
-        });
-        // The id field is named by `kind` ("clientId" / "orderId").
-        body[kind] = json!(order_id);
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
-        self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
-            .await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            let msg = sign::canonical_json(&[
+                ("ad", json!(self.address.to_lowercase())),
+                ("ai", json!(0)),
+                (signed_key, json!(order_id)),
+                ("ct", json!(ts)),
+                ("m", json!(market.market_id)),
+                ("op", json!(2)),
+                ("v", json!(1)),
+            ]);
+            let mut body = json!({
+                "address": self.address,
+                "accountIndex": 0,
+                "marketId": market.market_id,
+                "kind": kind,
+                "timestamp": ts,
+            });
+            // The id field is named by `kind` ("clientId" / "orderId").
+            body[kind] = json!(order_id);
+            let body_str = serde_json::to_string(&body)
+                .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
+            self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
+                .await?;
+        }
         Ok(())
     }
 
@@ -557,9 +572,12 @@ impl ArcusAdapter {
             ("leverage", json!(leverage)),
             ("marketId", json!(market.market_id)),
         ]);
-        let ts = sign::now_ns();
-        self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
-            .await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1013,5 +1031,55 @@ mod tests {
         assert!((t.fee.unwrap() - 0.05).abs() < 1e-9);
         assert_eq!(t.fee_currency.as_deref(), Some("USDG"));
         assert_eq!(t.timestamp, 1795588490732);
+    }
+
+    #[test]
+    fn trading_bound_error_is_explicitly_classified() {
+        let e = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"FILL_WILL_EXCEED_TRADING_BOUND"}"#,
+        );
+        assert!(matches!(e, VenueError::Rejected { code: None, .. }));
+        assert!(e.to_string().contains("FILL_WILL_EXCEED_TRADING_BOUND"));
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_arcus_tick_tiers_align_cleanly_to_base_ticks(
+                price in 1.0f64..12_000_000.0f64,
+                is_buy in any::<bool>(),
+                is_taker in any::<bool>(),
+            ) {
+                let t = tiers();
+                let tick = tick_for_price(&t, price).unwrap();
+                let aligned = align_price_decimal(price, tick, is_buy, is_taker);
+                // Every BTC-USD tier tick (0.1, 0.2, 0.5, 1, 2, 5) is a multiple of base tick 0.1.
+                let ticks = to_ticks_decimal(aligned, 0.1);
+                prop_assert!(ticks.is_ok(), "aligned={aligned}, tick={tick}, err={ticks:?}");
+            }
+
+            #[test]
+            fn prop_arcus_good_til_time_ge_32d_and_ns_scaled(
+                offset_days in 32i64..90i64,
+            ) {
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as i64)
+                    .unwrap_or(0);
+                let gtt_us = sign::good_til_us();
+                prop_assert!(gtt_us >= now_us + 32 * 24 * 3600 * 1_000_000);
+                let sample_gtt = now_us + offset_days * 24 * 3600 * 1_000_000;
+                let msg = ArcusAdapter::place_canonical(
+                    "0x1111111111111111111111111111111111111111",
+                    1, 0, 0, 600001, 100000, false, "0xabc", now_us * 1000, sample_gtt,
+                );
+                let needle = format!("\"g\":{}", sample_gtt * 1000);
+                prop_assert!(msg.contains(&needle));
+            }
+        }
     }
 }

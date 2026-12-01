@@ -98,6 +98,25 @@ pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
     dst
 }
 
+/// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
+/// snapshots before clearing a previously non-zero position list.
+pub(crate) fn apply_flash0_stickiness(
+    prev_positions: &[LivePosition],
+    new_snap: &mut Snapshot,
+    empty_streak: &mut u8,
+) {
+    if !new_snap.positions.is_empty() {
+        *empty_streak = 0;
+    } else if !prev_positions.is_empty() {
+        *empty_streak = empty_streak.saturating_add(1);
+        if *empty_streak < 2 {
+            new_snap.positions = prev_positions.to_vec();
+        }
+    } else {
+        *empty_streak = 0;
+    }
+}
+
 /// Parse one `clearinghouseState` object (REST response or WS
 /// `clearinghouseState` frame — the shapes are identical) into a
 /// snapshot. Pure, so the account WS reuses it (Phase 3.3).
@@ -336,6 +355,10 @@ impl HyperliquidAdapter {
         match io {
             Ok((io_snap, _)) => snap = merge_perp(snap, io_snap),
             Err(e) => {
+                // Ensure an initial `io` REST failure does not block `main` WS publishing.
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.io.get_or_insert_with(Snapshot::default);
+                drop(legs);
                 self.log("warn", format!("Entropy 账户读取失败，只用主站：{e}"));
             }
         }
@@ -375,8 +398,16 @@ impl HyperliquidAdapter {
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, _)) => {
-                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            Ok((mut snap, _)) => {
+                let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(&guard.positions, &mut snap, &mut streak);
+                *guard = snap;
+                drop(streak);
+                drop(guard);
                 // D10 §5: this REST snapshot is a base too — forget
                 // fills applied since the last one.
                 self.orders.note_snapshot(&self.account_id, Instant::now());
@@ -560,5 +591,27 @@ mod tests {
                 .as_deref(),
             Some("0xabc123")
         );
+    }
+
+    #[test]
+    fn flash0_stickiness_requires_two_consecutive_empty_snapshots() {
+        let prev = vec![LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        }];
+        let mut streak = 0u8;
+        let mut snap1 = Snapshot::default();
+        apply_flash0_stickiness(&prev, &mut snap1, &mut streak);
+        assert_eq!(streak, 1);
+        assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
+
+        let mut snap2 = Snapshot::default();
+        apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
+        assert_eq!(streak, 2);
+        assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
     }
 }

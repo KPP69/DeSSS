@@ -56,6 +56,10 @@ pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 /// Measured with the monotonic clock (`Instant`), never wall-clock.
 pub const DEGRADED_AFTER: Duration = Duration::from_secs(10);
 
+/// Silence after which a half-open / zombie socket is actively closed and
+/// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
+pub const SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
+
 /// Reconnect backoff: 1s, doubling to 30s (Phase 3.3 §4). A session
 /// that lived ≥60s resets the backoff — a stable socket that drops
 /// once should not wait 30s.
@@ -120,9 +124,18 @@ impl WsState {
             None => true,
         }
     }
+    /// True when the socket has been silent for `>= SILENCE_DISCONNECT` (60s),
+    /// indicating a half-open / zombie connection that must be torn down.
+    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
+        if !self.connected {
+            return false;
+        }
+        match self.last_frame.or(self.connected_at) {
+            Some(t) => now.duration_since(t) >= SILENCE_DISCONNECT,
+            None => false,
+        }
+    }
 }
-
-/// True when a Hyperliquid coin belongs to `dex`:
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
 /// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
 pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
@@ -366,7 +379,18 @@ impl HyperliquidAdapter {
                         None => return Err("账户 WS 已关闭".to_string()),
                     }
                 }
-                _ = health_tick.tick() => self.ws_health_tick(),
+                _ = health_tick.tick() => {
+                    self.ws_health_tick();
+                    let zombie = self
+                        .ws_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_zombie_at(Instant::now());
+                    if zombie {
+                        let _ = ws.close(None).await;
+                        return Err("账户 WS 60 秒无帧，主动重连".to_string());
+                    }
+                }
                 _ = ping_tick.tick() => {
                     let _ = ws
                         .send(Message::Text("{\"method\":\"ping\"}".to_string().into()))
@@ -426,7 +450,7 @@ impl HyperliquidAdapter {
                 "" => legs.main = Some(snap),
                 _ => legs.io = Some(snap),
             }
-            legs.main.is_some() && legs.io.is_some()
+            legs.main.is_some()
         };
         self.note_ws_frame();
         if !ready {
@@ -777,9 +801,9 @@ mod tests {
     fn clearinghouse_frame_replaces_positions_without_accumulating() {
         let (a, live, _) = adapter();
         a.on_clearinghouse_frame(&main_clearinghouse_data(), Instant::now());
-        // The io leg has not arrived yet: nothing publishes — a
-        // half-merged snapshot would silently drop a dex.
-        assert!(live.read().unwrap().get("acc-1").is_none());
+        // Main leg publishes immediately even before io arrives (so an io REST
+        // init failure never stalls main WS publishing).
+        assert_eq!(live_of(&live).positions.len(), 2);
         a.on_clearinghouse_frame(&io_clearinghouse_data(), Instant::now());
         let l = live_of(&live);
         assert_eq!(l.source, "ws");

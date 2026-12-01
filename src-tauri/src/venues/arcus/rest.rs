@@ -348,8 +348,15 @@ impl ArcusAdapter {
         if body.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&body)
-            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
+        if matches!(
+            v["status"].as_str(),
+            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+        ) {
+            return Err(map_order_error(status, &body));
+        }
+        Ok(v)
     }
 
     /// One unsigned read (openOrders / order / fills): `?address=`
@@ -404,6 +411,7 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
         Ok(())
     }
 

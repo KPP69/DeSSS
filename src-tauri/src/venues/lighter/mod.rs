@@ -193,7 +193,7 @@ const LIGHTER_FIELDS: &[CredentialField] = &[
         secret: false,
         required: true,
         kind: CredentialKind::Number,
-        min: Some(0),
+        min: Some(1),
         max: None,
         forbidden: &[],
         hint: None,
@@ -229,7 +229,7 @@ const RH_FIELDS: &[CredentialField] = &[
         secret: false,
         required: true,
         kind: CredentialKind::Number,
-        min: Some(0),
+        min: Some(1),
         max: None,
         forbidden: &[],
         hint: None,
@@ -304,7 +304,7 @@ impl Venue for LighterVenue {
             crate::accounts::require_index(creds, "account_index", "Account Index")?;
         if let Some(v) = crate::venues::check_number_bounds(account_index, &fields[0]) {
             return Err(match v {
-                NumberViolation::BelowMin => "Account Index 不能为负数".to_string(),
+                NumberViolation::BelowMin => "Account Index 须大于等于 1".to_string(),
                 _ => "Account Index 无效".to_string(),
             });
         }
@@ -425,7 +425,7 @@ mod tests {
     fn validate_enforces_numeric_bounds() {
         let base = |idx: i64| {
             creds(serde_json::json!({
-                "account_index": 0,
+                "account_index": 1,
                 "api_key_index": idx,
                 "api_key_private_key": "0xkey"
             }))
@@ -442,7 +442,13 @@ mod tests {
         assert!(err.contains("157"), "{err}");
         assert!(LIGHTER_ROBINHOOD.validate_credentials(&base(156)).is_ok());
         assert!(LIGHTER_ROBINHOOD.validate_credentials(&base(158)).is_ok());
-        // A negative account index fails early.
+        // Zero and negative account index both fail early.
+        let zero = creds(serde_json::json!({
+            "account_index": 0,
+            "api_key_index": 4,
+            "api_key_private_key": "0xkey"
+        }));
+        assert!(LIGHTER.validate_credentials(&zero).is_err());
         let neg = creds(serde_json::json!({
             "account_index": -1,
             "api_key_index": 4,

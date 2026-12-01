@@ -240,4 +240,51 @@ mod tests {
         assert_eq!(btc.volume_24h_usd, Some(913793455.94));
         assert_eq!(btc.open_interest_usd, Some(224951137.406376));
     }
+
+    mod prop_tests {
+        use super::*;
+        use crate::venues::lighter::LIGHTER;
+        use crate::venues::Venue;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_lighter_funding_filters_exchange_and_divides_8h(
+                lighter_rate in -0.05f64..0.05f64,
+                other_rate in -0.05f64..0.05f64,
+            ) {
+                let details = serde_json::json!({"code":200,"order_book_details":[
+                    {"symbol":"BTC","market_id":1,"market_type":"perp","status":"active",
+                     "price_decimals":1,"size_decimals":5,"min_quote_amount":"10.0",
+                     "min_initial_margin_fraction":200,"mark_price":"50000.0"}
+                ]});
+                let funding = serde_json::json!({"code":200,"funding_rates":[
+                    {"market_id":1,"exchange":"other","symbol":"BTC","rate":other_rate},
+                    {"market_id":1,"exchange":"lighter","symbol":"BTC","rate":lighter_rate}
+                ]});
+                let rows = parse_lighter(&details, &funding, "lighter", "USDC", 1_795_622_400_000).unwrap();
+                prop_assert_eq!(rows.len(), 1);
+                let f1h = rows[0].funding_1h.unwrap();
+                prop_assert!((f1h - lighter_rate / 8.0).abs() < 1e-12);
+            }
+
+            #[test]
+            fn prop_lighter_account_index_must_be_ge_1(
+                acct in -100i64..1000i64,
+                api_idx in 4i64..=254i64,
+            ) {
+                let map = serde_json::json!({
+                    "account_index": acct,
+                    "api_key_index": api_idx,
+                    "api_key_private_key": "0xkey"
+                }).as_object().unwrap().clone();
+                let res = LIGHTER.validate_credentials(&map);
+                if acct >= 1 {
+                    prop_assert!(res.is_ok());
+                } else {
+                    prop_assert!(res.is_err());
+                }
+            }
+        }
+    }
 }

@@ -196,7 +196,7 @@ fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(),
     let var = (agg.premium_sum_sq / agg.samples as f64 - mean * mean).max(0.0);
     let conn = db.lock();
     conn.execute(
-        "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+        "INSERT OR REPLACE INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
            premium_open, premium_high, premium_low, premium_close, premium_mean,
            premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",

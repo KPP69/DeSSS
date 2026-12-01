@@ -95,8 +95,6 @@ pub struct AsterdexAdapter {
     rest_ok: AtomicBool,
     last_error: Mutex<Option<String>>,
     last_rest_rtt: Mutex<Option<Duration>>,
-    /// Last V3 nonce issued (microseconds, strictly increasing).
-    last_nonce: Mutex<u128>,
     /// 418 cool-down: a 418 (IP ban) marks the venue unavailable for
     /// 2 minutes; signed requests fail fast until it lapses.
     cool_until: Mutex<Option<Instant>>,
@@ -109,6 +107,9 @@ pub struct AsterdexAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
+    /// Serializes EIP-712 signing + `send_write` for POST/DELETE so
+    /// concurrent writes never arrive out of nonce order.
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
 impl AsterdexAdapter {
@@ -144,11 +145,11 @@ impl AsterdexAdapter {
             rest_ok: AtomicBool::new(false),
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),
-            last_nonce: Mutex::new(0),
             cool_until: Mutex::new(None),
             orders,
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
