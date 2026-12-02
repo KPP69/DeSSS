@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::core::precision::{is_flat, to_decimal};
-use crate::core::types::{OrderInfo, ShutdownBarrier};
+use crate::core::types::{OrderInfo, OrderStatus, ShutdownBarrier};
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
