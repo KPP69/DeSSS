@@ -1805,34 +1805,9 @@ pub async fn close_strategy_positions_core(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::EventBus;
-    use crate::core::market::Instrument;
-    use crate::core::types::{AccountLive, LivePosition, OrderBook, OrderStatus, PriceLevel};
+    use crate::core::types::{LivePosition, OrderBook, OrderStatus};
     use crate::data_engine::realtime::RealtimeEngine;
-    use crate::market::catalog::MarketCatalog;
-    use crate::market::sync::SyncManager;
-    use crate::store::orders::OrderStore;
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
-    use std::collections::HashMap;
-
-    fn live(account_id: &str, exchange_id: &str, now: i64) -> AccountLive {
-        AccountLive {
-            account_id: account_id.to_string(),
-            adapter_id: exchange_id.to_string(),
-            wallet_key: None,
-            status: "connected".to_string(),
-            latency_ms: Some(50),
-            equity_usd: 10_000.0,
-            available_usd: Some(10_000.0),
-            pnl_usd: Some(0.0),
-            currency: "USDC".to_string(),
-            positions: vec![],
-            source: "rest".to_string(),
-            degraded: false,
-            error: None,
-            ts: now,
-        }
-    }
 
     fn book(
         exchange_id: &str,
@@ -1841,13 +1816,7 @@ mod tests {
         asks: &[(f64, f64)],
         ts: i64,
     ) -> OrderBook {
-        OrderBook {
-            adapter_id: exchange_id.to_string(),
-            symbol: symbol.to_string(),
-            bids: bids.iter().map(|&(p, q)| PriceLevel(p, q)).collect(),
-            asks: asks.iter().map(|&(p, q)| PriceLevel(p, q)).collect(),
-            ts,
-        }
+        testkit::order_book(exchange_id, symbol, bids, asks, ts)
     }
 
     /// Full runner harness: temp db with accounts + catalog rows,
@@ -1863,86 +1832,23 @@ mod tests {
     }
 
     async fn harness(now: i64) -> Harness {
-        let (db, _dir) = testkit::temp_db();
-        let sync = Arc::new(SyncManager::new());
-        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
-        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
-        for (id, exchange, fake) in [
-            ("acc-a", "hyperliquid", fake_a.clone()),
-            ("acc-b", "entropy", fake_b.clone()),
-        ] {
-            db.insert_account(&testkit::account_row(id, exchange))
-                .expect("insert account");
-            sync.insert(id.to_string(), fake);
-        }
-        let saved =
-            crate::strategy::save_strategy(&db, &sync, testkit::input()).expect("save instance");
-        // Catalog rows for both legs (tick 1.0, step 0.001, min 10).
-        for (exchange, symbol) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
-            db.replace_instruments(
-                exchange,
-                &[Instrument {
-                    exchange_id: exchange.to_string(),
-                    symbol: symbol.to_string(),
-                    tick_size: Some(1.0),
-                    step_size: Some(0.001),
-                    min_notional: Some(10.0),
-                    max_leverage: Some(40.0),
-                    funding_interval_h: Some(1.0),
-                    settlement_currency: "USDC".to_string(),
-                    market_id: None,
-                    status: "trading".to_string(),
-                    updated_at: now,
-                }],
-            )
-            .expect("seed catalog");
-        }
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
-        // Live states: connected, fresh, flat.
-        {
-            let map = sync.live_map();
-            let mut m = map.write().unwrap();
-            m.insert("acc-a".to_string(), live("acc-a", "hyperliquid", now));
-            m.insert("acc-b".to_string(), live("acc-b", "entropy", now));
-        }
+        let env = testkit::pair_env(now, testkit::input());
         // Wide books: A bid 91000 / B ask 90000 → fires.
-        let books = [
-            book(
-                "hyperliquid",
-                "BTC",
-                &[(91000.0, 1.0)],
-                &[(91010.0, 1.0)],
-                now,
-            ),
-            book(
-                "entropy",
-                "io:BTC",
-                &[(89990.0, 1.0)],
-                &[(90000.0, 1.0)],
-                now,
-            ),
-        ];
-        for b in &books {
-            streams.inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b.clone());
+        for b in [
+            book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], now),
+            book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], now),
+        ] {
+            env.exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        let deps = RunnerDeps::new(
-            ExecDeps {
-                orders: Arc::new(OrderStore::new()),
-                sync: sync.clone(),
-                streams: streams.clone(),
-                catalog: catalog.clone(),
-                bus: bus.clone(),
-            },
-            db,
-            Arc::new(Mutex::new(HashMap::new())),
-        );
+        let streams = env.exec.streams.clone();
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
         Harness {
             deps,
-            inst_id: saved.instance.id,
-            fake_a,
-            fake_b,
+            inst_id: env.instance.id,
+            fake_a: env.fake_a,
+            fake_b: env.fake_b,
             streams,
         }
     }
@@ -2855,104 +2761,38 @@ mod tests {
     /// 10200 (long edge ~194 bps). Short books: maker ask 10010 /
     /// market ask 9810 (short edge ~194 bps).
     async fn instant_harness(now: i64, long: bool) -> Harness {
-        let (db, _dir) = testkit::temp_db();
-        let sync = Arc::new(SyncManager::new());
-        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
-        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
-        for (id, exchange, fake) in [
-            ("acc-a", "hyperliquid", fake_a.clone()),
-            ("acc-b", "entropy", fake_b.clone()),
-        ] {
-            db.insert_account(&testkit::account_row(id, exchange))
-                .expect("insert account");
-            sync.insert(id.to_string(), fake);
-        }
-        let saved = crate::strategy::save_strategy(&db, &sync, testkit::instant_input())
-            .expect("save instant instance");
+        let env = testkit::pair_env(now, testkit::instant_input());
         // Orders fill at once (fake fraction 1.0); the maker executor
         // then hedges in the same round.
-        for (fake, acc) in [(&fake_a, "acc-a"), (&fake_b, "acc-b")] {
+        for (fake, acc) in [(&env.fake_a, "acc-a"), (&env.fake_b, "acc-b")] {
             fake.fill_fraction
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(acc.to_string(), 1.0);
         }
-        for (exchange, symbol) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
-            db.replace_instruments(
-                exchange,
-                &[Instrument {
-                    exchange_id: exchange.to_string(),
-                    symbol: symbol.to_string(),
-                    tick_size: Some(1.0),
-                    step_size: Some(0.001),
-                    min_notional: Some(10.0),
-                    max_leverage: Some(40.0),
-                    funding_interval_h: Some(1.0),
-                    settlement_currency: "USDC".to_string(),
-                    market_id: None,
-                    status: "trading".to_string(),
-                    updated_at: now,
-                }],
-            )
-            .expect("seed catalog");
-        }
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
-        {
-            let map = sync.live_map();
-            let mut m = map.write().unwrap();
-            m.insert("acc-a".to_string(), live("acc-a", "hyperliquid", now));
-            m.insert("acc-b".to_string(), live("acc-b", "entropy", now));
-        }
         let books = if long {
             [
-                book(
-                    "hyperliquid",
-                    "BTC",
-                    &[(10000.0, 1.0)],
-                    &[(10010.0, 1.0)],
-                    now,
-                ),
-                book(
-                    "entropy",
-                    "io:BTC",
-                    &[(10200.0, 1.0)],
-                    &[(10210.0, 1.0)],
-                    now,
-                ),
+                book("hyperliquid", "BTC", &[(10000.0, 1.0)], &[(10010.0, 1.0)], now),
+                book("entropy", "io:BTC", &[(10200.0, 1.0)], &[(10210.0, 1.0)], now),
             ]
         } else {
             [
-                book(
-                    "hyperliquid",
-                    "BTC",
-                    &[(10000.0, 1.0)],
-                    &[(10010.0, 1.0)],
-                    now,
-                ),
+                book("hyperliquid", "BTC", &[(10000.0, 1.0)], &[(10010.0, 1.0)], now),
                 book("entropy", "io:BTC", &[(9800.0, 1.0)], &[(9810.0, 1.0)], now),
             ]
         };
-        for b in &books {
-            streams.inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b.clone());
+        for b in books {
+            env.exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        let deps = RunnerDeps::new(
-            ExecDeps {
-                orders: Arc::new(OrderStore::new()),
-                sync: sync.clone(),
-                streams: streams.clone(),
-                catalog: catalog.clone(),
-                bus: bus.clone(),
-            },
-            db,
-            Arc::new(Mutex::new(HashMap::new())),
-        );
+        let streams = env.exec.streams.clone();
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
         Harness {
             deps,
-            inst_id: saved.instance.id,
-            fake_a,
-            fake_b,
+            inst_id: env.instance.id,
+            fake_a: env.fake_a,
+            fake_b: env.fake_b,
             streams,
         }
     }

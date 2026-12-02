@@ -151,7 +151,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
         </>
       }
     >
-      <div className="grid grid-cols-2 gap-6">
+      <div className="grid grid-cols-2 gap-4">
         <div className="space-y-4 min-w-0">
           <div>
             <label className={labelCls}>账户名</label>

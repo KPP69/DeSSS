@@ -20,6 +20,32 @@ export type WindowResult = {
   totalHeight: number;
 };
 
+/** O(1) fixed-height windowing for uniform-row tables (zero O(N) array allocation). */
+export function computeFixedWindow(
+  count: number,
+  rowHeight: number,
+  scrollTop: number,
+  viewportHeight: number,
+  overscan: number,
+): WindowResult {
+  if (count <= 0) {
+    return { start: 0, end: 0, offsetBefore: 0, offsetAfter: 0, totalHeight: 0 };
+  }
+  const h = Math.max(1, rowHeight);
+  const totalHeight = count * h;
+  const rawStart = Math.floor(Math.max(0, scrollTop) / h);
+  const rawEnd = Math.ceil((Math.max(0, scrollTop) + Math.max(0, viewportHeight)) / h);
+  const start = Math.max(0, Math.min(count, rawStart - overscan));
+  const end = Math.max(start, Math.min(count, rawEnd + overscan));
+  return {
+    start,
+    end,
+    offsetBefore: start * h,
+    offsetAfter: (count - end) * h,
+    totalHeight,
+  };
+}
+
 export function computeWindow(
   count: number,
   heightAt: (i: number) => number,

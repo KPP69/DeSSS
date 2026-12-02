@@ -22,8 +22,8 @@ uuid = { version = "1", features = ["v4","serde"] }
 rand = "0.8"
 thiserror = "2"
 aes-gcm = "0.10"
-# Phase 3: read-only exchange adapters (pure Rust TLS, no OpenSSL).
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-native-roots"] }
+# Phase 3: read-only exchange adapters (pure Rust TLS, unified on ring + webpki-roots).
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-webpki-roots-no-provider"] }
 mimalloc = "0.1"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
@@ -39,15 +39,12 @@ hex = "0.4"
 # so the Arcus adapter can use ring::signature::Ed25519KeyPair.
 # No new crate enters the build graph.
 ring = "0.17"
-# Lighter: SHA256 sidecar verification (pure Rust) + loading the
-# official lighter-go shared library (sidecar DLL, never committed).
-sha2 = "0.10"
+# Lighter: loading the official lighter-go shared library (sidecar DLL,
+# verified with ring::digest::SHA256).
 libloading = "0.8"
-# Phase 5A §3: strict order precision (pure Rust, no C deps). Decimal
-# stays internal to alignment / risk math; f64 at every API boundary,
-# so no serde feature is needed. The `macros` feature only adds the
-# `dec!` literal macro used in tests (a pure-Rust proc-macro crate).
-rust_decimal = { version = "1", features = ["macros"] }
+# Phase 5A §3: strict order precision (pure Rust, no C deps). `macros` (`dec!`)
+# is test-only and lives under [dev-dependencies].
+rust_decimal = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
@@ -57,6 +54,7 @@ winreg = "0.52"
 [dev-dependencies]
 rcgen = "0.13"
 proptest = "1"
+rust_decimal = { version = "1", features = ["macros"] }
 
 [profile.release]
 opt-level = 3

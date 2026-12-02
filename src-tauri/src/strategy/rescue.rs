@@ -397,13 +397,7 @@ async fn check_holding_orphan_with_delay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::EventBus;
-    use crate::core::market::Instrument;
     use crate::core::types::{AccountLive, LivePosition, PriceLevel};
-    use crate::data_engine::realtime::RealtimeEngine;
-    use crate::market::catalog::MarketCatalog;
-    use crate::market::sync::SyncManager;
-    use crate::store::orders::OrderStore;
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -414,22 +408,7 @@ mod tests {
         pos: Option<LivePosition>,
         ts: i64,
     ) -> AccountLive {
-        AccountLive {
-            account_id: account_id.to_string(),
-            adapter_id: adapter_id.to_string(),
-            wallet_key: None,
-            status: "connected".to_string(),
-            latency_ms: Some(20),
-            equity_usd: 10_000.0,
-            available_usd: Some(10_000.0),
-            pnl_usd: Some(0.0),
-            currency: "USDC".to_string(),
-            positions: pos.into_iter().collect(),
-            source: "ws".to_string(),
-            degraded: false,
-            error: None,
-            ts,
-        }
+        testkit::live_account(account_id, adapter_id, pos.into_iter().collect(), ts)
     }
 
     fn orphan_harness(
@@ -440,62 +419,9 @@ mod tests {
         Arc<FakeStrategyAdapter>,
         Arc<FakeStrategyAdapter>,
     ) {
-        let (db, _dir) = testkit::temp_db();
-        let sync = Arc::new(SyncManager::new());
-        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
-        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
-        for (id, ex, sym, fake) in [
-            ("acc-a", "hyperliquid", "BTC", fake_a.clone()),
-            ("acc-b", "entropy", "io:BTC", fake_b.clone()),
-        ] {
-            db.insert_account(&testkit::account_row(id, ex)).unwrap();
-            sync.insert(id.to_string(), fake);
-            db.replace_instruments(
-                ex,
-                &[Instrument {
-                    exchange_id: ex.to_string(),
-                    symbol: sym.to_string(),
-                    tick_size: Some(1.0),
-                    step_size: Some(0.001),
-                    min_notional: Some(10.0),
-                    max_leverage: Some(40.0),
-                    funding_interval_h: Some(1.0),
-                    settlement_currency: "USDC".to_string(),
-                    market_id: None,
-                    status: "trading".to_string(),
-                    updated_at: now,
-                }],
-            )
-            .unwrap();
-        }
-        let saved = crate::strategy::save_strategy(&db, &sync, testkit::input()).unwrap();
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
-        for (ex, sym) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
-            streams.inject_book(
-                &(ex.to_string(), sym.to_string()),
-                OrderBook {
-                    adapter_id: ex.to_string(),
-                    symbol: sym.to_string(),
-                    bids: vec![PriceLevel(90000.0, 1.0)],
-                    asks: vec![PriceLevel(90010.0, 1.0)],
-                    ts: now,
-                },
-            );
-        }
-        let deps = RunnerDeps::new(
-            ExecDeps {
-                orders: Arc::new(OrderStore::new()),
-                sync,
-                streams,
-                catalog,
-                bus,
-            },
-            db,
-            Arc::new(Mutex::new(HashMap::new())),
-        );
-        (deps, saved.instance, fake_a, fake_b)
+        let env = testkit::pair_env(now, testkit::input());
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
+        (deps, env.instance, env.fake_a, env.fake_b)
     }
 
     #[test]

@@ -48,6 +48,9 @@ pub fn run() {
     // First thing: route every panic to ./data/logs/crash.log (portable dir),
     // so failures during init or in setup() are never silent.
     portable::install_panic_hook();
+    // Install `ring` as the process-wide rustls CryptoProvider before any
+    // HTTP (reqwest) or WS (tokio-rustls) client is built.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let paths = PortablePaths::resolve();
     paths.ensure_dirs().expect("create ./data");

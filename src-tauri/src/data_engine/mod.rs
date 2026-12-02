@@ -25,9 +25,71 @@ pub struct StrategyRecord {
     pub close_reason: String,
 }
 
+enum OrderWriteCmd {
+    Save(crate::core::types::OrderInfo),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 pub struct DataEngine {
     pub conn: Mutex<Connection>,
     pub paths: PortablePaths,
+    /// Dedicated background writer for `order_history` so terminal-order
+    /// persistence never stalls order execution hot paths.
+    order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
+}
+
+fn spawn_order_history_writer(
+    db_path: std::path::PathBuf,
+) -> std::sync::mpsc::Sender<OrderWriteCmd> {
+    let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
+    let _ = std::thread::Builder::new()
+        .name("desss-order-history".into())
+        .spawn(move || {
+            let Ok(conn) = Connection::open(&db_path) else {
+                return;
+            };
+            let _ = conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA busy_timeout=5000;
+                 PRAGMA synchronous=NORMAL;",
+            );
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    OrderWriteCmd::Save(o) => {
+                        let Ok(payload) = serde_json::to_string(&o) else {
+                            continue;
+                        };
+                        if let Err(e) = conn.execute(
+                            "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(id) DO UPDATE SET
+                               account_id = excluded.account_id,
+                               exchange_id = excluded.exchange_id,
+                               symbol = excluded.symbol,
+                               updated_at = excluded.updated_at,
+                               payload_json = excluded.payload_json",
+                            params![
+                                o.client_order_id,
+                                o.account_id,
+                                o.exchange_id,
+                                o.symbol,
+                                o.updated_at,
+                                payload
+                            ],
+                        ) {
+                            tracing::warn!(
+                                "[order_history] async save failed for {}: {e}",
+                                o.client_order_id
+                            );
+                        }
+                    }
+                    OrderWriteCmd::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+    tx
 }
 
 impl DataEngine {
@@ -104,9 +166,11 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_strategy_records_closed ON strategy_records(closed_at DESC);",
         )?;
+        let order_writer = Mutex::new(spawn_order_history_writer(paths.db_path.clone()));
         Ok(Self {
             conn: Mutex::new(conn),
             paths,
+            order_writer,
         })
     }
 
@@ -160,37 +224,31 @@ impl DataEngine {
         Ok(())
     }
 
-    /// Persist (upsert) one order record into `order_history`. Best-effort:
-    /// logs a warning on failure rather than disrupting order execution.
+    /// Persist (upsert) one order record into `order_history` via the
+    /// non-blocking background writer thread (never stalls order hot paths).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
-        let Ok(payload) = serde_json::to_string(o) else {
-            return;
-        };
-        let conn = self.lock();
-        if let Err(e) = conn.execute(
-            "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
-               account_id = excluded.account_id,
-               exchange_id = excluded.exchange_id,
-               symbol = excluded.symbol,
-               updated_at = excluded.updated_at,
-               payload_json = excluded.payload_json",
-            params![
-                o.client_order_id,
-                o.account_id,
-                o.exchange_id,
-                o.symbol,
-                o.updated_at,
-                payload
-            ],
-        ) {
-            tracing::warn!("[order_history] save failed for {}: {e}", o.client_order_id);
+        if let Ok(tx) = self.order_writer.lock() {
+            let _ = tx.send(OrderWriteCmd::Save(o.clone()));
+        }
+    }
+
+    /// Wait until all queued `save_order_history` writes have landed in SQLite.
+    fn flush_order_history(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let sent = self
+            .order_writer
+            .lock()
+            .map(|tx| tx.send(OrderWriteCmd::Flush(ack_tx)).is_ok())
+            .unwrap_or(false);
+        if sent {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
     /// Load up to `limit` most recently updated order records from SQLite.
+    /// Flushes any pending async writes first so reads are deterministic.
     pub fn load_order_history(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
+        self.flush_order_history();
         let conn = self.lock();
         let Ok(mut stmt) = conn.prepare(
             "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",

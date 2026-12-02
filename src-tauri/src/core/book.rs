@@ -29,30 +29,56 @@ impl Side {
     }
 
     fn replace(&mut self, levels: &[(f64, f64)]) {
-        self.levels = levels
-            .iter()
-            .copied()
-            .filter(|&(p, q)| p.is_finite() && p > 0.0 && q.is_finite() && q > 0.0)
-            .collect();
-        self.sort();
+        self.levels.clear();
+        self.levels.extend(
+            levels
+                .iter()
+                .copied()
+                .filter(|&(p, q)| p.is_finite() && p > 0.0 && q.is_finite() && q > 0.0),
+        );
+        // Fast-path: exchange L2 snapshots normally arrive pre-sorted; skip
+        // O(N log N) sort when already in best-first order.
+        let already_sorted = if self.desc {
+            self.levels
+                .windows(2)
+                .all(|w| w[0].0.total_cmp(&w[1].0).is_ge())
+        } else {
+            self.levels
+                .windows(2)
+                .all(|w| w[0].0.total_cmp(&w[1].0).is_le())
+        };
+        if !already_sorted {
+            self.sort();
+        }
     }
 
     fn apply(&mut self, levels: &[(f64, f64)]) {
+        // Maintain sorted order incrementally via binary search (O(log N)
+        // lookup, zero full-book re-sort on Lighter deltas).
         for &(px, qty) in levels {
             if !px.is_finite() || px <= 0.0 || !qty.is_finite() || qty < 0.0 {
                 continue;
             }
-            if let Some(pos) = self.levels.iter().position(|(p, _)| *p == px) {
-                if qty == 0.0 {
-                    self.levels.remove(pos);
-                } else {
-                    self.levels[pos].1 = qty;
+            let res = if self.desc {
+                self.levels.binary_search_by(|(p, _)| px.total_cmp(p))
+            } else {
+                self.levels.binary_search_by(|(p, _)| p.total_cmp(&px))
+            };
+            match res {
+                Ok(pos) => {
+                    if qty == 0.0 {
+                        self.levels.remove(pos);
+                    } else {
+                        self.levels[pos].1 = qty;
+                    }
                 }
-            } else if qty > 0.0 {
-                self.levels.push((px, qty));
+                Err(pos) => {
+                    if qty > 0.0 {
+                        self.levels.insert(pos, (px, qty));
+                    }
+                }
             }
         }
-        self.sort();
     }
 
     fn sort(&mut self) {

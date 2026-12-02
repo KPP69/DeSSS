@@ -50,6 +50,7 @@ pub fn reset_http_client() {
 }
 
 fn build_shared_client() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)

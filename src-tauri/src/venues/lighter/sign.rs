@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
-use sha2::{Digest, Sha256};
 
 /// Sidecar file name (exe-adjacent; see [`resolve_dll_path`]).
 pub const LIGHTER_DLL_FILE: &str = "lighter-signer-windows-amd64.dll";
@@ -107,11 +106,9 @@ unsafe fn take_string(ptr: *mut c_char, free_fn: FreeFn) -> Option<String> {
     }
 }
 
-/// SHA256 of `data`, lowercase hex.
+/// SHA256 of `data`, lowercase hex (via `ring::digest::SHA256`).
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
 }
 
 /// Candidate sidecar locations for one exe directory, in order:

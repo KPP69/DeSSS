@@ -50,5 +50,7 @@ jobs:
       - name: Frontend property tests
         run: npm test
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: Clippy dead_code gate
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -A clippy::all -D dead_code -D unused_imports
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml

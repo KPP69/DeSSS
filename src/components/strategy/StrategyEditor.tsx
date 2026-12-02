@@ -197,7 +197,7 @@ export default function StrategyEditor({
       </div>
 
       {/* 2-column editor body */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left column: Legs, Symbol, Permanent Info Box, Margin/Leverage/Pairs/Fees/FailureLimit */}
         <div className="space-y-4">
           <div className="text-[13px] font-semibold text-ds-text-1">交易腿与仓位</div>

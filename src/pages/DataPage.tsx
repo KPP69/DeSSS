@@ -79,27 +79,126 @@ export function applyLockedOrder(
   return out;
 }
 
+/**
+ * Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` so
+ * high-frequency WS ticks only re-render the 1–3 rows whose book changed.
+ */
+const MarketBookCells = React.memo(function MarketBookCells({
+  bookKey,
+  markPx,
+  fallbackBid,
+  fallbackAsk,
+  tickSize,
+}: {
+  bookKey: string;
+  markPx: number | null;
+  fallbackBid: number | null;
+  fallbackAsk: number | null;
+  tickSize: number | null;
+}) {
+  const book = useLiveStore((s) => s.books[bookKey]);
+  const bidPx = book?.bids[0]?.[0] ?? fallbackBid ?? null;
+  const askPx = book?.asks[0]?.[0] ?? fallbackAsk ?? null;
+  const liveMark = markPx ?? (bidPx != null && askPx != null ? (bidPx + askPx) / 2 : null);
+
+  return (
+    <>
+      <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+        {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
+      </td>
+      <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+        {bidPx != null || askPx != null ? (
+          <SplitPair
+            left={fmtPrice(bidPx, tickSize)}
+            right={fmtPrice(askPx, tickSize)}
+            leftClassName="text-ds-up"
+            rightClassName="text-ds-down"
+          />
+        ) : (
+          <SplitPair
+            left="—"
+            right="—"
+            leftClassName="text-ds-text-3"
+            rightClassName="text-ds-text-3"
+          />
+        )}
+      </td>
+    </>
+  );
+});
+
+const MarketDetailRow = React.memo(function MarketDetailRow({
+  m,
+  bookKey,
+}: {
+  m: MarketInfo;
+  bookKey: string;
+}) {
+  const book = useLiveStore((s) => s.books[bookKey]);
+  const bidPx = book?.bids[0]?.[0] ?? m.bidPx ?? null;
+  const askPx = book?.asks[0]?.[0] ?? m.askPx ?? null;
+  const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : m.midPx ?? null;
+
+  const detail: [string, React.ReactNode][] = [
+    ["指数价", fmtPrice(m.indexPx, m.tickSize)],
+    ["中间价", fmtPrice(midPx, m.tickSize)],
+    [
+      "资金费率",
+      m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
+    ],
+    ["价格步长", fmtQty(m.tickSize)],
+    ["数量步长", fmtQty(m.stepSize)],
+    ["结算币种", m.settlementCurrency],
+    ["目录更新", fmtClock(m.updatedAt)],
+    ["持仓量", fmtUsdCompact(m.openInterestUsd)],
+    ["成交额", fmtUsdCompact(m.volume24hUsd)],
+    ["下次结算", fmtTime(m.nextFundingTime)],
+    ["最小名义", m.minNotional == null ? "—" : `$${fmtQty(m.minNotional)}`],
+    ["最大杠杆", m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`],
+    ["费率周期", m.fundingIntervalHours == null ? "—" : `${m.fundingIntervalHours}h`],
+    ["盘口更新", book ? fmtClock(book.ts) : "—"],
+  ];
+
+  return (
+    <tr className="border-t border-ds-line bg-ds-panel-2/50">
+      <td colSpan={6} className="px-4 py-3 text-left">
+        <div className="space-y-3 text-xs">
+          {[detail.slice(0, 7), detail.slice(7)].map((block, b) => (
+            <div key={b} className="grid grid-cols-4 lg:grid-cols-7 gap-x-2 gap-y-1">
+              {block.map(([label]) => (
+                <div key={label} className="text-ds-text-3">
+                  {label}
+                </div>
+              ))}
+              {block.map(([label, value]) => (
+                <div
+                  key={label}
+                  className={`min-w-0 break-words num ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}
+                >
+                  {value}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 function marketRowNodes({
   rows,
-  books,
   expandedKey,
   onToggle,
   venueName,
 }: {
   rows: MarketInfo[];
-  books: Record<string, OrderBook>;
   expandedKey: string | null;
   onToggle: (key: string) => void;
   venueName: (id: string) => string;
 }): React.ReactNode[] {
   return rows.map((m) => {
     const key = `${m.exchangeId}:${m.symbol}`;
-    const book = books[key];
-    // Keep last valid WS BBO (or catalog fallback) — never blink out to `—`.
-    const bidPx = book?.bids[0]?.[0] ?? m.bidPx ?? null;
-    const askPx = book?.asks[0]?.[0] ?? m.askPx ?? null;
-    const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : m.midPx ?? null;
-
     const rateCls =
       m.funding1h == null
         ? "text-ds-text-3"
@@ -117,26 +216,6 @@ function marketRowNodes({
             ? "text-ds-down"
             : "";
 
-    const detail: [string, React.ReactNode][] = [
-      ["指数价", fmtPrice(m.indexPx, m.tickSize)],
-      ["中间价", fmtPrice(midPx, m.tickSize)],
-      [
-        "资金费率",
-        m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
-      ],
-      ["价格步长", fmtQty(m.tickSize)],
-      ["数量步长", fmtQty(m.stepSize)],
-      ["结算币种", m.settlementCurrency],
-      ["目录更新", fmtClock(m.updatedAt)],
-      ["持仓量", fmtUsdCompact(m.openInterestUsd)],
-      ["成交额", fmtUsdCompact(m.volume24hUsd)],
-      ["下次结算", fmtTime(m.nextFundingTime)],
-      ["最小名义", m.minNotional == null ? "—" : `$${fmtQty(m.minNotional)}`],
-      ["最大杠杆", m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`],
-      ["费率周期", m.fundingIntervalHours == null ? "—" : `${m.fundingIntervalHours}h`],
-      ["盘口更新", book ? fmtClock(book.ts) : "—"],
-    ];
-
     return (
       <React.Fragment key={key}>
         <tr
@@ -153,26 +232,16 @@ function marketRowNodes({
           <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
           <td className={tdClsCompactLeft}>
             <Tooltip content={displaySymbol(m.symbol)}>
-              <span className="block truncate num">
-                {displaySymbol(m.symbol)}
-              </span>
+              <span className="block truncate num">{displaySymbol(m.symbol)}</span>
             </Tooltip>
           </td>
-          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
-            {m.markPx != null ? fmtPrice(m.markPx, m.tickSize) : <span className="text-ds-text-3">—</span>}
-          </td>
-          <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
-            {bidPx != null || askPx != null ? (
-              <SplitPair
-                left={fmtPrice(bidPx, m.tickSize)}
-                right={fmtPrice(askPx, m.tickSize)}
-                leftClassName="text-ds-up"
-                rightClassName="text-ds-down"
-              />
-            ) : (
-              <SplitPair left="—" right="—" leftClassName="text-ds-text-3" rightClassName="text-ds-text-3" />
-            )}
-          </td>
+          <MarketBookCells
+            bookKey={key}
+            markPx={m.markPx}
+            fallbackBid={m.bidPx}
+            fallbackAsk={m.askPx}
+            tickSize={m.tickSize}
+          />
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
             {m.funding1h != null || m.fundingApr != null ? (
               <>
@@ -192,31 +261,7 @@ function marketRowNodes({
             {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
           </td>
         </tr>
-        {expandedKey === key && (
-          <tr className="border-t border-ds-line bg-ds-panel-2/50">
-            <td colSpan={6} className="px-4 py-3 text-left">
-              <div className="space-y-3 text-xs">
-                {[detail.slice(0, 7), detail.slice(7)].map((block, b) => (
-                  <div key={b} className="grid grid-cols-4 lg:grid-cols-7 gap-x-2 gap-y-1">
-                    {block.map(([label]) => (
-                      <div key={label} className="text-ds-text-3">
-                        {label}
-                      </div>
-                    ))}
-                    {block.map(([label, value]) => (
-                      <div
-                        key={label}
-                        className={`min-w-0 break-words num ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}
-                      >
-                        {value}
-                      </div>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </td>
-          </tr>
-        )}
+        {expandedKey === key && <MarketDetailRow m={m} bookKey={key} />}
       </React.Fragment>
     );
   });
@@ -224,7 +269,6 @@ function marketRowNodes({
 
 export default function DataPage() {
   const search = useMarketSearch();
-  const books = useLiveStore((s) => s.books);
   const { schemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
@@ -247,7 +291,6 @@ export default function DataPage() {
     searchError,
     retrySearch,
     refreshing,
-    cacheUpdatedAt,
     venueStatus,
     expandedKey,
     setExpandedKey,
@@ -380,7 +423,6 @@ export default function DataPage() {
           <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} aligns={[...COL_ALIGNS]}>
             {marketRowNodes({
               rows: orderedResults,
-              books,
               expandedKey,
               onToggle: (key) => setExpandedKey((cur) => (cur === key ? null : key)),
               venueName,
