@@ -323,6 +323,8 @@ impl RealtimeEngine {
         tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.first_frame_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.last_update_at(key).is_some() {
                     return;
                 }
@@ -522,10 +524,9 @@ impl RealtimeEngine {
             last.remove(key);
         }
         let mut book = BookState::new();
-        // Keepalive: at least one outbound frame every 2 minutes or the
-        // server closes the socket (Lighter's documented rule; the
-        // others tolerate it too). A ping frame is not an app message.
-        let mut ping = tokio::time::interval(Duration::from_secs(60));
+        // Keepalive: send a WS ping every 5s so quiet markets (e.g. stock
+        // perps on Entropy) refresh `alive_ts` on Pong and never false-stale.
+        let mut ping = tokio::time::interval(Duration::from_secs(5));
         ping.tick().await;
         loop {
             tokio::select! {
@@ -537,6 +538,7 @@ impl RealtimeEngine {
                 msg = read.next() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
+                            self.touch_alive(key);
                             match self.handle_frame(key, plan.kind, &mut book, text.as_str()) {
                                 FrameAction::Publish(b) => self.publish(key, b),
                                 FrameAction::Resubscribe => {
@@ -551,7 +553,11 @@ impl RealtimeEngine {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
+                            self.touch_alive(key);
                             let _ = write.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            self.touch_alive(key);
                         }
                         Some(Ok(Message::Close(_))) => {
                             return Err("服务器关闭连接".to_string())
@@ -561,6 +567,16 @@ impl RealtimeEngine {
                         None => return Err("连接已关闭".to_string()),
                     }
                 }
+            }
+        }
+    }
+
+    /// Refresh connection `alive_ts` for an already-primed stream (spec §2.4.1:
+    /// a quiet orderbook is not stale as long as the socket is alive).
+    fn touch_alive(&self, key: &StreamKey) {
+        if let Ok(mut m) = self.last_update.write() {
+            if let Some(ts) = m.get_mut(key) {
+                *ts = now_ms();
             }
         }
     }

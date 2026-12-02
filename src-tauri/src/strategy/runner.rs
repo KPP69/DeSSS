@@ -530,13 +530,21 @@ fn resolve_auto_instance(
             );
             return Some(sel);
         }
-        let top = top5[0];
-        let pk = format!(
-            "{}|{}|{}|{}",
-            inst.leg_a.exchange_id, top.symbol_a, inst.leg_b.exchange_id, top.symbol_b
-        );
-        let mins = premium::recent_minute_count(&deps.db, &pk, 24);
-        let note = format!("录制中 {mins}/30 分钟");
+        let (best_sym, best_mins) = top5
+            .iter()
+            .map(|cand| {
+                let pk = format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+                );
+                (
+                    cand.base_symbol.as_str(),
+                    premium::recent_minute_count(&deps.db, &pk, 24),
+                )
+            })
+            .max_by_key(|&(_, mins)| mins)
+            .unwrap_or((top5[0].base_symbol.as_str(), 0));
+        let note = format!("录制中 {best_sym} {best_mins}/30 分钟");
         set_status_note(deps, &inst.id, Some(note.clone()));
         skip(deps, inst, &note);
         return None;

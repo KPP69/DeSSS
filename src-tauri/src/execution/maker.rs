@@ -262,6 +262,7 @@ pub async fn place_maker_then_hedge(
         // arriving between check and await cannot be missed.
         let notified = notifier.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(rec) = deps.orders.get(&cloid) {
             latest = rec;
         }

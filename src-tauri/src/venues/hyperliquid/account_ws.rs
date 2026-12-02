@@ -342,6 +342,7 @@ impl HyperliquidAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.connected = true;
             st.connected_at = Some(Instant::now());
+            st.last_frame = None;
             st.first_frame_ms = None;
         }
         // Reconnect snapshot first, then the increments.
@@ -602,6 +603,7 @@ impl HyperliquidAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.connected = false;
             st.connected_at = None;
+            st.last_frame = None;
         }
         self.set_ws_degraded("WS 已断开");
     }

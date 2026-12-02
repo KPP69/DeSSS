@@ -365,23 +365,48 @@ export default function StrategyEditor({
               "次",
               "默认 3",
             )}
-            {renderField(
-              "feeBpsA",
-              "A 腿费率",
-              "A 腿单边手续费，计入开平仓净价差扣除",
-              draft.params.feeBpsA,
-              (v) => setParam("feeBpsA", v),
-              "bps",
-              "默认 0",
-            )}
-            {renderField(
-              "feeBpsB",
-              "B 腿费率",
-              "B 腿单边手续费，计入开平仓净价差扣除",
-              draft.params.feeBpsB,
-              (v) => setParam("feeBpsB", v),
-              "bps",
-              "默认 0",
+            {isInstant ? (
+              <>
+                {renderField(
+                  "feeMakerBps",
+                  "A 腿（挂单）费率",
+                  "A 腿 Maker 手续费，计入即时净价差扣除",
+                  draft.instantParams.feeMakerBps,
+                  (v) => setInstantParam("feeMakerBps", v),
+                  "bps",
+                  "默认 3",
+                )}
+                {renderField(
+                  "feeTakerBps",
+                  "B 腿（市价）费率",
+                  "B 腿 Taker 对冲手续费，计入即时净价差扣除",
+                  draft.instantParams.feeTakerBps,
+                  (v) => setInstantParam("feeTakerBps", v),
+                  "bps",
+                  "默认 3",
+                )}
+              </>
+            ) : (
+              <>
+                {renderField(
+                  "feeBpsA",
+                  "A 腿费率",
+                  "A 腿单边手续费，计入开平仓净价差扣除",
+                  draft.params.feeBpsA,
+                  (v) => setParam("feeBpsA", v),
+                  "bps",
+                  "默认 0",
+                )}
+                {renderField(
+                  "feeBpsB",
+                  "B 腿费率",
+                  "B 腿单边手续费，计入开平仓净价差扣除",
+                  draft.params.feeBpsB,
+                  (v) => setParam("feeBpsB", v),
+                  "bps",
+                  "默认 0",
+                )}
+              </>
             )}
           </div>
         </div>

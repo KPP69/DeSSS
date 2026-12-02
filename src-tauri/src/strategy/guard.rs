@@ -12,12 +12,37 @@ use crate::execution::ExecDeps;
 use super::spread::MarketSpec;
 use super::{LegRef, StrategyInstance};
 
-/// A book older than this is stale for the runner.
-pub const BOOK_STALE_MS: i64 = 5_000;
-/// A position snapshot older than this is stale (account WS heartbeat is 1s).
-pub const POSITION_STALE_MS: i64 = 3_000;
+/// A book older than this (when connection has no heartbeat) is stale (spec §2.8: 10s).
+pub const BOOK_STALE_MS: i64 = 10_000;
+/// A WS-backed position snapshot older than this is stale (HL/Entropy WS).
+pub const POSITION_STALE_MS: i64 = 5_000;
+/// A REST-polled position snapshot older than this is stale (Arcus/Lighter/AsterDEX 10s poll).
+pub const REST_POSITION_STALE_MS: i64 = 25_000;
 /// Fresh Unresolved orders younger than this block new strategy fires.
 pub const UNRESOLVED_GATE_MS: i64 = 60_000;
+
+fn position_stale_ms(exchange_id: &str) -> i64 {
+    let has_ws = crate::venues::all()
+        .iter()
+        .find(|v| v.id() == exchange_id)
+        .map(|v| v.capabilities().account_ws)
+        .unwrap_or(false);
+    if has_ws {
+        POSITION_STALE_MS
+    } else {
+        REST_POSITION_STALE_MS
+    }
+}
+
+fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
+    if now - book.ts <= BOOK_STALE_MS {
+        return true;
+    }
+    exec.streams
+        .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
+        .map(|alive| now - alive <= BOOK_STALE_MS)
+        .unwrap_or(false)
+}
 
 /// Verified inputs for one strategy evaluation round.
 pub struct ReadyContext {
@@ -96,10 +121,18 @@ pub fn check_ready(
     let book_a_opt = find_book(exec, &inst.leg_a);
     let book_b_opt = find_book(exec, &inst.leg_b);
     let mut missing = Vec::new();
-    if book_a_opt.as_ref().map(|b| now - b.ts <= BOOK_STALE_MS) != Some(true) {
+    if book_a_opt
+        .as_ref()
+        .map(|b| book_is_fresh(exec, &inst.leg_a, b, now))
+        != Some(true)
+    {
         missing.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
     }
-    if book_b_opt.as_ref().map(|b| now - b.ts <= BOOK_STALE_MS) != Some(true) {
+    if book_b_opt
+        .as_ref()
+        .map(|b| book_is_fresh(exec, &inst.leg_b, b, now))
+        != Some(true)
+    {
         missing.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
     }
     if !missing.is_empty() {
@@ -111,10 +144,10 @@ pub fn check_ready(
     let Some(book_b) = book_b_opt else {
         return ReadyResult::Skip("B 腿盘口尚未就绪".to_string());
     };
-    if now - book_a.ts > BOOK_STALE_MS {
+    if !book_is_fresh(exec, &inst.leg_a, &book_a, now) {
         return ReadyResult::Skip("A 腿盘口陈旧".to_string());
     }
-    if now - book_b.ts > BOOK_STALE_MS {
+    if !book_is_fresh(exec, &inst.leg_b, &book_b, now) {
         return ReadyResult::Skip("B 腿盘口陈旧".to_string());
     }
     if inst.record_only {
@@ -144,10 +177,10 @@ pub fn check_ready(
     if live_b.degraded {
         return ReadyResult::Skip("B 腿账户数据降级，不开新仓".to_string());
     }
-    if now - live_a.ts > POSITION_STALE_MS {
+    if now - live_a.ts > position_stale_ms(&inst.leg_a.exchange_id) {
         return ReadyResult::Skip("A 腿持仓快照陈旧".to_string());
     }
-    if now - live_b.ts > POSITION_STALE_MS {
+    if now - live_b.ts > position_stale_ms(&inst.leg_b.exchange_id) {
         return ReadyResult::Skip("B 腿持仓快照陈旧".to_string());
     }
 
