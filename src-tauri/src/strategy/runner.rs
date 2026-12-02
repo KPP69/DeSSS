@@ -2721,17 +2721,17 @@ mod tests {
         assert_eq!(placed(&h.fake_a).len(), 1);
     }
 
-    /// Phase 3.3 §10: the position-freshness rule is 3s now (was 15s).
+    /// WS-backed position-freshness rule: older than `POSITION_STALE_MS` (5s) skips.
     #[tokio::test]
     async fn position_snapshot_older_than_3s_skips() {
         let now = now_ms();
         let h = harness(now).await;
-        set_live_ts(&h.deps, "acc-a", now - 4_000);
-        set_live_ts(&h.deps, "acc-b", now - 4_000);
+        set_live_ts(&h.deps, "acc-a", now - guard::POSITION_STALE_MS - 1_000);
+        set_live_ts(&h.deps, "acc-b", now - guard::POSITION_STALE_MS - 1_000);
         run_round(&h.deps, now).await;
         assert!(
             placed(&h.fake_a).is_empty(),
-            "4s-old snapshot must not fire"
+            "stale snapshot (> POSITION_STALE_MS) must not fire"
         );
         set_live_ts(&h.deps, "acc-a", now - 2_000);
         set_live_ts(&h.deps, "acc-b", now - 2_000);
