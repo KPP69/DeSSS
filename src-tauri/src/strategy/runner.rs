@@ -1058,8 +1058,6 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         }
         ReadyResult::Ready(ctx) => ctx,
     };
-    // (D7) clear AFTER the gate — before it, last_skip was wiped every round.
-    clear_skip(deps, inst);
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
@@ -1111,68 +1109,70 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         }
     }
     let (ia, ib) = (&intents[0], &intents[1]);
-    // (17) Margin check: the required margin per leg (notional /
-    // leverage) must fit the account's available margin — never
-    // silently shrink the order. Two distinct rejections: an
-    // unknown available margin (the venue does not report it) is
-    // "无法获取", never a 0; a known-but-short margin is
-    // "所需 …，可用 …".
-    let margin_a = ia.quantity * ia.price / inst.params.leverage_a;
-    let margin_b = ib.quantity * ib.price / inst.params.leverage_b;
-    if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
-        return skip(deps, inst, "杠杆配置无效");
+    let is_closing = !is_flat(net, spec_a.step_size)
+        && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
+    // (17) Margin check applies ONLY to opening/adding orders: closing releases
+    // margin (and must still fire when N37 has moved idle USD into isolated margin).
+    if !is_closing {
+        let margin_a = ia.quantity * ia.price / inst.params.leverage_a;
+        let margin_b = ib.quantity * ib.price / inst.params.leverage_b;
+        if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
+            return skip(deps, inst, "杠杆配置无效");
+        }
+        match live_a.available_usd {
+            None => {
+                return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
+            }
+            Some(avail) if margin_a > avail => {
+                return skip(
+                    deps,
+                    inst,
+                    &format!("A 腿所需保证金 {margin_a:.2}，可用 {avail:.2}"),
+                );
+            }
+            _ => {}
+        }
+        match live_b.available_usd {
+            None => {
+                return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
+            }
+            Some(avail) if margin_b > avail => {
+                return skip(
+                    deps,
+                    inst,
+                    &format!("B 腿所需保证金 {margin_b:.2}，可用 {avail:.2}"),
+                );
+            }
+            _ => {}
+        }
     }
-    match live_a.available_usd {
-        None => {
-            return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
-        }
-        Some(avail) if margin_a > avail => {
-            return skip(
-                deps,
-                inst,
-                &format!("A 腿所需保证金 {margin_a:.2}，可用 {avail:.2}"),
-            );
-        }
-        _ => {}
-    }
-    match live_b.available_usd {
-        None => {
-            return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
-        }
-        Some(avail) if margin_b > avail => {
-            return skip(
-                deps,
-                inst,
-                &format!("B 腿所需保证金 {margin_b:.2}，可用 {avail:.2}"),
-            );
-        }
-        _ => {}
-    }
+    clear_skip(deps, inst);
     let dir_label = if ia.side == "sell" {
         "卖A买B"
     } else {
         "买A卖B"
     };
-    // Ensure per-leg leverage is configured on the exchange before opening.
-    tokio::join!(
-        execution::ensure_leverage(
-            &deps.exec,
-            &inst.leg_a.account_id,
-            &inst.leg_a.symbol,
-            inst.params.leverage_a.round().max(1.0) as u32,
-        ),
-        execution::ensure_leverage(
-            &deps.exec,
-            &inst.leg_b.account_id,
-            &inst.leg_b.symbol,
-            inst.params.leverage_b.round().max(1.0) as u32,
-        ),
-    );
-    // (c) both legs concurrently: the order of the two sends is not
-    // guaranteed, and must not matter.
+    if !is_closing {
+        // Ensure per-leg leverage is configured on the exchange before opening.
+        tokio::join!(
+            execution::ensure_leverage(
+                &deps.exec,
+                &inst.leg_a.account_id,
+                &inst.leg_a.symbol,
+                inst.params.leverage_a.round().max(1.0) as u32,
+            ),
+            execution::ensure_leverage(
+                &deps.exec,
+                &inst.leg_b.account_id,
+                &inst.leg_b.symbol,
+                inst.params.leverage_b.round().max(1.0) as u32,
+            ),
+        );
+    }
+    // (c) both legs concurrently: closing orders send `reduce_only: true`.
     let (ra, rb) = tokio::join!(
-        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, false)),
-        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, false)),
+        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
+        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
     );
     for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
         if let Ok(info) = r {
@@ -1479,56 +1479,60 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     // silently shrink the order. Unknown available margin is
     // "无法获取", never a 0; a known-but-short margin is
     // "所需 …，可用 …".
-    if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
-        return skip(deps, inst, "杠杆配置无效");
-    }
-    let maker_margin = size_base * maker_price / inst.params.leverage_a;
-    match live_a.available_usd {
-        None => {
-            return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
-        }
-        Some(avail) if maker_margin > avail => {
-            return skip(
-                deps,
-                inst,
-                &format!("挂单腿所需保证金 {maker_margin:.2}，可用 {avail:.2}"),
-            );
-        }
-        _ => {}
-    }
+    let is_closing = !is_flat(pos_a, spec_a.step_size)
+        && ((pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long));
     let hedge_price = if is_long {
         snap_b.best_bid().unwrap_or(maker_price)
     } else {
         snap_b.best_ask().unwrap_or(maker_price)
     };
-    let hedge_margin = size_base * hedge_price / inst.params.leverage_b;
-    match live_b.available_usd {
-        None => {
-            return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
+    if !is_closing {
+        if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
+            return skip(deps, inst, "杠杆配置无效");
         }
-        Some(avail) if hedge_margin > avail => {
-            return skip(
-                deps,
-                inst,
-                &format!("市价腿所需保证金 {hedge_margin:.2}，可用 {avail:.2}"),
-            );
+        let maker_margin = size_base * maker_price / inst.params.leverage_a;
+        match live_a.available_usd {
+            None => {
+                return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
+            }
+            Some(avail) if maker_margin > avail => {
+                return skip(
+                    deps,
+                    inst,
+                    &format!("挂单腿所需保证金 {maker_margin:.2}，可用 {avail:.2}"),
+                );
+            }
+            _ => {}
         }
-        _ => {}
+        let hedge_margin = size_base * hedge_price / inst.params.leverage_b;
+        match live_b.available_usd {
+            None => {
+                return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
+            }
+            Some(avail) if hedge_margin > avail => {
+                return skip(
+                    deps,
+                    inst,
+                    &format!("市价腿所需保证金 {hedge_margin:.2}，可用 {avail:.2}"),
+                );
+            }
+            _ => {}
+        }
+        tokio::join!(
+            execution::ensure_leverage(
+                &deps.exec,
+                &inst.leg_a.account_id,
+                &inst.leg_a.symbol,
+                inst.params.leverage_a.round().max(1.0) as u32,
+            ),
+            execution::ensure_leverage(
+                &deps.exec,
+                &inst.leg_b.account_id,
+                &inst.leg_b.symbol,
+                inst.params.leverage_b.round().max(1.0) as u32,
+            ),
+        );
     }
-    tokio::join!(
-        execution::ensure_leverage(
-            &deps.exec,
-            &inst.leg_a.account_id,
-            &inst.leg_a.symbol,
-            inst.params.leverage_a.round().max(1.0) as u32,
-        ),
-        execution::ensure_leverage(
-            &deps.exec,
-            &inst.leg_b.account_id,
-            &inst.leg_b.symbol,
-            inst.params.leverage_b.round().max(1.0) as u32,
-        ),
-    );
     let qty = if is_long { size_base } else { -size_base };
     let origin = format!("strategy:{}", inst.id);
     let hedge_prot_bps = if p.hedge_slippage_bps > 0.0 {

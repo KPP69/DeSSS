@@ -433,26 +433,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     } else {
                         info.client_order_id.as_str()
                     };
-                    let fill_delta = deps.orders.note_applied_cum_fill(
+                    apply_cum_fill_deduped(
+                        deps,
                         &info.account_id,
                         order_key,
+                        &info.symbol,
+                        &info.side,
                         order.quantity,
+                        order.price.unwrap_or(0.0),
                     );
-                    if fill_delta > 0.0
-                        && deps
-                            .orders
-                            .fill_fresh(&info.account_id, std::time::Instant::now())
-                    {
-                        if let Some(live) = deps.sync.apply_fill(
-                            &info.account_id,
-                            &info.symbol,
-                            &info.side,
-                            fill_delta,
-                            order.price.unwrap_or(0.0),
-                        ) {
-                            deps.bus.publish(AppEvent::AccountLive(live));
-                        }
-                    }
                     info.filled_quantity = order.quantity;
                     info.average_fill_price = order.price;
                     info.remaining_quantity = 0.0;
@@ -600,16 +589,22 @@ fn apply_cum_fill_deduped(
     fill_price: f64,
 ) {
     let delta = deps.orders.note_applied_cum_fill(account_id, order_key, cum_qty);
-    if delta > 0.0
-        && deps
+    if delta > 0.0 {
+        // Also register time-0 placeholder for numeric oids (Hyperliquid/Entropy)
+        // so the arriving WS `userFills` frame dedups cleanly instead of double-counting.
+        if let Ok(oid_num) = order_key.parse::<u64>() {
+            deps.orders.note_applied_fill(account_id, oid_num, delta, 0);
+        }
+        if deps
             .orders
             .fill_fresh(account_id, std::time::Instant::now())
-    {
-        if let Some(live) = deps
-            .sync
-            .apply_fill(account_id, symbol, side, delta, fill_price)
         {
-            deps.bus.publish(AppEvent::AccountLive(live));
+            if let Some(live) = deps
+                .sync
+                .apply_fill(account_id, symbol, side, delta, fill_price)
+            {
+                deps.bus.publish(AppEvent::AccountLive(live));
+            }
         }
     }
 }
