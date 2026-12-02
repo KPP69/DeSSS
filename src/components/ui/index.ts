@@ -14,3 +14,4 @@ export { default as Spinner } from "./Spinner";
 export { default as Switch } from "./Switch";
 export { default as SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export { default as RefreshButton } from "./RefreshButton";
+export { default as SplitPair } from "./SplitPair";

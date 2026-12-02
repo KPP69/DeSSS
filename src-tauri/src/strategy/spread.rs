@@ -284,12 +284,51 @@ pub fn evaluate(
     }
     let fees_bps = p.effective_fee_a() + p.effective_fee_b();
     let (prem_sell, prem_buy) = premiums(a, b);
+    let mid_a = match (a.best_bid(), a.best_ask()) {
+        (Some(bid), Some(ask)) => (bid + ask) / 2.0,
+        (Some(bid), None) => bid,
+        (None, Some(ask)) => ask,
+        (None, None) => 0.0,
+    };
+    let per_pair = p.margin_per_leg_usd * p.leverage_a;
+    let pairs_open = if per_pair > 0.0 && mid_a > 0.0 {
+        net_qty.abs() * mid_a / per_pair
+    } else {
+        0.0
+    };
+    let max_pos_usd = per_pair * p.pairs;
+    let util = if max_pos_usd > 0.0 && mid_a > 0.0 {
+        (net_qty.abs() * mid_a / max_pos_usd).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let inv_ramp = if util > p.inventory_floor_frac
+        && p.inventory_floor_frac < 1.0
+        && p.inventory_scale_bps > 0.0
+    {
+        p.inventory_scale_bps * (util - p.inventory_floor_frac) / (1.0 - p.inventory_floor_frac)
+    } else {
+        0.0
+    };
+    // Inventory skew applies ONLY to the opening/adding direction;
+    // closing direction always receives 0.0 inventory penalty.
+    let is_flat_pos = is_flat(net_qty, spec_a.step_size);
+    let skew_sell_a = if !is_flat_pos && net_qty > 0.0 {
+        0.0
+    } else {
+        inv_ramp
+    };
+    let skew_buy_a = if !is_flat_pos && net_qty < 0.0 {
+        0.0
+    } else {
+        inv_ramp
+    };
     let dir = prem_sell
-        .filter(|prem| *prem > p.midline_bps + p.upper_bps + fees_bps)
+        .filter(|prem| *prem > p.midline_bps + p.upper_bps + fees_bps + skew_sell_a)
         .map(|_| Dir::SellA)
         .or_else(|| {
             prem_buy
-                .filter(|prem| *prem > p.lower_bps - p.midline_bps + fees_bps)
+                .filter(|prem| *prem > p.lower_bps - p.midline_bps + fees_bps + skew_buy_a)
                 .map(|_| Dir::BuyA)
         });
     let Some(dir) = dir else {
@@ -297,25 +336,10 @@ pub fn evaluate(
         return None;
     };
     // (d) position state machine: net_qty is the signed A position
-    // (+ long, − short); a position smaller than one step is flat.
+    // (+ long, − short); a position smaller than half a step is flat.
     // A non-flat position may still add in its own direction while
-    // the open pairs stay under `pairs` (counted in notional against
-    // the leg-A mid price); the closing direction is always allowed.
-    let pairs_open = {
-        let mid_a = match (a.best_bid(), a.best_ask()) {
-            (Some(bid), Some(ask)) => (bid + ask) / 2.0,
-            (Some(bid), None) => bid,
-            (None, Some(ask)) => ask,
-            (None, None) => 0.0,
-        };
-        let per_pair = p.margin_per_leg_usd * p.leverage_a;
-        if per_pair > 0.0 && mid_a > 0.0 {
-            net_qty.abs() * mid_a / per_pair
-        } else {
-            0.0
-        }
-    };
-    let allowed = if is_flat(net_qty, spec_a.step_size) {
+    // the open pairs stay under `pairs`; closing is always allowed.
+    let allowed = if is_flat_pos {
         true
     } else if net_qty < 0.0 {
         dir == Dir::BuyA || (dir == Dir::SellA && pairs_open + 1e-9 < p.pairs)
@@ -397,9 +421,13 @@ pub fn evaluate(
     }
     st.clear();
     // (f) limits: price off the deepest walked marginal level on each
-    // leg (not L1 only) so multi-level IOCs can actually fill the
-    // walked depth.
-    let prot = PROTECTION_BPS / 10_000.0;
+    // leg (not L1 only) using `p.leg_slippage_bps` (fallback 50 bps).
+    let slip_bps = if p.leg_slippage_bps > 0.0 {
+        p.leg_slippage_bps
+    } else {
+        50.0
+    };
+    let prot = slip_bps / 10_000.0;
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (
             PlaceIntent {
@@ -872,5 +900,38 @@ mod tests {
             "got {}",
             intents[0].price
         );
+    }
+
+    #[test]
+    fn inventory_skew_ramps_adding_direction_only_never_closing() {
+        // Sell-A premium is ~25 bps: A bid 10025 / B ask 10000 -> 25 bps.
+        let a = book(&[(10025.0, 2.0)], &[(10030.0, 2.0)], 1000);
+        let b = book(&[(9995.0, 2.0)], &[(10000.0, 2.0)], 1000);
+        let mut p = params();
+        p.margin_per_leg_usd = 5000.0;
+        p.leverage_a = 1.0;
+        p.pairs = 2.0; // max_pos = $10,000
+        p.upper_bps = 20.0;
+        p.inventory_scale_bps = 20.0;
+        p.inventory_floor_frac = 0.5;
+        // Already short A by 0.75 ($7,520 => u = 0.752 > 0.5 => ramp ~ 10.08 bps).
+        // Adding short A needs > 20 + 10.08 = 30.08 bps -> 25 bps must NOT fire.
+        let mut st = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st, -0.75, 1000).is_none());
+        // Holding long A (+0.75): SellA is CLOSING -> 0 inventory skew -> 25 > 20 FIRES!
+        let mut st2 = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st2, 0.75, 1000).is_some());
+    }
+
+    #[test]
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_50() {
+        let (a, b) = wide_books(1000);
+        let mut p = params();
+        p.leg_slippage_bps = 0.0; // falls back to 50 bps
+        let mut st = SpreadState::default();
+        let intents = evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st, 0.0, 1000)
+            .expect("fires");
+        assert!((intents[0].price - 91000.0 * 0.995).abs() < 1e-9);
+        assert!((intents[1].price - 90000.0 * 1.005).abs() < 1e-9);
     }
 }

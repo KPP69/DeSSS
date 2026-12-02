@@ -94,6 +94,35 @@ pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
     dst
 }
 
+/// Check `extraAgents` response for the configured agent address's `validUntil`.
+/// Returns a user-visible warning if the agent is already expired or expires within 24h.
+pub(crate) fn check_extra_agents_expiry(
+    v: &Value,
+    agent_addr: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let arr = v.as_array()?;
+    let target = agent_addr.to_lowercase();
+    let entry = arr.iter().find(|a| {
+        a["address"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase() == target)
+    })?;
+    let valid_until = entry["validUntil"].as_i64()?;
+    if valid_until <= now_ms {
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权已过期，请在官网重新授权"
+        ))
+    } else if valid_until - now_ms <= 24 * 3600 * 1000 {
+        let hours = ((valid_until - now_ms) / (3600 * 1000)).max(1);
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权将在约 {hours} 小时内过期，请及时续期"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
 /// snapshots before clearing a previously non-zero position list.
 pub(crate) fn apply_flash0_stickiness(
@@ -432,6 +461,34 @@ impl HyperliquidAdapter {
             .unwrap_or(true)
     }
 
+    /// Non-blocking `extraAgents` expiry preflight on `connect()`.
+    pub(crate) fn spawn_agent_expiry_preflight(&self) {
+        let Some(agent_addr) = self.agent_address.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let bus = self.bus.clone();
+        let address = self.address.clone();
+        let adapter_name = self.name().to_string();
+        tokio::spawn(async move {
+            let body = serde_json::json!({
+                "type": "extraAgents",
+                "user": address,
+            });
+            if let Ok(resp) = crate::net::send_read(|| http.post(HL_INFO_URL).json(&body)).await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(warn_msg) =
+                            check_extra_agents_expiry(&v, &agent_addr, now_ms())
+                        {
+                            bus.log("warn", &adapter_name, warn_msg);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// One `/info` read (read-only: retry-once via `send_read`).
     pub(crate) async fn post_info(&self, body: Value) -> Result<Value, VenueError> {
         let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
@@ -588,5 +645,20 @@ mod tests {
         apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
         assert_eq!(streak, 2);
         assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
+    }
+
+    #[test]
+    fn extra_agents_expiry_warns_on_expired_or_expiring_soon() {
+        let now = 1_700_000_000_000i64;
+        let agents = serde_json::json!([
+            {"address": "0xAAA", "validUntil": now - 1000},
+            {"address": "0xBBB", "validUntil": now + 6 * 3600 * 1000},
+            {"address": "0xCCC", "validUntil": now + 7 * 24 * 3600 * 1000}
+        ]);
+        let expired = check_extra_agents_expiry(&agents, "0xaaa", now).unwrap();
+        assert!(expired.contains("已过期"));
+        let soon = check_extra_agents_expiry(&agents, "0xbbb", now).unwrap();
+        assert!(soon.contains("过期"));
+        assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
     }
 }

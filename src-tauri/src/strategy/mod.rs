@@ -53,6 +53,22 @@ fn default_profit_close_pct() -> f64 {
     100.0
 }
 
+fn default_inventory_scale_bps() -> f64 {
+    10.0
+}
+
+fn default_inventory_floor_frac() -> f64 {
+    0.5
+}
+
+fn default_leg_slippage_bps() -> f64 {
+    50.0
+}
+
+fn default_hedge_slippage_bps() -> f64 {
+    20.0
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +120,21 @@ pub struct SpreadParams {
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
     pub max_consecutive_failures: u32,
+    /// Inventory skew max penalty (bps) added to opening/adding threshold at full cap.
+    #[serde(default = "default_inventory_scale_bps")]
+    pub inventory_scale_bps: f64,
+    /// Utilization fraction above which inventory skew starts ramping (0..1).
+    #[serde(default = "default_inventory_floor_frac")]
+    pub inventory_floor_frac: f64,
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 50).
+    #[serde(default = "default_leg_slippage_bps")]
+    pub leg_slippage_bps: f64,
+    /// Starting slippage (bps) for orphan-leg rescue ladder.
+    #[serde(default = "default_hedge_slippage_bps")]
+    pub hedge_slippage_bps: f64,
+    /// Minimum seconds between filled rounds (0 = no cooldown).
+    #[serde(default)]
+    pub cooldown_sec: f64,
 }
 
 impl SpreadParams {
@@ -299,6 +330,11 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.pairs, "pairs"),
         (p.profit_target_pct, "profit_target_pct"),
         (p.profit_close_pct, "profit_close_pct"),
+        (p.inventory_scale_bps, "inventory_scale_bps"),
+        (p.inventory_floor_frac, "inventory_floor_frac"),
+        (p.leg_slippage_bps, "leg_slippage_bps"),
+        (p.hedge_slippage_bps, "hedge_slippage_bps"),
+        (p.cooldown_sec, "cooldown_sec"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
@@ -352,6 +388,18 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if !(p.profit_close_pct > 0.0 && p.profit_close_pct <= 100.0) {
         return Err("平仓比例必须在 (0, 100] 之间".to_string());
     }
+    if p.inventory_scale_bps < 0.0 {
+        return Err("inventory_scale_bps 不能小于 0".to_string());
+    }
+    if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
+        return Err("inventory_floor_frac 必须在 [0, 1] 之间".to_string());
+    }
+    if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
+        return Err("滑点保护 bps 不能小于 0".to_string());
+    }
+    if p.cooldown_sec < 0.0 {
+        return Err("cooldown_sec 不能小于 0".to_string());
+    }
     Ok(())
 }
 
@@ -364,10 +412,25 @@ fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
         (p.fee_taker_bps, "fee_taker_bps"),
         (p.fill_timeout_ms, "fill_timeout_ms"),
         (p.slippage_bps, "slippage_bps"),
+        (p.cooldown_sec, "cooldown_sec"),
+        (p.hedge_slippage_bps, "hedge_slippage_bps"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
         }
+    }
+    for (opt, name) in [
+        (p.long_threshold_bps, "long_threshold_bps"),
+        (p.short_threshold_bps, "short_threshold_bps"),
+    ] {
+        if let Some(v) = opt {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{name} 必须为非负有限数值"));
+            }
+        }
+    }
+    if p.cooldown_sec < 0.0 || p.hedge_slippage_bps < 0.0 {
+        return Err("cooldown_sec 与 hedge_slippage_bps 不能小于 0".to_string());
     }
     if p.size_base < 0.0 {
         return Err("size_base 不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
@@ -992,6 +1055,11 @@ pub(crate) mod testkit {
             profit_target_pct: 0.0,
             profit_close_pct: 100.0,
             max_consecutive_failures: 3,
+            inventory_scale_bps: 10.0,
+            inventory_floor_frac: 0.5,
+            leg_slippage_bps: 2.0,
+            hedge_slippage_bps: 20.0,
+            cooldown_sec: 0.0,
         }
     }
 
@@ -1026,6 +1094,10 @@ pub(crate) mod testkit {
             fee_taker_bps: 3.0,
             fill_timeout_ms: 1500.0,
             slippage_bps: 50.0,
+            long_threshold_bps: None,
+            short_threshold_bps: None,
+            cooldown_sec: 0.0,
+            hedge_slippage_bps: 20.0,
         }
     }
 

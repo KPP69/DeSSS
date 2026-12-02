@@ -414,6 +414,7 @@ proptest! {
             trigger_px: None,
             tpsl: None,
             is_market: Some(true),
+            trigger_is_market: Some(true),
         };
         let v = serde_json::to_value(&input).unwrap();
         assert_no_snake_case_keys(&v)?;

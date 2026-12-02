@@ -113,6 +113,24 @@ pub fn list_strategy_records(
     state.db.list_strategy_records(limit.unwrap_or(200))
 }
 
+/// Manually flatten both legs of a strategy instance via the escalating
+/// IOC rescue ladder (`reduce_only = true`), clearing any auto-mode lock
+/// and saving a `StrategyRecord` with `close_reason = "manual_strategy_close"`.
+#[tauri::command]
+pub async fn close_strategy_positions(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<String, String> {
+    let deps = crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    };
+    crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id).await
+}
+
 /// Mean-reversion calibration: analyze one pair's recorded premium
 /// minutes into a midline / upper / lower band. `hours` is the look
 /// back window, `fees_bps` the combined taker fee.

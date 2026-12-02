@@ -98,6 +98,9 @@ pub struct PlaceIntent {
     /// After the trigger fires, execute at market (default true;
     /// resolved in the adapter). Ignored for non-trigger orders.
     pub is_market: Option<bool>,
+    /// Explicit V3.1 market-vs-limit trigger execution flag (passed
+    /// through to `OrderRequest.trigger_is_market`).
+    pub trigger_is_market: Option<bool>,
     /// "manual", or "strategy:<id>" — carried onto the order record.
     pub origin: String,
 }
@@ -376,6 +379,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         trigger_px: aligned_trigger_px.map(|d| d.to_f64().unwrap_or(0.0)),
         tpsl: intent.tpsl.clone(),
         is_market: intent.is_market,
+        trigger_is_market: intent.trigger_is_market.or(intent.is_market),
     };
     info.transition(OrderStatus::Submitted, crate::core::util::now_ms())
         .ok();
@@ -992,6 +996,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1035,6 +1040,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1144,6 +1150,7 @@ mod tests {
                 trigger_px: Some(89000.0),
                 tpsl: Some("sl".to_string()),
                 is_market: Some(true),
+                trigger_is_market: Some(true),
                 origin: "manual".to_string(),
             },
         )
@@ -1181,6 +1188,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1213,6 +1221,7 @@ mod tests {
                 trigger_px: Some(91000.0),
                 tpsl: Some("tp".to_string()),
                 is_market: Some(true),
+                trigger_is_market: Some(true),
                 origin: "manual".to_string(),
             },
         )
@@ -1248,6 +1257,7 @@ mod tests {
                     trigger_px: tp,
                     tpsl,
                     is_market: Some(true),
+                    trigger_is_market: Some(true),
                     origin: "manual".to_string(),
                 },
             )
@@ -1375,6 +1385,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )

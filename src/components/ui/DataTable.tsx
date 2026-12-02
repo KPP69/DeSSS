@@ -69,7 +69,7 @@ export default function DataTable({
           className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
         >
           {cells.map((cell, j) => {
-            const align = aligns?.[j] ?? "center";
+            const align = aligns?.[j] ?? "left";
             return (
               <td
                 key={j}
@@ -174,7 +174,7 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
+                className={`${alignCls[aligns?.[i] ?? "left"]} font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
                   virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
                 }`}
               >

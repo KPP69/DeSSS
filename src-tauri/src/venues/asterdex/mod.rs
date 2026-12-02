@@ -197,7 +197,7 @@ impl Venue for AsterdexVenue {
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities {
             trading: true,
-            trigger_orders: false,
+            trigger_orders: true,
             account_ws: false,
             set_leverage: true,
         }

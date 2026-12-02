@@ -513,6 +513,10 @@ impl ExchangeAdapter for LighterAdapter {
         self.query_fills_lighter(cloid).await
     }
 
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_lighter(symbol, leverage).await
+    }
+
     async fn run(&self) {
         // Account sync is REST polling only: no market WS is opened for
         // an account (public market data comes from the on-demand

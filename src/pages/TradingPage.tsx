@@ -114,6 +114,8 @@ export default function TradingPage() {
           onToggleExpand={(key) => setExpandedKey((cur) => (cur === key ? null : key))}
           onClose={askClose}
           onProtect={setProtectTarget}
+          onCloseStrategy={data.closeStrategy}
+          closingStrategyId={data.closingStrategyId}
           cancelingId={data.cancelingId}
           onCancelOrder={(o) => void data.cancel(o)}
         />

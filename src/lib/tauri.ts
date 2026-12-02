@@ -98,7 +98,10 @@ export const api = {
     triggerPx?: number;
     tpsl?: "tp" | "sl";
     isMarket?: boolean;
+    triggerIsMarket?: boolean;
   }) => invoke<OrderInfo>("place_order", { input }),
+  closeStrategyPositions: (strategyId: string) =>
+    invoke<string>("close_strategy_positions", { strategyId }),
   cancelOrder: (accountId: string, orderId: string, symbol: string) =>
     invoke<OrderInfo>("cancel_order", { accountId, orderId, symbol }),
   listOpenOrders: (accountId: string) =>

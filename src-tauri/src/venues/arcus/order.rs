@@ -351,6 +351,44 @@ impl ArcusAdapter {
         sign::canonical_json(&pairs)
     }
 
+    /// The signed canonical payload for a `positionTpsl` batch place (`op = 4`).
+    #[allow(clippy::too_many_arguments)]
+    fn batch_tpsl_canonical(
+        address: &str,
+        market_id: u64,
+        side: i64,
+        tif: i64,
+        p: i64,
+        tp: i64,
+        q: i64,
+        tpsl: &str,
+        cloid: &str,
+        ts_ns: i64,
+        good_til_us: i64,
+    ) -> String {
+        let mut order_map = serde_json::Map::new();
+        if cloid.starts_with("0x") {
+            order_map.insert("c".to_string(), json!(cloid));
+        }
+        order_map.insert("g".to_string(), json!(good_til_us * 1000));
+        order_map.insert("m".to_string(), json!(market_id));
+        order_map.insert("p".to_string(), json!(p));
+        order_map.insert("q".to_string(), json!(q));
+        order_map.insert("r".to_string(), json!(1));
+        order_map.insert("s".to_string(), json!(side));
+        order_map.insert("t".to_string(), json!(tif));
+        order_map.insert("tp".to_string(), json!(tp));
+        order_map.insert("tt".to_string(), json!(tpsl));
+        sign::canonical_json(&[
+            ("ad", json!(address.to_lowercase())),
+            ("ai", json!(0)),
+            ("ct", json!(ts_ns)),
+            ("op", json!(4)),
+            ("os", Value::Array(vec![Value::Object(order_map)])),
+            ("v", json!(1)),
+        ])
+    }
+
     /// POST /v1/placeOrder (op 1): tick-rounded, exact ticks and
     /// quantums. A 202 (ACK) has no status → Submitted; a 200
     /// carries the definitive status.
@@ -369,16 +407,102 @@ impl ArcusAdapter {
         if req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
+        if let Some(trigger_px) = req.trigger_px {
+            if !(trigger_px > 0.0) {
+                return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+            }
+            let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+            let tpsl = match req.tpsl.as_deref() {
+                Some("tp") => "tp",
+                Some("sl") => "sl",
+                _ => "sl",
+            };
+            let exec_px = if is_market {
+                trigger_px * if side == 0 { 1.05 } else { 0.95 }
+            } else {
+                req.price.filter(|p| *p > 0.0).unwrap_or(trigger_px)
+            };
+            let market = self.market_row(&req.symbol).await?;
+            let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
+            let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
+            let rounded = rounded_dec.to_f64().unwrap_or(0.0);
+            if rounded <= 0.0 {
+                return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
+            }
+            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let tp = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
+            let (tif, order_type, time_in_force) = if is_market {
+                (2i64, "MARKET", "IOC")
+            } else {
+                (0i64, "LIMIT", "GTT")
+            };
+            let cloid = req.client_order_id.clone().unwrap_or_default();
+            let (ts, v) = {
+                let _write_guard = self.write_lock.lock().await;
+                let ts = sign::now_ns();
+                let good_til = sign::good_til_us();
+                let msg = Self::batch_tpsl_canonical(
+                    &self.address,
+                    market.market_id,
+                    side,
+                    tif,
+                    p,
+                    tp,
+                    q,
+                    tpsl,
+                    &cloid,
+                    ts,
+                    good_til,
+                );
+                let mut order_obj = json!({
+                    "marketId": market.market_id,
+                    "orderSide": side_str,
+                    "orderType": order_type,
+                    "quantity": format_decimal(to_decimal(req.quantity)),
+                    "price": format_decimal(rounded_dec),
+                    "triggerPrice": format_decimal(trigger_dec),
+                    "tpsl": tpsl,
+                    "timeInForce": time_in_force,
+                    "goodTilTime": good_til.to_string(),
+                    "reduceOnly": true,
+                });
+                if cloid.starts_with("0x") {
+                    order_obj["clientId"] = json!(cloid);
+                }
+                let body = json!({
+                    "address": self.address,
+                    "accountIndex": 0,
+                    "grouping": "positionTpsl",
+                    "timestamp": ts,
+                    "orders": [order_obj],
+                });
+                let body_str = serde_json::to_string(&body)
+                    .map_err(|e| VenueError::transport(format!("触发单请求构造失败：{e}")))?;
+                let v = self
+                    .signed_post("/v1/batchPlaceOrders", &msg, &body_str, ts)
+                    .await?;
+                (ts, v)
+            };
+            let first = v
+                .get("orders")
+                .and_then(|o| o.as_array())
+                .and_then(|a| a.first())
+                .unwrap_or(&v);
+            let mut info = self.parse_place_response(first, &req, rounded, ts);
+            info.trigger_px = Some(trigger_px);
+            info.tpsl = Some(tpsl.to_string());
+            return Ok(Order::from(&info));
+        }
         let (tif, order_type, time_in_force) = match req.order_type.as_str() {
             "limit" => (0i64, "LIMIT", "GTT"),
             "ioc" => (2i64, "LIMIT", "IOC"),
             "post_only" => (3i64, "LIMIT", "ALO"),
             "market" => (2i64, "MARKET", "IOC"),
-            "trigger" => {
-                return Err(VenueError::rejected(
-                    "Arcus 触发单当前下单入口不支持".to_string(),
-                ))
-            }
             other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
         };
         let price = req
@@ -1016,6 +1140,27 @@ mod tests {
         );
         assert!(matches!(e, VenueError::Rejected { code: None, .. }));
         assert!(e.to_string().contains("FILL_WILL_EXCEED_TRADING_BOUND"));
+    }
+
+    #[test]
+    fn batch_tpsl_canonical_op4_payload() {
+        let msg = ArcusAdapter::batch_tpsl_canonical(
+            "0x1111111111111111111111111111111111111111",
+            1,
+            1,
+            2,
+            570000,
+            600000,
+            100000,
+            "sl",
+            "0xabc",
+            1795588490732000000,
+            1799044490732000,
+        );
+        assert_eq!(
+            msg,
+            r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"ct":1795588490732000000,"op":4,"os":[{"c":"0xabc","g":1799044490732000000,"m":1,"p":570000,"q":100000,"r":1,"s":1,"t":2,"tp":600000,"tt":"sl"}],"v":1}"#
+        );
     }
 
     mod prop_tests {

@@ -68,6 +68,7 @@ export default function StrategyEditor({
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formWarning, setFormWarning] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const isInstant = kind === "spread_instant";
   const isEdit = editingId !== null;
@@ -390,6 +391,100 @@ export default function StrategyEditor({
               )}
             </div>
           )}
+
+          <div className="border-t border-ds-line pt-3">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="!px-0 text-xs text-ds-text-2 hover:text-ds-text-1"
+            >
+              高级参数 {showAdvanced ? "▴" : "▾"}
+            </Button>
+            {showAdvanced && (
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                {isInstant ? (
+                  <>
+                    {renderField(
+                      "longThresholdBps",
+                      "做多阈值",
+                      draft.instantParams.longThresholdBps ?? "",
+                      (v) => setInstantParam("longThresholdBps", v),
+                      "bps",
+                      "默认 0",
+                    )}
+                    {renderField(
+                      "shortThresholdBps",
+                      "做空阈值",
+                      draft.instantParams.shortThresholdBps ?? "",
+                      (v) => setInstantParam("shortThresholdBps", v),
+                      "bps",
+                      "默认 0",
+                    )}
+                    {renderField(
+                      "cooldownSec",
+                      "冷却时间",
+                      draft.instantParams.cooldownSec ?? "",
+                      (v) => setInstantParam("cooldownSec", v),
+                      "秒",
+                      "默认 0",
+                    )}
+                    {renderField(
+                      "hedgeSlippageBps",
+                      "对冲滑点",
+                      draft.instantParams.hedgeSlippageBps ?? "",
+                      (v) => setInstantParam("hedgeSlippageBps", v),
+                      "bps",
+                      "默认 25",
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {renderField(
+                      "inventoryScaleBps",
+                      "库存偏移",
+                      draft.params.inventoryScaleBps ?? "",
+                      (v) => setParam("inventoryScaleBps", v),
+                      "bps",
+                      "默认 0",
+                    )}
+                    {renderField(
+                      "inventoryFloorFrac",
+                      "库存底线比例",
+                      draft.params.inventoryFloorFrac ?? "",
+                      (v) => setParam("inventoryFloorFrac", v),
+                      undefined,
+                      "默认 0.25",
+                    )}
+                    {renderField(
+                      "legSlippageBps",
+                      "开仓滑点",
+                      draft.params.legSlippageBps ?? "",
+                      (v) => setParam("legSlippageBps", v),
+                      "bps",
+                      "默认 15",
+                    )}
+                    {renderField(
+                      "hedgeSlippageBps",
+                      "对冲滑点",
+                      draft.params.hedgeSlippageBps ?? "",
+                      (v) => setParam("hedgeSlippageBps", v),
+                      "bps",
+                      "默认 25",
+                    )}
+                    {renderField(
+                      "cooldownSec",
+                      "冷却时间",
+                      draft.params.cooldownSec ?? "",
+                      (v) => setParam("cooldownSec", v),
+                      "秒",
+                      "默认 0",
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="border-t border-ds-line pt-4 space-y-3">
             <div className="flex items-center justify-between">

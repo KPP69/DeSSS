@@ -237,6 +237,12 @@ export type SpreadParams = {
   profitClosePct: number;
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
+  /** Advanced mean-reversion parameters (optional, backend defaults apply). */
+  inventoryScaleBps?: number;
+  inventoryFloorFrac?: number;
+  legSlippageBps?: number;
+  hedgeSlippageBps?: number;
+  cooldownSec?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -248,6 +254,11 @@ export type InstantParams = {
   feeTakerBps: number;
   fillTimeoutMs: number;
   slippageBps: number;
+  /** Advanced instant-spread parameters (optional, backend defaults apply). */
+  longThresholdBps?: number;
+  shortThresholdBps?: number;
+  cooldownSec?: number;
+  hedgeSlippageBps?: number;
 };
 
 /** Mean-reversion spread defaults (the new-instance form starts here). */
@@ -269,6 +280,11 @@ export const DEFAULT_PARAMS: SpreadParams = {
   profitTargetPct: 0,
   profitClosePct: 100,
   maxConsecutiveFailures: 3,
+  inventoryScaleBps: 0,
+  inventoryFloorFrac: 0.25,
+  legSlippageBps: 15,
+  hedgeSlippageBps: 25,
+  cooldownSec: 0,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -282,6 +298,10 @@ export const DEFAULT_INSTANT_PARAMS: InstantParams = {
   feeTakerBps: 3,
   fillTimeoutMs: 1500,
   slippageBps: 50,
+  longThresholdBps: 0,
+  shortThresholdBps: 0,
+  cooldownSec: 0,
+  hedgeSlippageBps: 25,
 };
 
 export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];

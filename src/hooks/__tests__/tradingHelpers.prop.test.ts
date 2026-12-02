@@ -25,7 +25,7 @@ describe("useTradingData pure helper property tests", () => {
     );
   });
 
-  it("closePrice gives 2 bps passive-crossing margin (long <= bestBid, short >= bestAsk)", () => {
+  it("closePrice gives 20 bps passive-crossing margin (long <= bestBid, short >= bestAsk)", () => {
     fc.assert(
       fc.property(
         fc.constantFrom("long", "short"),

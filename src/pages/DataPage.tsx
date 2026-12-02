@@ -5,6 +5,7 @@ import {
   Input,
   MultiSelectDropdown,
   RefreshButton,
+  SplitPair,
   Tooltip,
   tdClsCompactLeft,
   tdClsCompactRight,
@@ -160,15 +161,16 @@ function marketRowNodes({
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
             {m.markPx != null ? fmtPrice(m.markPx, m.tickSize) : <span className="text-ds-text-3">—</span>}
           </td>
-          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+          <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
             {bidPx != null || askPx != null ? (
-              <>
-                <span className="text-ds-up">{fmtPrice(bidPx, m.tickSize)}</span>
-                {" / "}
-                <span className="text-ds-down">{fmtPrice(askPx, m.tickSize)}</span>
-              </>
+              <SplitPair
+                left={fmtPrice(bidPx, m.tickSize)}
+                right={fmtPrice(askPx, m.tickSize)}
+                leftClassName="text-ds-up"
+                rightClassName="text-ds-down"
+              />
             ) : (
-              <span className="text-ds-text-3">—</span>
+              <SplitPair left="—" right="—" leftClassName="text-ds-text-3" rightClassName="text-ds-text-3" />
             )}
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
@@ -384,11 +386,6 @@ export default function DataPage() {
               venueName,
             })}
           </DataTable>
-          <div className="text-xs text-ds-text-3 mt-2">
-            共 {orderedResults.length} 个交易所结果
-            {cacheUpdatedAt != null && <> · 缓存更新于 {fmtClock(cacheUpdatedAt)}</>}
-            {" · "}点击行查看完整规则详情 · 费率正值（多头付费）为绿，负值为红
-          </div>
         </div>
       )}
     </div>

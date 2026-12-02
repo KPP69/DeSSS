@@ -376,6 +376,33 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        let http = self.http.clone();
+        let bus = self.bus.clone();
+        let adapter_name = self.name().to_string();
+        tokio::spawn(async move {
+            let url = format!("{ARCUS_REST_URL}/v1/time");
+            if let Ok(v) = crate::core::market::get_json(&http, &url).await {
+                let raw_ts = v
+                    .get("serverTime")
+                    .or_else(|| v.get("timestamp"))
+                    .or_else(|| v.get("time"))
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(0);
+                if raw_ts > 0 {
+                    let server_ms = crate::venues::common::to_ms(raw_ts);
+                    let skew_ms = (server_ms - now_ms()).abs();
+                    if skew_ms > 30_000 {
+                        bus.log(
+                            "warn",
+                            &adapter_name,
+                            format!(
+                                "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
+                            ),
+                        );
+                    }
+                }
+            }
+        });
         Ok(())
     }
 

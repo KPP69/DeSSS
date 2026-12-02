@@ -99,12 +99,12 @@ pub struct VenueCapabilities {
 
 | 交易所 (`id`) | `trading` | `trigger_orders` | `account_ws` | `set_leverage` | 签名与备注 |
 | --- | :---: | :---: | :---: | :---: | --- |
-| `hyperliquid` | 是 | 是 | 是 | 是 | Agent EIP-712（主网全仓 `isCross: true`） |
-| `entropy` | 是 | 是 | 是 | 是 | HIP-3 `io` DEX，复用 HL Agent EIP-712（逐仓 `isCross: false`） |
-| `lighter` | 是 | 否 | 否 | 否 | 需同级 Windows Go 签名 DLL（`libloading`） |
-| `lighter_robinhood` | 是 | 否 | 否 | 否 | Robinhood Chain（保留 `api_key_index = 157` 禁用校验），需签名 DLL |
-| `asterdex` | 是 | 否 | 否 | 是 | V3 Agent 钱包 EIP-712（`POST /fapi/v3/leverage`） |
-| `arcus` | 是 | 否 | 否 | 是 | Ed25519（下单 Scheme 1 规范 JSON；调杠杆 Scheme 2 `/v1/setLeverage`） |
+| `hyperliquid` | ✅ | ✅ | ✅ | ✅ | Agent EIP-712（主网全仓 `isCross: true`）+ 连接前 `extraAgents` 到期预检 |
+| `entropy` | ✅ | ✅ | ✅ | ✅ | HIP-3 `io` DEX，复用 HL Agent EIP-712（逐仓 `isCross: false`） |
+| `lighter` | ✅ | ✅ | 否 | ✅ | 需同级 Windows Go 签名 DLL（`SignCreateOrder` SL/TP + `SignUpdateLeverage`） |
+| `lighter_robinhood` | ✅ | ✅ | 否 | ✅ | Robinhood Chain（禁用保留 `api_key_index = 157`），同上 |
+| `asterdex` | ✅ | ✅ | 否 | ✅ | V3 Agent 钱包 EIP-712（`STOP`/`TAKE_PROFIT` 触发单 + `/fapi/v3/leverage`） |
+| `arcus` | ✅ | ✅ | 否 | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` 触发单 + Scheme 2 `/v1/setLeverage` + `/v1/time` 时钟偏差预检） |
 
 ### 3.2 策略插件（`StrategySchema` + 手动/自动模式 + 孤腿平仓）
 
@@ -143,7 +143,8 @@ PRAGMA foreign_keys=ON;
 | `accounts` | `id PK` | 账户元数据（名称、交易所、脱敏标识、状态），**绝不存私钥/Secret**。 |
 | `instruments` | `(exchange_id, symbol) PK` | 6 所静态合约规格（tick/step/min_notional/max_leverage/market_id），支持离线冷启动搜索。 |
 | `premium_minutes` | `(pair_key, minute_ts) PK` | 跨所价差分钟级 OHLC 与边缘统计，启动时自动清理 90 天前数据（`premium::prune_old`）。 |
-| `order_history` | `id PK`、`idx_order_history_updated(updated_at DESC)` | 终态订单 JSON 历史，启动时自动清理 90 天前数据（`db.prune_order_history(90)`）并回填最近 500 条至 `OrderStore`。 |
+| `order_history` | `id PK`、`idx_order_history_updated(updated_at DESC)` | 终态订单 JSON 历史，启动时后台异步清理 90 天前数据（`db.prune_order_history(90)`）并回填最近 500 条至 `OrderStore`。 |
+| `strategy_records` | `id PK`、`idx_strategy_records_closed(closed_at DESC)` | 策略平仓归零后的回合盈亏明细（名义额、手续费、净盈亏、收益率、平仓原因），供交易页「策略记录」Tab 展示，保留 90 天。 |
 
 > **重启后丢失的内存态**：实时盘口（`latest_books`）、实时报价（`Quote`）、控制台最近 300 条日志（`recent_logs`）、策略运行计数（`strategy_stats`）与账户连接态（重启后默认未连接，重连后自动从交易所同步持仓与挂单）。
 
@@ -175,26 +176,26 @@ PRAGMA foreign_keys=ON;
 | | `connect_account` | async | `id` | `Result<AccountLive, String>` | 建立账户连接并启动同步循环（带防重复连接锁） |
 | | `disconnect_account` | async | `id` | `Result<(), String>` | 中止同步任务并断开适配器 |
 | | `list_account_live` | sync | — | `Vec<AccountLive>` | 读取所有已连接账户的最新内存快照 |
-| **market** (8) | `search_market_info` | async | `query`, `exchangeIds` | `Result<Vec<MarketInfo>, String>` | 零网络内存搜索；缺失 BBO 的 Top-5 立即后台补拉 |
+| **market** (7) | `search_market_info` | async | `query`, `exchangeIds` | `Result<Vec<MarketInfo>, String>` | 零网络内存搜索；缺失 BBO 的 Top-5 立即后台补拉 |
 | | `refresh_market_catalog` | async | `exchangeIds` | `Result<CatalogRefresh, String>` | 后台强制刷新指定交易所静态目录与报价 |
 | | `refresh_quotes` | async | `exchangeIds`, `force` | `Result<Vec<QuoteVenueResult>, String>` | 并发批量刷新指定交易所实时报价（不写 SQLite） |
 | | `get_catalog_status` | sync | — | `CatalogStatus` | 各交易所目录条数、更新时间、最近错误与日志路径 |
 | | `get_venue_schemas` | sync | — | `Vec<VenueSchema>` | 6 所凭证表单定义与能力标志 |
 | | `set_stream_symbols` | sync | `keys: Vec<StreamKeyInput>` | `()` | 更新 Data 页按需 WS 订阅集合（不影响策略 `pinned`） |
-| | `list_venue_symbols` | sync | `exchangeId` | `Result<Vec<String>, String>` | 返回某交易所已排序去重的合约列表 |
 | | `rank_common_symbols` | sync | `exchangeA`, `exchangeB`, `kind` | `Result<Vec<CommonSymbolRank>, String>` | 跨所共有品种价差与杠杆排行（Auto 模式选币） |
-| **orders** (5) | `place_order` | async | `input: PlaceOrderInput` | `Result<OrderInfo, String>` | 经执行层硬校验与单次发送下单 |
+| **orders** (5) | `place_order` | async | `input: PlaceOrderInput` | `Result<OrderInfo, String>` | 经执行层硬校验与单次发送下单（含 `triggerIsMarket`） |
 | | `cancel_order` | async | `accountId`, `orderId`, `symbol` | `Result<OrderInfo, String>` | 撤单并更新 `OrderStore` |
 | | `list_open_orders` | async | `accountId` | `Result<Vec<OrderInfo>, String>` | 读取 `OrderStore` 中该账户的非终态订单 |
 | | `list_order_records` | sync | — | `Vec<OrderInfo>` | 返回全部订单记录（含历史回填，最新在前） |
 | | `list_order_fills` | sync | — | `Vec<TradeInfo>` | 返回内存成交明细（最新在前） |
-| **strategy** (7) | `list_strategies` | sync | — | `Result<Vec<StrategyView>, String>` | 列出持久化策略实例及实时运行统计 |
+| **strategy** (8) | `list_strategies` | sync | — | `Result<Vec<StrategyView>, String>` | 列出持久化策略实例及实时运行统计 |
 | | `save_strategy` | sync | `input: SaveStrategyInput` | `Result<SaveStrategyResult, String>` | 创建或更新策略实例（返回中线告警等提示） |
 | | `set_strategy_enabled` | sync | `id`, `enabled` | `Result<StrategyInstance, String>` | 启停单个策略（停用时检查残余仓位并释放 `pinned` 流） |
 | | `delete_strategy` | sync | `id` | `Result<StrategyInstance, String>` | 删除策略实例并释放其固定订阅 |
 | | `analyze_premium` | sync | `pairKey`, `hours`, `feesBps` | `Result<PremiumAnalysis, String>` | 基于 `premium_minutes` 计算均值回归中线与上下轨 |
 | | `disable_all_strategies` | async | — | `Result<usize, String>` | 一键停用全部策略、释放订阅并撤掉全部 `strategy:*` 挂单 |
-| | `get_strategy_schemas` | sync | — | `Vec<StrategySchema>` | 返回策略插件元数据与参数表单 Schema |
+| | `list_strategy_records` | sync | `limit?` | `Result<Vec<StrategyRecord>, String>` | 查询 `strategy_records` 策略平仓盈亏记录（交易页「策略记录」Tab） |
+| | `close_strategy_positions` | async | `strategyId` | `Result<String, String>` | 一键市价双腿平仓指定策略持仓并记录平仓结果 |
 
 ### 5.2 后端实时推送事件（共 5 个，转发于 `src-tauri/src/commands/system.rs::spawn_bus_forwarder`）
 

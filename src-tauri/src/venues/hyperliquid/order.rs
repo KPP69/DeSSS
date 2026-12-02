@@ -585,6 +585,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        self.spawn_agent_expiry_preflight();
         Ok(())
     }
 
@@ -618,7 +619,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
         if req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
-        let is_taker = req.trigger_px.is_some() || req.order_type == "ioc";
+        let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+        let is_taker = (req.trigger_px.is_some() && trigger_is_market) || req.order_type == "ioc";
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
             .map_err(VenueError::rejected)?;
         let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
@@ -627,16 +629,6 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .clone()
             .filter(|c| !c.is_empty())
             .unwrap_or_else(signing::generate_cloid);
-        // A trigger price turns this into a trigger (TP/SL) order:
-        // the wire "t" is the trigger variant and grouping is
-        // "positionTpsl" (tied to the position, not to an entry
-        // order). "p" stays the reference / worst-acceptable price —
-        // the caller sends it equal to the trigger price. Without a
-        // trigger price this is a plain limit order with its TIF.
-        // Declared without an initial value: only the trigger arm
-        // assigns it, and only there is it borrowed (the enum carries
-        // the borrow into build_order_action below). No dummy empty
-        // string, no assignment that is never read.
         let trigger_px_wire: String;
         let order_type = if let Some(tp) = req.trigger_px {
             if !(tp > 0.0) {
@@ -652,7 +644,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             };
             trigger_px_wire = decimal_to_wire(tp).map_err(VenueError::rejected)?;
             OrderTypeWire::Trigger {
-                is_market: req.is_market.unwrap_or(true),
+                is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
                 tpsl,
             }

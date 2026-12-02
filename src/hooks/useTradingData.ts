@@ -139,16 +139,16 @@ export function protectionFor(
   return { tp, sl, tpCount, slCount, orders };
 }
 
-/** Close price: sell a long just under the best bid, buy a short
- * just over the best ask (2 bps of give, so the IOC fills). */
+/** Close price: sell a long 20 bps under best bid, buy a short
+ * 20 bps over best ask so IOC closes fill reliably on volatile books. */
 export function closePrice(position: PositionRow, book: OrderBook | undefined): number | null {
   if (!book) return null;
   if (position.side === "long") {
     const bid = book.bids[0]?.[0];
-    return bid == null ? null : bid * (1 - 0.0002);
+    return bid == null ? null : bid * (1 - 0.002);
   }
   const ask = book.asks[0]?.[0];
-  return ask == null ? null : ask * (1 + 0.0002);
+  return ask == null ? null : ask * (1 + 0.002);
 }
 
 /** The book counts as fresh for 5s — the same window the risk
@@ -358,6 +358,20 @@ export function useTradingData() {
 
   const [cancelingId, setCancelingId] = useState<string | null>(null);
   const [cancelResult, setCancelResult] = useState<OrderInfo | null>(null);
+  const [closingStrategyId, setClosingStrategyId] = useState<string | null>(null);
+
+  const closeStrategy = async (strategyId: string) => {
+    if (closingStrategyId) return;
+    setClosingStrategyId(strategyId);
+    try {
+      await api.closeStrategyPositions(strategyId);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setClosingStrategyId(null);
+      lists.refresh();
+    }
+  };
 
   const cancel = async (order: OrderInfo) => {
     setCancelingId(order.orderId || order.clientOrderId);
@@ -422,5 +436,7 @@ export function useTradingData() {
     cancelingId,
     cancelResult,
     askClose,
+    closeStrategy,
+    closingStrategyId,
   };
 }

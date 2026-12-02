@@ -254,7 +254,8 @@ pub fn run() {
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
             commands::strategy::disable_all_strategies,
-            commands::strategy::list_strategy_records
+            commands::strategy::list_strategy_records,
+            commands::strategy::close_strategy_positions
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeSSS")

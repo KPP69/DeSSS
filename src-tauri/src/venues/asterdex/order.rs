@@ -31,6 +31,43 @@ pub(crate) fn check_gtx_place_status(tif: Option<&str>, info: &OrderInfo) -> Ven
     Ok(())
 }
 
+/// Build V3 `/fapi/v3/order` parameter string for a trigger order (`STOP_MARKET`,
+/// `TAKE_PROFIT_MARKET`, `STOP`, `TAKE_PROFIT`). Always sets `reduceOnly=true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_trigger_params(
+    symbol: &str,
+    side: &str,
+    qty_str: &str,
+    cloid: &str,
+    trigger_px: f64,
+    price: Option<f64>,
+    tpsl: Option<&str>,
+    is_market: bool,
+) -> Result<String, VenueError> {
+    if !(trigger_px > 0.0) {
+        return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+    }
+    let is_tp = tpsl == Some("tp");
+    let otype = match (is_tp, is_market) {
+        (true, true) => "TAKE_PROFIT_MARKET",
+        (true, false) => "TAKE_PROFIT",
+        (false, true) => "STOP_MARKET",
+        (false, false) => "STOP",
+    };
+    let stop_px_str =
+        crate::venues::common::format_f64_decimal(trigger_px).map_err(VenueError::rejected)?;
+    let mut params = format!(
+        "symbol={symbol}&side={side}&type={otype}&quantity={qty_str}&newClientOrderId={cloid}&reduceOnly=true&stopPrice={stop_px_str}"
+    );
+    if !is_market {
+        let limit_px = price.filter(|p| *p > 0.0).unwrap_or(trigger_px);
+        let price_str =
+            crate::venues::common::format_f64_decimal(limit_px).map_err(VenueError::rejected)?;
+        params.push_str(&format!("&timeInForce=GTC&price={price_str}"));
+    }
+    Ok(params)
+}
+
 fn leverage_params(symbol: &str, leverage: u32) -> String {
     format!("symbol={symbol}&leverage={leverage}")
 }
@@ -167,36 +204,47 @@ impl AsterdexAdapter {
         if cloid.is_empty() {
             return Err(VenueError::rejected("下单缺少 clientOrderId".to_string()));
         }
-        let (otype, tif) = match req.order_type.as_str() {
-            "limit" => ("LIMIT", Some("GTC")),
-            "ioc" => ("LIMIT", Some("IOC")),
-            "post_only" => ("LIMIT", Some("GTX")),
-            "market" => ("MARKET", None),
-            "trigger" => {
-                return Err(VenueError::rejected(
-                    "AsterDEX 触发单需 stopPrice，当前下单入口不支持".to_string(),
-                ))
-            }
-            other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
-        };
         let qty_str = crate::venues::common::format_f64_decimal(req.quantity)
             .map_err(VenueError::rejected)?;
-        let mut params = format!(
-            "symbol={}&side={side}&type={otype}&quantity={qty_str}&newClientOrderId={cloid}&reduceOnly={}",
-            req.symbol, req.reduce_only,
-        );
-        if let Some(t) = tif {
-            params.push_str(&format!("&timeInForce={t}"));
-        }
-        if otype != "MARKET" {
-            let price = req
-                .price
-                .filter(|p| *p > 0.0)
-                .ok_or_else(|| VenueError::rejected("限价单必须有大于 0 的价格".to_string()))?;
-            let price_str = crate::venues::common::format_f64_decimal(price)
-                .map_err(VenueError::rejected)?;
-            params.push_str(&format!("&price={price_str}"));
-        }
+        let (tif, params) = if let Some(tp) = req.trigger_px {
+            let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+            let p = build_trigger_params(
+                &req.symbol,
+                side,
+                &qty_str,
+                &cloid,
+                tp,
+                req.price,
+                req.tpsl.as_deref(),
+                is_market,
+            )?;
+            (None, p)
+        } else {
+            let (otype, tif) = match req.order_type.as_str() {
+                "limit" => ("LIMIT", Some("GTC")),
+                "ioc" => ("LIMIT", Some("IOC")),
+                "post_only" => ("LIMIT", Some("GTX")),
+                "market" => ("MARKET", None),
+                other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
+            };
+            let mut params = format!(
+                "symbol={}&side={side}&type={otype}&quantity={qty_str}&newClientOrderId={cloid}&reduceOnly={}",
+                req.symbol, req.reduce_only,
+            );
+            if let Some(t) = tif {
+                params.push_str(&format!("&timeInForce={t}"));
+            }
+            if otype != "MARKET" {
+                let price = req
+                    .price
+                    .filter(|p| *p > 0.0)
+                    .ok_or_else(|| VenueError::rejected("限价单必须有大于 0 的价格".to_string()))?;
+                let price_str = crate::venues::common::format_f64_decimal(price)
+                    .map_err(VenueError::rejected)?;
+                params.push_str(&format!("&price={price_str}"));
+            }
+            (tif, params)
+        };
         let v = self.signed_post_v3("/fapi/v3/order", &params).await?;
         let info = self.parse_order_info(&v);
         check_gtx_place_status(tif, &info)?;
@@ -509,6 +557,40 @@ mod tests {
         let err = check_gtx_place_status(Some("GTX"), &info).unwrap_err();
         assert!(matches!(err, VenueError::Rejected { .. }));
         assert!(check_gtx_place_status(Some("IOC"), &info).is_ok());
+    }
+
+    #[test]
+    fn trigger_params_support_stop_and_take_profit_market_and_limit() {
+        let sl_mkt = build_trigger_params(
+            "BTCUSDT",
+            "SELL",
+            "0.01",
+            "0xabc",
+            59_000.0,
+            None,
+            Some("sl"),
+            true,
+        )
+        .unwrap();
+        assert!(sl_mkt.contains("type=STOP_MARKET"));
+        assert!(sl_mkt.contains("stopPrice=59000"));
+        assert!(sl_mkt.contains("reduceOnly=true"));
+        assert!(!sl_mkt.contains("&price="));
+
+        let tp_lmt = build_trigger_params(
+            "BTCUSDT",
+            "SELL",
+            "0.01",
+            "0xabc",
+            65_000.0,
+            Some(64_950.5),
+            Some("tp"),
+            false,
+        )
+        .unwrap();
+        assert!(tp_lmt.contains("type=TAKE_PROFIT&"));
+        assert!(tp_lmt.contains("stopPrice=65000"));
+        assert!(tp_lmt.contains("timeInForce=GTC&price=64950.5"));
     }
 
     mod prop_tests {

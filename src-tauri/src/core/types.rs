@@ -30,6 +30,9 @@ pub struct OrderRequest {
     /// when a trigger is set (resolved in the adapter).
     #[serde(default)]
     pub is_market: Option<bool>,
+    /// Explicit trigger execution mode (`Some(true)` = market, `Some(false)` = limit).
+    #[serde(default)]
+    pub trigger_is_market: Option<bool>,
 }
 
 /// The `place_order` command's input, exactly as the Trading page sends
@@ -61,6 +64,9 @@ pub struct PlaceOrderInput {
     /// After the trigger fires, execute at market (default true).
     #[serde(default)]
     pub is_market: Option<bool>,
+    /// Explicit trigger execution mode (`Some(true)` = market, `Some(false)` = limit).
+    #[serde(default)]
+    pub trigger_is_market: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

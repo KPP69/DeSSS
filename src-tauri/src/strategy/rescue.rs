@@ -49,9 +49,8 @@ pub fn aggressive_rescue_price(
     }
 }
 
-/// Flatten `excess` on `leg` (opposite of `original_side`) using a
-/// 4-step escalating-slippage reduce-only IOC ladder (`20 → 50 → 100 → 150` bps),
-/// re-reading the freshest live book on each attempt until `remaining` is flat.
+/// Flatten `excess` on `leg` (opposite of `original_side`) using the
+/// default 4-step escalating-slippage reduce-only IOC ladder (`20 → 50 → 100 → 150` bps).
 pub async fn rescue_orphan(
     exec: &ExecDeps,
     leg: &LegRef,
@@ -60,17 +59,42 @@ pub async fn rescue_orphan(
     fallback_px: f64,
     origin: &str,
 ) -> Result<OrderInfo, String> {
+    rescue_orphan_with_base(exec, leg, original_side, excess, fallback_px, origin, 20.0).await
+}
+
+/// Flatten `excess` on `leg` using a 4-step escalating-slippage IOC
+/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps).
+pub async fn rescue_orphan_with_base(
+    exec: &ExecDeps,
+    leg: &LegRef,
+    original_side: &str,
+    excess: f64,
+    fallback_px: f64,
+    origin: &str,
+    base_slippage_bps: f64,
+) -> Result<OrderInfo, String> {
     let rescue_side = if original_side == "sell" {
         "buy"
     } else {
         "sell"
     };
     let step_size = spec_for(exec, leg).map(|s| s.step_size).unwrap_or(0.0);
+    let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
+        base_slippage_bps.min(150.0)
+    } else {
+        RESCUE_SLIPPAGE_LADDER_BPS[0]
+    };
+    let ladder = [
+        base,
+        (base * 2.5).min(150.0),
+        (base * 5.0).min(150.0),
+        150.0,
+    ];
     let mut remaining = excess;
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
 
-    for &slip_bps in &RESCUE_SLIPPAGE_LADDER_BPS {
+    for &slip_bps in &ladder {
         if is_flat(remaining, step_size) {
             break;
         }
@@ -94,6 +118,7 @@ pub async fn rescue_orphan(
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: origin.to_string(),
             },
         )
@@ -272,13 +297,14 @@ async fn check_holding_orphan_with_delay(
                 (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
             };
             let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
-            match rescue_orphan(
+            match rescue_orphan_with_base(
                 &deps.exec,
                 naked_leg,
                 original_side,
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
+                inst.params.hedge_slippage_bps,
             )
             .await
             {
@@ -315,21 +341,23 @@ async fn check_holding_orphan_with_delay(
             let side_a = if net_a2 > 0.0 { "buy" } else { "sell" };
             let side_b = if net_b2 > 0.0 { "buy" } else { "sell" };
             let (ra, rb) = tokio::join!(
-                rescue_orphan(
+                rescue_orphan_with_base(
                     &deps.exec,
                     leg_a,
                     side_a,
                     net_a2.abs(),
                     mark_of(&live_a2, &leg_a.symbol),
                     &origin,
+                    inst.params.hedge_slippage_bps,
                 ),
-                rescue_orphan(
+                rescue_orphan_with_base(
                     &deps.exec,
                     leg_b,
                     side_b,
                     net_b2.abs(),
                     mark_of(&live_b2, &leg_b.symbol),
                     &origin,
+                    inst.params.hedge_slippage_bps,
                 ),
             );
             match (&ra, &rb) {

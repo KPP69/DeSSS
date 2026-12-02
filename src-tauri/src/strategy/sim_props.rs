@@ -412,6 +412,10 @@ proptest! {
             fee_taker_bps: 3.0,
             fill_timeout_ms: 1000.0,
             slippage_bps: 20.0,
+            long_threshold_bps: None,
+            short_threshold_bps: None,
+            cooldown_sec: 0.0,
+            hedge_slippage_bps: 20.0,
         };
 
         let mut st = SpreadState::default();

@@ -36,6 +36,10 @@ use crate::venues::common::{id_str, to_ms};
 /// Lighter order types (lighter-sdk `ORDER_TYPE_*`).
 pub const ORDER_TYPE_LIMIT: u8 = 0;
 pub const ORDER_TYPE_MARKET: u8 = 1;
+pub const ORDER_TYPE_STOP_LOSS: u8 = 2;
+pub const ORDER_TYPE_STOP_LOSS_LIMIT: u8 = 3;
+pub const ORDER_TYPE_TAKE_PROFIT: u8 = 4;
+pub const ORDER_TYPE_TAKE_PROFIT_LIMIT: u8 = 5;
 /// Lighter time-in-force values (`ORDER_TIME_IN_FORCE_*`).
 pub const TIF_IOC: u8 = 0;
 pub const TIF_GTT: u8 = 1;
@@ -49,6 +53,54 @@ pub const ORDER_EXPIRY_IOC: i64 = 0;
 pub const ORDER_EXPIRY_GTT: i64 = -1;
 /// 429/5xx cool-down (same as Arcus).
 pub const COOL_DOWN_SECS: u64 = 120;
+
+/// Resolve Lighter trigger order parameters: `(order_type, tif, expiry, exec_price)`.
+/// Market triggers apply a ±5% protection price (sell: ×0.95, buy: ×1.05); limit triggers
+/// use `limit_px` (or `trigger_px` if absent). Always uses 28-day expiry (`ORDER_EXPIRY_GTT`).
+pub(crate) fn resolve_lighter_trigger(
+    tpsl: Option<&str>,
+    req_order_type: &str,
+    trigger_px: f64,
+    limit_px: Option<f64>,
+    is_ask: bool,
+    trigger_is_market: bool,
+    price_decimals: u32,
+) -> Result<(u8, u8, i64, f64), VenueError> {
+    use rust_decimal::prelude::ToPrimitive;
+    if !(trigger_px > 0.0) {
+        return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+    }
+    let is_tp = match (tpsl, req_order_type) {
+        (Some("tp"), _) | (_, "tp") => true,
+        (Some("sl"), _) | (_, "sl") => false,
+        _ => false,
+    };
+    let (otype, tif, raw_px) = if trigger_is_market {
+        let prot = trigger_px * if is_ask { 0.95 } else { 1.05 };
+        (
+            if is_tp {
+                ORDER_TYPE_TAKE_PROFIT
+            } else {
+                ORDER_TYPE_STOP_LOSS
+            },
+            TIF_IOC,
+            prot,
+        )
+    } else {
+        (
+            if is_tp {
+                ORDER_TYPE_TAKE_PROFIT_LIMIT
+            } else {
+                ORDER_TYPE_STOP_LOSS_LIMIT
+            },
+            TIF_GTT,
+            limit_px.filter(|p| *p > 0.0).unwrap_or(trigger_px),
+        )
+    };
+    let d = crate::core::precision::to_decimal(raw_px).round_dp(price_decimals);
+    let exec_px = d.to_f64().unwrap_or(raw_px);
+    Ok((otype, tif, ORDER_EXPIRY_GTT, exec_px))
+}
 
 /// Process-wide monotonic nonce tracker keyed by `(chain_id, account_index, api_key_index)`.
 /// Prevents back-to-back writes from reusing nonce `K` while the sequencer mempool lags.
@@ -417,27 +469,6 @@ impl LighterAdapter {
         if req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
-        if req.trigger_px.is_some() || req.tpsl.is_some() {
-            return Err(VenueError::rejected(
-                "Lighter 触发单当前下单入口不支持".to_string(),
-            ));
-        }
-        let (order_type, time_in_force, order_expiry) = match req.order_type.as_str() {
-            "limit" => (ORDER_TYPE_LIMIT, TIF_GTT, ORDER_EXPIRY_GTT),
-            "ioc" => (ORDER_TYPE_LIMIT, TIF_IOC, ORDER_EXPIRY_IOC),
-            "post_only" => (ORDER_TYPE_LIMIT, TIF_POST_ONLY, ORDER_EXPIRY_GTT),
-            "market" => (ORDER_TYPE_MARKET, TIF_IOC, ORDER_EXPIRY_IOC),
-            "trigger" => {
-                return Err(VenueError::rejected(
-                    "Lighter 触发单当前下单入口不支持".to_string(),
-                ))
-            }
-            other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
-        };
-        let price = req
-            .price
-            .filter(|p| *p > 0.0)
-            .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
         let cloid = req.client_order_id.clone().unwrap_or_default();
         if cloid.is_empty() {
             return Err(VenueError::rejected("下单缺少 client order id".to_string()));
@@ -449,6 +480,38 @@ impl LighterAdapter {
         check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
             .map_err(VenueError::rejected)?;
+
+        let (order_type, time_in_force, order_expiry, price, trigger_price_int, reduce_only) =
+            if let Some(tp) = req.trigger_px {
+                let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+                let (ot, tif, exp, exec_px) = resolve_lighter_trigger(
+                    req.tpsl.as_deref(),
+                    &req.order_type,
+                    tp,
+                    req.price,
+                    is_ask,
+                    trigger_is_market,
+                    precision.price_decimals,
+                )?;
+                let tp_int = sign::to_price_int(tp, precision.price_decimals)
+                    .map_err(VenueError::rejected)?;
+                (ot, tif, exp, exec_px, tp_int, true)
+            } else {
+                let (ot, tif, exp) = match req.order_type.as_str() {
+                    "limit" => (ORDER_TYPE_LIMIT, TIF_GTT, ORDER_EXPIRY_GTT),
+                    "ioc" => (ORDER_TYPE_LIMIT, TIF_IOC, ORDER_EXPIRY_IOC),
+                    "post_only" => (ORDER_TYPE_LIMIT, TIF_POST_ONLY, ORDER_EXPIRY_GTT),
+                    "market" => (ORDER_TYPE_MARKET, TIF_IOC, ORDER_EXPIRY_IOC),
+                    other => {
+                        return Err(VenueError::rejected(format!("不支持的订单类型：{other}")))
+                    }
+                };
+                let p = req
+                    .price
+                    .filter(|p| *p > 0.0)
+                    .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
+                (ot, tif, exp, p, 0, req.reduce_only)
+            };
         let price_int =
             sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
@@ -466,8 +529,8 @@ impl LighterAdapter {
                     is_ask,
                     order_type,
                     time_in_force,
-                    req.reduce_only,
-                    0, // triggerPrice: no trigger orders on this entry
+                    reduce_only,
+                    trigger_price_int,
                     order_expiry,
                     nonce,
                 )
@@ -508,8 +571,8 @@ impl LighterAdapter {
             filled_quantity: 0.0,
             remaining_quantity: req.quantity,
             average_fill_price: None,
-            trigger_px: None,
-            tpsl: None,
+            trigger_px: req.trigger_px,
+            tpsl: req.tpsl,
             error: None,
             origin: String::new(),
             created_at: now,
@@ -553,6 +616,39 @@ impl LighterAdapter {
             let signed = self
                 .signer
                 .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
+                .map_err(VenueError::rejected)?;
+            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                Ok(_) => self.record_nonce(nonce),
+                Err(e) => {
+                    if is_invalid_nonce_err(&e) {
+                        self.reset_nonce();
+                    } else if !e.pre_send() {
+                        self.record_nonce(nonce);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Set cross leverage (`margin_mode = 0`) for `symbol` via `SignUpdateLeverage` + `sendTx`.
+    pub(crate) async fn set_leverage_lighter(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.check_cool()?;
+        if symbol.is_empty() {
+            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+        }
+        if leverage == 0 {
+            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+        }
+        let fraction = sign::leverage_to_imf(leverage as f64).map_err(VenueError::rejected)?;
+        let precision = self.market_precision(symbol).await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let nonce = self.allocate_nonce().await?;
+            let signed = self
+                .signer
+                .sign_update_leverage(precision.market_id as i32, fraction, 0, nonce)
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),
@@ -1022,5 +1118,31 @@ mod tests {
             code: Some(400),
             msg: "insufficient margin".to_string(),
         }));
+    }
+
+    #[test]
+    fn resolve_lighter_trigger_handles_market_protection_and_limit() {
+        // Sell stop-loss market: -5% protection price, 28d expiry.
+        let (ot, tif, exp, px) =
+            resolve_lighter_trigger(Some("sl"), "trigger", 60_000.0, None, true, true, 1).unwrap();
+        assert_eq!(ot, ORDER_TYPE_STOP_LOSS);
+        assert_eq!(tif, TIF_IOC);
+        assert_eq!(exp, ORDER_EXPIRY_GTT);
+        assert!((px - 57_000.0).abs() < 1e-9);
+        // Buy take-profit limit: uses explicit limit price.
+        let (ot, tif, exp, px) = resolve_lighter_trigger(
+            Some("tp"),
+            "trigger",
+            55_000.0,
+            Some(55_100.5),
+            false,
+            false,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ot, ORDER_TYPE_TAKE_PROFIT_LIMIT);
+        assert_eq!(tif, TIF_GTT);
+        assert_eq!(exp, ORDER_EXPIRY_GTT);
+        assert!((px - 55_100.5).abs() < 1e-9);
     }
 }

@@ -152,6 +152,7 @@ async fn place_ioc(
             trigger_px: None,
             tpsl: None,
             is_market: None,
+            trigger_is_market: None,
             origin: origin.to_string(),
         },
     )
@@ -237,6 +238,7 @@ pub async fn place_maker_then_hedge(
             trigger_px: None,
             tpsl: None,
             is_market: None,
+            trigger_is_market: None,
             origin: origin.to_string(),
         },
     )

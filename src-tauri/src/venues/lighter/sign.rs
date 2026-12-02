@@ -90,6 +90,8 @@ type SignCreateOrderFn = unsafe extern "C" fn(
     i64,
 ) -> RawSignedTxResponse;
 type SignCancelOrderFn = unsafe extern "C" fn(i64, i64, u8, i64, i32, i64) -> RawSignedTxResponse;
+type SignUpdateLeverageFn =
+    unsafe extern "C" fn(i32, i32, i32, i64, i32, i64) -> RawSignedTxResponse;
 type CreateAuthTokenFn = unsafe extern "C" fn(i64, i32, i64) -> RawStrOrErr;
 
 /// Copy a library-allocated C string, then free it. Every string the
@@ -219,11 +221,25 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
     v.to_i32().ok_or_else(|| format!("价格 {price} 超出范围"))
 }
 
+/// Convert leverage (e.g. `10.0` for 10x) to Lighter's initial margin fraction
+/// (`round(10_000 / leverage)`). Must be in `1..=10_000`.
+pub fn leverage_to_imf(leverage: f64) -> Result<i32, String> {
+    if !leverage.is_finite() || !(1.0..=10_000.0).contains(&leverage) {
+        return Err(format!("杠杆倍数无效：{leverage}（须在 1–10000 之间）"));
+    }
+    let frac = (10_000.0 / leverage).round() as i32;
+    if !(1..=10_000).contains(&frac) {
+        return Err(format!("计算得到的初始保证金比例无效：{frac}"));
+    }
+    Ok(frac)
+}
+
 #[derive(Clone, Copy)]
 struct LoadedFns {
     create_client: CreateClientFn,
     sign_create_order: SignCreateOrderFn,
     sign_cancel_order: SignCancelOrderFn,
+    sign_update_leverage: SignUpdateLeverageFn,
     create_auth_token: CreateAuthTokenFn,
     free_fn: FreeFn,
 }
@@ -334,6 +350,12 @@ impl LighterSigner {
                     .map_err(|e| format!("Lighter 签名库缺少 SignCancelOrder 导出：{e}"))?;
                 *f
             };
+            let sign_update_leverage: SignUpdateLeverageFn = unsafe {
+                let f: Symbol<SignUpdateLeverageFn> = lib
+                    .get(b"SignUpdateLeverage\0")
+                    .map_err(|e| format!("Lighter 签名库缺少 SignUpdateLeverage 导出：{e}"))?;
+                *f
+            };
             let create_auth_token: CreateAuthTokenFn = unsafe {
                 let f: Symbol<CreateAuthTokenFn> = lib
                     .get(b"CreateAuthToken\0")
@@ -344,6 +366,7 @@ impl LighterSigner {
                 create_client,
                 sign_create_order,
                 sign_cancel_order,
+                sign_update_leverage,
                 create_auth_token,
                 free_fn,
             };
@@ -481,6 +504,45 @@ impl LighterSigner {
         };
         if let Some(e) = err {
             return Err(format!("Lighter 撤单签名失败：{e}"));
+        }
+        Ok(SignedTx {
+            tx_type,
+            tx_info: tx_info.unwrap_or_default(),
+            tx_hash: tx_hash.unwrap_or_default(),
+        })
+    }
+
+    /// Sign one update-leverage tx (`margin_mode`: 0 = cross, 1 = isolated).
+    pub fn sign_update_leverage(
+        &self,
+        market_index: i32,
+        fraction: i32,
+        margin_mode: i32,
+        nonce: i64,
+    ) -> Result<SignedTx, String> {
+        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
+        let fns = self.ensure_client_ready(&mut state)?;
+        let raw = unsafe {
+            (fns.sign_update_leverage)(
+                market_index,
+                fraction,
+                margin_mode,
+                nonce,
+                self.api_key_index,
+                self.account_index,
+            )
+        };
+        let (tx_type, tx_info, tx_hash, _msg, err) = unsafe {
+            (
+                raw.tx_type,
+                take_string(raw.tx_info, fns.free_fn),
+                take_string(raw.tx_hash, fns.free_fn),
+                take_string(raw.message_to_sign, fns.free_fn),
+                take_string(raw.err, fns.free_fn),
+            )
+        };
+        if let Some(e) = err {
+            return Err(format!("Lighter 设置杠杆签名失败：{e}"));
         }
         Ok(SignedTx {
             tx_type,
@@ -658,5 +720,16 @@ mod tests {
         assert!(needs_client_reinit(&active, 10, 4, 466324, "0xaaa"));
         // Different key on same chain → reinit required.
         assert!(needs_client_reinit(&active, 10, 4, 304, "0xbbb"));
+    }
+
+    #[test]
+    fn leverage_to_imf_conversions() {
+        assert_eq!(leverage_to_imf(10.0), Ok(1000));
+        assert_eq!(leverage_to_imf(50.0), Ok(200));
+        assert_eq!(leverage_to_imf(20.0), Ok(500));
+        assert_eq!(leverage_to_imf(1.0), Ok(10_000));
+        assert!(leverage_to_imf(0.0).is_err());
+        assert!(leverage_to_imf(-5.0).is_err());
+        assert!(leverage_to_imf(f64::NAN).is_err());
     }
 }
