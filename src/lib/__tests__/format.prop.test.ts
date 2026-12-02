@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { fmtBps, fmtClock, fmtPct, fmtPrice, fmtQty, fmtUsd } from "../format";
+import { fmtBps, fmtClock, fmtPct, fmtPrice, fmtUsdCompact, fmtQty, fmtUsd } from "../format";
 
 describe("format.ts property tests", () => {
   it("fmtPrice never outputs NaN, Infinity, -0, or scientific notation", () => {
@@ -59,5 +59,34 @@ describe("format.ts property tests", () => {
     }
     expect(fmtPct(-0)).toBe("+0%");
     expect(fmtBps(-0)).toBe("0 bps");
+  });
+});
+
+describe("format N23 invariants (fmtUsdCompact negative sign & fmtPrice non-zero floor)", () => {
+  it("places minus sign before $ in fmtUsdCompact and never emits -$0", () => {
+    expect(fmtUsdCompact(-1_500_000)).toBe("-$1.50M");
+    expect(fmtUsdCompact(-0.01)).toBe("$0");
+    fc.assert(
+      fc.property(fc.double({ min: -1e12, max: 1e12, noNaN: true }), (v) => {
+        const s = fmtUsdCompact(v);
+        expect(s.startsWith("$-")).toBe(false);
+        expect(s).not.toBe("-$0");
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("never rounds non-zero prices >= 1e-8 to '0' even with a coarse tick", () => {
+    expect(fmtPrice(0.004, 0.01)).not.toBe("0");
+    fc.assert(
+      fc.property(
+        fc.double({ min: 1e-8, max: 1, noNaN: true }),
+        fc.constantFrom(0.01, 0.1, 1),
+        (px, tick) => {
+          expect(fmtPrice(px, tick)).not.toBe("0");
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 });
