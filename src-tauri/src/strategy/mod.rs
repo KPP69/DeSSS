@@ -502,13 +502,18 @@ pub fn save_strategy(
     if mode != "manual" && mode != "auto" {
         return Err(format!("未知策略模式：{mode}（仅支持 manual 或 auto）"));
     }
+    let mut params = input.params;
+    if mode == "auto" {
+        params.leverage_a = 0.0;
+        params.leverage_b = 0.0;
+    }
     match input.kind.as_str() {
-        "spread" => validate_params(&input.params, &mode)?,
+        "spread" => validate_params(&params, &mode)?,
         "spread_instant" => {
             // The shared left-column fields (margin / leverage /
             // pairs / profit) live in `params` for both kinds; the
             // spread-only fields sit at their defaults for instant.
-            validate_params(&input.params, &mode)?;
+            validate_params(&params, &mode)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -530,8 +535,8 @@ pub fn save_strategy(
         }
         _ => (uuid::Uuid::new_v4().to_string(), now, None),
     };
-    let fees = input.params.effective_fee_a() + input.params.effective_fee_b();
-    let warning = if mode == "manual" && input.params.midline_bps == 0.0 && fees > 0.0 {
+    let fees = params.effective_fee_a() + params.effective_fee_b();
+    let warning = if mode == "manual" && params.midline_bps == 0.0 && fees > 0.0 {
         Some("midline 未标定，建议先录数据校准".to_string())
     } else {
         None
@@ -543,7 +548,7 @@ pub fn save_strategy(
         active_symbol: prev_active,
         leg_a: input.leg_a,
         leg_b: input.leg_b,
-        params: input.params,
+        params,
         instant_params: input.instant_params,
         enabled: input.enabled,
         record_only: input.record_only,

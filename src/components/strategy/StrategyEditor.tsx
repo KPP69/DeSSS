@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
-  Icon,
   Input,
   SegmentedControl,
   SelectDropdown,
@@ -69,7 +68,6 @@ export default function StrategyEditor({
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formWarning, setFormWarning] = useState<string | null>(null);
-  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const isInstant = kind === "spread_instant";
   const isEdit = editingId !== null;
@@ -108,7 +106,7 @@ export default function StrategyEditor({
     if (saving) return;
     setFieldErrors({});
     setFormWarning(null);
-    const lev = draft.leverage;
+    const lev = draft.mode === "auto" ? "0" : draft.leverage;
     const params: Record<keyof SpreadParams, string> = {
       ...draft.params,
       leverageA: lev,
@@ -153,16 +151,18 @@ export default function StrategyEditor({
   const renderField = (
     key: string,
     label: string,
+    hint: string,
     value: string,
     onChange: (v: string) => void,
     unit?: string,
     placeholder?: string,
   ) => (
     <div key={key}>
-      <label className={labelCls}>
+      <label className="block text-xs font-medium text-ds-text-1">
         {label}
-        {unit ? <span className="text-ds-text-3 ml-1">({unit})</span> : null}
+        {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
       </label>
+      <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1.5">{hint}</p>
       <Input
         type="number"
         inputMode="decimal"
@@ -189,7 +189,13 @@ export default function StrategyEditor({
               { value: "auto", label: "自动" },
             ]}
             value={draft.mode}
-            onChange={(v) => patchDraft({ mode: v as "manual" | "auto" })}
+            onChange={(v) => {
+              const nextMode = v as "manual" | "auto";
+              patchDraft({
+                mode: nextMode,
+                ...(nextMode === "auto" ? { leverage: "" } : {}),
+              });
+            }}
           />
         </div>
         <Button variant="secondary" size="sm" onClick={onCancel}>
@@ -308,37 +314,79 @@ export default function StrategyEditor({
           </div>
 
           {/* Unified margin, single leverage, pairs, fees, failure auto-disable */}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
             {renderField(
               "marginPerLegUsd",
               "每腿保证金",
+              "单腿单组投入保证金，决定单笔名义上限（保证金 × 杠杆）",
               draft.params.marginPerLegUsd,
               (v) => setParam("marginPerLegUsd", v),
               "USD",
+              "默认 100",
+            )}
+            {draft.mode === "auto" ? (
+              <div>
+                <label className="block text-xs font-medium text-ds-text-1">
+                  两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
+                </label>
+                <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1.5">
+                  自动取两所共同允许的最大杠杆，开仓前自动同步
+                </p>
+                <div className="flex items-center h-8">
+                  <Badge tone="info" size="md">自动匹配标的最大杠杆</Badge>
+                </div>
+              </div>
+            ) : (
+              renderField(
+                "leverage",
+                "两腿杠杆",
+                "统一同步两腿杠杆倍数，决定单笔可开名义仓位",
+                draft.leverage,
+                (v) => patchDraft({ leverage: v }),
+                "x",
+                "默认 1",
+              )
             )}
             {renderField(
-              "leverage",
-              "两腿杠杆",
-              draft.leverage,
-              (v) => patchDraft({ leverage: v }),
-              "x",
-              draft.mode === "auto" ? "留空 = 自动使用最大杠杆" : undefined,
+              "pairs",
+              "配对",
+              "最大同时持仓组数，决定策略总持仓上限",
+              draft.params.pairs,
+              (v) => setParam("pairs", v),
+              "对",
+              "默认 1",
             )}
-            {renderField("pairs", "配对", draft.params.pairs, (v) => setParam("pairs", v), "对")}
             {renderField(
               "maxConsecutiveFailures",
               "连续失败自动停用",
-              draft.params.maxConsecutiveFailures ?? "3",
+              "任意单腿连续失败达此次数即停用策略，0 关闭",
+              draft.params.maxConsecutiveFailures ?? "",
               (v) => setParam("maxConsecutiveFailures", v),
               "次",
-              "0 = 不自动停用",
+              "默认 3",
             )}
-            {renderField("feeBpsA", "A 腿费率", draft.params.feeBpsA, (v) => setParam("feeBpsA", v), "bps")}
-            {renderField("feeBpsB", "B 腿费率", draft.params.feeBpsB, (v) => setParam("feeBpsB", v), "bps")}
+            {renderField(
+              "feeBpsA",
+              "A 腿费率",
+              "A 腿单边手续费，计入开平仓净价差扣除",
+              draft.params.feeBpsA,
+              (v) => setParam("feeBpsA", v),
+              "bps",
+              "默认 0",
+            )}
+            {renderField(
+              "feeBpsB",
+              "B 腿费率",
+              "B 腿单边手续费，计入开平仓净价差扣除",
+              draft.params.feeBpsB,
+              (v) => setParam("feeBpsB", v),
+              "bps",
+              "默认 0",
+            )}
           </div>
         </div>
 
-        {/* Right column: Strategy-specific params + dry-run / enable switches */}
+        {/* Right column: Strategy-specific params (all shown directly) + dry-run / enable switches */}
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-semibold text-ds-text-1">参数</div>
@@ -355,143 +403,165 @@ export default function StrategyEditor({
           </div>
 
           {isInstant ? (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
               {renderField(
                 "enterBps",
                 "进场门槛",
+                "扣费后默认对称净价差门槛，超此值挂单进场",
                 draft.instantParams.enterBps,
                 (v) => setInstantParam("enterBps", v),
                 "bps",
+                "默认 10",
               )}
               {renderField(
                 "fillTimeoutMs",
                 "成交超时",
+                "A 腿挂单等待成交的最长时间，超时撤单放弃",
                 draft.instantParams.fillTimeoutMs,
                 (v) => setInstantParam("fillTimeoutMs", v),
                 "ms",
+                "默认 1500",
               )}
               {renderField(
                 "slippageBps",
                 "滑点保护",
+                "开仓挂单与保护价格允许的最大滑点",
                 draft.instantParams.slippageBps,
                 (v) => setInstantParam("slippageBps", v),
                 "bps",
+                "默认 50",
+              )}
+              {renderField(
+                "hedgeSlippageBps",
+                "对冲滑点",
+                "B 腿 IOC 对冲及孤腿平仓的起始保护滑点",
+                draft.instantParams.hedgeSlippageBps ?? "",
+                (v) => setInstantParam("hedgeSlippageBps", v),
+                "bps",
+                "默认 20",
+              )}
+              {renderField(
+                "longThresholdBps",
+                "做多阈值",
+                "开多独立净价差门槛，留空或 0 沿用进场门槛",
+                draft.instantParams.longThresholdBps ?? "",
+                (v) => setInstantParam("longThresholdBps", v),
+                "bps",
+                "默认 0",
+              )}
+              {renderField(
+                "shortThresholdBps",
+                "做空阈值",
+                "开空独立净价差门槛，留空或 0 沿用进场门槛",
+                draft.instantParams.shortThresholdBps ?? "",
+                (v) => setInstantParam("shortThresholdBps", v),
+                "bps",
+                "默认 0",
+              )}
+              {renderField(
+                "cooldownSec",
+                "冷却时间",
+                "每轮对冲完成后的最短等待间隔，0 不冷却",
+                draft.instantParams.cooldownSec ?? "",
+                (v) => setInstantParam("cooldownSec", v),
+                "秒",
+                "默认 0",
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
-              {renderField("midlineBps", "中线", draft.params.midlineBps, (v) => setParam("midlineBps", v), "bps")}
-              {renderField("upperBps", "上轨", draft.params.upperBps, (v) => setParam("upperBps", v), "bps")}
-              {renderField("lowerBps", "下轨", draft.params.lowerBps, (v) => setParam("lowerBps", v), "bps")}
-              {renderField("persistSec", "持续秒数", draft.params.persistSec, (v) => setParam("persistSec", v), "秒")}
+            <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
+              {renderField(
+                "midlineBps",
+                "中线",
+                "价差回归基准线，决定开平仓偏移起点（自动模式按 24h 滚动计算）",
+                draft.params.midlineBps,
+                (v) => setParam("midlineBps", v),
+                "bps",
+                "默认 0",
+              )}
+              {renderField(
+                "upperBps",
+                "上轨",
+                "价差高于中线加此值时触发卖 A 买 B，决定开空/平多门槛",
+                draft.params.upperBps,
+                (v) => setParam("upperBps", v),
+                "bps",
+                "默认 4",
+              )}
+              {renderField(
+                "lowerBps",
+                "下轨",
+                "价差低于中线减此值时触发买 A 卖 B，决定开多/平空门槛",
+                draft.params.lowerBps,
+                (v) => setParam("lowerBps", v),
+                "bps",
+                "默认 4",
+              )}
+              {renderField(
+                "persistSec",
+                "持续秒数",
+                "信号需连续达标满此时长才下单，过滤盘口瞬间毛刺",
+                draft.params.persistSec,
+                (v) => setParam("persistSec", v),
+                "秒",
+                "默认 0.3",
+              )}
               {renderField(
                 "takeFraction",
                 "吃深度比例",
+                "吃取盘口可成交深度的比例 (0, 1]，决定单次下单量",
                 draft.params.takeFraction,
                 (v) => setParam("takeFraction", v),
+                undefined,
+                "默认 0.5",
+              )}
+              {renderField(
+                "inventoryScaleBps",
+                "库存偏移",
+                "满仓时对加仓方向附加的最大门槛，抑制单边追高",
+                draft.params.inventoryScaleBps ?? "",
+                (v) => setParam("inventoryScaleBps", v),
+                "bps",
+                "默认 10",
+              )}
+              {renderField(
+                "inventoryFloorFrac",
+                "库存底线比例",
+                "仓位利用率超过此比例 [0, 1] 后开始叠加库存偏移",
+                draft.params.inventoryFloorFrac ?? "",
+                (v) => setParam("inventoryFloorFrac", v),
+                undefined,
+                "默认 0.5",
+              )}
+              {renderField(
+                "legSlippageBps",
+                "开仓滑点",
+                "双腿 IOC 开平仓允许的限价保护滑点上限",
+                draft.params.legSlippageBps ?? "",
+                (v) => setParam("legSlippageBps", v),
+                "bps",
+                "默认 50",
+              )}
+              {renderField(
+                "hedgeSlippageBps",
+                "对冲滑点",
+                "孤腿平仓起始滑点，未成交时自动阶梯加宽至 150 bps",
+                draft.params.hedgeSlippageBps ?? "",
+                (v) => setParam("hedgeSlippageBps", v),
+                "bps",
+                "默认 20",
+              )}
+              {renderField(
+                "cooldownSec",
+                "冷却时间",
+                "每轮成交后的最短等待间隔，0 不冷却",
+                draft.params.cooldownSec ?? "",
+                (v) => setParam("cooldownSec", v),
+                "秒",
+                "默认 0",
               )}
             </div>
           )}
-
-          <div className="border-t border-ds-line pt-3">
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-expanded={showAdvanced}
-              onClick={() => setShowAdvanced((v) => !v)}
-              className="!px-0 inline-flex items-center gap-1 text-xs text-ds-text-2 hover:text-ds-text-1"
-            >
-              <span>高级参数</span>
-              <Icon
-                name="chevron-down"
-                size={14}
-                className={`transition-transform duration-ds-fast ease-ds-out ${showAdvanced ? "rotate-180" : ""}`}
-              />
-            </Button>
-            {showAdvanced && (
-              <div className="mt-3 grid grid-cols-2 gap-3">
-                {isInstant ? (
-                  <>
-                    {renderField(
-                      "longThresholdBps",
-                      "做多阈值",
-                      draft.instantParams.longThresholdBps ?? "",
-                      (v) => setInstantParam("longThresholdBps", v),
-                      "bps",
-                      "默认 0",
-                    )}
-                    {renderField(
-                      "shortThresholdBps",
-                      "做空阈值",
-                      draft.instantParams.shortThresholdBps ?? "",
-                      (v) => setInstantParam("shortThresholdBps", v),
-                      "bps",
-                      "默认 0",
-                    )}
-                    {renderField(
-                      "cooldownSec",
-                      "冷却时间",
-                      draft.instantParams.cooldownSec ?? "",
-                      (v) => setInstantParam("cooldownSec", v),
-                      "秒",
-                      "默认 0",
-                    )}
-                    {renderField(
-                      "hedgeSlippageBps",
-                      "对冲滑点",
-                      draft.instantParams.hedgeSlippageBps ?? "",
-                      (v) => setInstantParam("hedgeSlippageBps", v),
-                      "bps",
-                      "默认 25",
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {renderField(
-                      "inventoryScaleBps",
-                      "库存偏移",
-                      draft.params.inventoryScaleBps ?? "",
-                      (v) => setParam("inventoryScaleBps", v),
-                      "bps",
-                      "默认 0",
-                    )}
-                    {renderField(
-                      "inventoryFloorFrac",
-                      "库存底线比例",
-                      draft.params.inventoryFloorFrac ?? "",
-                      (v) => setParam("inventoryFloorFrac", v),
-                      undefined,
-                      "默认 0.25",
-                    )}
-                    {renderField(
-                      "legSlippageBps",
-                      "开仓滑点",
-                      draft.params.legSlippageBps ?? "",
-                      (v) => setParam("legSlippageBps", v),
-                      "bps",
-                      "默认 15",
-                    )}
-                    {renderField(
-                      "hedgeSlippageBps",
-                      "对冲滑点",
-                      draft.params.hedgeSlippageBps ?? "",
-                      (v) => setParam("hedgeSlippageBps", v),
-                      "bps",
-                      "默认 25",
-                    )}
-                    {renderField(
-                      "cooldownSec",
-                      "冷却时间",
-                      draft.params.cooldownSec ?? "",
-                      (v) => setParam("cooldownSec", v),
-                      "秒",
-                      "默认 0",
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-          </div>
 
           <div className="border-t border-ds-line pt-4 space-y-3">
             <div className="flex items-center justify-between">

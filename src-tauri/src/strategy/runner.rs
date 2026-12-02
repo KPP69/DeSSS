@@ -397,12 +397,8 @@ fn resolve_auto_instance(
                     (None, None) => 1.0,
                 }
             };
-            if locked.params.leverage_a <= 0.0 {
-                locked.params.leverage_a = auto_lev;
-            }
-            if locked.params.leverage_b <= 0.0 {
-                locked.params.leverage_b = auto_lev;
-            }
+            locked.params.leverage_a = auto_lev;
+            locked.params.leverage_b = auto_lev;
             if locked.kind == "spread" {
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
                 if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
@@ -446,12 +442,8 @@ fn resolve_auto_instance(
             out.params.midline_bps = m;
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
-        if out.params.leverage_a <= 0.0 {
-            out.params.leverage_a = auto_lev;
-        }
-        if out.params.leverage_b <= 0.0 {
-            out.params.leverage_b = auto_lev;
-        }
+        out.params.leverage_a = auto_lev;
+        out.params.leverage_b = auto_lev;
         out
     };
 

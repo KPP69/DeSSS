@@ -23,6 +23,8 @@ import { useAccountStore } from "../store/useAccountStore";
 import { useVenueStore } from "../store/useVenueStore";
 import { toast } from "../store/useToastStore";
 
+const ALLOW_NEGATIVE_KEYS = new Set(["midlineBps"]);
+
 const parseNumbers = (
   values: Record<string, string>,
   keys: readonly string[],
@@ -41,7 +43,7 @@ const parseNumbers = (
       errors[k] = "必须是数字。";
       continue;
     }
-    if (n < 0) {
+    if (n < 0 && !ALLOW_NEGATIVE_KEYS.has(k)) {
       errors[k] = "不能为负数。";
       continue;
     }
@@ -115,31 +117,50 @@ export function useStrategies() {
     }
 
     const optionalSpreadDefaults: Record<string, number> = {
-      ...(isAuto ? { leverageA: 0, leverageB: 0 } : {}),
+      midlineBps: DEFAULT_PARAMS.midlineBps,
+      upperBps: DEFAULT_PARAMS.upperBps,
+      lowerBps: DEFAULT_PARAMS.lowerBps,
+      persistSec: DEFAULT_PARAMS.persistSec,
+      takeFraction: DEFAULT_PARAMS.takeFraction,
+      maxNotionalUsd: DEFAULT_PARAMS.maxNotionalUsd,
+      marginPerLegUsd: DEFAULT_PARAMS.marginPerLegUsd,
+      leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
+      leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
+      pairs: DEFAULT_PARAMS.pairs,
       maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
-      feeBpsA: 0,
-      feeBpsB: 0,
-      tpBps: 0,
-      slBps: 0,
-      profitTargetPct: 0,
-      inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 0,
-      inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.25,
-      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
-      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 25,
+      feeBpsA: DEFAULT_PARAMS.feeBpsA,
+      feeBpsB: DEFAULT_PARAMS.feeBpsB,
+      tpBps: DEFAULT_PARAMS.tpBps,
+      slBps: DEFAULT_PARAMS.slBps,
+      profitTargetPct: DEFAULT_PARAMS.profitTargetPct,
+      profitClosePct: DEFAULT_PARAMS.profitClosePct,
+      inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
+      inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
+      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 50,
+      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
       maxPositionBase: 0,
+      enterBps: DEFAULT_INSTANT_PARAMS.enterBps,
+      feeMakerBps: DEFAULT_INSTANT_PARAMS.feeMakerBps,
+      feeTakerBps: DEFAULT_INSTANT_PARAMS.feeTakerBps,
+      fillTimeoutMs: DEFAULT_INSTANT_PARAMS.fillTimeoutMs,
+      slippageBps: DEFAULT_INSTANT_PARAMS.slippageBps,
       longThresholdBps: DEFAULT_INSTANT_PARAMS.longThresholdBps ?? 0,
       shortThresholdBps: DEFAULT_INSTANT_PARAMS.shortThresholdBps ?? 0,
       cooldownSec: DEFAULT_INSTANT_PARAMS.cooldownSec ?? 0,
-      hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 25,
+      hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 20,
     };
     const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalSpreadDefaults) as Record<
       keyof SpreadParams,
       number
     >;
+    if (isAuto) {
+      parsed.leverageA = 0;
+      parsed.leverageB = 0;
+    }
     const parsedInstant = (
       isInstant
         ? parseNumbers(form.instantParams, INSTANT_PARAM_KEYS, errors, optionalInstantDefaults)

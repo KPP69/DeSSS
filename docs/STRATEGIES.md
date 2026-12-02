@@ -18,20 +18,20 @@
 | 参数（`SpreadParams`） | 默认值 | 说明 |
 |---|---|---|
 | `marginPerLegUsd` | 必填 | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
-| `leverageA` / `leverageB` | 统一输入 | 杠杆倍数（Auto 模式填 `0` 自动取双所最小最大杠杆） |
+| `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动模式统一输入杠杆；Auto 模式自动匹配双所共同允许的最大杠杆 `min(max_lev_a, max_lev_b)` |
 | `pairs` | `1` | 最大同时持仓组数 |
-| `midlineBps` | 24h 自动 | 价差中轴（Auto/记录满 30 分钟自动从 24h 滚动中轴计算） |
+| `midlineBps` | `0`（24h 自动） | 价差中轴（Auto/记录满 30 分钟自动从 24h 滚动中轴计算） |
 | `upperBps` / `lowerBps` | `4.0` / `4.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
 | `feeABps` / `feeBBps` | `0` / `0` | A/B 腿 Taker 手续费（bps，兼容回退旧字段 `feeBpsA` / `feeBpsB`） |
 | `tpBps` / `slBps` | `0` / `0` | 止盈 / 止损触发单距离（bps，`0` 表示不挂） |
 | `profitTargetPct` / `profitClosePct` | `0` / `100.0` | 软件侧收益率止盈目标（%，`0` 关闭）与触发时平仓比例 `(0, 100]` |
-| `inventoryScaleBps` | `10.0` | 高级：库存偏斜最大附加门槛（bps） |
-| `inventoryFloorFrac` | `0.5` | 高级：库存附加起算仓位比例 `[0, 1]` |
-| `legSlippageBps` | `50.0` | 高级：开平仓 IOC 限价保护滑点（bps） |
-| `hedgeSlippageBps` | `20.0` | 高级：孤腿平仓起始滑点（bps，后续阶梯升级至 150 bps） |
-| `cooldownSec` | `0.0` | 高级：成交后冷却秒数 |
+| `inventoryScaleBps` | `10.0` | 库存偏斜最大附加门槛（bps） |
+| `inventoryFloorFrac` | `0.5` | 库存附加起算仓位比例 `[0, 1]` |
+| `legSlippageBps` | `50.0` | 开平仓 IOC 限价保护滑点（bps） |
+| `hedgeSlippageBps` | `20.0` | 孤腿平仓起始滑点（bps，后续阶梯升级至 150 bps） |
+| `cooldownSec` | `0.0` | 成交后冷却秒数 |
 | `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭；任意单腿失败即累计） |
 
 *(注：`StrategyInstance` 另含实例级 `recordOnly` 开关，开启后仅录盘口与溢价、不发任何下单请求。)*
@@ -48,12 +48,12 @@
 |---|---|---|
 | `marginPerLegUsd` / `leverage` / `pairs` | 必填 | 统一推导单笔量 `sizeBase` 与最大仓位 `maxPositionBase` |
 | `enterBps` | `10.0` | 默认对称入场/平仓净价差门槛（bps） |
-| `longThresholdBps` / `shortThresholdBps` | 留空用 `enterBps` | 高级：开多 / 开空独立门槛（应对长期单边贴水/升水） |
+| `longThresholdBps` / `shortThresholdBps` | 留空用 `enterBps` | 开多 / 开空独立门槛（应对长期单边贴水/升水） |
 | `feeMakerBps` / `feeTakerBps` | `3.0` / `3.0` | Maker / Taker 费率（bps） |
 | `fillTimeoutMs` | `1500` | Maker 挂单等待超时（ms） |
 | `slippageBps` | `50.0` | Maker/开仓保护滑点（bps） |
-| `hedgeSlippageBps` | `20.0` | 高级：对冲腿 IOC 保护滑点（bps） |
-| `cooldownSec` | `0.0` | 高级：每轮完成后冷却秒数 |
+| `hedgeSlippageBps` | `20.0` | 对冲腿 IOC 保护滑点（bps） |
+| `cooldownSec` | `0.0` | 每轮完成后冷却秒数 |
 | `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值 |
 
 ---
