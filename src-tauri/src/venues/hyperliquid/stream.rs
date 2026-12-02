@@ -16,7 +16,7 @@ pub fn stream_plan(symbol: &str) -> StreamPlan {
         subscribe: Some(
             serde_json::json!({
                 "method": "subscribe",
-                "subscription": { "type": "l2Book", "coin": symbol }
+                "subscription": { "type": "l2Book", "coin": symbol, "fast": true }
             })
             .to_string(),
         ),

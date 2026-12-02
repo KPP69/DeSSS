@@ -47,6 +47,7 @@ use crate::venues::ExchangeAdapter;
 
 /// Everything the engine needs, passed explicitly so the pipeline
 /// stays testable without the whole app state.
+#[derive(Clone)]
 pub struct ExecDeps {
     pub orders: Arc<OrderStore>,
     pub sync: Arc<SyncManager>,

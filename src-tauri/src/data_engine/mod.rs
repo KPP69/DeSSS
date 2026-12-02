@@ -36,6 +36,7 @@ pub struct DataEngine {
     /// Dedicated background writer for `order_history` so terminal-order
     /// persistence never stalls order execution hot paths.
     order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
+    pub(crate) account_fees_cache: Mutex<Option<std::collections::HashMap<String, (f64, f64)>>>,
 }
 
 fn spawn_order_history_writer(
@@ -151,7 +152,9 @@ impl DataEngine {
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL,
                status TEXT NOT NULL DEFAULT 'configured',
-               credential_configured INTEGER NOT NULL DEFAULT 0
+               credential_configured INTEGER NOT NULL DEFAULT 0,
+               maker_fee_pct REAL NOT NULL DEFAULT 0.0,
+               taker_fee_pct REAL NOT NULL DEFAULT 0.0
              );
              CREATE TABLE IF NOT EXISTS premium_minutes(
                pair_key TEXT NOT NULL,
@@ -182,11 +185,21 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_strategy_records_closed ON strategy_records(closed_at DESC);",
         )?;
+        // Idempotent migrations for existing databases created before account fees existed.
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN maker_fee_pct REAL NOT NULL DEFAULT 0.0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN taker_fee_pct REAL NOT NULL DEFAULT 0.0",
+            [],
+        );
         let order_writer = Mutex::new(spawn_order_history_writer(paths.db_path.clone()));
         Ok(Self {
             conn: Mutex::new(conn),
             paths,
             order_writer,
+            account_fees_cache: Mutex::new(None),
         })
     }
 

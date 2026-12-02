@@ -279,6 +279,8 @@ pub fn account_row(id: &str, exchange_id: &str) -> crate::store::accounts::Accou
         updated_at: 0,
         status: "connected".to_string(),
         credential_configured: true,
+        maker_fee_pct: 0.0,
+        taker_fee_pct: 0.0,
     }
 }
 

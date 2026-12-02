@@ -242,7 +242,12 @@ export default function AccountPage() {
                     <span className="block text-xs text-ds-warn">未配置凭证</span>
                   )}
                 </td>
-                <td className={`${tdClsCompactLeft} leading-tight`}>{venueName(a.exchangeId)}</td>
+                <td className={`${tdClsCompactLeft} leading-tight`}>
+                  <span className="block">{venueName(a.exchangeId)}</span>
+                  <span className="block text-[11px] text-ds-text-3 num mt-0.5">
+                    M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
+                  </span>
+                </td>
                 <td className={`${tdClsCompactLeft} num`}>
                   <span className="block truncate">{a.maskedIdentifier}</span>
                 </td>

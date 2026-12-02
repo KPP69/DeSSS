@@ -268,7 +268,13 @@ export function useStrategies() {
     setAnalyzingId(v.id);
     try {
       const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
-      return await api.analyzePremium(pairKey, 24, v.params.feeBpsA + v.params.feeBpsB);
+      const accA = accounts.find((a) => a.id === v.legA.accountId);
+      const accB = accounts.find((a) => a.id === v.legB.accountId);
+      const feesBps =
+        accA || accB
+          ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
+          : v.params.feeBpsA + v.params.feeBpsB;
+      return await api.analyzePremium(pairKey, 24, feesBps);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;

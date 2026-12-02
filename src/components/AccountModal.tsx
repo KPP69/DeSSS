@@ -28,6 +28,8 @@ function validateField(field: VenueSchemaField, raw: string): string | null {
 
 function fieldForBackendError(message: string, fields: VenueSchemaField[]): string | null {
   if (message.includes("账户名")) return "label";
+  if (message.includes("Maker")) return "makerFeePct";
+  if (message.includes("Taker")) return "takerFeePct";
   const hit = fields.find((f) => message.includes(f.label));
   return hit ? hit.key : null;
 }
@@ -38,9 +40,13 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const update = useAccountStore((s) => s.update);
   const label = useAccountUiStore((s) => s.label);
   const exchangeId = useAccountUiStore((s) => s.exchangeId);
+  const makerFeePct = useAccountUiStore((s) => s.makerFeePct);
+  const takerFeePct = useAccountUiStore((s) => s.takerFeePct);
   const values = useAccountUiStore((s) => s.values);
   const setLabel = useAccountUiStore((s) => s.setLabel);
   const setExchangeId = useAccountUiStore((s) => s.setExchangeId);
+  const setMakerFeePct = useAccountUiStore((s) => s.setMakerFeePct);
+  const setTakerFeePct = useAccountUiStore((s) => s.setTakerFeePct);
   const setFieldValue = useAccountUiStore((s) => s.setFieldValue);
 
   const isEdit = editing !== null;
@@ -83,6 +89,14 @@ export default function AccountModal({ open, editing, onClose }: Props) {
     setFormError(null);
     const errors: Record<string, string> = {};
     if (label.trim() === "") errors.label = "请填写账户名";
+    const parsedMakerFee = makerFeePct.trim() === "" ? 0 : Number(makerFeePct.trim());
+    const parsedTakerFee = takerFeePct.trim() === "" ? 0 : Number(takerFeePct.trim());
+    if (!Number.isFinite(parsedMakerFee) || parsedMakerFee < 0 || parsedMakerFee > 10) {
+      errors.makerFeePct = "Maker 费率需在 0% ~ 10% 之间";
+    }
+    if (!Number.isFinite(parsedTakerFee) || parsedTakerFee < 0 || parsedTakerFee > 10) {
+      errors.takerFeePct = "Taker 费率需在 0% ~ 10% 之间";
+    }
     if (!def) {
       setFormError("交易所信息加载中，请稍后再试");
       return;
@@ -115,8 +129,21 @@ export default function AccountModal({ open, editing, onClose }: Props) {
 
     setSubmitting(true);
     const ok = isEdit
-      ? await update(editing.id, label.trim(), exchangeId, credentials)
-      : await create(label.trim(), def.id, credentials ?? {});
+      ? await update(
+          editing.id,
+          label.trim(),
+          exchangeId,
+          credentials,
+          parsedMakerFee,
+          parsedTakerFee,
+        )
+      : await create(
+          label.trim(),
+          def.id,
+          credentials ?? {},
+          parsedMakerFee,
+          parsedTakerFee,
+        );
     setSubmitting(false);
     if (ok) {
       close();
@@ -178,6 +205,37 @@ export default function AccountModal({ open, editing, onClose }: Props) {
               def?.note && <p className="text-xs text-ds-text-3 mt-1.5">{def.note}</p>
             )}
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className={labelCls}>Maker 费率（M，%）</label>
+              <Input
+                type="number"
+                step="any"
+                min="0"
+                max="10"
+                value={makerFeePct}
+                onChange={(e) => setMakerFeePct(e.target.value)}
+                placeholder="0"
+                error={fieldErrors.makerFeePct}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Taker 费率（T，%）</label>
+              <Input
+                type="number"
+                step="any"
+                min="0"
+                max="10"
+                value={takerFeePct}
+                onChange={(e) => setTakerFeePct(e.target.value)}
+                placeholder="0"
+                error={fieldErrors.takerFeePct}
+              />
+            </div>
+          </div>
+          <p className="text-xs text-ds-text-3 -mt-2">
+            挂单（Maker）与吃单（Taker）手续费百分比，例如 0.025% = 2.5 bps，所有策略自动读取。
+          </p>
           {isEdit && (
             <div className="pt-3 border-t border-ds-line text-xs text-ds-text-3 space-y-2">
               <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">

@@ -10,6 +10,8 @@ export type AccountView = {
   updatedAt: number;
   status: string;
   credentialConfigured: boolean;
+  makerFeePct: number;
+  takerFeePct: number;
 };
 
 /** Credential values keyed by the field keys of the backend venue

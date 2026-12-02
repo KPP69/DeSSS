@@ -362,49 +362,17 @@ export default function StrategyEditor({
               "次",
               "默认 3",
             )}
-            {isInstant ? (
-              <>
-                {renderField(
-                  "feeMakerBps",
-                  "A 腿（挂单）费率",
-                  "A 腿 Maker 手续费，计入即时净价差扣除",
-                  draft.instantParams.feeMakerBps,
-                  (v) => setInstantParam("feeMakerBps", v),
-                  "bps",
-                  "默认 3",
-                )}
-                {renderField(
-                  "feeTakerBps",
-                  "B 腿（市价）费率",
-                  "B 腿 Taker 对冲手续费，计入即时净价差扣除",
-                  draft.instantParams.feeTakerBps,
-                  (v) => setInstantParam("feeTakerBps", v),
-                  "bps",
-                  "默认 3",
-                )}
-              </>
-            ) : (
-              <>
-                {renderField(
-                  "feeBpsA",
-                  "A 腿费率",
-                  "A 腿单边手续费，计入开平仓净价差扣除",
-                  draft.params.feeBpsA,
-                  (v) => setParam("feeBpsA", v),
-                  "bps",
-                  "默认 0",
-                )}
-                {renderField(
-                  "feeBpsB",
-                  "B 腿费率",
-                  "B 腿单边手续费，计入开平仓净价差扣除",
-                  draft.params.feeBpsB,
-                  (v) => setParam("feeBpsB", v),
-                  "bps",
-                  "默认 0",
-                )}
-              </>
-            )}
+            {(() => {
+              const feeA = isInstant ? (accountAObj?.makerFeePct ?? 0) : (accountAObj?.takerFeePct ?? 0);
+              const feeB = accountBObj?.takerFeePct ?? 0;
+              return (
+                <div className="col-span-2 text-xs text-ds-text-3 bg-ds-surface/60 border border-ds-line/60 rounded-ds-sm px-2.5 py-1.5">
+                  手续费自动取自账户设置：A 腿（{isInstant ? "Maker" : "Taker"}）
+                  <span className="num text-ds-text-2">{feeA}%</span> · B 腿（Taker）
+                  <span className="num text-ds-text-2">{feeB}%</span>
+                </div>
+              );
+            })()}
           </div>
         </div>
 

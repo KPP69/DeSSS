@@ -242,13 +242,104 @@ fn log(deps: &RunnerDeps, level: &str, message: String) {
 
 /// Execute one evaluation cycle for a single strategy instance (shared by both
 /// event-driven per-strategy Actors and deterministic `run_round` tests).
+/// Override strategy fee parameters from the accounts' configured Maker/Taker
+/// fee percentages (`1% = 100 bps`). Mean-reversion uses Taker on both legs;
+/// Instant-spread uses Maker on leg A and Taker on leg B. Falls back to the
+/// struct's existing values if an account row does not exist (e.g. unit tests).
+fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
+    let fees_a = db.cached_account_fees(&inst.leg_a.account_id);
+    let fees_b = db.cached_account_fees(&inst.leg_b.account_id);
+    if inst.kind == "spread_instant" {
+        if let Some((maker_pct, _)) = fees_a {
+            let bps = maker_pct * 100.0;
+            if let Some(ip) = inst.instant_params.as_mut() {
+                ip.fee_maker_bps = bps;
+            }
+            inst.params.fee_bps_a = bps;
+            inst.params.fee_a_bps = Some(bps);
+        }
+        if let Some((_, taker_pct)) = fees_b {
+            let bps = taker_pct * 100.0;
+            if let Some(ip) = inst.instant_params.as_mut() {
+                ip.fee_taker_bps = bps;
+            }
+            inst.params.fee_bps_b = bps;
+            inst.params.fee_b_bps = Some(bps);
+        }
+    } else {
+        if let Some((_, taker_pct)) = fees_a {
+            let bps = taker_pct * 100.0;
+            inst.params.fee_bps_a = bps;
+            inst.params.fee_a_bps = Some(bps);
+        }
+        if let Some((_, taker_pct)) = fees_b {
+            let bps = taker_pct * 100.0;
+            inst.params.fee_bps_b = bps;
+            inst.params.fee_b_bps = Some(bps);
+        }
+    }
+}
+
+/// Non-blocking leverage pre-warming so the very first trade on a strategy or
+/// Auto-selected symbol hits `SyncManager`'s 0ms leverage cache instead of
+/// stalling the order hot path for an HTTP round-trip.
+fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
+    if inst.record_only {
+        return;
+    }
+    static LAST_ATTEMPT: std::sync::OnceLock<Mutex<HashMap<(String, String), (u32, i64)>>> =
+        std::sync::OnceLock::new();
+    let table = LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()));
+    let legs = [
+        (
+            &inst.leg_a.account_id,
+            &inst.leg_a.symbol,
+            inst.params.leverage_a.round().max(1.0) as u32,
+        ),
+        (
+            &inst.leg_b.account_id,
+            &inst.leg_b.symbol,
+            inst.params.leverage_b.round().max(1.0) as u32,
+        ),
+    ];
+    for (account_id, symbol, lev) in legs {
+        if account_id.is_empty() || symbol.is_empty() || lev == 0 {
+            continue;
+        }
+        if deps.exec.sync.cached_leverage(account_id, symbol) == Some(lev) {
+            continue;
+        }
+        if deps.exec.sync.adapter(account_id).is_none() {
+            continue;
+        }
+        let key = (account_id.clone(), symbol.clone());
+        {
+            let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(prev_lev, prev_ms)) = guard.get(&key) {
+                if prev_lev == lev && now_ms.saturating_sub(prev_ms) < 30_000 {
+                    continue;
+                }
+            }
+            guard.insert(key, (lev, now_ms));
+        }
+        let exec = deps.exec.clone();
+        let acc = account_id.clone();
+        let sym = symbol.clone();
+        tokio::spawn(async move {
+            execution::ensure_leverage(&exec, &acc, &sym, lev).await;
+        });
+    }
+}
+
 async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let Some(_inflight) = deps.shutdown.enter() else {
         return;
     };
-    let Some(effective) = resolve_auto_instance(deps, inst, now) else {
+    let Some(mut effective) = resolve_auto_instance(deps, inst, now) else {
         return;
     };
+    apply_account_fees(&deps.db, &mut effective);
+    prewarm_leverage(deps, &effective, now);
     if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await {
         return;
     }
@@ -1755,7 +1846,7 @@ pub async fn close_strategy_positions_core(
                     net_a.abs()
                 };
                 notional_usd += qty * px;
-                fee_usd += qty * px * (inst.params.effective_fee_a() / 10_000.0);
+                fee_usd += qty * px * (db.cached_account_fees(&leg_a.account_id).map(|(_, t)| t / 100.0).unwrap_or_else(|| inst.params.effective_fee_a() / 10_000.0));
                 realized_pnl += upnl_a;
             }
             Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
@@ -1772,7 +1863,7 @@ pub async fn close_strategy_positions_core(
                     net_b.abs()
                 };
                 notional_usd += qty * px;
-                fee_usd += qty * px * (inst.params.effective_fee_b() / 10_000.0);
+                fee_usd += qty * px * (db.cached_account_fees(&leg_b.account_id).map(|(_, t)| t / 100.0).unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0));
                 realized_pnl += upnl_b;
             }
             Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
