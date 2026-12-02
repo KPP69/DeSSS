@@ -363,8 +363,8 @@ fn resolve_auto_instance(
             || live_b.status != "connected"
             || live_a.degraded
             || live_b.degraded
-            || now - live_a.ts > POSITION_STALE_MS
-            || now - live_b.ts > POSITION_STALE_MS
+            || now - live_a.ts > guard::position_stale_ms(&inst.leg_a.exchange_id)
+            || now - live_b.ts > guard::position_stale_ms(&inst.leg_b.exchange_id)
         {
             skip(deps, inst, "自动模式：账户未就绪或持仓陈旧，保持标的锁定");
             return None;
@@ -986,6 +986,16 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
             "订单 coin 不符：期望 {}，实际 {}",
             leg.symbol, q.symbol
         )),
+        // IOC orders on REST-only venues (e.g. Arcus) vanish from open-orders
+        // immediately upon fill; if already confirmed Filled with matching
+        // symbol, treat `unknownOid` as verified instead of false-disabling.
+        Err(e)
+            if info.status == OrderStatus::Filled
+                && info.symbol == leg.symbol
+                && e.to_string().contains("unknownOid") =>
+        {
+            Ok(())
+        }
         Err(e) => Err(format!("首单校验查询失败：{e}")),
     }
 }

@@ -21,7 +21,7 @@ pub const REST_POSITION_STALE_MS: i64 = 25_000;
 /// Fresh Unresolved orders younger than this block new strategy fires.
 pub const UNRESOLVED_GATE_MS: i64 = 60_000;
 
-fn position_stale_ms(exchange_id: &str) -> i64 {
+pub fn position_stale_ms(exchange_id: &str) -> i64 {
     let has_ws = crate::venues::all()
         .iter()
         .find(|v| v.id() == exchange_id)
