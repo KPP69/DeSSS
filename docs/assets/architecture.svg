@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="DeSSS 四层单向技术架构图">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .layer-label { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; letter-spacing: 0.04em; fill: #475569; }
+      .box-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .box-sub { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #475569; }
+      .pill-text { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #334155; }
+      .edge-label { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #64748b; }
+      .band { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; rx: 10; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 8; }
+      .card-accent-blue { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.25; rx: 8; }
+      .card-accent-green { fill: #ffffff; stroke: #6ee7b7; stroke-width: 1.25; rx: 8; }
+      .card-accent-violet { fill: #ffffff; stroke: #c4b5fd; stroke-width: 1.25; rx: 8; }
+      .card-accent-amber { fill: #ffffff; stroke: #fcd34d; stroke-width: 1.25; rx: 8; }
+      .ipc-bar { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1; stroke-dasharray: 4 3; rx: 6; }
+      .line { stroke: #94a3b8; stroke-width: 1.25; fill: none; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect class="bg" width="960" height="540" rx="12"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="title">DeSSS 四层单向架构</text>
+  <text x="32" y="55" class="subtitle">Tauri v2 (Rust) · React 18 · TypeScript · Zustand · SQLite WAL · 前端零直连交易所</text>
+
+  <!-- Layer 1: Frontend -->
+  <rect x="32" y="74" width="896" height="78" class="band"/>
+  <text x="48" y="94" class="layer-label">01  前端展示层 · REACT 18 + ZUSTAND + TAILWIND</text>
+  <rect x="48" y="104" width="160" height="36" class="card-accent-blue"/>
+  <text x="128" y="126" text-anchor="middle" class="box-title">账户 Account</text>
+  <rect x="224" y="104" width="160" height="36" class="card-accent-blue"/>
+  <text x="304" y="126" text-anchor="middle" class="box-title">数据 Data</text>
+  <rect x="400" y="104" width="160" height="36" class="card-accent-blue"/>
+  <text x="480" y="126" text-anchor="middle" class="box-title">交易 Trading</text>
+  <rect x="576" y="104" width="160" height="36" class="card-accent-blue"/>
+  <text x="656" y="126" text-anchor="middle" class="box-title">策略 Strategy</text>
+  <rect x="752" y="104" width="160" height="36" class="card-accent-blue"/>
+  <text x="832" y="126" text-anchor="middle" class="box-title">系统 System</text>
+
+  <!-- IPC Boundary -->
+  <line x1="480" y1="152" x2="480" y2="174" class="line" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="180" y="176" width="600" height="30" class="ipc-bar"/>
+  <text x="480" y="195" text-anchor="middle" class="pill-text">Tauri v2 IPC 边界 · 32 个 invoke 命令 · 5 个实时事件推送（33ms 盘口合并）</text>
+  <line x1="480" y1="206" x2="480" y2="228" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Layer 2: Strategy & Execution -->
+  <rect x="32" y="230" width="896" height="92" class="band"/>
+  <text x="48" y="250" class="layer-label">02  交易与策略内核 · RUST + TOKIO + MIMALLOC</text>
+  <rect x="48" y="260" width="410" height="48" class="card-accent-green"/>
+  <text x="64" y="280" class="box-title">策略引擎（strategy/）</text>
+  <text x="64" y="298" class="box-sub">价差均值回归 · 即时套利 · Auto 锁币 · 24h 环形中轴 · 孤腿平仓</text>
+
+  <line x1="458" y1="284" x2="498" y2="284" class="line" marker-end="url(#arrow)"/>
+
+  <rect x="502" y="260" width="410" height="48" class="card-accent-green"/>
+  <text x="518" y="280" class="box-title">执行路由（execution/）</text>
+  <text x="518" y="298" class="box-sub">Decimal 方向对齐 · 硬安全守卫 · Maker Notify (&lt;0.1ms) · 挂单对账</text>
+
+  <!-- Arrow L2 -> L3 -->
+  <line x1="480" y1="322" x2="480" y2="344" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3: 6 Venues -->
+  <rect x="32" y="346" width="896" height="72" class="band"/>
+  <text x="48" y="366" class="layer-label">03  交易所插件层 · 6 家永续合约 DEX（开平仓 · 原生止盈止损 · 调杠杆全支持）</text>
+  <rect x="48" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="115" y="395" text-anchor="middle" class="pill-text">Hyperliquid</text>
+  <rect x="194" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="261" y="395" text-anchor="middle" class="pill-text">Entropy (io)</text>
+  <rect x="340" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="407" y="395" text-anchor="middle" class="pill-text">Lighter</text>
+  <rect x="486" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="553" y="395" text-anchor="middle" class="pill-text">RH Lighter</text>
+  <rect x="632" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="699" y="395" text-anchor="middle" class="pill-text">AsterDEX V3</text>
+  <rect x="778" y="376" width="134" height="30" class="card-accent-violet"/>
+  <text x="845" y="395" text-anchor="middle" class="pill-text">Arcus</text>
+
+  <!-- Arrow L3 -> L4 -->
+  <line x1="480" y1="418" x2="480" y2="438" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Layer 4: Infra & Storage -->
+  <rect x="32" y="440" width="896" height="80" class="band"/>
+  <text x="48" y="460" class="layer-label">04  基础设施与便携持久化 · ./DATA</text>
+
+  <rect x="48" y="470" width="276" height="38" class="card-accent-amber"/>
+  <text x="64" y="486" class="box-title">网络与实时流（net/ · realtime）</text>
+  <text x="64" y="501" class="box-sub">HTTP/2 保活 · ring TLS · Owner 幂等 WS</text>
+
+  <rect x="342" y="470" width="276" height="38" class="card-accent-amber"/>
+  <text x="358" y="486" class="box-title">内存与事件总线（bus/ · store/）</text>
+  <text x="358" y="501" class="box-sub">EventBus · OrderStore · Catalog · Sync</text>
+
+  <rect x="636" y="470" width="276" height="38" class="card-accent-amber"/>
+  <text x="652" y="486" class="box-title">便携持久化（SQLite · Vault）</text>
+  <text x="652" y="501" class="box-sub">WAL 6 表 · 异步写线程 · AES-256-GCM</text>
+</svg>

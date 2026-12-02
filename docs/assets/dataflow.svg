@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="DeSSS 行情与实时盘口数据流图">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .box-title { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .box-sub { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #475569; }
+      .edge { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #64748b; }
+      .card-src { fill: #f8fafc; stroke: #c4b5fd; stroke-width: 1.25; rx: 8; }
+      .card-core { fill: #ffffff; stroke: #6ee7b7; stroke-width: 1.25; rx: 8; }
+      .card-ui { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.25; rx: 8; }
+      .card-db { fill: #fffbeb; stroke: #fcd34d; stroke-width: 1.25; rx: 8; }
+      .line { stroke: #94a3b8; stroke-width: 1.25; fill: none; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="960" height="280" rx="12"/>
+  <text x="32" y="34" class="title">行情与盘口双通道数据流</text>
+  <text x="32" y="52" class="subtitle">目录与报价走 REST 预热（内存检索 &lt;8ms）· 实时盘口走公有 WS（策略零延迟直读 · 前端 33ms 合并）</text>
+
+  <!-- Row 1: REST Catalog -->
+  <rect x="32" y="76" width="196" height="56" class="card-src"/>
+  <text x="48" y="99" class="box-title">6 所批量 REST</text>
+  <text x="48" y="117" class="box-sub">10s 报价预热 · 12h 目录</text>
+
+  <line x1="228" y1="104" x2="284" y2="104" class="line" marker-end="url(#arr)"/>
+
+  <rect x="288" y="76" width="196" height="56" class="card-core"/>
+  <text x="304" y="99" class="box-title">MarketCatalog</text>
+  <text x="304" y="117" class="box-sub">内存 O(1) get_exact</text>
+
+  <line x1="484" y1="104" x2="544" y2="104" class="line" marker-end="url(#arr)"/>
+  <text x="514" y="96" text-anchor="middle" class="edge">落盘</text>
+
+  <rect x="548" y="76" width="150" height="56" class="card-db"/>
+  <text x="564" y="99" class="box-title">SQLite WAL</text>
+  <text x="564" y="117" class="box-sub">instruments</text>
+
+  <path d="M 386 132 L 386 150 L 748 150 L 748 122 L 758 122" class="line" marker-end="url(#arr)"/>
+  <text x="568" y="146" text-anchor="middle" class="edge">内存零网络检索 (&lt;8ms)</text>
+
+  <rect x="762" y="76" width="166" height="56" class="card-ui"/>
+  <text x="778" y="99" class="box-title">前端 UI</text>
+  <text x="778" y="117" class="box-sub">DataPage · Trading</text>
+
+  <!-- Row 2: WS OrderBook -->
+  <rect x="32" y="184" width="196" height="56" class="card-src"/>
+  <text x="48" y="207" class="box-title">6 所公有 WS</text>
+  <text x="48" y="225" class="box-sub">实时 L2 盘口帧</text>
+
+  <line x1="228" y1="212" x2="284" y2="212" class="line" marker-end="url(#arr)"/>
+
+  <rect x="288" y="184" width="196" height="56" class="card-core"/>
+  <text x="304" y="207" class="box-title">RealtimeEngine</text>
+  <text x="304" y="225" class="box-sub">ui ∪ owners(pinned)</text>
+
+  <line x1="484" y1="212" x2="544" y2="212" class="line" marker-end="url(#arr)"/>
+
+  <rect x="548" y="184" width="150" height="56" class="card-core"/>
+  <text x="564" y="207" class="box-title">EventBus</text>
+  <text x="564" y="225" class="box-sub">Arc&lt;OrderBook&gt;</text>
+
+  <!-- Bus -> Strategy & Bus -> UI -->
+  <line x1="698" y1="212" x2="758" y2="212" class="line" marker-end="url(#arr)"/>
+  <text x="728" y="204" text-anchor="middle" class="edge">零延迟</text>
+
+  <rect x="762" y="184" width="166" height="56" class="card-core"/>
+  <text x="778" y="207" class="box-title">策略 / 执行内核</text>
+  <text x="778" y="225" class="box-sub">O(1) get_book</text>
+
+  <path d="M 623 184 L 623 166 L 845 166 L 845 136" class="line" marker-end="url(#arr)"/>
+  <text x="734" y="162" text-anchor="middle" class="edge">33ms Latest-Wins (30fps)</text>
+</svg>

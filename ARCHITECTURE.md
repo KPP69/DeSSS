@@ -9,45 +9,7 @@
 
 系统采用严格单向依赖的分层架构：前端零直连交易所（受 Tauri CSP 约束），所有行情、账户、下单、策略逻辑均由 Rust 后端驱动，并通过事件总线单向推送到 UI。
 
-```mermaid
-flowchart TB
-    classDef ui fill:#161b22,stroke:#58a6ff,stroke-width:1.5px,color:#e6edf3
-    classDef ipc fill:#1c2128,stroke:#8b949e,stroke-width:1px,stroke-dasharray:4 4,color:#c9d1d9
-    classDef engine fill:#13231d,stroke:#3fb68b,stroke-width:1.5px,color:#e6edf3
-    classDef venue fill:#221c2e,stroke:#a371f7,stroke-width:1.5px,color:#e6edf3
-    classDef infra fill:#1e1c16,stroke:#d29922,stroke-width:1.5px,color:#e6edf3
-
-    subgraph L1["1 · 前端展示层（React 18 · Zustand · Tailwind）"]
-        UI_PAGES["账户 · 数据 · 交易 · 策略 · 系统"]:::ui
-    end
-
-    IPC["Tauri v2 IPC（32 命令 invoke · 5 事件 push）"]:::ipc
-
-    subgraph L2["2 · 交易与策略内核（Rust · Tokio · mimalloc）"]
-        direction LR
-        STRAT["策略引擎\n均值回归 · 即时套利\nAuto 锁币 · 孤腿平仓"]:::engine
-        EXEC["执行路由\nDecimal 对齐 · 安全守卫\nMaker Notify (<0.1ms)"]:::engine
-        STRAT --> EXEC
-    end
-
-    subgraph L3["3 · 交易所适配层（6 家永续合约 DEX）"]
-        VENUES["Hyperliquid · Entropy · Lighter\nRH Lighter · AsterDEX · Arcus"]:::venue
-    end
-
-    subgraph L4["4 · 基础设施与便携持久化（./data）"]
-        direction LR
-        NET["网络与盘口\nHTTP/2 · ring TLS\nRealtimeEngine"]:::infra
-        STORE["内存与总线\nEventBus · OrderStore\nMarketCatalog · Sync"]:::infra
-        DISK["存储与安全\nSQLite WAL (6 表)\nVault AES-256-GCM"]:::infra
-    end
-
-    L1 <--> IPC
-    IPC --> L2
-    EXEC --> L3
-    L3 --> NET
-    L2 --> STORE
-    STORE --> DISK
-```
+![DeSSS 四层单向架构图](./docs/assets/architecture.svg)
 
 ### 各层职责边界
 
@@ -65,22 +27,7 @@ flowchart TB
 
 ### 2.1 行情与盘口数据流（`<8ms` 搜索 + 33ms UI 合并）
 
-```mermaid
-flowchart LR
-    classDef src fill:#221c2e,stroke:#a371f7,stroke-width:1.5px,color:#e6edf3
-    classDef core fill:#13231d,stroke:#3fb68b,stroke-width:1.5px,color:#e6edf3
-    classDef ui fill:#161b22,stroke:#58a6ff,stroke-width:1.5px,color:#e6edf3
-    classDef db fill:#1e1c16,stroke:#d29922,stroke-width:1.5px,color:#e6edf3
-
-    REST["6 所批量 REST\n10s 报价预热 · 12h 目录"]:::src --> CAT["MarketCatalog\n内存 O(1) 索引"]:::core
-    CAT --> DB[("SQLite\ninstruments")]:::db
-    CAT -->|"内存检索 (<8ms)"| UI["前端 UI\nDataPage · Trading"]:::ui
-
-    WS["6 所公有 WS\n实时 L2 盘口"]:::src --> RT["RealtimeEngine\nui ∪ owners(pinned)"]:::core
-    RT -->|"Arc<OrderBook>"| BUS["EventBus\nO(1) get_book"]:::core
-    BUS -->|"零延迟直读"| STRAT["策略 / 执行内核"]:::core
-    BUS -->|"33ms Latest-Wins"| UI
-```
+![DeSSS 行情与盘口双通道数据流图](./docs/assets/dataflow.svg)
 
 - **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，派生 10s 定时循环调用 `catalog.refresh_quotes`（每所独立互斥 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。
 - **Owner 集合幂等 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>` 与 `pinned: HashMap<StreamKey, HashSet<String>>`（按策略/订单所有者去重，杜绝引用计数泄漏）；`wait_for_first_frame` 走 `Notify`（<1ms 唤醒）；`EventBus` 转发前端时按 33ms（30fps）Latest-Wins 合并，策略内核零延迟直读。
