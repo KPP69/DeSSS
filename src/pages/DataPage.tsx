@@ -314,16 +314,25 @@ export default function DataPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchGen, priceSort]);
 
-  // C31: If initial lock ran on cold start while all rows had missing prices (-1),
-  // automatically re-lock once as soon as real prices arrive on first quote hydration.
+  // C31 + N25: If initial lock ran on cold start while all rows had missing prices (-1),
+  // automatically re-lock once as soon as real prices arrive via REST or first WS book frame.
   useEffect(() => {
     if (!lockedWithoutPricesRef.current || results.length === 0) return;
-    const snapBooks = useLiveStore.getState().books;
-    if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
-      const { keys } = computeLockedOrder(results, snapBooks, priceSort);
-      lockedWithoutPricesRef.current = false;
-      setOrderedKeys(keys);
-    }
+    const tryRelock = (snapBooks: Record<string, import("../lib/types").OrderBook>) => {
+      if (!lockedWithoutPricesRef.current) return false;
+      if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
+        const { keys } = computeLockedOrder(results, snapBooks, priceSort);
+        lockedWithoutPricesRef.current = false;
+        setOrderedKeys(keys);
+        return true;
+      }
+      return false;
+    };
+    if (tryRelock(useLiveStore.getState().books)) return;
+    const unsub = useLiveStore.subscribe((s) => {
+      if (tryRelock(s.books)) unsub();
+    });
+    return unsub;
   }, [results, priceSort]);
 
   const orderedResults = useMemo(

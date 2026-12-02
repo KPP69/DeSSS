@@ -35,7 +35,9 @@ export default function ConfirmDialog({
     <Modal
       open={open}
       title={title}
-      onClose={onCancel}
+      onClose={() => {
+        if (!busy) onCancel();
+      }}
       size="sm"
       footer={
         <>

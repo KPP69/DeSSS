@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Icon from "./Icon";
 import { useFloatingPosition } from "./useFloatingPosition";
+import { pushEscape } from "../../lib/escapeStack";
 
 export type SelectOption = { value: string; label: string };
 
@@ -56,14 +57,11 @@ export default function SelectDropdown({
       const t = e.target as Node;
       if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
+    const popEscape = pushEscape(close);
     window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKey);
     return () => {
+      popEscape();
       window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKey);
     };
   }, [open, close]);
 

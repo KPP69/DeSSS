@@ -19,6 +19,57 @@ export type FloatingPositionResult = {
 const VIEWPORT_PAD = 8;
 
 /**
+ * Pure floating-overlay position solver with symmetric viewport clamping
+ * `[VIEWPORT_PAD, max(VIEWPORT_PAD, viewport - size - VIEWPORT_PAD)]` (N22).
+ */
+export function computeFloatingPosition(args: {
+  rect: { top: number; bottom: number; left: number; width: number };
+  floatW: number;
+  floatH: number;
+  vw: number;
+  vh: number;
+  placement: FloatingPlacement;
+  offset: number;
+  matchWidth: boolean;
+}): FloatingPositionResult {
+  const { rect, floatW, floatH, vw, vh, placement, offset, matchWidth } = args;
+  const maxLeft = Math.max(VIEWPORT_PAD, vw - floatW - VIEWPORT_PAD);
+  const maxTop = Math.max(VIEWPORT_PAD, vh - floatH - VIEWPORT_PAD);
+  const clampTop = (t: number) => Math.max(VIEWPORT_PAD, Math.min(maxTop, t));
+  const clampLeft = (l: number) => Math.max(VIEWPORT_PAD, Math.min(maxLeft, l));
+
+  if (placement === "top") {
+    const fitsTop = rect.top >= floatH + offset + VIEWPORT_PAD;
+    const side: "top" | "bottom" = fitsTop ? "top" : "bottom";
+    const rawTop = side === "top" ? rect.top - floatH - offset : rect.bottom + offset;
+    const centeredLeft = rect.left + rect.width / 2 - floatW / 2;
+    return {
+      side,
+      style: {
+        top: clampTop(rawTop),
+        left: clampLeft(centeredLeft),
+        transformOrigin: side === "top" ? "bottom center" : "top center",
+      },
+    };
+  }
+
+  const spaceBelow = vh - rect.bottom;
+  const spaceAbove = rect.top;
+  const shouldFlip = spaceBelow < floatH + offset + VIEWPORT_PAD && spaceAbove > spaceBelow;
+  const side: "top" | "bottom" = shouldFlip ? "top" : "bottom";
+  const rawTop = side === "top" ? rect.top - floatH - offset : rect.bottom + offset;
+  return {
+    side,
+    style: {
+      top: clampTop(rawTop),
+      left: clampLeft(rect.left),
+      ...(matchWidth ? { width: rect.width } : {}),
+      transformOrigin: side === "top" ? "bottom left" : "top left",
+    },
+  };
+}
+
+/**
  * Shared fixed-position portal placement with automatic viewport collision
  * flip/clamp and dynamic `transformOrigin`.
  */
@@ -42,45 +93,18 @@ export function useFloatingPosition({
     const floatEl = floatingRef.current;
     const floatW = matchWidth ? rect.width : floatEl?.offsetWidth ?? 200;
     const floatH = floatEl?.offsetHeight ?? (placement === "top" ? 32 : 224);
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    if (placement === "top") {
-      const fitsTop = rect.top >= floatH + offset + VIEWPORT_PAD;
-      const side: "top" | "bottom" = fitsTop ? "top" : "bottom";
-      const top = side === "top" ? rect.top - floatH - offset : rect.bottom + offset;
-      const centeredLeft = rect.left + rect.width / 2 - floatW / 2;
-      const left = Math.max(VIEWPORT_PAD, Math.min(vw - floatW - VIEWPORT_PAD, centeredLeft));
-      setResult({
-        side,
-        style: {
-          top,
-          left,
-          transformOrigin: side === "top" ? "bottom center" : "top center",
-        },
-      });
-      return;
-    }
-
-    // "bottom-start": flip upward if bottom overflows and top has more room.
-    const spaceBelow = vh - rect.bottom;
-    const spaceAbove = rect.top;
-    const shouldFlip = spaceBelow < floatH + offset + VIEWPORT_PAD && spaceAbove > spaceBelow;
-    const side: "top" | "bottom" = shouldFlip ? "top" : "bottom";
-    const top =
-      side === "top"
-        ? Math.max(VIEWPORT_PAD, rect.top - floatH - offset)
-        : Math.min(vh - floatH - VIEWPORT_PAD, rect.bottom + offset);
-    const left = Math.max(VIEWPORT_PAD, Math.min(vw - floatW - VIEWPORT_PAD, rect.left));
-    setResult({
-      side,
-      style: {
-        top,
-        left,
-        ...(matchWidth ? { width: rect.width } : {}),
-        transformOrigin: side === "top" ? "bottom left" : "top left",
-      },
-    });
+    setResult(
+      computeFloatingPosition({
+        rect,
+        floatW,
+        floatH,
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        placement,
+        offset,
+        matchWidth,
+      }),
+    );
   }, [triggerRef, floatingRef, placement, offset, matchWidth]);
 
   useLayoutEffect(() => {

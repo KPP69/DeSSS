@@ -3,7 +3,7 @@ import { ConfirmDialog, Input } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
-import { bookFresh, type CloseTarget } from "../../hooks/useTradingData";
+import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
 import { toast } from "../../store/useToastStore";
 
@@ -41,7 +41,8 @@ export default function CloseConfirm({
     setQtyError(undefined);
 
     const freshBook = useLiveStore.getState().books[`${target.adapterId}:${target.symbol}`];
-    if (!bookFresh(freshBook)) {
+    const livePx = bookFresh(freshBook) ? closePrice(target, freshBook) : null;
+    if (livePx == null) {
       toast.error("盘口已过期，请关闭后重试");
       onClose();
       return;
@@ -54,7 +55,7 @@ export default function CloseConfirm({
         side: target.side === "long" ? "sell" : "buy",
         orderType: "ioc",
         quantity: qty,
-        price: target.price,
+        price: livePx,
         reduceOnly: true,
       });
       if (info.error) toast.error(info.error);

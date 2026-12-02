@@ -116,6 +116,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
     update: async (id, label, exchangeId, credentials) => {
       try {
         await api.updateAccount(id, label, exchangeId, credentials);
+        connectTried.delete(id);
         await get().fetchAll();
         return true;
       } catch (e) {

@@ -29,10 +29,15 @@ export function fmtPrice(px: number | null | undefined, tick?: number | null): s
   const abs = Math.abs(px);
   if (abs === 0) return "0";
   if (abs >= 1e21) return fmtHugeInteger(px);
-  const dec =
-    tickDecimals(tick) ??
-    (abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2));
-  const out = trimZeros(px.toFixed(dec));
+  const adaptiveDec =
+    abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2);
+  let dec = tickDecimals(tick) ?? adaptiveDec;
+  let out = trimZeros(px.toFixed(dec));
+  // N23b: never round a non-zero price >= 1e-12 down to "0" due to a coarse tick.
+  if ((out === "0" || out === "-0") && abs >= 1e-12) {
+    dec = Math.max(adaptiveDec, Math.min(12, Math.ceil(-Math.log10(abs)) + 2));
+    out = trimZeros(px.toFixed(dec));
+  }
   if (out === "-0") return "0";
   return out;
 }
@@ -64,14 +69,16 @@ export function fmtUsd(n: number | null | undefined, signed = false): string {
   return `$${abs}`;
 }
 
-/** Compact USD amount: `$3.41B` / `$913.79M` / `$12.5K` / `$480`. */
+/** Compact USD amount: `$3.41B` / `-$1.50M` / `$12.5K` / `$480` (N23a). */
 export function fmtUsdCompact(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   const abs = Math.abs(v);
-  if (abs >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
-  if (abs >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
-  if (abs >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
-  return `$${v.toFixed(0)}`;
+  if (abs < 0.5) return "$0";
+  const sign = v < 0 ? "-" : "";
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
 }
 
 /** Percentage (input already in %, e.g. 12.34 -> "+12.34%"). */

@@ -104,7 +104,6 @@ export default function TradingPage() {
         <PositionsSection
           positions={data.positions}
           openOrders={data.openOrders}
-          books={data.books}
           tradable={data.tradable}
           degraded={data.degraded}
           labelOf={data.labelOf}

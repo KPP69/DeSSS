@@ -11,7 +11,8 @@ import {
 } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty } from "../../lib/format";
-import type { OrderBook, OrderInfo, StrategyView } from "../../lib/types";
+import type { OrderInfo, StrategyView } from "../../lib/types";
+import { useLiveStore } from "../../store/useLiveStore";
 import {
   bookFresh,
   protectionFor,
@@ -38,7 +39,6 @@ type Group = {
 export default function PositionsSection({
   positions,
   openOrders,
-  books,
   tradable,
   degraded,
   venueName,
@@ -54,7 +54,6 @@ export default function PositionsSection({
 }: {
   positions: PositionRow[];
   openOrders: OrderInfo[];
-  books: Record<string, OrderBook>;
   tradable: Set<string>;
   degraded: boolean;
   labelOf?: (accountId: string) => string;
@@ -72,11 +71,20 @@ export default function PositionsSection({
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
   const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
 
+  // Subscribe ONLY to a boolean freshness bitmap for current positions so
+  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips.
+  const freshnessMask = useLiveStore((s) =>
+    positions.map((p) => (bookFresh(s.books[`${p.adapterId}:${p.symbol}`]) ? "1" : "0")).join(""),
+  );
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
-  const canTrade = (p: PositionRow) =>
-    tradable.has(p.adapterId) &&
-    Math.abs(p.qty) > 0 &&
-    bookFresh(books[`${p.adapterId}:${p.symbol}`]);
+  const canTrade = (p: PositionRow) => {
+    void freshnessMask;
+    return (
+      tradable.has(p.adapterId) &&
+      Math.abs(p.qty) > 0 &&
+      bookFresh(useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`])
+    );
+  };
 
   const groups = useMemo<Group[]>(() => {
     const map = new Map<string, Group>();
@@ -145,7 +153,8 @@ export default function PositionsSection({
                 const act = canTrade(p);
                 const pnlCls =
                   p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : "";
-                const unrealizedText = `${p.unrealizedPnl > 0 ? "+" : ""}${p.unrealizedPnl.toFixed(2)}`;
+                const normPnl = Math.abs(p.unrealizedPnl) < 0.005 ? 0 : p.unrealizedPnl;
+                const unrealizedText = `${normPnl > 0 ? "+" : ""}${normPnl.toFixed(2)}`;
 
                 return (
                   <React.Fragment key={key}>

@@ -94,8 +94,8 @@ export default function StrategyPage() {
           error={s.listError}
           onRetry={s.refreshList}
           togglingId={s.togglingId}
-          onToggle={(v, next) => void s.toggle(v, next)}
-          onDelete={(v) => void s.remove(v)}
+          onToggle={(v, next) => s.toggle(v, next)}
+          onDelete={(v) => s.remove(v)}
           onEdit={(v) => {
             s.resetSymbols();
             openEdit(v);

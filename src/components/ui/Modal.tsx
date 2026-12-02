@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { pushEscape } from "../../lib/escapeStack";
 import Button from "./Button";
 import Icon from "./Icon";
 
@@ -54,13 +55,9 @@ export default function Modal({
       (firstFocusable ?? dialog).focus();
     }
 
+    const popEscape = pushEscape(() => onCloseRef.current());
     const onKey = (e: KeyboardEvent) => {
       if (openModalStack[openModalStack.length - 1] !== id) return;
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
       if (e.key === "Tab" && dialogRef.current) {
         const focusables = Array.from(
           dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
@@ -86,6 +83,7 @@ export default function Modal({
     };
     window.addEventListener("keydown", onKey);
     return () => {
+      popEscape();
       window.removeEventListener("keydown", onKey);
       const idx = openModalStack.lastIndexOf(id);
       if (idx >= 0) openModalStack.splice(idx, 1);

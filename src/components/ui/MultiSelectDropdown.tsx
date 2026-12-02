@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Badge from "./Badge";
-import Checkbox from "./Checkbox";
 import Icon from "./Icon";
 import type { SelectOption } from "./SelectDropdown";
 import { useFloatingPosition } from "./useFloatingPosition";
@@ -167,39 +166,55 @@ export default function MultiSelectDropdown({
                 清空
               </button>
             </div>
-            {options.map((o, i) => (
-              <div
-                key={o.value}
-                role="option"
-                aria-selected={selected.has(o.value)}
-                onMouseEnter={() => setHighlight(i)}
-                onClick={() => toggle(o.value)}
-                className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
-                  i === highlight
-                    ? "bg-ds-hover"
-                    : selected.has(o.value)
-                      ? "bg-ds-accent-soft/10"
-                      : ""
-                }`}
-              >
-                <Checkbox
-                  checked={selected.has(o.value)}
-                  onChange={() => toggle(o.value)}
-                  onClick={(e) => e.stopPropagation()}
-                  className="min-w-0 flex-1"
-                  label={
-                    <span className={`flex-1 truncate ${selected.has(o.value) ? "font-medium" : ""}`}>
-                      {o.label}
-                    </span>
-                  }
-                />
-                {selected.has(o.value) && (
-                  <span className="shrink-0 ml-2">
-                    <Badge tone="up">已选</Badge>
+            {options.map((o, i) => {
+              const isChecked = selected.has(o.value);
+              return (
+                <button
+                  key={o.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isChecked}
+                  onMouseEnter={() => setHighlight(i)}
+                  onClick={() => toggle(o.value)}
+                  className={`w-full text-left flex items-center gap-2 px-3 py-1.5 cursor-pointer text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
+                    i === highlight
+                      ? "bg-ds-hover"
+                      : isChecked
+                        ? "bg-ds-accent-soft/10"
+                        : ""
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`w-4 h-4 shrink-0 rounded-ds-xs border flex items-center justify-center transition-colors duration-ds-fast ${
+                      isChecked
+                        ? "bg-ds-accent border-ds-accent text-white"
+                        : "bg-ds-surface-1 border-ds-line-strong"
+                    }`}
+                  >
+                    {isChecked && (
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                        <path
+                          d="M2.5 6.5L5 9L9.5 3.5"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
                   </span>
-                )}
-              </div>
-            ))}
+                  <span className={`min-w-0 flex-1 truncate ${isChecked ? "font-medium" : ""}`}>
+                    {o.label}
+                  </span>
+                  {isChecked && (
+                    <span className="shrink-0 ml-2">
+                      <Badge tone="up">已选</Badge>
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>,
           document.body,
         )}
