@@ -24,6 +24,7 @@ pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
 pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let mut rx = state.bus.subscribe();
+        let mut book_rx = state.bus.subscribe_books();
         // Announce the console pipeline itself, after subscribing: if
         // this line shows up in the drawer, the whole log path works.
         // (A log published before subscribe would be lost.)
@@ -49,6 +50,15 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                 _ = flush_tick.tick(), if !dirty_books.is_empty() => {
                     for (_, book) in dirty_books.drain() {
                         let _ = handle.emit("market://book", book);
+                    }
+                }
+                book = book_rx.recv() => {
+                    match book {
+                        Ok(b) => {
+                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => {}
                     }
                 }
                 recv = rx.recv() => match recv {

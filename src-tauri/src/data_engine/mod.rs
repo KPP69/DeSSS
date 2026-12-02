@@ -53,37 +53,53 @@ fn spawn_order_history_writer(
                  PRAGMA busy_timeout=5000;
                  PRAGMA synchronous=NORMAL;",
             );
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    OrderWriteCmd::Save(o) => {
-                        let Ok(payload) = serde_json::to_string(&o) else {
-                            continue;
-                        };
-                        if let Err(e) = conn.execute(
-                            "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                             ON CONFLICT(id) DO UPDATE SET
-                               account_id = excluded.account_id,
-                               exchange_id = excluded.exchange_id,
-                               symbol = excluded.symbol,
-                               updated_at = excluded.updated_at,
-                               payload_json = excluded.payload_json",
-                            params![
-                                o.client_order_id,
-                                o.account_id,
-                                o.exchange_id,
-                                o.symbol,
-                                o.updated_at,
-                                payload
-                            ],
-                        ) {
-                            tracing::warn!(
-                                "[order_history] async save failed for {}: {e}",
-                                o.client_order_id
-                            );
+            let mut batch: Vec<OrderWriteCmd> = Vec::with_capacity(32);
+            while let Ok(first) = rx.recv() {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < 128 {
+                    match rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                let has_saves = batch.iter().any(|c| matches!(c, OrderWriteCmd::Save(_)));
+                if has_saves {
+                    let _ = conn.execute_batch("BEGIN IMMEDIATE");
+                    if let Ok(mut stmt) = conn.prepare_cached(
+                        "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(id) DO UPDATE SET
+                           account_id = excluded.account_id,
+                           exchange_id = excluded.exchange_id,
+                           symbol = excluded.symbol,
+                           updated_at = excluded.updated_at,
+                           payload_json = excluded.payload_json",
+                    ) {
+                        for cmd in &batch {
+                            if let OrderWriteCmd::Save(o) = cmd {
+                                if let Ok(payload) = serde_json::to_string(o) {
+                                    if let Err(e) = stmt.execute(params![
+                                        o.client_order_id,
+                                        o.account_id,
+                                        o.exchange_id,
+                                        o.symbol,
+                                        o.updated_at,
+                                        payload
+                                    ]) {
+                                        tracing::warn!(
+                                            "[order_history] async save failed for {}: {e}",
+                                            o.client_order_id
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                    OrderWriteCmd::Flush(ack) => {
+                    let _ = conn.execute_batch("COMMIT");
+                }
+                for cmd in batch.drain(..) {
+                    if let OrderWriteCmd::Flush(ack) = cmd {
                         let _ = ack.send(());
                     }
                 }

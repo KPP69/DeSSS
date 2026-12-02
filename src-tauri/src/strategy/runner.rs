@@ -240,23 +240,156 @@ fn log(deps: &RunnerDeps, level: &str, message: String) {
     deps.exec.bus.log(level, "strategy", message);
 }
 
-/// The production loop: one round every 200ms, forever. Spawned once
-/// from `lib.rs` via `tauri::async_runtime::spawn`. An `interval`
-/// (not sleep-after-round) keeps the period fixed at 200ms even when
-/// a round runs slow; `Delay` drops missed ticks instead of bursting
-/// to catch up.
-pub async fn run(deps: RunnerDeps) {
-    let mut tick = tokio::time::interval(Duration::from_millis(ROUND_MS));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+/// Execute one evaluation cycle for a single strategy instance (shared by both
+/// event-driven per-strategy Actors and deterministic `run_round` tests).
+async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
+    let Some(_inflight) = deps.shutdown.enter() else {
+        return;
+    };
+    let Some(effective) = resolve_auto_instance(deps, inst, now) else {
+        return;
+    };
+    if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await {
+        return;
+    }
+    match effective.kind.as_str() {
+        "spread_instant" => run_instant_instance(deps, &effective, now).await,
+        _ => run_instance(deps, &effective, now).await,
+    }
+}
+
+/// Per-strategy event-driven Actor (v4.0): wakes in `<1ms` on either leg's
+/// orderbook update via `EventBus::book_notify`, with a `ROUND_MS` fallback
+/// tick for auto-mode sampling, persistence timers, and idle patrol.
+async fn run_strategy_actor(
+    deps: Arc<RunnerDeps>,
+    inst_id: String,
+    mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
+) {
+    let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    fallback.tick().await;
     loop {
         if deps.shutdown.is_stopping() {
             break;
         }
-        tick.tick().await;
+        let Some(inst) = cfg_rx.borrow().clone() else {
+            break;
+        };
+        if !inst.enabled {
+            break;
+        }
+        let notify_a = if !inst.leg_a.symbol.is_empty() {
+            Some(deps.exec.bus.book_notify(&inst.leg_a.exchange_id, &inst.leg_a.symbol))
+        } else {
+            None
+        };
+        let notify_b = if !inst.leg_b.symbol.is_empty() {
+            Some(deps.exec.bus.book_notify(&inst.leg_b.exchange_id, &inst.leg_b.symbol))
+        } else {
+            None
+        };
+        run_one_instance(&deps, &inst, now_ms()).await;
+
+        let fut_a = async {
+            if let Some(ref n) = notify_a {
+                let notified = n.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                notified.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let fut_b = async {
+            if let Some(ref n) = notify_b {
+                let notified = n.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                notified.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            changed = cfg_rx.changed() => {
+                if changed.is_err() || cfg_rx.borrow().is_none() {
+                    break;
+                }
+            }
+            _ = fut_a => {}
+            _ = fut_b => {}
+            _ = fallback.tick() => {}
+        }
+    }
+    let _ = inst_id;
+}
+
+/// Production Supervisor (v4.0): manages one independent event-driven Actor
+/// per enabled strategy so a slow maker-hedge wait or orphan rescue on one
+/// strategy never head-of-line blocks any other strategy.
+pub async fn run(deps: RunnerDeps) {
+    let deps = Arc::new(deps);
+    let mut actors: HashMap<String, tokio::sync::watch::Sender<Option<StrategyInstance>>> =
+        HashMap::new();
+    let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
         if deps.shutdown.is_stopping() {
             break;
         }
-        run_round(&deps, now_ms()).await;
+        sync_tick.tick().await;
+        if deps.shutdown.is_stopping() {
+            break;
+        }
+        let instances = match cached_strategies(&deps.db) {
+            Ok(v) => v,
+            Err(e) => {
+                log(&deps, "error", format!("策略配置读取失败：{e}"));
+                continue;
+            }
+        };
+        let mut active_ids = HashSet::new();
+        for inst in instances {
+            if !inst.enabled || (inst.kind != "spread" && inst.kind != "spread_instant") {
+                continue;
+            }
+            active_ids.insert(inst.id.clone());
+            if let Some(tx) = actors.get(&inst.id) {
+                tx.send_if_modified(|cur| {
+                    let changed = cur
+                        .as_ref()
+                        .map(|prev| {
+                            serde_json::to_string(prev).ok() != serde_json::to_string(&inst).ok()
+                        })
+                        .unwrap_or(true);
+                    if changed {
+                        *cur = Some(inst);
+                    }
+                    changed
+                });
+            } else {
+                let id = inst.id.clone();
+                let (tx, rx) = tokio::sync::watch::channel(Some(inst));
+                let deps_c = Arc::clone(&deps);
+                let id_c = id.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_strategy_actor(deps_c, id_c, rx).await;
+                });
+                actors.insert(id, tx);
+            }
+        }
+        actors.retain(|id, tx| {
+            if active_ids.contains(id) {
+                true
+            } else {
+                let _ = tx.send(None);
+                false
+            }
+        });
+    }
+    for (_, tx) in actors.drain() {
+        let _ = tx.send(None);
     }
 }
 
@@ -2338,11 +2471,13 @@ mod tests {
         }
         shutdown.request_stop();
         assert_eq!(seen.len(), 5, "only {} rounds in 3s", seen.len());
+        // v4.0 event-driven Actor: book updates every 10ms wake the actor
+        // immediately (<100ms) instead of waiting for a 200ms batch timer.
         for w in seen.windows(2) {
             let gap = w[1].duration_since(w[0]);
             assert!(
-                gap >= Duration::from_millis(150) && gap <= Duration::from_millis(250),
-                "round gap {gap:?} outside 200ms ±50ms"
+                gap <= Duration::from_millis(150),
+                "event-driven round gap {gap:?} should be faster than legacy 200ms polling"
             );
         }
     }

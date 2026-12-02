@@ -62,12 +62,18 @@ pub async fn ensure_leverage(deps: &ExecDeps, account_id: &str, symbol: &str, le
     if leverage == 0 {
         return;
     }
+    if deps.sync.cached_leverage(account_id, symbol) == Some(leverage) {
+        return;
+    }
     let Some(adapter) = deps.sync.adapter(account_id) else {
         return;
     };
     match adapter.set_leverage(symbol, leverage).await {
-        Ok(()) | Err(VenueError::Unsupported(_)) => {}
+        Ok(()) | Err(VenueError::Unsupported(_)) => {
+            deps.sync.set_cached_leverage(account_id, symbol, leverage);
+        }
         Err(e) => {
+            deps.sync.invalidate_leverage_symbol(account_id, symbol);
             log(
                 deps,
                 "warn",

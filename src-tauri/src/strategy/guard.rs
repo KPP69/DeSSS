@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::core::types::{AccountLive, OrderBook, OrderStatus};
+use crate::core::types::{AccountLive, OrderBook};
 use crate::execution::ExecDeps;
 
 use super::spread::MarketSpec;
@@ -100,11 +100,8 @@ pub fn has_inflight_order(exec: &ExecDeps, inst_id: &str) -> bool {
 /// First Unresolved strategy order younger than 60s, with its age in seconds.
 pub fn fresh_unresolved(exec: &ExecDeps, inst_id: &str, now: i64) -> Option<(String, u64)> {
     let origin = format!("strategy:{inst_id}");
-    exec.orders.list().iter().find_map(|o| {
-        let age = now - o.updated_at;
-        (o.origin == origin && o.status == OrderStatus::Unresolved && age < UNRESOLVED_GATE_MS)
-            .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
-    })
+    exec.orders
+        .fresh_unresolved_for_origin(&origin, now, UNRESOLVED_GATE_MS)
 }
 
 /// Unified readiness gate used by both `spread` and `spread_instant`.

@@ -31,6 +31,10 @@ pub struct SyncManager {
     /// Post-fill reconciliation grace (spec §3): shared with every
     /// adapter so their poll loops skip writes inside the window.
     reconcile: Arc<ReconcileState>,
+    /// Cached `(account_id, symbol) -> leverage` (v4.0): eliminates 100-400ms
+    /// redundant `set_leverage` REST calls on every strategy signal. Cleared on
+    /// account connect/disconnect or `set_leverage` failure.
+    leverage_cache: RwLock<HashMap<(String, String), u32>>,
 }
 
 impl SyncManager {
@@ -40,6 +44,33 @@ impl SyncManager {
             running: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             reconcile: Arc::new(ReconcileState::new()),
+            leverage_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn cached_leverage(&self, account_id: &str, symbol: &str) -> Option<u32> {
+        self.leverage_cache
+            .read()
+            .ok()?
+            .get(&(account_id.to_string(), symbol.to_string()))
+            .copied()
+    }
+
+    pub fn set_cached_leverage(&self, account_id: &str, symbol: &str, leverage: u32) {
+        if let Ok(mut m) = self.leverage_cache.write() {
+            m.insert((account_id.to_string(), symbol.to_string()), leverage);
+        }
+    }
+
+    pub fn invalidate_leverage_symbol(&self, account_id: &str, symbol: &str) {
+        if let Ok(mut m) = self.leverage_cache.write() {
+            m.remove(&(account_id.to_string(), symbol.to_string()));
+        }
+    }
+
+    pub fn invalidate_leverage_account(&self, account_id: &str) {
+        if let Ok(mut m) = self.leverage_cache.write() {
+            m.retain(|(acc, _), _| acc != account_id);
         }
     }
 
@@ -214,12 +245,14 @@ impl SyncManager {
     }
 
     pub fn insert(&self, account_id: String, adapter: Arc<dyn ExchangeAdapter>) {
+        self.invalidate_leverage_account(&account_id);
         if let Ok(mut m) = self.running.lock() {
             m.insert(account_id, adapter);
         }
     }
 
     pub fn remove(&self, account_id: &str) -> Option<Arc<dyn ExchangeAdapter>> {
+        self.invalidate_leverage_account(account_id);
         self.running
             .lock()
             .ok()

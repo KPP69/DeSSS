@@ -348,6 +348,22 @@ impl OrderStore {
             .unwrap_or(false)
     }
 
+    /// Zero-clone hot-path check for the first fresh `Unresolved` order of
+    /// `origin` younger than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
+    pub fn fresh_unresolved_for_origin(
+        &self,
+        origin: &str,
+        now: i64,
+        gate_ms: i64,
+    ) -> Option<(String, u64)> {
+        let guard = self.orders.read().ok()?;
+        guard.values().find_map(|o| {
+            let age = now - o.updated_at;
+            (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
+                .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
+        })
+    }
+
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
         let mut out: Vec<OrderInfo> = self
@@ -434,14 +450,23 @@ impl OrderStore {
         let mut live_oids: HashSet<&str> = HashSet::new();
         for o in exchange {
             live_oids.insert(o.order_id.as_str());
+            let mut unchanged = false;
             let row = if let Some(mut stored) = self.get_by_oid(&o.order_id) {
-                // The exchange says it is open; our record may be stale
-                // (e.g. a cancel that raced). Trust the exchange.
-                stored
-                    .transition(OrderStatus::Open, crate::core::util::now_ms())
-                    .ok();
-                stored.updated_at = crate::core::util::now_ms();
-                stored
+                if stored.status == OrderStatus::Open
+                    && stored.price == o.price
+                    && (stored.quantity - o.quantity).abs() < 1e-12
+                {
+                    unchanged = true;
+                    stored
+                } else {
+                    // The exchange says it is open; our record may be stale
+                    // (e.g. a cancel that raced). Trust the exchange.
+                    stored
+                        .transition(OrderStatus::Open, crate::core::util::now_ms())
+                        .ok();
+                    stored.updated_at = crate::core::util::now_ms();
+                    stored
+                }
             } else {
                 OrderInfo {
                     order_id: o.order_id.clone(),
@@ -471,7 +496,9 @@ impl OrderStore {
                     updated_at: o.ts,
                 }
             };
-            self.insert(row.clone());
+            if !unchanged {
+                self.insert(row.clone());
+            }
             live.push(row);
         }
         let missing: Vec<OrderInfo> = self
