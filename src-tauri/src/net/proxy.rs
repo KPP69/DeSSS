@@ -92,6 +92,7 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<(String, u16), String> {
 /// Parse a Windows `ProxyServer` registry value: `127.0.0.1:7897`, or a
 /// per-protocol list like `ftp=127.0.0.1:21;http=127.0.0.1:7897;https=127.0.0.1:7897`.
 /// Prefers `http=` / `https=` entries over other protocols (e.g. `ftp=`).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_proxy_server(server: &str) -> Option<String> {
     let entries: Vec<&str> = server
         .split(';')
