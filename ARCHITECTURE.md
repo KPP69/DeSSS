@@ -10,60 +10,80 @@
 系统采用严格单向依赖的分层架构：前端零直连交易所（受 Tauri CSP 约束），所有行情、账户、下单、策略逻辑均由 Rust 后端驱动，并通过事件总线单向推送到 UI。
 
 ```mermaid
-flowchart TD
-    UI["1. 前端展示层\nReact 18 / TypeScript / Zustand\nData · Account · Trading · Strategy · System"]
+flowchart TB
+    classDef ui fill:#161b22,stroke:#58a6ff,stroke-width:1.5px,color:#e6edf3
+    classDef ipc fill:#1c2128,stroke:#8b949e,stroke-width:1px,stroke-dasharray:4 4,color:#c9d1d9
+    classDef engine fill:#13231d,stroke:#3fb68b,stroke-width:1.5px,color:#e6edf3
+    classDef venue fill:#221c2e,stroke:#a371f7,stroke-width:1.5px,color:#e6edf3
+    classDef infra fill:#1e1c16,stroke:#d29922,stroke-width:1.5px,color:#e6edf3
 
-    IPC["Tauri v2 IPC 边界\n32 个 invoke 命令（commands/*）\n5 个实时推送事件（spawn_bus_forwarder）"]
+    subgraph L1["1 · 前端展示层（React 18 · Zustand · Tailwind）"]
+        UI_PAGES["账户 · 数据 · 交易 · 策略 · 系统"]:::ui
+    end
 
-    STRAT["2. 策略插件层\nstrategy/{mod, runner, spread, instant, premium, guard, rescue}.rs\nStrategySchema · 手动/自动模式 · 200ms 调度 · 内置孤腿平仓"]
+    IPC["Tauri v2 IPC（32 命令 invoke · 5 事件 push）"]:::ipc
 
-    EXEC["3. 执行路由层\nexecution/{mod, maker}.rs\n硬安全不变量校验 · Decimal 精度对齐 · Maker-Then-Hedge · 挂单对账"]
+    subgraph L2["2 · 交易与策略内核（Rust · Tokio · mimalloc）"]
+        direction LR
+        STRAT["策略引擎\n均值回归 · 即时套利\nAuto 锁币 · 孤腿平仓"]:::engine
+        EXEC["执行路由\nDecimal 对齐 · 安全守卫\nMaker Notify (<0.1ms)"]:::engine
+        STRAT --> EXEC
+    end
 
-    VENUE["4. 交易所插件层\nvenues/{mod, common, hyperliquid, lighter, asterdex, arcus}\nVenue + ExchangeAdapter + VenueCapabilities 注册表"]
+    subgraph L3["3 · 交易所适配层（6 家永续合约 DEX）"]
+        VENUES["Hyperliquid · Entropy · Lighter\nRH Lighter · AsterDEX · Arcus"]:::venue
+    end
 
-    INFRA["基础设施与存储层\ncore/ · net/ · bus/ · data_engine/ · market/ · store/ · vault/ · accounts/ · portable.rs · logging.rs"]
+    subgraph L4["4 · 基础设施与便携持久化（./data）"]
+        direction LR
+        NET["网络与盘口\nHTTP/2 · ring TLS\nRealtimeEngine"]:::infra
+        STORE["内存与总线\nEventBus · OrderStore\nMarketCatalog · Sync"]:::infra
+        DISK["存储与安全\nSQLite WAL (6 表)\nVault AES-256-GCM"]:::infra
+    end
 
-    UI <--> IPC
-    IPC --> STRAT
-    IPC --> EXEC
-    IPC --> INFRA
-    STRAT --> EXEC
-    EXEC --> VENUE
-    STRAT --> INFRA
-    EXEC --> INFRA
-    VENUE --> INFRA
+    L1 <--> IPC
+    IPC --> L2
+    EXEC --> L3
+    L3 --> NET
+    L2 --> STORE
+    STORE --> DISK
 ```
 
 ### 各层职责边界
 
 | 层级 | 源码路径 | 核心职责 |
 | --- | --- | --- |
-| **前端展示层** | `src/pages/{DataPage, AccountPage, TradingPage, StrategyPage, SystemPage}.tsx`、`src/store/*`、`src/lib/tauri.ts` | 5 个业务页面（另含 `UiShowcasePage.tsx` 开发预览）、Zustand 状态管理、订阅 5 个后端事件与调用 32 个 IPC 命令；从不直连外部交易所。 |
-| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, instant, premium}.rs` | 定义 `StrategySchema` / `StrategyFieldSchema` 驱动表单渲染；`guard.rs` 负责盘前就绪闸门（`check_ready`）；`runner.rs` 按 200ms 轮询已启用策略，支持 `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动选币、24h 滚动窗口录制、内置孤腿平仓（`rescue.rs`）与单策略连续失败自动停用（`record_strategy_outcome`）。 |
-| **执行路由层** | `src-tauri/src/execution/{mod, maker}.rs` | 统一收口手动与策略下单：`place_order` / `cancel_order` / `sync_open_orders` / `ensure_leverage` 及 `maker::place_maker_then_hedge`；内联执行非可配置硬安全不变量（连接态、盘口新鲜度、Decimal tick/step 与最小名义额、防重复 `Unresolved`）并维护 `OrderStore`。 |
-| **交易所插件层** | `src-tauri/src/venues/{mod, common, hyperliquid, lighter, asterdex, arcus}` | 统一 `Venue` 与 `ExchangeAdapter` trait 注册表（`venues::all()`），封装 6 所的凭证校验、签名、目录拉取、盘口流解析、账户同步与下单/撤单/查单/调杠杆协议。 |
-| **基础设施与存储层** | `core/`、`net/`、`bus/`、`data_engine/`、`market/`、`store/`、`vault/`、`accounts/`、`portable.rs`、`logging.rs` | 统一领域类型与盘口数学（`core/`）、可热重置代理的共享 HTTP/WS 传输（`net/`）、广播事件总线（`bus/`）、按需引用计数 WS 引擎与 SQLite WAL 引擎（`data_engine/`）、目录缓存与账户同步对账（`market/`）、订单/账户/合约存储（`store/`）、AES-256-GCM 凭证库（`vault/`）、账户服务（`accounts/`）、便携目录与 panic/滚动日志（`portable.rs`、`logging.rs`）。 |
+| **前端展示层** | `src/pages/{DataPage, AccountPage, TradingPage, StrategyPage, SystemPage}.tsx`、`src/store/*`、`src/components/ui/*` | 5 个业务页面、Zustand 状态管理、全站左对齐 `DataTable` + `<SplitPair>`、订阅 5 个后端事件与调用 32 个 IPC 命令；详阅 [docs/FRONTEND.md](./docs/FRONTEND.md)。 |
+| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, instant, premium}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动选币、24h 内存环形中轴缓存、内置孤腿平仓（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
+| **执行路由层** | `src-tauri/src/execution/{mod, maker}.rs` | 统一收口手动与策略下单：`place_order` / `cancel_order` / `sync_open_orders` / `ensure_leverage` 及 `maker::place_maker_then_hedge`（`OrderStore` `Notify` <0.1ms 唤醒）；内联执行硬安全不变量与 Taker/Maker 方向精度对齐。 |
+| **交易所插件层** | `src-tauri/src/venues/{mod, common, hyperliquid, lighter, asterdex, arcus}` | 统一 `Venue` 与 `ExchangeAdapter` trait 注册表（`venues::all()`），6 家交易所全面支持开平仓、原生止盈止损触发单与调杠杆；详阅 [docs/VENUES.md](./docs/VENUES.md)。 |
+| **基础设施与存储层** | `core/`、`net/`、`bus/`、`data_engine/`、`market/`、`store/`、`vault/`、`accounts/`、`portable.rs`、`logging.rs` | `mimalloc` + `ring` TLS + HTTP/2 保活、Owner 集合幂等 WS 引擎、O(1) `EventBus`/`OrderStore`/`MarketCatalog`/`SyncManager`、SQLite WAL（6 表 + 异步订单历史写线程）、`VaultStore` 与 `ShutdownBarrier`；详阅 [docs/BACKEND.md](./docs/BACKEND.md)。 |
 
 ---
 
 ## 2. 端到端数据流
 
-### 2.1 行情数据流（`<8ms` 搜索 + 按需实时盘口）
+### 2.1 行情与盘口数据流（`<8ms` 搜索 + 33ms UI 合并）
 
 ```mermaid
 flowchart LR
-    V_REST["6 所批量 REST\n启动 + 10s 报价预热 + 12h 目录"] --> CAT["MarketCatalog\nmarket/catalog.rs"]
-    CAT -->|"静态 Instrument"| DB[("SQLite instruments")]
-    CAT -->|"CatalogUpdated"| BUS["EventBus (4096)\nbus/mod.rs"]
-    CAT -->|"内存零网络检索 (<8ms)"| UI_DATA["DataPage 搜索 / rank_common_symbols"]
+    classDef src fill:#221c2e,stroke:#a371f7,stroke-width:1.5px,color:#e6edf3
+    classDef core fill:#13231d,stroke:#3fb68b,stroke-width:1.5px,color:#e6edf3
+    classDef ui fill:#161b22,stroke:#58a6ff,stroke-width:1.5px,color:#e6edf3
+    classDef db fill:#1e1c16,stroke:#d29922,stroke-width:1.5px,color:#e6edf3
 
-    V_WS["交易所盘口 WS\n(按需每品种 1 Task)"] --> RT["RealtimeEngine\ndata_engine/realtime.rs\nui ∪ refcount(pinned)"]
-    RT -->|"AppEvent::Book"| BUS
-    BUS -->|"market://book"| UI_DATA
+    REST["6 所批量 REST\n10s 报价预热 · 12h 目录"]:::src --> CAT["MarketCatalog\n内存 O(1) 索引"]:::core
+    CAT --> DB[("SQLite\ninstruments")]:::db
+    CAT -->|"内存检索 (<8ms)"| UI["前端 UI\nDataPage · Trading"]:::ui
+
+    WS["6 所公有 WS\n实时 L2 盘口"]:::src --> RT["RealtimeEngine\nui ∪ owners(pinned)"]:::core
+    RT -->|"Arc<OrderBook>"| BUS["EventBus\nO(1) get_book"]:::core
+    BUS -->|"零延迟直读"| STRAT["策略 / 执行内核"]:::core
+    BUS -->|"33ms Latest-Wins"| UI
 ```
 
-- **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，立即派生 10s 定时循环调用 `catalog.refresh_quotes(&all_ids, false)`（每所独立异步互斥锁 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。`search_market_info` 直接读内存返回（`<8ms`）；Top-5 行若缺少 BBO 且 WS 陈旧，立即后台触发 `merge_enriched`（无人工 5s 延迟）。
-- **按需引用计数 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>`（Data 页视图）与 `pinned: HashMap<StreamKey, usize>`（策略腿/下单前固定，引用计数防止多策略共享同一品种时提前断流）。断线按 2s→30s 指数退避重连，重连后自动触发 `sync.reconcile_exchange`；无帧超过 `STREAM_STALE_MS`（5s）视为陈旧。
+- **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，派生 10s 定时循环调用 `catalog.refresh_quotes`（每所独立互斥 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。
+- **Owner 集合幂等 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>` 与 `pinned: HashMap<StreamKey, HashSet<String>>`（按策略/订单所有者去重，杜绝引用计数泄漏）；`wait_for_first_frame` 走 `Notify`（<1ms 唤醒）；`EventBus` 转发前端时按 33ms（30fps）Latest-Wins 合并，策略内核零延迟直读。
 
 ### 2.2 账户数据流
 

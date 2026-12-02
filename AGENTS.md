@@ -87,20 +87,22 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
    - 账户新增/编辑采用**居中 `Modal`**，草稿持久化在 `useAccountUiStore`。
 5. **系统页（`SystemPage.tsx`）**：
    - **无顶部工具栏**，直接展示代理配置、日志与关于信息（版本号与 `./data` 路径取自 `getAppInfo()`）。
-6. **成对数值对齐与极简表单规范**：
-   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（`grid-cols-[1fr_auto_1fr]` + `tabular-nums`），确保 `/` 永不左右跳动。
+6. **成对数值对齐、全左对齐表格与极简表单规范**：
+   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中 `/` + `tabular-nums`），确保 `/` 永不左右跳动且贴紧单元格左缘。
    - **禁止**在页面底部或弹窗内堆砌冗长的多行说明段落；默认值与输入提示一律放进输入框 `placeholder`。
-   - 表格表头与单元格默认**左对齐**（数值使用 `tabular-nums`），仅操作列右对齐；禁止拖拽调整列宽。
+   - **全站表格 100% 左对齐（编译期锁死）**：`DataTable` 已彻底删除 `aligns` 参数，禁止重新引入右对齐/居中混排或表头拖拽调列宽。
    - **严禁渲染未打通后端的假开关/伪选项**（如市价/限价切换等），所有 UI 控件必须端到端贯穿至交易所适配器生效。
+7. **7 份文档同步规则**：
+   - 改动架构、IPC、前端规范、后端模块、策略参数或交易所能力时，必须同步更新对应的文档（`README.md`、`ARCHITECTURE.md`、`AGENTS.md`、`docs/{FRONTEND,BACKEND,STRATEGIES,VENUES}.md`），禁止留存过时文档。
 
 ---
 
 ## 4. 标准扩展配方
 
 ### 4.1 新增交易所（2 步）
-1. 在 `src-tauri/src/venues/<dex>/` 下实现 `Venue` 与 `ExchangeAdapter`（目录解析、认证签名、REST/WS、下单/撤单/`set_leverage`，写路径用 `net::send_write`，精度格式化用 `venues::common::format_f64_decimal`，准确声明 `VenueCapabilities`）。
+1. 在 `src-tauri/src/venues/<dex>/` 下实现 `Venue` 与 `ExchangeAdapter`（目录解析、认证签名、REST/WS、下单/撤单/原生触发单/`set_leverage`，写路径用 `net::send_write`，精度格式化用 `venues::common::format_f64_decimal`，准确声明 `VenueCapabilities`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态切片中注册该 `Venue`（1 行）；前端账户表单、能力标签与品种搜索自动通过 `get_venue_schemas` 生效。
 
 ### 4.2 新增策略（2 步）
-1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试。
-2. 在 `src-tauri/src/strategy/mod.rs` 的 `strategy_schemas()` 中注册 `StrategySchema`（前端策略表单自动按 schema 渲染），并在 `src-tauri/src/strategy/runner.rs` 的 `run_round` 中接入调度分支（复用 `guard::check_ready` 与 `rescue::check_holding_orphan`）。
+1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试 / `proptest`。
+2. 在 `src-tauri/src/strategy/runner.rs` 的 `run_round` 中接入调度分支（复用 `guard::check_ready` 与 `rescue::check_holding_orphan`），并在前端 `StrategyEditor.tsx` 暴露对应参数面板。

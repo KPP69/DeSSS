@@ -82,12 +82,19 @@ cargo test --manifest-path src-tauri/Cargo.toml    # Rust 后端单元测试
 ### CI 便携版产物
 
 推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
-- **Linux (`check-linux`)**：前端 `npm run build` + 后端 `cargo check` 与 `cargo test`。
-- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`，上传 Artifact **`DeSSS-windows-portable`**（包含 `desss.exe` 与 `data/.keep`）。
+- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports` 与 `cargo test`（含 21 族 `proptest`）。
+- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `thin LTO`），上传 Artifact **`DeSSS-windows-portable`**。
 
 ---
 
-## 文档导航
+## 文档导航（共 7 份，与源码 1:1 同步）
 
-- 架构设计与模块职责：[ARCHITECTURE.md](./ARCHITECTURE.md)
-- 协作与开发规范：[AGENTS.md](./AGENTS.md)
+| 文档 | 内容 |
+|---|---|
+| [README.md](./README.md) | 项目总览、功能矩阵、目录结构与构建说明 |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | 系统四层架构图、端到端数据流、持久化与 32 个 IPC 契约 |
+| [AGENTS.md](./AGENTS.md) | 面向 AI 与开发者的不可违背不变量、UI 规范与扩展配方 |
+| [docs/FRONTEND.md](./docs/FRONTEND.md) | 前端设计哲学、5 页面交互、组件规范、性能优化与前端属性测试 |
+| [docs/BACKEND.md](./docs/BACKEND.md) | Rust 后端模块分层、网络/锁/存储架构、安全与 CI 门禁 |
+| [docs/STRATEGIES.md](./docs/STRATEGIES.md) | 两大策略数学公式、全量原始参数、Auto 锁币与内置孤腿平仓 |
+| [docs/VENUES.md](./docs/VENUES.md) | 6 家永续 DEX 协议契约、全能力矩阵、防坑要点与新所接入配方 |
