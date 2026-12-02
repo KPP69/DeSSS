@@ -26,6 +26,10 @@ pub mod instant;
 pub mod premium;
 pub mod rescue;
 pub mod runner;
+#[cfg(test)]
+mod sim_props;
+#[cfg(test)]
+pub(crate) mod testkit;
 pub mod spread;
 
 /// One leg of a spread: which account, on which exchange, which
@@ -51,86 +55,20 @@ fn default_profit_close_pct() -> f64 {
     100.0
 }
 
-/// One configurable field in a strategy's schema (rendered dynamically
-/// by the Strategy Drawer).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StrategyFieldSchema {
-    pub key: String,
-    pub label: String,
-    pub group: String,
-    /// `"number"` | `"boolean"`.
-    pub field_type: String,
-    pub default_value: serde_json::Value,
-    pub unit: Option<String>,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub optional: bool,
-    pub hint: Option<String>,
+fn default_inventory_scale_bps() -> f64 {
+    10.0
 }
 
-/// Self-describing strategy plugin metadata (StrategyPage renders
-/// strategy-specific signal fields from this list).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StrategySchema {
-    pub kind: String,
-    pub name: String,
-    pub description: String,
-    pub supports_calibration: bool,
-    pub fields: Vec<StrategyFieldSchema>,
+fn default_inventory_floor_frac() -> f64 {
+    0.5
 }
 
-/// Built-in strategy schemas (`spread` and `spread_instant`).
-pub fn strategy_schemas() -> Vec<StrategySchema> {
-    let num = |key: &str,
-               label: &str,
-               group: &str,
-               default: f64,
-               unit: Option<&str>,
-               min: Option<f64>,
-               max: Option<f64>,
-               optional: bool,
-               hint: Option<&str>| StrategyFieldSchema {
-        key: key.to_string(),
-        label: label.to_string(),
-        group: group.to_string(),
-        field_type: "number".to_string(),
-        default_value: serde_json::json!(default),
-        unit: unit.map(str::to_string),
-        min,
-        max,
-        optional,
-        hint: hint.map(str::to_string),
-    };
-    vec![
-        StrategySchema {
-            kind: "spread".to_string(),
-            name: "价差均值回归".to_string(),
-            description: "监控双腿盘口溢价，偏离中轴并持续设定时间后双腿 IOC 同步开平仓。".to_string(),
-            supports_calibration: true,
-            fields: vec![
-                num("midlineBps", "中轴溢价", "signal", 0.0, Some("bps"), None, None, false, Some("手动模式可先录数据校准；自动模式由 24h 滚动中位数自动计算")),
-                num("upperBps", "上轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("卖 A 买 B 触发阈值（不含手续费）")),
-                num("lowerBps", "下轨带宽", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("买 A 卖 B 触发阈值（不含手续费）")),
-                num("persistSec", "持续时间", "signal", 0.0, Some("秒"), Some(0.0), None, false, Some("信号需连续保持该时长才触发")),
-                num("takeFraction", "吃单比例", "signal", 0.5, None, Some(0.01), Some(1.0), false, Some("按盘口可成交深度的该比例下单")),
-            ],
-        },
-        StrategySchema {
-            kind: "spread_instant".to_string(),
-            name: "即时价差套利".to_string(),
-            description: "A 腿 Post-Only 挂单，成交后 B 腿立即 IOC 对冲吃单。".to_string(),
-            supports_calibration: false,
-            fields: vec![
-                num("enterBps", "触发净价差", "signal", 10.0, Some("bps"), Some(0.1), None, false, Some("扣除双腿手续费后的最小套利空间")),
-                num("fillTimeoutMs", "挂单超时", "signal", 1500.0, Some("ms"), Some(100.0), None, false, Some("Post-Only 挂单最长等待时间，超时即撤")),
-                num("slippageBps", "对冲滑点保护", "signal", 50.0, Some("bps"), Some(0.0), None, false, Some("B 腿 IOC 对冲的最大滑点容忍")),
-                num("sizeBase", "单次数量（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按保证金 × 杠杆 / 价格自动换算")),
-                num("maxPositionBase", "最大持仓（可选）", "signal", 0.0, None, Some(0.0), None, true, Some("留 0 则按配对数 × 单次数量自动计算")),
-            ],
-        },
-    ]
+fn default_leg_slippage_bps() -> f64 {
+    50.0
+}
+
+fn default_hedge_slippage_bps() -> f64 {
+    20.0
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
@@ -184,17 +122,27 @@ pub struct SpreadParams {
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
     pub max_consecutive_failures: u32,
+    /// Inventory skew max penalty (bps) added to opening/adding threshold at full cap.
+    #[serde(default = "default_inventory_scale_bps")]
+    pub inventory_scale_bps: f64,
+    /// Utilization fraction above which inventory skew starts ramping (0..1).
+    #[serde(default = "default_inventory_floor_frac")]
+    pub inventory_floor_frac: f64,
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 50).
+    #[serde(default = "default_leg_slippage_bps")]
+    pub leg_slippage_bps: f64,
+    /// Starting slippage (bps) for orphan-leg rescue ladder.
+    #[serde(default = "default_hedge_slippage_bps")]
+    pub hedge_slippage_bps: f64,
+    /// Minimum seconds between filled rounds (0 = no cooldown).
+    #[serde(default)]
+    pub cooldown_sec: f64,
 }
 
 impl SpreadParams {
     /// Per-order notional cap for one leg (one pair): margin * leverage.
     pub fn per_order_notional(&self, leverage: f64) -> f64 {
         self.margin_per_leg_usd * leverage
-    }
-
-    /// Per-leg total notional cap: margin * leverage * pairs.
-    pub fn per_leg_notional_cap(&self, leverage: f64) -> f64 {
-        self.margin_per_leg_usd * leverage * self.pairs
     }
 
     pub fn effective_fee_a(&self) -> f64 {
@@ -277,6 +225,9 @@ pub struct StrategyStats {
     pub profit_taken: bool,
     pub consecutive_failures: u32,
     pub status_note: Option<String>,
+    /// Book timestamp of the last filled trade; the next round requires
+    /// strictly newer books (`book.ts > last_trade_ts`).
+    pub last_trade_ts: Option<i64>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -381,6 +332,11 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.pairs, "pairs"),
         (p.profit_target_pct, "profit_target_pct"),
         (p.profit_close_pct, "profit_close_pct"),
+        (p.inventory_scale_bps, "inventory_scale_bps"),
+        (p.inventory_floor_frac, "inventory_floor_frac"),
+        (p.leg_slippage_bps, "leg_slippage_bps"),
+        (p.hedge_slippage_bps, "hedge_slippage_bps"),
+        (p.cooldown_sec, "cooldown_sec"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
@@ -434,6 +390,18 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if !(p.profit_close_pct > 0.0 && p.profit_close_pct <= 100.0) {
         return Err("平仓比例必须在 (0, 100] 之间".to_string());
     }
+    if p.inventory_scale_bps < 0.0 {
+        return Err("inventory_scale_bps 不能小于 0".to_string());
+    }
+    if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
+        return Err("inventory_floor_frac 必须在 [0, 1] 之间".to_string());
+    }
+    if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
+        return Err("滑点保护 bps 不能小于 0".to_string());
+    }
+    if p.cooldown_sec < 0.0 {
+        return Err("cooldown_sec 不能小于 0".to_string());
+    }
     Ok(())
 }
 
@@ -446,10 +414,25 @@ fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
         (p.fee_taker_bps, "fee_taker_bps"),
         (p.fill_timeout_ms, "fill_timeout_ms"),
         (p.slippage_bps, "slippage_bps"),
+        (p.cooldown_sec, "cooldown_sec"),
+        (p.hedge_slippage_bps, "hedge_slippage_bps"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
         }
+    }
+    for (opt, name) in [
+        (p.long_threshold_bps, "long_threshold_bps"),
+        (p.short_threshold_bps, "short_threshold_bps"),
+    ] {
+        if let Some(v) = opt {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{name} 必须为非负有限数值"));
+            }
+        }
+    }
+    if p.cooldown_sec < 0.0 || p.hedge_slippage_bps < 0.0 {
+        return Err("cooldown_sec 与 hedge_slippage_bps 不能小于 0".to_string());
     }
     if p.size_base < 0.0 {
         return Err("size_base 不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
@@ -663,10 +646,12 @@ pub fn disable_all_strategies_in_db(
     let mut list = load_strategies(db)?;
     let mut count = 0usize;
     let mut to_release = Vec::new();
+    let mut owners = Vec::new();
     for inst in &mut list {
         if inst.enabled {
             inst.enabled = false;
             count += 1;
+            owners.push(format!("strategy:{}", inst.id));
             if !inst.leg_a.symbol.is_empty() {
                 to_release.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
             }
@@ -677,6 +662,9 @@ pub fn disable_all_strategies_in_db(
     }
     if count > 0 {
         store_strategies(db, &list)?;
+        for owner in owners {
+            streams.release_all_for(&owner);
+        }
         if !to_release.is_empty() {
             streams.release_pinned(to_release);
         }
@@ -717,6 +705,7 @@ pub fn delete_strategy(
     };
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
+    streams.release_all_for(&format!("strategy:{id}"));
     streams.release_pinned(vec![
         (
             removed.leg_a.exchange_id.clone(),
@@ -770,369 +759,9 @@ pub fn list_strategy_views(
 }
 
 #[cfg(test)]
-pub(crate) mod testkit {
-    //! One configurable fake adapter shared by the strategy tests:
-    //! it records placements / cancels, answers open-orders and
-    //! cloid queries from what was placed, and can be told to fail a
-    //! leg, report a wrong coin, or fill a fraction of each order.
-    //! No network, no real exchange.
-
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Mutex;
-
-    use async_trait::async_trait;
-
-    use super::instant::InstantParams;
-    use super::{LegRef, SaveStrategyInput, SpreadParams};
-    use crate::core::error::{VenueError, VenueResult};
-    use crate::core::types::{Balance, Order, OrderInfo, OrderRequest, OrderStatus, Position};
-    use crate::venues::ExchangeAdapter;
-
-    pub struct FakeStrategyAdapter {
-        pub id: String,
-        pub placed: Mutex<Vec<OrderRequest>>,
-        pub cancels: Mutex<Vec<(String, String)>>,
-        pub fail_accounts: Mutex<HashSet<String>>,
-        pub wrong_coin_accounts: Mutex<HashSet<String>>,
-        /// account_id -> fraction of the placed quantity that fills
-        /// (0 = resting Open, 1 = fully Filled, between = partial).
-        pub fill_fraction: Mutex<HashMap<String, f64>>,
-        /// Next exchange order id. D10: the execution ledger dedups
-        /// fills by oid, so a double that hands every order the same
-        /// oid would make a close look like a replay of the entry.
-        /// Real oids are unique per order; the fake is too.
-        next_oid: Mutex<u64>,
-    }
-
-    impl FakeStrategyAdapter {
-        pub fn new(id: &str) -> Self {
-            Self {
-                id: id.to_string(),
-                placed: Mutex::new(Vec::new()),
-                cancels: Mutex::new(Vec::new()),
-                fail_accounts: Mutex::new(HashSet::new()),
-                wrong_coin_accounts: Mutex::new(HashSet::new()),
-                fill_fraction: Mutex::new(HashMap::new()),
-                next_oid: Mutex::new(1001),
-            }
-        }
-
-        fn fraction(&self, account_id: &str) -> f64 {
-            self.fill_fraction
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(account_id)
-                .copied()
-                .unwrap_or(0.0)
-        }
-
-        fn placed_req(&self, cloid: &str) -> Option<OrderRequest> {
-            self.placed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .find(|r| r.client_order_id.as_deref() == Some(cloid))
-                .cloned()
-        }
-    }
-
-    #[async_trait]
-    impl ExchangeAdapter for FakeStrategyAdapter {
-        fn id(&self) -> &str {
-            &self.id
-        }
-        fn name(&self) -> &str {
-            "Fake Strategy Venue"
-        }
-        async fn connect(&self) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn disconnect(&self) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-            Ok(vec![])
-        }
-        async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-            Ok(vec![])
-        }
-        async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>> {
-            let wrong = self
-                .wrong_coin_accounts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(account_id);
-            Ok(self
-                .placed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|r| r.account_id == account_id)
-                .map(|r| Order {
-                    order_id: "1001".to_string(),
-                    client_order_id: r.client_order_id.clone().unwrap_or_default(),
-                    exchange_id: r.exchange_id.clone(),
-                    account_id: r.account_id.clone(),
-                    symbol: if wrong {
-                        "ETH".to_string()
-                    } else {
-                        r.symbol.clone()
-                    },
-                    side: r.side.clone(),
-                    order_type: r.order_type.clone(),
-                    quantity: r.quantity,
-                    price: r.price,
-                    status: OrderStatus::Open,
-                    ts: 0,
-                    trigger_px: r.trigger_px,
-                    tpsl: r.tpsl.clone(),
-                })
-                .collect())
-        }
-        async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
-            // Record the attempt before the outcome: tests assert
-            // that a rejected leg was still attempted.
-            self.placed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(req.clone());
-            if self
-                .fail_accounts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&req.account_id)
-            {
-                return Err(VenueError::rejected("模拟拒单".to_string()));
-            }
-            let fraction = self.fraction(&req.account_id);
-            // A fill is reported by the return itself (D10): the
-            // Filled order carries the filled size in quantity, so
-            // the engine applies it without a query. A resting order
-            // stays Open. A trigger order always rests on placement
-            // — it never fills at once, whatever the fraction says
-            // (filling one would also corrupt the live position
-            // snapshot via the reconcile path).
-            let status = if req.trigger_px.is_some() {
-                OrderStatus::Open
-            } else if fraction > 0.0 {
-                OrderStatus::Filled
-            } else {
-                OrderStatus::Open
-            };
-            // D10: a Filled return carries the FILL in quantity
-            // (filled size, not the request) — a partial fill
-            // reports only what filled. A resting order keeps the
-            // requested qty.
-            let quantity = if status == OrderStatus::Filled {
-                req.quantity * fraction
-            } else {
-                req.quantity
-            };
-            let oid = {
-                let mut n = self.next_oid.lock().unwrap_or_else(|e| e.into_inner());
-                let oid = *n;
-                *n += 1;
-                oid
-            };
-            Ok(Order {
-                order_id: oid.to_string(),
-                client_order_id: req.client_order_id.clone().unwrap_or_default(),
-                exchange_id: req.exchange_id.clone(),
-                account_id: req.account_id.clone(),
-                symbol: req.symbol.clone(),
-                side: req.side.clone(),
-                order_type: req.order_type.clone(),
-                quantity,
-                price: req.price,
-                status,
-                ts: 0,
-                trigger_px: req.trigger_px,
-                tpsl: req.tpsl.clone(),
-            })
-        }
-        async fn cancel_order(
-            &self,
-            account_id: &str,
-            order_id: &str,
-            symbol: &str,
-        ) -> VenueResult<()> {
-            self.cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((order_id.to_string(), symbol.to_string()));
-            let _ = account_id;
-            Ok(())
-        }
-        async fn query_order_by_cloid(
-            &self,
-            account_id: &str,
-            cloid: &str,
-        ) -> VenueResult<OrderInfo> {
-            let Some(req) = self.placed_req(cloid) else {
-                return Err(VenueError::rejected(
-                    crate::core::error::UNKNOWN_OID.to_string(),
-                ));
-            };
-            let fraction = self.fraction(account_id);
-            let filled = if req.trigger_px.is_some() {
-                0.0
-            } else {
-                req.quantity * fraction
-            };
-            let status = if req.trigger_px.is_some() {
-                OrderStatus::Open
-            } else if fraction >= 1.0 {
-                OrderStatus::Filled
-            } else if fraction > 0.0 {
-                OrderStatus::PartiallyFilled
-            } else {
-                OrderStatus::Open
-            };
-            Ok(OrderInfo {
-                order_id: "1001".to_string(),
-                client_order_id: cloid.to_string(),
-                exchange_id: req.exchange_id.clone(),
-                account_id: req.account_id.clone(),
-                symbol: req.symbol.clone(),
-                side: req.side.clone(),
-                order_type: req.order_type.clone(),
-                status,
-                price: req.price,
-                quantity: req.quantity,
-                filled_quantity: filled,
-                remaining_quantity: req.quantity - filled,
-                average_fill_price: req.price,
-                error: None,
-                trigger_px: req.trigger_px,
-                tpsl: req.tpsl.clone(),
-                origin: "manual".to_string(),
-                created_at: 0,
-                updated_at: 0,
-            })
-        }
-        async fn query_order_by_oid(&self, _account_id: &str, _oid: u64) -> VenueResult<OrderInfo> {
-            Err(VenueError::rejected(
-                crate::core::error::UNKNOWN_OID.to_string(),
-            ))
-        }
-    }
-
-    /// A temp SQLite db for the strategy store tests (its own temp
-    /// dir; the caller drops the dir when done, or leaves it to the
-    /// OS temp cleaner).
-    pub fn temp_db() -> (
-        std::sync::Arc<crate::data_engine::DataEngine>,
-        std::path::PathBuf,
-    ) {
-        let root =
-            std::env::temp_dir().join(format!("desss-strategy-test-{}", uuid::Uuid::new_v4()));
-        let data = root.join("data");
-        let paths = crate::portable::PortablePaths {
-            root: root.clone(),
-            data_dir: data.clone(),
-            db_path: data.join("desss.db"),
-            log_dir: data.join("logs"),
-            vault_key_path: data.join("vault.key"),
-            vault_enc_path: data.join("vault.enc"),
-        };
-        let db =
-            std::sync::Arc::new(crate::data_engine::DataEngine::open(paths).expect("open temp db"));
-        (db, root)
-    }
-
-    pub fn account_row(id: &str, exchange_id: &str) -> crate::store::accounts::AccountRow {
-        crate::store::accounts::AccountRow {
-            id: id.to_string(),
-            label: id.to_string(),
-            exchange_id: exchange_id.to_string(),
-            masked_identifier: "0x…".to_string(),
-            created_at: 0,
-            updated_at: 0,
-            status: "connected".to_string(),
-            credential_configured: true,
-        }
-    }
-
-    pub fn params() -> SpreadParams {
-        SpreadParams {
-            midline_bps: 0.0,
-            upper_bps: 10.0,
-            lower_bps: 10.0,
-            persist_sec: 0.0,
-            take_fraction: 1.0,
-            max_notional_usd: 5000.0,
-            fee_bps_a: 0.0,
-            fee_bps_b: 0.0,
-            fee_a_bps: None,
-            fee_b_bps: None,
-            tp_bps: 0.0,
-            sl_bps: 0.0,
-            margin_per_leg_usd: 5000.0,
-            leverage_a: 1.0,
-            leverage_b: 1.0,
-            pairs: 1.0,
-            profit_target_pct: 0.0,
-            profit_close_pct: 100.0,
-            max_consecutive_failures: 3,
-        }
-    }
-
-    pub fn input() -> SaveStrategyInput {
-        SaveStrategyInput {
-            id: None,
-            kind: "spread".to_string(),
-            mode: "manual".to_string(),
-            leg_a: LegRef {
-                account_id: "acc-a".to_string(),
-                exchange_id: "hyperliquid".to_string(),
-                symbol: "BTC".to_string(),
-            },
-            leg_b: LegRef {
-                account_id: "acc-b".to_string(),
-                exchange_id: "entropy".to_string(),
-                symbol: "io:BTC".to_string(),
-            },
-            params: params(),
-            instant_params: None,
-            enabled: true,
-            record_only: false,
-        }
-    }
-
-    pub fn instant_params() -> InstantParams {
-        InstantParams {
-            size_base: 0.05,
-            max_position_base: 0.2,
-            enter_bps: 10.0,
-            fee_maker_bps: 3.0,
-            fee_taker_bps: 3.0,
-            fill_timeout_ms: 1500.0,
-            slippage_bps: 50.0,
-        }
-    }
-
-    pub fn instant_input() -> SaveStrategyInput {
-        let mut i = input();
-        i.kind = "spread_instant".to_string();
-        i.instant_params = Some(instant_params());
-        i
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bus::EventBus;
-    use crate::data_engine::realtime::RealtimeEngine;
-    use crate::market::catalog::MarketCatalog;
-    use crate::market::sync::SyncManager;
-    use std::sync::Arc;
 
     fn connected_sync(db: &DataEngine) -> Arc<SyncManager> {
         let sync = Arc::new(SyncManager::new());
@@ -1389,8 +1018,6 @@ mod tests {
         p.pairs = 2.0;
         assert!((p.per_order_notional(p.leverage_a) - 1000.0).abs() < 1e-12);
         assert!((p.per_order_notional(p.leverage_b) - 500.0).abs() < 1e-12);
-        assert!((p.per_leg_notional_cap(p.leverage_a) - 2000.0).abs() < 1e-12);
-        assert!((p.per_leg_notional_cap(p.leverage_b) - 1000.0).abs() < 1e-12);
     }
 
     /// §二-14: an old config (max_notional_usd only, no new fields)
@@ -1414,29 +1041,6 @@ mod tests {
         assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
         let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
         assert!(raw.contains("marginPerLegUsd"), "{raw}");
-    }
-
-    #[test]
-    fn strategy_schemas_exposes_spread_and_instant_without_skew() {
-        let schemas = strategy_schemas();
-        assert_eq!(schemas.len(), 2);
-        let spread = schemas.iter().find(|s| s.kind == "spread").unwrap();
-        assert!(spread.supports_calibration);
-        let instant = schemas.iter().find(|s| s.kind == "spread_instant").unwrap();
-        assert!(!instant.supports_calibration);
-        for s in &schemas {
-            assert!(
-                s.fields.iter().all(|f| {
-                    let k = f.key.as_str();
-                    !k.to_lowercase().contains("skew")
-                        && !matches!(
-                            k,
-                            "tpBps" | "slBps" | "profitTargetPct" | "profitClosePct"
-                        )
-                }),
-                "no inventory skew, tp/sl, or profit-target fields in strategy_schemas"
-            );
-        }
     }
 
     #[tokio::test]

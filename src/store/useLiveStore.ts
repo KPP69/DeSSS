@@ -9,6 +9,22 @@ import type { AccountLive, OrderBook, OrderInfo } from "../lib/types";
  */
 const BOOK_FLUSH_MS = 250;
 
+/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
+export function mergeBookUpdate(
+  prev: OrderBook | undefined,
+  next: OrderBook,
+): OrderBook {
+  if (
+    next.bids.length === 0 &&
+    next.asks.length === 0 &&
+    prev != null &&
+    (prev.bids.length > 0 || prev.asks.length > 0)
+  ) {
+    return { ...prev, ts: next.ts };
+  }
+  return next;
+}
+
 type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
@@ -27,9 +43,15 @@ export const useLiveStore = create<S>((set) => {
   const flush = () => {
     timer = null;
     if (pending.size === 0) return;
-    const next = pending;
+    const batch = pending;
     pending = new Map();
-    set((s) => ({ books: { ...s.books, ...Object.fromEntries(next) } }));
+    set((s) => {
+      const nextBooks = { ...s.books };
+      batch.forEach((book, key) => {
+        nextBooks[key] = mergeBookUpdate(nextBooks[key], book);
+      });
+      return { books: nextBooks };
+    });
   };
   return {
     live: {},
@@ -44,18 +66,11 @@ export const useLiveStore = create<S>((set) => {
         return { live };
       }),
     setBook: (b) => {
-      pending.set(`${b.adapterId}:${b.symbol}`, b);
+      const key = `${b.adapterId}:${b.symbol}`;
+      pending.set(key, mergeBookUpdate(pending.get(key), b));
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
     pushOrderUpdate: (o) =>
       set((s) => ({ ordersVersion: s.ordersVersion + 1, lastOrderUpdate: o })),
   };
 });
-
-export function latencyTone(latencyMs: number | null, status: string): "online" | "warn" | "danger" | "offline" {
-  if (status !== "connected") return status === "connecting" ? "warn" : "offline";
-  if (latencyMs === null) return "warn";
-  if (latencyMs < 200) return "online";
-  if (latencyMs < 1000) return "warn";
-  return "danger";
-}

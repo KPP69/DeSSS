@@ -239,11 +239,28 @@ pub fn set_test_tls_roots(roots: Vec<rustls::pki_types::CertificateDer<'static>>
         .extend(roots);
 }
 
+#[cfg(not(test))]
+static TLS_CLIENT_CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+    std::sync::OnceLock::new();
+
+fn shared_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    #[cfg(not(test))]
+    {
+        TLS_CLIENT_CONFIG
+            .get_or_init(|| std::sync::Arc::new(tls_client_config()))
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(tls_client_config())
+    }
+}
+
 async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     host: &str,
 ) -> Result<tokio_rustls::client::TlsStream<S>, String> {
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_client_config()));
+    let connector = tokio_rustls::TlsConnector::from(shared_tls_config());
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("行情地址无效 {host}：{e}"))?;
     connector

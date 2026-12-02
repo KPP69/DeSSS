@@ -1,20 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { Button, Input, Modal } from "../ui";
+import { Button, Input, Modal, SegmentedControl } from "../ui";
+import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
 import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
 import { toast } from "../../store/useToastStore";
 
-/**
- * Protection modal (PR-3.1.1): hang TP/SL trigger orders on a
- * position. Either price may be left empty; both empty clears all
- * protection. Saving first cancels the position's existing manual
- * trigger orders, then rebuilds from the inputs — the explanation
- * line says so. Prices are validated per field against the mark
- * (long: TP above, SL below; short: the reverse); backend failures
- * toast verbatim and keep the modal open.
- */
+/** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
   target,
   openOrders,
@@ -26,43 +19,65 @@ export default function ProtectionModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const [mode, setMode] = useState<"market" | "limit">("market");
   const [tpInput, setTpInput] = useState("");
+  const [tpQtyInput, setTpQtyInput] = useState("");
   const [slInput, setSlInput] = useState("");
+  const [slQtyInput, setSlQtyInput] = useState("");
   const [tpError, setTpError] = useState<string | undefined>(undefined);
+  const [tpQtyError, setTpQtyError] = useState<string | undefined>(undefined);
   const [slError, setSlError] = useState<string | undefined>(undefined);
+  const [slQtyError, setSlQtyError] = useState<string | undefined>(undefined);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Prefill from the position's current protection when a new
-  // target opens; later order-list refreshes never reset the inputs.
   useEffect(() => {
     if (!target) return;
     const prot = protectionFor(target.accountId, target.symbol, openOrders, target);
+    setMode("market");
     setTpInput(prot.tp != null ? String(prot.tp) : "");
     setSlInput(prot.sl != null ? String(prot.sl) : "");
+    setTpQtyInput("");
+    setSlQtyInput("");
     setTpError(undefined);
+    setTpQtyError(undefined);
     setSlError(undefined);
+    setSlQtyError(undefined);
     setNote(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target]);
 
+  const parseQty = (raw: string, maxQty: number): { val: number; err?: string } => {
+    if (raw.trim() === "") return { val: maxQty };
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return { val: maxQty, err: "数量须大于 0" };
+    if (n > maxQty) return { val: maxQty, err: `不能超过 ${fmtQty(maxQty)}` };
+    return { val: n };
+  };
+
   const save = async () => {
     if (!target) return;
+    const maxQty = Math.abs(target.qty);
     const errs = validateProtect(target.side, target.markPrice, tpInput, slInput);
+    const tpQ = tpInput.trim() ? parseQty(tpQtyInput, maxQty) : { val: maxQty };
+    const slQ = slInput.trim() ? parseQty(slQtyInput, maxQty) : { val: maxQty };
     setTpError(errs.tp);
     setSlError(errs.sl);
-    if (errs.tp || errs.sl) return;
+    setTpQtyError(tpQ.err);
+    setSlQtyError(slQ.err);
+    if (errs.tp || errs.sl || tpQ.err || slQ.err) return;
+
     const tpNum = tpInput.trim() === "" ? null : Number(tpInput);
     const slNum = slInput.trim() === "" ? null : Number(slInput);
     setNote(null);
     setBusy(true);
-    const { accountId, symbol, side, qty } = target;
+
+    const { accountId, symbol, side } = target;
     const closeSide = side === "long" ? "sell" : "buy";
-    // How many old protection orders were already cancelled when a
-    // later step fails — the catch reports it, they never come back.
+    const isMarket = mode === "market";
     let cancelled = 0;
+
     try {
-      // "改" = 撤旧 + 建新：先撤该仓位所有手动触发单，再按输入重建。
       const manual = openOrders.filter(
         (o) =>
           o.accountId === accountId &&
@@ -74,9 +89,9 @@ export default function ProtectionModal({
         await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
         cancelled++;
       }
-      for (const [px, tpsl] of [
-        [tpNum, "tp"],
-        [slNum, "sl"],
+      for (const [px, qty, tpsl] of [
+        [tpNum, tpQ.val, "tp"],
+        [slNum, slQ.val, "sl"],
       ] as const) {
         if (px == null) continue;
         await api.placeOrder({
@@ -84,12 +99,13 @@ export default function ProtectionModal({
           symbol,
           side: closeSide,
           orderType: "trigger",
-          quantity: Math.abs(qty),
+          quantity: qty,
           price: px,
           reduceOnly: true,
           triggerPx: px,
           tpsl,
-          isMarket: true,
+          isMarket,
+          triggerIsMarket: isMarket,
         });
       }
       onSaved();
@@ -107,15 +123,11 @@ export default function ProtectionModal({
   return (
     <Modal
       open={target != null}
-      title={
-        target
-          ? `止盈止损 · ${displaySymbol(target.symbol)}（${target.side === "long" ? "多" : "空"} ${Math.abs(target.qty)}）`
-          : "止盈止损"
-      }
+      title="止盈止损"
       onClose={() => {
         if (!busy) onClose();
       }}
-      widthClass="w-[420px]"
+      widthClass="w-[460px]"
       footer={
         <>
           <Button variant="secondary" disabled={busy} onClick={onClose}>
@@ -128,39 +140,82 @@ export default function ProtectionModal({
       }
     >
       {target && (
-        <div className="space-y-3 pb-2">
-          <div className="text-ds-text-2 text-[13px]">
-            现价 {target.markPrice}。
-            {target.side === "long"
-              ? "多仓：止盈价高于现价，止损价低于现价。"
-              : "空仓：止盈价低于现价，止损价高于现价。"}
-            只填一个也可以；两个都留空 = 清除全部保护。保存时先撤掉该仓位全部手动触发单，再按输入重建。
+        <div className="space-y-4 pb-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-base font-semibold text-ds-text-1 num">
+              {displaySymbol(target.symbol)}
+            </span>
+            <SegmentedControl
+              ariaLabel="触发方式"
+              options={[
+                { value: "market", label: "市价" },
+                { value: "limit", label: "限价" },
+              ]}
+              value={mode}
+              onChange={(v) => setMode(v as "market" | "limit")}
+            />
           </div>
-          <label className="block">
-            <span className="text-ds-text-2 text-[13px]">止盈价</span>
-            <Input
-              type="number"
-              inputMode="decimal"
-              placeholder="留空 = 不挂止盈"
-              value={tpInput}
-              disabled={busy}
-              error={tpError}
-              onChange={(e) => setTpInput(e.target.value)}
-            />
-          </label>
-          <label className="block">
-            <span className="text-ds-text-2 text-[13px]">止损价</span>
-            <Input
-              type="number"
-              inputMode="decimal"
-              placeholder="留空 = 不挂止损"
-              value={slInput}
-              disabled={busy}
-              error={slError}
-              onChange={(e) => setSlInput(e.target.value)}
-            />
-          </label>
-          {note && <div className="text-[13px] text-ds-down">{note}</div>}
+
+          <div className="flex items-center gap-6 text-xs text-ds-text-2 num">
+            <span>开仓价 : {fmtPrice(target.entryPrice)}</span>
+            <span>标记价 : {fmtPrice(target.markPrice)}</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-ds-text-2 mb-1">止盈价</label>
+              <Input
+                type="number"
+                inputMode="decimal"
+                placeholder="止盈价格"
+                value={tpInput}
+                disabled={busy}
+                error={tpError}
+                onChange={(e) => setTpInput(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-ds-text-2 mb-1">数量</label>
+              <Input
+                type="number"
+                inputMode="decimal"
+                placeholder="默认全部"
+                value={tpQtyInput}
+                disabled={busy}
+                error={tpQtyError}
+                onChange={(e) => setTpQtyInput(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-ds-text-2 mb-1">止损价</label>
+              <Input
+                type="number"
+                inputMode="decimal"
+                placeholder="止损价格"
+                value={slInput}
+                disabled={busy}
+                error={slError}
+                onChange={(e) => setSlInput(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-ds-text-2 mb-1">数量</label>
+              <Input
+                type="number"
+                inputMode="decimal"
+                placeholder="默认全部"
+                value={slQtyInput}
+                disabled={busy}
+                error={slQtyError}
+                onChange={(e) => setSlQtyInput(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {note && <div className="text-xs text-ds-down">{note}</div>}
         </div>
       )}
     </Modal>

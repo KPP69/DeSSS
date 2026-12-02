@@ -101,10 +101,10 @@ pub struct RealtimeEngine {
     catalog: Arc<MarketCatalog>,
     /// Data-page rows, replaced wholesale by `set_wanted` (F4.4).
     ui: Mutex<HashSet<StreamKey>>,
-    /// Strategy legs + pre-order ensures, refcounted by `ensure_wanted` /
-    /// `release_pinned` and never removed by `set_wanted`. The
-    /// running streams are ui ∪ pinned.
-    pinned: Mutex<HashMap<StreamKey, usize>>,
+    /// Strategy legs + pre-order ensures, owner-scoped (`owner` -> set) by
+    /// `ensure_wanted_for` / `release_pinned_for` / `release_all_for`, and
+    /// never removed by `set_wanted`. The running streams are ui ∪ pinned.
+    pinned: Mutex<HashMap<StreamKey, HashSet<String>>>,
     tasks: Mutex<HashMap<StreamKey, JoinHandle<()>>>,
     /// Last accepted frame per key, in wall-clock ms.
     last_update: RwLock<HashMap<StreamKey, i64>>,
@@ -118,6 +118,8 @@ pub struct RealtimeEngine {
     /// Last `failed:` log per key (F4.4): a dial that keeps failing
     /// with the same error logs once, not on every retry.
     last_failed: Mutex<HashMap<StreamKey, String>>,
+    /// B9: instant wakeup for `wait_for_first_frame` when any frame lands.
+    first_frame_notify: tokio::sync::Notify,
 }
 
 impl RealtimeEngine {
@@ -132,6 +134,7 @@ impl RealtimeEngine {
             sync,
             dropped: Mutex::new(HashSet::new()),
             last_failed: Mutex::new(HashMap::new()),
+            first_frame_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -200,61 +203,62 @@ impl RealtimeEngine {
             .unwrap_or(false)
     }
 
-    /// Pin one key (spawning its stream task when new). Refcounted —
-    /// multiple callers (e.g. two strategies sharing a leg) increment the
-    /// pin count and only the last matching `release_pinned` aborts it.
-    pub fn ensure_wanted(self: &Arc<Self>, key: StreamKey) {
-        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pinned.entry(key.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            return; // already pinned
+    /// Pin `keys` for `owner` (idempotent per owner): repeating the same
+    /// `(owner, key)` never leaks a refcount. Spawns a stream task for any
+    /// newly active key.
+    pub fn ensure_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        let mut newly_pinned = Vec::new();
+        {
+            let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            for key in keys {
+                let owners = pinned.entry(key.clone()).or_default();
+                let was_empty = owners.is_empty();
+                owners.insert(owner.to_string());
+                if was_empty {
+                    newly_pinned.push(key);
+                }
+            }
         }
-        drop(pinned);
+        if newly_pinned.is_empty() {
+            return;
+        }
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if tasks.contains_key(&key) {
-            return; // already running as a ui stream; pinning is enough
+        for key in newly_pinned {
+            if tasks.contains_key(&key) {
+                continue;
+            }
+            let this = Arc::clone(self);
+            tasks.insert(
+                key.clone(),
+                tauri::async_runtime::spawn(async move { this.run_stream(key).await }),
+            );
         }
-        let this = Arc::clone(self);
-        tasks.insert(
-            key.clone(),
-            tauri::async_runtime::spawn(async move { this.run_stream(key).await }),
-        );
     }
 
-    /// Log one line to the app log (same channel as the stream
-    /// lifecycle lines) — for callers that own no bus handle.
-    pub fn log(&self, level: &str, source: &str, message: String) {
-        self.bus.log(level, source, message);
-    }
-
-    /// Release pinned keys (F4.4 add-on): decrement their refcount and,
-    /// when a count hits 0, remove the key from `pinned` and abort its
-    /// task if it is not on the ui half. A key still shown on the Data
-    /// page keeps running; each released pin logs
-    /// `stream <venue> <symbol> 已释放（策略停止）`.
-    pub fn release_pinned(&self, keys: Vec<StreamKey>) {
+    /// Release `keys` pinned by `owner`. If no other owner holds a key and it
+    /// is not on the `ui` half, abort its stream task immediately.
+    pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey]) {
         // Locks in the same order as set_wanted (ui, pinned, tasks).
         let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            match pinned.get_mut(&key) {
-                Some(count) if *count > 1 => {
-                    *count -= 1;
-                    continue;
-                }
-                Some(_) => {
-                    pinned.remove(&key);
-                }
-                None => continue,
+            let Some(owners) = pinned.get_mut(key) else {
+                continue;
+            };
+            if !owners.remove(owner) {
+                continue;
             }
-            if !ui.contains(&key) {
-                if let Some(handle) = tasks.remove(&key) {
+            if !owners.is_empty() {
+                continue;
+            }
+            pinned.remove(key);
+            if !ui.contains(key) {
+                if let Some(handle) = tasks.remove(key) {
                     handle.abort();
                 }
                 if let Ok(mut m) = self.last_update.write() {
-                    m.remove(&key);
+                    m.remove(key);
                 }
             }
             self.bus.log(
@@ -263,6 +267,37 @@ impl RealtimeEngine {
                 format!("stream {} {} 已释放（策略停止）", key.0, key.1),
             );
         }
+    }
+
+    /// Release every key currently pinned by `owner`.
+    pub fn release_all_for(&self, owner: &str) {
+        let keys: Vec<StreamKey> = {
+            let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            pinned
+                .iter()
+                .filter(|(_, owners)| owners.contains(owner))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        if !keys.is_empty() {
+            self.release_pinned_for(owner, &keys);
+        }
+    }
+
+    /// Legacy wrapper delegating to `ensure_wanted_for("__legacy__", ...)`.
+    pub fn ensure_wanted(self: &Arc<Self>, key: StreamKey) {
+        self.ensure_wanted_for("__legacy__", vec![key]);
+    }
+
+    /// Log one line to the app log (same channel as the stream
+    /// lifecycle lines) — for callers that own no bus handle.
+    pub fn log(&self, level: &str, source: &str, message: String) {
+        self.bus.log(level, source, message);
+    }
+
+    /// Legacy wrapper delegating to `release_pinned_for("__legacy__", ...)`.
+    pub fn release_pinned(&self, keys: Vec<StreamKey>) {
+        self.release_pinned_for("__legacy__", &keys);
     }
 
     /// True when the key has no stream or its last frame is older than
@@ -282,19 +317,20 @@ impl RealtimeEngine {
             .and_then(|m| m.get(key).copied())
     }
 
-    /// Wait for the first frame of `key`, up to `timeout` (F6:
-    /// cold-start guard for place_order — a freshly subscribed
-    /// stream has no frame yet). Returns false on timeout; never
-    /// touches `STREAM_STALE_MS` or `is_stale`.
+    /// Wait for the first frame of `key`, up to `timeout` (F6/B9:
+    /// event-driven via `Notify`, <1ms wakeup instead of 100ms polling).
     pub async fn wait_for_first_frame(&self, key: &StreamKey, timeout: Duration) -> bool {
-        let start = std::time::Instant::now();
-        while self.last_update_at(key).is_none() {
-            if start.elapsed() >= timeout {
-                return false;
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.first_frame_notify.notified();
+                if self.last_update_at(key).is_some() {
+                    return;
+                }
+                notified.await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        true
+        })
+        .await
+        .is_ok()
     }
 
     /// Resolve the dial plan for a key. Lighter needs the numeric market
@@ -552,6 +588,7 @@ impl RealtimeEngine {
         if let Ok(mut m) = self.last_update.write() {
             m.insert(key.clone(), book.ts);
         }
+        self.first_frame_notify.notify_waiters();
         self.bus.publish(AppEvent::Book(book));
     }
 
@@ -864,19 +901,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_refcount_keeps_stream_until_last_release() {
+    async fn pinned_owners_are_idempotent_and_keep_stream_until_last_owner_releases() {
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
         let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
-        engine.ensure_wanted(leg.clone());
-        engine.ensure_wanted(leg.clone());
-        engine.release_pinned(vec![leg.clone()]);
-        assert!(engine.is_wanted(&leg), "second pin still active");
-        assert!(engine.has_task(&leg), "task stays alive while refcount > 0");
-        engine.release_pinned(vec![leg.clone()]);
-        assert!(!engine.is_wanted(&leg), "released once refcount hits 0");
-        assert!(!engine.has_task(&leg), "task aborted once refcount hits 0");
+        // Same owner pinning twice is idempotent (no refcount leak).
+        engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
+        engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
+        engine.ensure_wanted_for("strategy:b", vec![leg.clone()]);
+        engine.release_all_for("strategy:a");
+        assert!(engine.is_wanted(&leg), "strategy:b still holds pin");
+        assert!(engine.has_task(&leg), "task stays alive while strategy:b holds pin");
+        engine.release_pinned_for("strategy:b", std::slice::from_ref(&leg));
+        assert!(!engine.is_wanted(&leg), "released once last owner drops");
+        assert!(!engine.has_task(&leg), "task aborted once last owner drops");
     }
 
     /// Frontend/backend field alignment: the exact JSON `tauri.ts`

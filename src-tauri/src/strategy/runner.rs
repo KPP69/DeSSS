@@ -7,15 +7,16 @@
 //! skip is logged only when its reason changes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
 
-use crate::core::precision::to_decimal;
-use crate::core::types::OrderInfo;
+use crate::core::precision::{is_flat, to_decimal};
+use crate::core::types::{OrderInfo, ShutdownBarrier};
 use crate::core::util::now_ms;
-use crate::data_engine::DataEngine;
+use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
@@ -41,6 +42,52 @@ const WARMUP_IDLE_MS: i64 = 60_000;
 const PROFIT_CLOSE_SLIPPAGE_BPS: f64 = 10.0;
 const ROUND_MS: u64 = 200;
 
+/// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
+/// 200ms hot path while keeping parallel test DBs isolated by `db_path`.
+static STRATEGY_CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<StrategyInstance>>>> = OnceLock::new();
+
+fn strategy_cache() -> &'static RwLock<HashMap<PathBuf, Vec<StrategyInstance>>> {
+    STRATEGY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Invalidate the cached strategy list for `db` after any mutation
+/// (`save_strategy`, `set_strategy_enabled`, `delete_strategy`,
+/// `disable_all_strategies`, `disable_instance`, `update_active_symbol`).
+pub fn invalidate_strategy_cache(db: &DataEngine) {
+    if let Ok(mut map) = strategy_cache().write() {
+        map.remove(&db.paths.db_path);
+    }
+}
+
+fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+    if let Ok(map) = strategy_cache().read() {
+        if let Some(list) = map.get(&db.paths.db_path) {
+            return Ok(list.clone());
+        }
+    }
+    let list = load_strategies(db)?;
+    if let Ok(mut map) = strategy_cache().write() {
+        map.insert(db.paths.db_path.clone(), list.clone());
+    }
+    Ok(list)
+}
+
+/// Open trade round tracked per strategy instance for Phase 4
+/// `strategy_records` PnL accounting.
+#[derive(Clone, Debug)]
+pub struct OpenRound {
+    pub opened_at: i64,
+    pub symbol: String,
+    pub exchange_a: String,
+    pub exchange_b: String,
+    pub entry_px_a: f64,
+    pub entry_px_b: f64,
+    pub qty: f64,
+    pub side_a: String,
+    pub notional_usd: f64,
+    pub entry_fee_usd: f64,
+}
+
 pub struct RunnerDeps {
     pub exec: ExecDeps,
     pub db: Arc<DataEngine>,
@@ -53,6 +100,10 @@ pub struct RunnerDeps {
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
     pub active_instant: Arc<Mutex<HashSet<String>>>,
+    /// Active open trade rounds for `strategy_records` PnL tracking.
+    pub open_rounds: Arc<Mutex<HashMap<String, OpenRound>>>,
+    /// Graceful shutdown barrier (drained on `RunEvent::Exit`).
+    pub shutdown: Arc<ShutdownBarrier>,
 }
 
 impl RunnerDeps {
@@ -65,8 +116,111 @@ impl RunnerDeps {
             last_success: Default::default(),
             recorder: Default::default(),
             active_instant: Default::default(),
+            open_rounds: Default::default(),
+            shutdown: ShutdownBarrier::new(),
         }
     }
+}
+
+pub(crate) fn record_round_open(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    side_a: &str,
+    qty: f64,
+    px_a: f64,
+    px_b: f64,
+    now: i64,
+) {
+    if qty <= 0.0 || px_a <= 0.0 || px_b <= 0.0 {
+        return;
+    }
+    let fee_a = inst.params.effective_fee_a() / 10_000.0;
+    let fee_b = inst.params.effective_fee_b() / 10_000.0;
+    let notional_usd = qty * (px_a + px_b) * 0.5;
+    let entry_fee_usd = qty * px_a * fee_a + qty * px_b * fee_b;
+    let symbol = inst
+        .active_symbol
+        .clone()
+        .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
+    let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+    rounds.insert(
+        inst.id.clone(),
+        OpenRound {
+            opened_at: now,
+            symbol,
+            exchange_a: inst.leg_a.exchange_id.clone(),
+            exchange_b: inst.leg_b.exchange_id.clone(),
+            entry_px_a: px_a,
+            entry_px_b: px_b,
+            qty,
+            side_a: side_a.to_string(),
+            notional_usd,
+            entry_fee_usd,
+        },
+    );
+}
+
+pub(crate) fn record_round_close(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+) {
+    let open = {
+        let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+        rounds.remove(&inst.id)
+    };
+    let Some(open) = open else {
+        return;
+    };
+    let px_a = if exit_px_a > 0.0 {
+        exit_px_a
+    } else {
+        open.entry_px_a
+    };
+    let px_b = if exit_px_b > 0.0 {
+        exit_px_b
+    } else {
+        open.entry_px_b
+    };
+    let pnl_a = if open.side_a == "buy" {
+        (px_a - open.entry_px_a) * open.qty
+    } else {
+        (open.entry_px_a - px_a) * open.qty
+    };
+    let pnl_b = if open.side_a == "buy" {
+        (open.entry_px_b - px_b) * open.qty
+    } else {
+        (px_b - open.entry_px_b) * open.qty
+    };
+    let fee_a = inst.params.effective_fee_a() / 10_000.0;
+    let fee_b = inst.params.effective_fee_b() / 10_000.0;
+    let exit_fee_usd = open.qty * px_a * fee_a + open.qty * px_b * fee_b;
+    let fee_usd = open.entry_fee_usd + exit_fee_usd;
+    let net_pnl_usd = pnl_a + pnl_b - fee_usd;
+    let return_pct = if open.notional_usd > 0.0 {
+        net_pnl_usd / open.notional_usd * 100.0
+    } else {
+        0.0
+    };
+    let rec = StrategyRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        strategy_id: inst.id.clone(),
+        strategy_kind: inst.kind.clone(),
+        symbol: open.symbol,
+        exchange_a: open.exchange_a,
+        exchange_b: open.exchange_b,
+        opened_at: open.opened_at,
+        closed_at: now,
+        notional_usd: open.notional_usd,
+        fee_usd,
+        net_pnl_usd,
+        return_pct,
+        close_reason: close_reason.to_string(),
+    };
+    let _ = deps.db.save_strategy_record(&rec);
 }
 
 struct ActiveInstantGuard {
@@ -94,7 +248,13 @@ pub async fn run(deps: RunnerDeps) {
     let mut tick = tokio::time::interval(Duration::from_millis(ROUND_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if deps.shutdown.is_stopping() {
+            break;
+        }
         tick.tick().await;
+        if deps.shutdown.is_stopping() {
+            break;
+        }
         run_round(&deps, now_ms()).await;
     }
 }
@@ -102,7 +262,10 @@ pub async fn run(deps: RunnerDeps) {
 /// One round over all enabled spread instances. Testable directly:
 /// the tests drive this with a fake adapter and injected books.
 pub async fn run_round(deps: &RunnerDeps, now: i64) {
-    let instances = match load_strategies(&deps.db) {
+    if deps.shutdown.is_stopping() {
+        return;
+    }
+    let instances = match cached_strategies(&deps.db) {
         Ok(v) => v,
         Err(e) => {
             log(deps, "error", format!("策略配置读取失败：{e}"));
@@ -116,6 +279,9 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     // Run instances concurrently so a slow maker-hedge wait on one
     // instant strategy never starves other instances in the round.
     join_all(enabled.into_iter().map(|inst| async move {
+        let Some(_inflight) = deps.shutdown.enter() else {
+            return;
+        };
         let Some(effective) = resolve_auto_instance(deps, &inst, now) else {
             return;
         };
@@ -181,33 +347,61 @@ fn resolve_auto_instance(
         return Some(inst.clone());
     }
     // Check whether an existing auto-locked symbol still holds a position.
+    // Never treat unreadable / disconnected / degraded / stale accounts as flat!
     if inst.active_symbol.is_some()
         && !inst.leg_a.symbol.is_empty()
         && !inst.leg_b.symbol.is_empty()
     {
-        let holding_a = live_of(&deps.exec, &inst.leg_a.account_id)
-            .and_then(|l| {
-                let step = spec_for(&deps.exec, &inst.leg_a)
-                    .map(|s| s.step_size)
-                    .unwrap_or(0.0);
-                Some(net_qty(&l, &inst.leg_a.symbol).abs() >= step.max(1e-12))
-            })
-            .unwrap_or(false);
-        let holding_b = live_of(&deps.exec, &inst.leg_b.account_id)
-            .and_then(|l| {
-                let step = spec_for(&deps.exec, &inst.leg_b)
-                    .map(|s| s.step_size)
-                    .unwrap_or(0.0);
-                Some(net_qty(&l, &inst.leg_b.symbol).abs() >= step.max(1e-12))
-            })
-            .unwrap_or(false);
+        let (Some(live_a), Some(live_b)) = (
+            live_of(&deps.exec, &inst.leg_a.account_id),
+            live_of(&deps.exec, &inst.leg_b.account_id),
+        ) else {
+            skip(deps, inst, "自动模式：账户快照不可读，保持标的锁定");
+            return None;
+        };
+        if live_a.status != "connected"
+            || live_b.status != "connected"
+            || live_a.degraded
+            || live_b.degraded
+            || now - live_a.ts > POSITION_STALE_MS
+            || now - live_b.ts > POSITION_STALE_MS
+        {
+            skip(deps, inst, "自动模式：账户未就绪或持仓陈旧，保持标的锁定");
+            return None;
+        }
+        let step_a = spec_for(&deps.exec, &inst.leg_a)
+            .map(|s| s.step_size)
+            .unwrap_or(0.0);
+        let step_b = spec_for(&deps.exec, &inst.leg_b)
+            .map(|s| s.step_size)
+            .unwrap_or(0.0);
+        let holding_a = !is_flat(net_qty(&live_a, &inst.leg_a.symbol), step_a);
+        let holding_b = !is_flat(net_qty(&live_b, &inst.leg_b.symbol), step_b);
         if holding_a || holding_b {
             let mut locked = inst.clone();
+            let auto_lev = {
+                let lev_a = deps
+                    .exec
+                    .catalog
+                    .get_exact(&locked.leg_a.exchange_id, &locked.leg_a.symbol)
+                    .and_then(|r| r.max_leverage);
+                let lev_b = deps
+                    .exec
+                    .catalog
+                    .get_exact(&locked.leg_b.exchange_id, &locked.leg_b.symbol)
+                    .and_then(|r| r.max_leverage);
+                match (lev_a, lev_b) {
+                    (Some(a), Some(b)) => a.min(b).max(1.0),
+                    (Some(a), None) => a.max(1.0),
+                    (None, Some(b)) => b.max(1.0),
+                    (None, None) => 1.0,
+                }
+            };
             if locked.params.leverage_a <= 0.0 {
-                locked.params.leverage_a = 1.0;
+                locked.params.leverage_a = auto_lev;
             }
             if locked.params.leverage_b <= 0.0 {
-                locked.params.leverage_b = 1.0;
+                locked.params.leverage_b = auto_lev;
             }
             if locked.kind == "spread" {
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
@@ -225,8 +419,9 @@ fn resolve_auto_instance(
             );
             return Some(locked);
         }
-        // Flat again: release lock.
+        // Confirmed flat on both healthy legs: release lock.
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
+        invalidate_strategy_cache(&deps.db);
     }
 
     let ranked = deps.exec.catalog.rank_common_symbols(
@@ -260,9 +455,54 @@ fn resolve_auto_instance(
         out
     };
 
+    // Guard against async `Unresolved` fills escaping the auto lock:
+    // if either account already holds a non-flat position on any ranked
+    // common symbol, lock onto that symbol immediately instead of re-ranking.
+    if let (Some(live_a), Some(live_b)) = (
+        live_of(&deps.exec, &inst.leg_a.account_id),
+        live_of(&deps.exec, &inst.leg_b.account_id),
+    ) {
+        if let Some(existing) = ranked.iter().find(|cand| {
+            !is_flat(net_qty(&live_a, &cand.symbol_a), 0.0)
+                || !is_flat(net_qty(&live_b, &cand.symbol_b), 0.0)
+        }) {
+            let pk = format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+            );
+            let mid = if inst.kind == "spread" {
+                premium::rolling_midline(&deps.db, &pk, 24, 30).map(|(m, _)| m)
+            } else {
+                None
+            };
+            let locked = apply_candidate(inst, existing, mid);
+            let _ = update_active_symbol(
+                &deps.db,
+                &inst.id,
+                locked.active_symbol.clone(),
+                Some(locked.leg_a.symbol.clone()),
+                Some(locked.leg_b.symbol.clone()),
+            );
+            invalidate_strategy_cache(&deps.db);
+            set_status_note(
+                deps,
+                &inst.id,
+                Some(format!("持仓锁定：{}", existing.base_symbol)),
+            );
+            return Some(locked);
+        }
+    }
+
     if inst.kind == "spread" {
-        let books = deps.exec.bus.snapshot_books();
         let top5: Vec<_> = ranked.iter().take(5).collect();
+        let owner = format!("strategy:{}", inst.id);
+        let mut top5_keys = Vec::with_capacity(top5.len() * 2);
+        for cand in &top5 {
+            top5_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+            top5_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
+        }
+        deps.exec.streams.ensure_wanted_for(&owner, top5_keys);
+
         let mut chosen: Option<StrategyInstance> = None;
         for cand in &top5 {
             let la = LegRef {
@@ -275,14 +515,8 @@ fn resolve_auto_instance(
                 exchange_id: inst.leg_b.exchange_id.clone(),
                 symbol: cand.symbol_b.clone(),
             };
-            deps.exec
-                .streams
-                .ensure_wanted((la.exchange_id.clone(), la.symbol.clone()));
-            deps.exec
-                .streams
-                .ensure_wanted((lb.exchange_id.clone(), lb.symbol.clone()));
             let pk = premium::pair_key(&la, &lb);
-            if let (Some(ba), Some(bb)) = (find_book(&books, &la), find_book(&books, &lb)) {
+            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
                 if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
                     let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
@@ -382,6 +616,7 @@ fn to_exec_intent(
         trigger_px: None,
         tpsl: None,
         is_market: None,
+        trigger_is_market: None,
         origin: origin.to_string(),
     }
 }
@@ -447,6 +682,7 @@ async fn place_protection(
             trigger_px: Some(trigger_px),
             tpsl: Some(tpsl.to_string()),
             is_market: Some(true),
+            trigger_is_market: Some(true),
             origin: origin.to_string(),
         };
         match execution::place_order(&deps.exec, intent).await {
@@ -554,6 +790,10 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         );
         return;
     }
+    invalidate_strategy_cache(&deps.db);
+    deps.exec
+        .streams
+        .release_all_for(&format!("strategy:{}", inst.id));
     deps.exec.streams.release_pinned(vec![
         (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
         (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
@@ -649,7 +889,6 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
     }
     // Close `profit_close_pct` of each leg, reduce-only IOC, priced
     // aggressively off the opposite top price with a small slippage buffer.
-    let books = deps.exec.bus.snapshot_books();
     let origin = format!("strategy:{}", inst.id);
     let mut legs_needed = 0usize;
     let mut legs_ok = 0usize;
@@ -664,7 +903,7 @@ async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64)
             continue;
         }
         legs_needed += 1;
-        let book = find_book(&books, leg);
+        let book = find_book(&deps.exec, leg);
         let base_price = if qty > 0.0 {
             book.and_then(|b| b.bids.first().map(|l| l.0))
         } else {
@@ -757,6 +996,19 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // A record-only instance never holds protection, so this is a
     // no-op for it.
     cleanup_protection(deps, inst, now).await;
+    let last_trade_ts = deps
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .and_then(|s| s.last_trade_ts);
+    if inst.params.cooldown_sec > 0.0 {
+        if let Some(lt) = last_trade_ts {
+            if now - lt < (inst.params.cooldown_sec * 1000.0) as i64 {
+                return skip(deps, inst, "策略冷却中");
+            }
+        }
+    }
     let guard::ReadyContext {
         book_a,
         book_b,
@@ -764,7 +1016,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         live_b,
         spec_a,
         spec_b,
-    } = match guard::check_ready(&deps.exec, inst, now) {
+    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -917,7 +1169,20 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         record_strategy_outcome(deps, inst, false, &err_msg);
         return;
     }
-    record_strategy_outcome(deps, inst, true, "");
+    if ra.is_err() || rb.is_err() {
+        let err_msg = format!(
+            "单腿下单失败：A={:?} / B={:?}",
+            ra.as_ref().err(),
+            rb.as_ref().err()
+        );
+        record_strategy_outcome(deps, inst, false, &err_msg);
+    } else {
+        record_strategy_outcome(deps, inst, true, "");
+    }
+    if fill_a > 0.0 || fill_b > 0.0 {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.entry(inst.id.clone()).or_default().last_trade_ts = Some(book_a.ts.max(book_b.ts));
+    }
     if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
         let _ = update_active_symbol(
             &deps.db,
@@ -926,6 +1191,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             Some(inst.leg_a.symbol.clone()),
             Some(inst.leg_b.symbol.clone()),
         );
+        invalidate_strategy_cache(&deps.db);
     }
     let (prem_sell, prem_buy) = spread::premiums(&snap_a, &snap_b);
     let prem = if ia.side == "sell" {
@@ -985,13 +1251,14 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             );
             continue;
         }
-        match rescue::rescue_orphan(
+        match rescue::rescue_orphan_with_base(
             &deps.exec,
             leg,
             &intent.side,
             excess,
             intent.price,
             &origin,
+            inst.params.hedge_slippage_bps,
         )
         .await
         {
@@ -1011,6 +1278,28 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             Err(e) => {
                 disable_instance(deps, inst, &format!("补平失败：{e}"));
                 return;
+            }
+        }
+    }
+    // Phase 4: record completed round in `strategy_records` when closing,
+    // or track open round when opening from flat.
+    if matched > 0.0 {
+        let px_a = ra
+            .as_ref()
+            .ok()
+            .and_then(|i| i.average_fill_price.or(i.price))
+            .unwrap_or(ia.price);
+        let px_b = rb
+            .as_ref()
+            .ok()
+            .and_then(|i| i.average_fill_price.or(i.price))
+            .unwrap_or(ib.price);
+        if is_flat(net, spec_a.step_size) {
+            record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
+        } else {
+            let closing = (net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy");
+            if closing {
+                record_round_close(deps, inst, px_a, px_b, "signal_close", now);
             }
         }
     }
@@ -1082,6 +1371,24 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         set: deps.active_instant.clone(),
         id: inst.id.clone(),
     };
+    let last_trade_ts = deps
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .and_then(|s| s.last_trade_ts);
+    let cooldown_sec = if p.cooldown_sec > 0.0 {
+        p.cooldown_sec
+    } else {
+        inst.params.cooldown_sec
+    };
+    if cooldown_sec > 0.0 {
+        if let Some(lt) = last_trade_ts {
+            if now - lt < (cooldown_sec * 1000.0) as i64 {
+                return skip(deps, inst, "策略冷却中");
+            }
+        }
+    }
     let guard::ReadyContext {
         book_a,
         book_b,
@@ -1089,7 +1396,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         live_b,
         spec_a,
         spec_b: _,
-    } = match guard::check_ready(&deps.exec, inst, now) {
+    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -1214,6 +1521,11 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     );
     let qty = if is_long { size_base } else { -size_base };
     let origin = format!("strategy:{}", inst.id);
+    let hedge_prot_bps = if p.hedge_slippage_bps > 0.0 {
+        p.hedge_slippage_bps
+    } else {
+        p.slippage_bps
+    };
     let outcome = maker::place_maker_then_hedge(
         &deps.exec,
         MakerHedgeParams {
@@ -1221,16 +1533,42 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
             hedge: inst.leg_b.clone(),
             qty: to_decimal(qty),
             maker_price: to_decimal(maker_price),
-            hedge_protection_bps: p.slippage_bps,
+            hedge_protection_bps: hedge_prot_bps,
             fill_timeout: Duration::from_millis(p.fill_timeout_ms as u64),
         },
         &origin,
     )
     .await;
     match outcome {
-        MakerHedgeOutcome::FilledAndHedged { .. } | MakerHedgeOutcome::CanceledPartial { .. } => {
+        MakerHedgeOutcome::FilledAndHedged { maker_filled, .. }
+        | MakerHedgeOutcome::CanceledPartial { maker_filled, .. } => {
             clear_skip(deps, inst);
             record_strategy_outcome(deps, inst, true, "");
+            {
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.entry(inst.id.clone()).or_default().last_trade_ts =
+                    Some(book_a.ts.max(book_b.ts));
+            }
+            use rust_decimal::prelude::ToPrimitive;
+            let filled_f = maker_filled.to_f64().unwrap_or(0.0);
+            if filled_f > 0.0 {
+                let side_a = if is_long { "buy" } else { "sell" };
+                if is_flat(pos_a, spec_a.step_size) {
+                    record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
+                } else {
+                    let closing = (pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long);
+                    if closing {
+                        record_round_close(
+                            deps,
+                            inst,
+                            maker_price,
+                            hedge_price,
+                            "instant_close",
+                            now,
+                        );
+                    }
+                }
+            }
             if inst.mode == "auto" {
                 let _ = update_active_symbol(
                     &deps.db,
@@ -1239,6 +1577,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
                     Some(inst.leg_a.symbol.clone()),
                     Some(inst.leg_b.symbol.clone()),
                 );
+                invalidate_strategy_cache(&deps.db);
             }
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = stats.get_mut(&inst.id) {
@@ -1263,37 +1602,212 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     }
 }
 
+/// Manually flatten both legs of a strategy instance via the escalating
+/// IOC rescue ladder (`reduce_only = true`), clearing any auto-mode lock
+/// and saving a `StrategyRecord` with `close_reason = "manual_strategy_close"`.
+pub async fn close_strategy_positions_core(
+    exec: &ExecDeps,
+    db: &DataEngine,
+    strategy_id: &str,
+) -> Result<String, String> {
+    let list = load_strategies(db)?;
+    let inst = list
+        .into_iter()
+        .find(|s| s.id == strategy_id)
+        .ok_or_else(|| format!("策略不存在：{strategy_id}"))?;
+
+    let leg_a = &inst.leg_a;
+    let leg_b = &inst.leg_b;
+    let base_slip = if inst.kind == "spread_instant" {
+        inst.instant_params
+            .as_ref()
+            .map(|p| {
+                if p.hedge_slippage_bps > 0.0 {
+                    p.hedge_slippage_bps
+                } else {
+                    p.slippage_bps
+                }
+            })
+            .unwrap_or(inst.params.hedge_slippage_bps)
+    } else {
+        inst.params.hedge_slippage_bps
+    };
+
+    let live_a = live_of(exec, &leg_a.account_id);
+    let live_b = live_of(exec, &leg_b.account_id);
+    let step_a = spec_for(exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
+    let step_b = spec_for(exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
+
+    let net_a = live_a
+        .as_ref()
+        .map(|l| net_qty(l, &leg_a.symbol))
+        .unwrap_or(0.0);
+    let net_b = live_b
+        .as_ref()
+        .map(|l| net_qty(l, &leg_b.symbol))
+        .unwrap_or(0.0);
+
+    let open_a = !is_flat(net_a, step_a);
+    let open_b = !is_flat(net_b, step_b);
+    if !open_a && !open_b {
+        if inst.mode == "auto" && inst.active_symbol.is_some() {
+            let _ = update_active_symbol(db, strategy_id, None, None, None);
+            invalidate_strategy_cache(db);
+        }
+        return Ok("当前无持仓需要平仓".to_string());
+    }
+
+    let mark_and_pnl = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> (f64, f64) {
+        live.as_ref()
+            .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+            .map(|p| (p.mark_price, p.unrealized_pnl))
+            .unwrap_or((0.0, 0.0))
+    };
+    let (mark_a, upnl_a) = mark_and_pnl(&live_a, &leg_a.symbol);
+    let (mark_b, upnl_b) = mark_and_pnl(&live_b, &leg_b.symbol);
+    let origin = format!("strategy:{strategy_id}");
+
+    let fut_a = async {
+        if open_a {
+            let side = if net_a > 0.0 { "buy" } else { "sell" };
+            Some(
+                rescue::rescue_orphan_with_base(
+                    exec,
+                    leg_a,
+                    side,
+                    net_a.abs(),
+                    mark_a,
+                    &origin,
+                    base_slip,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let fut_b = async {
+        if open_b {
+            let side = if net_b > 0.0 { "buy" } else { "sell" };
+            Some(
+                rescue::rescue_orphan_with_base(
+                    exec,
+                    leg_b,
+                    side,
+                    net_b.abs(),
+                    mark_b,
+                    &origin,
+                    base_slip,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let (ra, rb) = tokio::join!(fut_a, fut_b);
+
+    let mut closed_legs = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut notional_usd = 0.0_f64;
+    let mut fee_usd = 0.0_f64;
+    let mut realized_pnl = 0.0_f64;
+
+    if let Some(res) = ra {
+        match res {
+            Ok(info) => {
+                closed_legs += 1;
+                let px = info.average_fill_price.or(info.price).unwrap_or(mark_a);
+                let qty = if info.filled_quantity > 0.0 {
+                    info.filled_quantity
+                } else {
+                    net_a.abs()
+                };
+                notional_usd += qty * px;
+                fee_usd += qty * px * (inst.params.effective_fee_a() / 10_000.0);
+                realized_pnl += upnl_a;
+            }
+            Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
+        }
+    }
+    if let Some(res) = rb {
+        match res {
+            Ok(info) => {
+                closed_legs += 1;
+                let px = info.average_fill_price.or(info.price).unwrap_or(mark_b);
+                let qty = if info.filled_quantity > 0.0 {
+                    info.filled_quantity
+                } else {
+                    net_b.abs()
+                };
+                notional_usd += qty * px;
+                fee_usd += qty * px * (inst.params.effective_fee_b() / 10_000.0);
+                realized_pnl += upnl_b;
+            }
+            Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
+        }
+    }
+
+    if inst.mode == "auto" && errors.is_empty() && inst.active_symbol.is_some() {
+        let _ = update_active_symbol(db, strategy_id, None, None, None);
+        invalidate_strategy_cache(db);
+    }
+
+    if closed_legs > 0 {
+        let now = now_ms();
+        let net_pnl_usd = realized_pnl - fee_usd;
+        let return_pct = if notional_usd > 0.0 {
+            net_pnl_usd / notional_usd * 100.0
+        } else {
+            0.0
+        };
+        let symbol = inst
+            .active_symbol
+            .clone()
+            .unwrap_or_else(|| leg_a.symbol.clone());
+        let rec = StrategyRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            strategy_id: inst.id.clone(),
+            strategy_kind: inst.kind.clone(),
+            symbol,
+            exchange_a: leg_a.exchange_id.clone(),
+            exchange_b: leg_b.exchange_id.clone(),
+            opened_at: inst.created_at.min(now),
+            closed_at: now,
+            notional_usd,
+            fee_usd,
+            net_pnl_usd,
+            return_pct,
+            close_reason: "manual_strategy_close".to_string(),
+        };
+        let _ = db.save_strategy_record(&rec);
+    }
+
+    if !errors.is_empty() {
+        let msg = errors.join("；");
+        exec.bus.log(
+            "error",
+            "strategy",
+            format!("策略 {strategy_id} 手动平仓部分/全部失败：{msg}"),
+        );
+        return Err(msg);
+    }
+
+    let summary = format!("已平仓 {closed_legs} 条腿");
+    exec.bus.log(
+        "info",
+        "strategy",
+        format!("策略 {strategy_id} 手动平仓完成：{summary}"),
+    );
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::EventBus;
-    use crate::core::market::Instrument;
-    use crate::core::types::{AccountLive, LivePosition, OrderBook, OrderStatus, PriceLevel};
+    use crate::core::types::{LivePosition, OrderBook, OrderStatus};
     use crate::data_engine::realtime::RealtimeEngine;
-    use crate::market::catalog::MarketCatalog;
-    use crate::market::sync::SyncManager;
-    use crate::store::orders::OrderStore;
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
-    use std::collections::HashMap;
-
-    fn live(account_id: &str, exchange_id: &str, now: i64) -> AccountLive {
-        AccountLive {
-            account_id: account_id.to_string(),
-            adapter_id: exchange_id.to_string(),
-            wallet_key: None,
-            status: "connected".to_string(),
-            latency_ms: Some(50),
-            equity_usd: 10_000.0,
-            available_usd: Some(10_000.0),
-            pnl_usd: Some(0.0),
-            currency: "USDC".to_string(),
-            positions: vec![],
-            source: "rest".to_string(),
-            degraded: false,
-            error: None,
-            ts: now,
-        }
-    }
 
     fn book(
         exchange_id: &str,
@@ -1302,13 +1816,7 @@ mod tests {
         asks: &[(f64, f64)],
         ts: i64,
     ) -> OrderBook {
-        OrderBook {
-            adapter_id: exchange_id.to_string(),
-            symbol: symbol.to_string(),
-            bids: bids.iter().map(|&(p, q)| PriceLevel(p, q)).collect(),
-            asks: asks.iter().map(|&(p, q)| PriceLevel(p, q)).collect(),
-            ts,
-        }
+        testkit::order_book(exchange_id, symbol, bids, asks, ts)
     }
 
     /// Full runner harness: temp db with accounts + catalog rows,
@@ -1324,86 +1832,23 @@ mod tests {
     }
 
     async fn harness(now: i64) -> Harness {
-        let (db, _dir) = testkit::temp_db();
-        let sync = Arc::new(SyncManager::new());
-        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
-        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
-        for (id, exchange, fake) in [
-            ("acc-a", "hyperliquid", fake_a.clone()),
-            ("acc-b", "entropy", fake_b.clone()),
-        ] {
-            db.insert_account(&testkit::account_row(id, exchange))
-                .expect("insert account");
-            sync.insert(id.to_string(), fake);
-        }
-        let saved =
-            crate::strategy::save_strategy(&db, &sync, testkit::input()).expect("save instance");
-        // Catalog rows for both legs (tick 1.0, step 0.001, min 10).
-        for (exchange, symbol) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
-            db.replace_instruments(
-                exchange,
-                &[Instrument {
-                    exchange_id: exchange.to_string(),
-                    symbol: symbol.to_string(),
-                    tick_size: Some(1.0),
-                    step_size: Some(0.001),
-                    min_notional: Some(10.0),
-                    max_leverage: Some(40.0),
-                    funding_interval_h: Some(1.0),
-                    settlement_currency: "USDC".to_string(),
-                    market_id: None,
-                    status: "trading".to_string(),
-                    updated_at: now,
-                }],
-            )
-            .expect("seed catalog");
-        }
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
-        // Live states: connected, fresh, flat.
-        {
-            let map = sync.live_map();
-            let mut m = map.write().unwrap();
-            m.insert("acc-a".to_string(), live("acc-a", "hyperliquid", now));
-            m.insert("acc-b".to_string(), live("acc-b", "entropy", now));
-        }
+        let env = testkit::pair_env(now, testkit::input());
         // Wide books: A bid 91000 / B ask 90000 → fires.
-        let books = [
-            book(
-                "hyperliquid",
-                "BTC",
-                &[(91000.0, 1.0)],
-                &[(91010.0, 1.0)],
-                now,
-            ),
-            book(
-                "entropy",
-                "io:BTC",
-                &[(89990.0, 1.0)],
-                &[(90000.0, 1.0)],
-                now,
-            ),
-        ];
-        for b in &books {
-            streams.inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b.clone());
+        for b in [
+            book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], now),
+            book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], now),
+        ] {
+            env.exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        let deps = RunnerDeps::new(
-            ExecDeps {
-                orders: Arc::new(OrderStore::new()),
-                sync: sync.clone(),
-                streams: streams.clone(),
-                catalog: catalog.clone(),
-                bus: bus.clone(),
-            },
-            db,
-            Arc::new(Mutex::new(HashMap::new())),
-        );
+        let streams = env.exec.streams.clone();
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
         Harness {
             deps,
-            inst_id: saved.instance.id,
-            fake_a,
-            fake_b,
+            inst_id: env.instance.id,
+            fake_a: env.fake_a,
+            fake_b: env.fake_b,
             streams,
         }
     }
@@ -1589,6 +2034,7 @@ mod tests {
         input.record_only = true;
         crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
             .expect("save record-only");
+        invalidate_strategy_cache(&h.deps.db);
         // The harness books are wide enough to fire — a normal
         // instance would place on both legs.
         run_round(&h.deps, now).await;
@@ -1739,6 +2185,7 @@ mod tests {
         input.params.tp_bps = tp_bps;
         input.params.sl_bps = sl_bps;
         crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save with tp/sl");
+        invalidate_strategy_cache(&deps.db);
     }
 
     fn fill_both(h: &Harness) {
@@ -1772,9 +2219,9 @@ mod tests {
         assert_eq!(placed_a[0].side, "sell");
         assert!(placed_a[0].trigger_px.is_none());
         for (req, tpsl, want_trigger, want_px) in [
-            (&placed_a[1], "tp", 90072.0, 90072.0),
-            // SL p is the D8 buffer: trigger 92801 x 1.03 -> 95585.
-            (&placed_a[2], "sl", 92801.0, 95585.0),
+            (&placed_a[1], "tp", 90071.0, 90071.0),
+            // SL p is the D8 buffer: trigger 92800 x 1.03 -> 95584 (A sold IOC @ 90981).
+            (&placed_a[2], "sl", 92800.0, 95584.0),
         ] {
             assert_eq!(req.order_type, "trigger", "{tpsl}");
             assert!(req.reduce_only, "{tpsl} must be reduce-only");
@@ -1821,20 +2268,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         let placed_a = placed(&h.fake_a);
         assert_eq!(placed_a.len(), 4, "the close fires past resting protection");
         assert_eq!(placed_a[3].side, "buy", "the close buys back the short A");
@@ -1864,7 +2311,7 @@ mod tests {
         assert_eq!(placed_b.len(), 1);
         assert_eq!(placed_a[0].order_type, "ioc");
         assert_eq!(placed_b[0].order_type, "ioc");
-        assert_eq!(placed_a[0].price, Some(90982.0));
+        assert_eq!(placed_a[0].price, Some(90981.0));
         assert_eq!(placed_b[0].price, Some(90018.0));
     }
 
@@ -2008,20 +2455,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         assert_eq!(placed(&h.fake_a).len(), 4, "the close fired");
         // 20s later the books are stale, but cleanup runs first and
         // cancels the now-stale protection orders (the exchange is
@@ -2170,17 +2617,44 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert("acc-b".to_string(), 1.0);
         let stats = h.deps.stats.clone();
+        let live_map = h.deps.exec.sync.live_map();
+        let shutdown = h.deps.shutdown.clone();
         tokio::spawn(crate::strategy::runner::run(h.deps));
         // Observe rounds via last_eval_ms, which the runner updates
         // on every evaluation — even when the position state machine
         // blocks a re-fire after round 1 fills, so this measures the
-        // loop period, not the firing rate. Real time with the spec's
-        // ±50ms bound (no paused clock: advance() interacts badly
-        // with the engine's 100ms first-frame poll sleeps).
+        // loop period, not the firing rate. Feed fresh book frames
+        // (advancing ts) as a live WS would so the C15 anti-stale-book
+        // gate (`book.ts > last_trade_ts`) does not skip rounds 2..5.
         let mut seen: Vec<std::time::Instant> = Vec::new();
         let mut last_seen: Option<i64> = None;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while seen.len() < 5 && std::time::Instant::now() < deadline {
+            let t = now_ms();
+            for b in [
+                book(
+                    "hyperliquid",
+                    "BTC",
+                    &[(91000.0, 1.0)],
+                    &[(91010.0, 1.0)],
+                    t,
+                ),
+                book(
+                    "entropy",
+                    "io:BTC",
+                    &[(89990.0, 1.0)],
+                    &[(90000.0, 1.0)],
+                    t,
+                ),
+            ] {
+                h.streams
+                    .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+            }
+            if let Ok(mut m) = live_map.write() {
+                for v in m.values_mut() {
+                    v.ts = t;
+                }
+            }
             let cur = stats
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2193,6 +2667,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        shutdown.request_stop();
         assert_eq!(seen.len(), 5, "only {} rounds in 3s", seen.len());
         for w in seen.windows(2) {
             let gap = w[1].duration_since(w[0]);
@@ -2286,104 +2761,38 @@ mod tests {
     /// 10200 (long edge ~194 bps). Short books: maker ask 10010 /
     /// market ask 9810 (short edge ~194 bps).
     async fn instant_harness(now: i64, long: bool) -> Harness {
-        let (db, _dir) = testkit::temp_db();
-        let sync = Arc::new(SyncManager::new());
-        let fake_a = Arc::new(FakeStrategyAdapter::new("hyperliquid"));
-        let fake_b = Arc::new(FakeStrategyAdapter::new("entropy"));
-        for (id, exchange, fake) in [
-            ("acc-a", "hyperliquid", fake_a.clone()),
-            ("acc-b", "entropy", fake_b.clone()),
-        ] {
-            db.insert_account(&testkit::account_row(id, exchange))
-                .expect("insert account");
-            sync.insert(id.to_string(), fake);
-        }
-        let saved = crate::strategy::save_strategy(&db, &sync, testkit::instant_input())
-            .expect("save instant instance");
+        let env = testkit::pair_env(now, testkit::instant_input());
         // Orders fill at once (fake fraction 1.0); the maker executor
         // then hedges in the same round.
-        for (fake, acc) in [(&fake_a, "acc-a"), (&fake_b, "acc-b")] {
+        for (fake, acc) in [(&env.fake_a, "acc-a"), (&env.fake_b, "acc-b")] {
             fake.fill_fraction
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(acc.to_string(), 1.0);
         }
-        for (exchange, symbol) in [("hyperliquid", "BTC"), ("entropy", "io:BTC")] {
-            db.replace_instruments(
-                exchange,
-                &[Instrument {
-                    exchange_id: exchange.to_string(),
-                    symbol: symbol.to_string(),
-                    tick_size: Some(1.0),
-                    step_size: Some(0.001),
-                    min_notional: Some(10.0),
-                    max_leverage: Some(40.0),
-                    funding_interval_h: Some(1.0),
-                    settlement_currency: "USDC".to_string(),
-                    market_id: None,
-                    status: "trading".to_string(),
-                    updated_at: now,
-                }],
-            )
-            .expect("seed catalog");
-        }
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
-        {
-            let map = sync.live_map();
-            let mut m = map.write().unwrap();
-            m.insert("acc-a".to_string(), live("acc-a", "hyperliquid", now));
-            m.insert("acc-b".to_string(), live("acc-b", "entropy", now));
-        }
         let books = if long {
             [
-                book(
-                    "hyperliquid",
-                    "BTC",
-                    &[(10000.0, 1.0)],
-                    &[(10010.0, 1.0)],
-                    now,
-                ),
-                book(
-                    "entropy",
-                    "io:BTC",
-                    &[(10200.0, 1.0)],
-                    &[(10210.0, 1.0)],
-                    now,
-                ),
+                book("hyperliquid", "BTC", &[(10000.0, 1.0)], &[(10010.0, 1.0)], now),
+                book("entropy", "io:BTC", &[(10200.0, 1.0)], &[(10210.0, 1.0)], now),
             ]
         } else {
             [
-                book(
-                    "hyperliquid",
-                    "BTC",
-                    &[(10000.0, 1.0)],
-                    &[(10010.0, 1.0)],
-                    now,
-                ),
+                book("hyperliquid", "BTC", &[(10000.0, 1.0)], &[(10010.0, 1.0)], now),
                 book("entropy", "io:BTC", &[(9800.0, 1.0)], &[(9810.0, 1.0)], now),
             ]
         };
-        for b in &books {
-            streams.inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b.clone());
+        for b in books {
+            env.exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        let deps = RunnerDeps::new(
-            ExecDeps {
-                orders: Arc::new(OrderStore::new()),
-                sync: sync.clone(),
-                streams: streams.clone(),
-                catalog: catalog.clone(),
-                bus: bus.clone(),
-            },
-            db,
-            Arc::new(Mutex::new(HashMap::new())),
-        );
+        let streams = env.exec.streams.clone();
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
         Harness {
             deps,
-            inst_id: saved.instance.id,
-            fake_a,
-            fake_b,
+            inst_id: env.instance.id,
+            fake_a: env.fake_a,
+            fake_b: env.fake_b,
             streams,
         }
     }
@@ -2559,6 +2968,7 @@ mod tests {
         input.params.profit_target_pct = target;
         input.params.profit_close_pct = close;
         crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save margin");
+        invalidate_strategy_cache(&deps.db);
     }
 
     /// §三-17 (spread): required margin above the account's available
@@ -2629,20 +3039,20 @@ mod tests {
                 "BTC",
                 &[(89990.0, 1.0)],
                 &[(90000.0, 1.0)],
-                now,
+                now + 1,
             ),
             book(
                 "entropy",
                 "io:BTC",
                 &[(91000.0, 1.0)],
                 &[(91010.0, 1.0)],
-                now,
+                now + 1,
             ),
         ] {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        run_round(&h.deps, now).await;
+        run_round(&h.deps, now + 1).await;
         assert_eq!(placed(&h.fake_a).len(), 1, "closing fire still allowed");
         assert_eq!(placed(&h.fake_a)[0].side, "buy");
     }
@@ -2725,5 +3135,102 @@ mod tests {
             !instance_enabled(&h.deps, &h.inst_id),
             "3rd consecutive failure must auto-disable strategy"
         );
+    }
+
+    #[tokio::test]
+    async fn cooldown_sec_blocks_refire_until_elapsed() {
+        let now = now_ms();
+        let h = harness(now).await;
+        fill_both(&h);
+        let mut input = testkit::input();
+        input.id = Some(h.inst_id.clone());
+        input.params.cooldown_sec = 5.0;
+        crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
+            .expect("save cooldown");
+        invalidate_strategy_cache(&h.deps.db);
+
+        // Round 1 at `now`: fires and fills both legs, setting last_trade_ts = now.
+        run_round(&h.deps, now).await;
+        assert_eq!(placed(&h.fake_a).len(), 1, "round 1 fires");
+        assert_eq!(placed(&h.fake_b).len(), 1, "round 1 fires");
+
+        // Advance 1s with fresh books + live snapshots: still inside 5s cooldown.
+        let t1 = now + 1_000;
+        for b in [
+            book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], t1),
+            book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], t1),
+        ] {
+            h.streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+        {
+            let map = h.deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            for acc in ["acc-a", "acc-b"] {
+                if let Some(l) = m.get_mut(acc) {
+                    l.ts = t1;
+                }
+            }
+        }
+        run_round(&h.deps, t1).await;
+        assert_eq!(placed(&h.fake_a).len(), 1, "blocked by cooldown at +1s");
+        assert!(
+            last_skip(&h.deps, &h.inst_id).contains("策略冷却中"),
+            "skip reason mentions cooldown: {}",
+            last_skip(&h.deps, &h.inst_id)
+        );
+
+        // Advance to +5.5s with fresh books + live snapshots: cooldown elapsed, fires again.
+        let t2 = now + 5_500;
+        for b in [
+            book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], t2),
+            book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], t2),
+        ] {
+            h.streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+        {
+            let map = h.deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            for acc in ["acc-a", "acc-b"] {
+                if let Some(l) = m.get_mut(acc) {
+                    l.ts = t2;
+                }
+            }
+        }
+        run_round(&h.deps, t2).await;
+        assert_eq!(placed(&h.fake_a).len(), 2, "fires again after cooldown");
+        assert_eq!(placed(&h.fake_b).len(), 2, "fires again after cooldown");
+    }
+
+    #[tokio::test]
+    async fn close_strategy_positions_flattens_both_legs_and_records_history() {
+        let now = now_ms();
+        let h = harness(now).await;
+        fill_both(&h);
+        set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 12.5);
+        set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 7.5);
+
+        let msg = close_strategy_positions_core(&h.deps.exec, &h.deps.db, &h.inst_id)
+            .await
+            .expect("manual close succeeds");
+        assert!(msg.contains("2"), "summary mentions 2 legs: {msg}");
+
+        let a = placed(&h.fake_a);
+        let b = placed(&h.fake_b);
+        assert_eq!(a.len(), 1, "leg A flattened");
+        assert_eq!(a[0].side, "sell", "close long on A");
+        assert!(a[0].reduce_only, "leg A reduce_only");
+        assert_eq!(a[0].order_type, "ioc");
+        assert_eq!(b.len(), 1, "leg B flattened");
+        assert_eq!(b[0].side, "buy", "close short on B");
+        assert!(b[0].reduce_only, "leg B reduce_only");
+        assert_eq!(b[0].order_type, "ioc");
+
+        let recs = h.deps.db.list_strategy_records(10).expect("list records");
+        assert_eq!(recs.len(), 1, "one StrategyRecord persisted");
+        assert_eq!(recs[0].strategy_id, h.inst_id);
+        assert_eq!(recs[0].close_reason, "manual_strategy_close");
+        assert!(recs[0].notional_usd > 0.0);
     }
 }

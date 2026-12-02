@@ -1,14 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import PageState from "../PageState";
-import { computeWindow } from "../../lib/virtualWindow";
-
-export type ColumnAlign = "left" | "center" | "right";
-
-const alignCls: Record<ColumnAlign, string> = {
-  left: "text-left",
-  center: "text-center",
-  right: "text-right",
-};
+import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN = 5;
@@ -32,9 +24,9 @@ function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
 }
 
 /**
- * Unified DataTable: single comfortable density (36px rows, px-3, 13px body),
- * tabular monospace ONLY on numeric (right-aligned) columns, virtualized
- * above 200 rows without resetting scrollTop when row count changes.
+ * Unified DataTable: single comfortable density (36px rows, px-2.5, 13px body),
+ * slice-before-map + O(1) fixed-height windowing on the `rows` prop path,
+ * variable-height measured windowing on the `children` path.
  */
 export default function DataTable({
   headers,
@@ -43,7 +35,6 @@ export default function DataTable({
   minWidth = 680,
   children,
   colWidths,
-  aligns,
   onRowClick,
   onRowKeyDown,
 }: {
@@ -52,42 +43,16 @@ export default function DataTable({
   emptyText?: string;
   minWidth?: number;
   children?: React.ReactNode;
-  /** Kept optional for backwards compatibility; table uses one unified density. */
-  compact?: boolean;
-  dense?: boolean;
   colWidths?: (number | string)[];
-  aligns?: ColumnAlign[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
-  const isEmpty = !children && (!rows || rows.length === 0);
-
-  const rowElements: React.ReactNode[] = rows
-    ? rows.map((cells, i) => (
-        <tr
-          key={i}
-          tabIndex={0}
-          onClick={onRowClick ? () => onRowClick(i) : undefined}
-          onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(i, e) : undefined}
-          className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
-        >
-          {cells.map((cell, j) => {
-            const align = aligns?.[j] ?? "center";
-            return (
-              <td
-                key={j}
-                className={`${align === "right" ? "num " : ""}${alignCls[align]} px-3 py-2 text-[13px] text-ds-text-1`}
-              >
-                {cell}
-              </td>
-            );
-          })}
-        </tr>
-      ))
-    : React.Children.toArray(children);
-
-  const count = rowElements.length;
+  const isRowsPath = rows !== undefined;
+  const childArray = isRowsPath ? null : React.Children.toArray(children);
+  const count = isRowsPath ? rows.length : childArray!.length;
+  const isEmpty = count === 0;
   const virtualized = count > VIRTUAL_THRESHOLD;
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const heightsRef = useRef(new Map<number, number>());
@@ -97,23 +62,48 @@ export default function DataTable({
 
   const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
 
-  // Prune stale height entries beyond the new count without resetting scrollTop.
   useEffect(() => {
+    if (isRowsPath) return;
     for (const k of [...heightsRef.current.keys()]) {
       if (k >= count) heightsRef.current.delete(k);
     }
-  }, [count]);
+  }, [count, isRowsPath]);
 
   const win = virtualized
-    ? computeWindow(count, heightAt, scrollTop, viewportH, OVERSCAN)
+    ? isRowsPath
+      ? computeFixedWindow(count, ROW_ESTIMATE, scrollTop, viewportH, OVERSCAN)
+      : computeWindow(count, heightAt, scrollTop, viewportH, OVERSCAN)
     : null;
-  const visibleGroups = win ? rowElements.slice(win.start, win.end) : rowElements;
-  const renderedGroups = win
-    ? visibleGroups.map((g, k) => tagGroup(g, win.start + k))
-    : visibleGroups;
 
+  const renderedGroups: React.ReactNode[] = isRowsPath
+    ? (win ? rows.slice(win.start, win.end) : rows).map((cells, k) => {
+        const absIndex = win ? win.start + k : k;
+        return (
+          <tr
+            key={absIndex}
+            tabIndex={0}
+            onClick={onRowClick ? () => onRowClick(absIndex) : undefined}
+            onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(absIndex, e) : undefined}
+            className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
+          >
+            {cells.map((cell, j) => (
+              <td
+                key={j}
+                className="text-left px-2.5 py-2 text-[13px] text-ds-text-1"
+              >
+                {cell}
+              </td>
+            ))}
+          </tr>
+        );
+      })
+    : win
+      ? childArray!.slice(win.start, win.end).map((g, k) => tagGroup(g, win.start + k))
+      : childArray!;
+
+  // Only measure variable heights on the `children` path (expandable rows).
   useLayoutEffect(() => {
-    if (!virtualized || !tbodyRef.current) return;
+    if (isRowsPath || !virtualized || !tbodyRef.current) return;
     const next = new Map(heightsRef.current);
     let current: number | null = null;
     let acc = 0;
@@ -142,7 +132,7 @@ export default function DataTable({
       heightsRef.current = next;
       setMeasureTick((t) => t + 1);
     }
-  }, [virtualized, count, win?.start, win?.end]);
+  }, [isRowsPath, virtualized, count, win?.start, win?.end]);
 
   const rafRef = useRef(0);
   const onScroll = () => {
@@ -177,7 +167,7 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`${alignCls[aligns?.[i] ?? "center"]} font-medium text-ds-text-2 whitespace-nowrap px-3 py-2 text-xs ${
+                className={`text-left font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
                   virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
                 }`}
               >
@@ -211,10 +201,8 @@ export default function DataTable({
   );
 }
 
-export const tdCls = "text-center px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
-export const tdClsCompact = "text-center px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactRight = "num text-right px-3 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactLeft = "text-left px-3 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

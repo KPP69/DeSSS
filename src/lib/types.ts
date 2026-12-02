@@ -1,6 +1,4 @@
-export type Position = { adapterId: string; accountId: string; symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 export type AppInfo = { name: string; version: string; dataDir: string; dbPath: string; portable: boolean };
-export type LegBinding = { legId: string; adapterId: string; accountId: string; symbol: string; ratio: number; side: string; enabled: boolean };
 
 /** Account metadata as returned by the Rust backend. Never contains secrets. */
 export type AccountView = {
@@ -152,29 +150,6 @@ export type CommonSymbolRank = {
   volume24hUsd: number;
 };
 
-/** One configurable field in a strategy schema (`get_strategy_schemas`). */
-export type StrategyFieldSchema = {
-  key: string;
-  label: string;
-  group: string;
-  fieldType: "number" | "boolean";
-  defaultValue: unknown;
-  unit?: string | null;
-  min?: number | null;
-  max?: number | null;
-  optional: boolean;
-  hint?: string | null;
-};
-
-/** Backend-declared strategy plugin schema (`get_strategy_schemas`). */
-export type StrategySchema = {
-  kind: string;
-  name: string;
-  description: string;
-  supportsCalibration: boolean;
-  fields: StrategyFieldSchema[];
-};
-
 /** Canonical order status (snake_case wire names). */
 export type OrderStatus =
   | "pending"
@@ -262,6 +237,12 @@ export type SpreadParams = {
   profitClosePct: number;
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
+  /** Advanced mean-reversion parameters (optional, backend defaults apply). */
+  inventoryScaleBps?: number;
+  inventoryFloorFrac?: number;
+  legSlippageBps?: number;
+  hedgeSlippageBps?: number;
+  cooldownSec?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -273,6 +254,11 @@ export type InstantParams = {
   feeTakerBps: number;
   fillTimeoutMs: number;
   slippageBps: number;
+  /** Advanced instant-spread parameters (optional, backend defaults apply). */
+  longThresholdBps?: number;
+  shortThresholdBps?: number;
+  cooldownSec?: number;
+  hedgeSlippageBps?: number;
 };
 
 /** Mean-reversion spread defaults (the new-instance form starts here). */
@@ -294,6 +280,11 @@ export const DEFAULT_PARAMS: SpreadParams = {
   profitTargetPct: 0,
   profitClosePct: 100,
   maxConsecutiveFailures: 3,
+  inventoryScaleBps: 0,
+  inventoryFloorFrac: 0.25,
+  legSlippageBps: 15,
+  hedgeSlippageBps: 25,
+  cooldownSec: 0,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -307,6 +298,10 @@ export const DEFAULT_INSTANT_PARAMS: InstantParams = {
   feeTakerBps: 3,
   fillTimeoutMs: 1500,
   slippageBps: 50,
+  longThresholdBps: 0,
+  shortThresholdBps: 0,
+  cooldownSec: 0,
+  hedgeSlippageBps: 25,
 };
 
 export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
@@ -352,6 +347,23 @@ export type SaveStrategyInput = {
 };
 
 export type TriggerTier = { bandwidth: number; perDay: number };
+
+/** Completed strategy round record (`list_strategy_records`). */
+export type StrategyRecord = {
+  id: string;
+  strategyId: string;
+  strategyKind: string;
+  symbol: string;
+  exchangeA: string;
+  exchangeB: string;
+  openedAt: number;
+  closedAt: number;
+  notionalUsd: number;
+  feeUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  closeReason: string;
+};
 
 /** Mean-reversion calibration result (analyze_premium). */
 export type PremiumAnalysis = {

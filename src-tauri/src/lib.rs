@@ -13,6 +13,9 @@ pub mod strategy;
 pub mod vault;
 pub mod venues;
 
+#[cfg(test)]
+mod core_props;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +39,8 @@ pub struct AppState {
     /// Per-instance strategy runtime stats (memory only; the runner
     /// writes them, `list_strategies` reads them).
     pub strategy_stats: crate::strategy::StrategyStatsMap,
+    /// Graceful shutdown barrier for the strategy runner (C17).
+    pub runner_shutdown: Arc<crate::core::types::ShutdownBarrier>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -43,6 +48,9 @@ pub fn run() {
     // First thing: route every panic to ./data/logs/crash.log (portable dir),
     // so failures during init or in setup() are never silent.
     portable::install_panic_hook();
+    // Install `ring` as the process-wide rustls CryptoProvider before any
+    // HTTP (reqwest) or WS (tokio-rustls) client is built.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let paths = PortablePaths::resolve();
     paths.ensure_dirs().expect("create ./data");
@@ -50,9 +58,6 @@ pub fn run() {
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
     let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
-    // Premium minutes + order history retention (90 days at startup).
-    let _ = crate::strategy::premium::prune_old(&db);
-    db.prune_order_history(90);
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -72,6 +77,7 @@ pub fn run() {
     ));
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
+    let runner_shutdown = crate::core::types::ShutdownBarrier::new();
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -82,6 +88,7 @@ pub fn run() {
         streams,
         orders,
         strategy_stats,
+        runner_shutdown,
     });
     let s2 = state.clone();
     let sync_state = state.clone();
@@ -91,6 +98,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
+            // Defer 90-day SQLite retention pruning off the main thread so
+            // window creation is never blocked on startup.
+            {
+                let prune_db = s2.db.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::strategy::premium::prune_old(&prune_db);
+                        prune_db.prune_order_history(90);
+                        let _ = prune_db.prune_strategy_records(90);
+                    })
+                    .await;
+                });
+            }
             // Open-orders sync: reconcile each connected trading venue's
             // open orders with the exchange (see `execution::sync_open_orders`).
             // Cadence: degraded → every 10s (REST fallback); healthy → every 60s.
@@ -189,7 +209,7 @@ pub fn run() {
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let deps = crate::strategy::runner::RunnerDeps::new(
+                    let mut deps = crate::strategy::runner::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
@@ -200,6 +220,7 @@ pub fn run() {
                         state.db.clone(),
                         state.strategy_stats.clone(),
                     );
+                    deps.shutdown = state.runner_shutdown.clone();
                     crate::strategy::runner::run(deps).await;
                 });
             }
@@ -224,7 +245,6 @@ pub fn run() {
             commands::market::get_catalog_status,
             commands::market::get_venue_schemas,
             commands::market::set_stream_symbols,
-            commands::market::list_venue_symbols,
             commands::market::rank_common_symbols,
             commands::orders::place_order,
             commands::orders::cancel_order,
@@ -237,7 +257,8 @@ pub fn run() {
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
             commands::strategy::disable_all_strategies,
-            commands::strategy::get_strategy_schemas
+            commands::strategy::list_strategy_records,
+            commands::strategy::close_strategy_positions
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeSSS")
@@ -245,6 +266,12 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    // C17: stop strategy runner and drain in-flight rounds
+                    // before aborting/disconnecting venue sync adapters.
+                    state.runner_shutdown.request_stop();
+                    tauri::async_runtime::block_on(
+                        state.runner_shutdown.wait_drained(Duration::from_secs(7)),
+                    );
                     for (account_id, _) in state.sync.connected_accounts() {
                         state.sync.abort_task(&account_id);
                         if let Some(adapter) = state.sync.remove(&account_id) {

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
-use crate::core::types::{AccountLive, Balance, LivePosition};
+use crate::core::types::{AccountLive, LivePosition};
 use crate::core::util::{f64_from, live_status, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -65,11 +65,7 @@ pub(crate) fn merge_spot(
         if b.total == 0.0 {
             continue;
         }
-        let entry = if b.total != 0.0 {
-            b.entry_ntl / b.total
-        } else {
-            0.0
-        };
+        let entry = b.entry_ntl / b.total;
         let mid = mark(&b.coin).unwrap_or(entry);
         let value = mid * b.total;
         let upnl = value - b.entry_ntl;
@@ -96,6 +92,54 @@ pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
     dst.pnl_usd += src.pnl_usd;
     dst.positions.extend(src.positions);
     dst
+}
+
+/// Check `extraAgents` response for the configured agent address's `validUntil`.
+/// Returns a user-visible warning if the agent is already expired or expires within 24h.
+pub(crate) fn check_extra_agents_expiry(
+    v: &Value,
+    agent_addr: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let arr = v.as_array()?;
+    let target = agent_addr.to_lowercase();
+    let entry = arr.iter().find(|a| {
+        a["address"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase() == target)
+    })?;
+    let valid_until = entry["validUntil"].as_i64()?;
+    if valid_until <= now_ms {
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权已过期，请在官网重新授权"
+        ))
+    } else if valid_until - now_ms <= 24 * 3600 * 1000 {
+        let hours = ((valid_until - now_ms) / (3600 * 1000)).max(1);
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权将在约 {hours} 小时内过期，请及时续期"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
+/// snapshots before clearing a previously non-zero position list.
+pub(crate) fn apply_flash0_stickiness(
+    prev_positions: &[LivePosition],
+    new_snap: &mut Snapshot,
+    empty_streak: &mut u8,
+) {
+    if !new_snap.positions.is_empty() {
+        *empty_streak = 0;
+    } else if !prev_positions.is_empty() {
+        *empty_streak = empty_streak.saturating_add(1);
+        if *empty_streak < 2 {
+            new_snap.positions = prev_positions.to_vec();
+        }
+    } else {
+        *empty_streak = 0;
+    }
 }
 
 /// Parse one `clearinghouseState` object (REST response or WS
@@ -252,8 +296,8 @@ impl HyperliquidAdapter {
     }
 
     /// One REST read of clearinghouseState for one dex (`None` = mainnet
-    /// perp, `Some("io")` = Entropy). Returns (snapshot, balance).
-    async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<(Snapshot, Balance), String> {
+    /// perp, `Some("io")` = Entropy).
+    async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<Snapshot, String> {
         let mut body = serde_json::json!({
             "type": "clearinghouseState",
             "user": self.address,
@@ -271,18 +315,7 @@ impl HyperliquidAdapter {
             .json()
             .await
             .map_err(|e| format!("账户响应解析失败：{e}"))?;
-        let snap = parse_clearinghouse_state(&v);
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: "USDC".to_string(),
-            free: snap.available_usd,
-            locked: (snap.equity_usd - snap.available_usd).max(0.0),
-            total: snap.equity_usd,
-            equity_usd: snap.equity_usd,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        Ok(parse_clearinghouse_state(&v))
     }
 
     /// One REST read of spotClearinghouseState (mainnet only; the dex
@@ -312,13 +345,13 @@ impl HyperliquidAdapter {
     /// main account). Because both the Hyperliquid and the Entropy
     /// adapters run this same aggregation, the two sides always show the
     /// same available balance and positions.
-    pub(crate) async fn fetch_account_state(&self) -> Result<(Snapshot, Balance), String> {
+    pub(crate) async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         let (main, io, spot) = tokio::join!(
             self.fetch_clearinghouse(None),
             self.fetch_clearinghouse(Some("io")),
             self.fetch_spot_state(),
         );
-        let (mut snap, _) = main?;
+        let mut snap = main?;
         // Phase 3.3: keep the per-leg snapshots for the WS merge —
         // a WS frame replaces one dex leg, the other legs stay as the
         // last REST poll left them. A failed leg keeps its old value,
@@ -326,7 +359,7 @@ impl HyperliquidAdapter {
         {
             let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
             legs.main = Some(snap.clone());
-            if let Ok((io_snap, _)) = &io {
+            if let Ok(io_snap) = &io {
                 legs.io = Some(io_snap.clone());
             }
             if let Ok(rows) = &spot {
@@ -334,8 +367,12 @@ impl HyperliquidAdapter {
             }
         }
         match io {
-            Ok((io_snap, _)) => snap = merge_perp(snap, io_snap),
+            Ok(io_snap) => snap = merge_perp(snap, io_snap),
             Err(e) => {
+                // Ensure an initial `io` REST failure does not block `main` WS publishing.
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.io.get_or_insert_with(Snapshot::default);
+                drop(legs);
                 self.log("warn", format!("Entropy 账户读取失败，只用主站：{e}"));
             }
         }
@@ -350,17 +387,7 @@ impl HyperliquidAdapter {
                 self.log("warn", format!("现货账户读取失败，只用永续仓位：{e}"));
             }
         }
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: "USDC".to_string(),
-            free: snap.available_usd,
-            locked: (snap.equity_usd - snap.available_usd).max(0.0),
-            total: snap.equity_usd,
-            equity_usd: snap.equity_usd,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        Ok(snap)
     }
 
     pub(crate) async fn poll_account(&self) {
@@ -375,8 +402,16 @@ impl HyperliquidAdapter {
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
-            Ok((snap, _)) => {
-                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            Ok(mut snap) => {
+                let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(&guard.positions, &mut snap, &mut streak);
+                *guard = snap;
+                drop(streak);
+                drop(guard);
                 // D10 §5: this REST snapshot is a base too — forget
                 // fills applied since the last one.
                 self.orders.note_snapshot(&self.account_id, Instant::now());
@@ -424,6 +459,34 @@ impl HyperliquidAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|t| t.elapsed() >= Duration::from_secs(60))
             .unwrap_or(true)
+    }
+
+    /// Non-blocking `extraAgents` expiry preflight on `connect()`.
+    pub(crate) fn spawn_agent_expiry_preflight(&self) {
+        let Some(agent_addr) = self.agent_address.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let bus = self.bus.clone();
+        let address = self.address.clone();
+        let adapter_name = self.name().to_string();
+        tokio::spawn(async move {
+            let body = serde_json::json!({
+                "type": "extraAgents",
+                "user": address,
+            });
+            if let Ok(resp) = crate::net::send_read(|| http.post(HL_INFO_URL).json(&body)).await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(warn_msg) =
+                            check_extra_agents_expiry(&v, &agent_addr, now_ms())
+                        {
+                            bus.log("warn", &adapter_name, warn_msg);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// One `/info` read (read-only: retry-once via `send_read`).
@@ -560,5 +623,42 @@ mod tests {
                 .as_deref(),
             Some("0xabc123")
         );
+    }
+
+    #[test]
+    fn flash0_stickiness_requires_two_consecutive_empty_snapshots() {
+        let prev = vec![LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        }];
+        let mut streak = 0u8;
+        let mut snap1 = Snapshot::default();
+        apply_flash0_stickiness(&prev, &mut snap1, &mut streak);
+        assert_eq!(streak, 1);
+        assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
+
+        let mut snap2 = Snapshot::default();
+        apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
+        assert_eq!(streak, 2);
+        assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
+    }
+
+    #[test]
+    fn extra_agents_expiry_warns_on_expired_or_expiring_soon() {
+        let now = 1_700_000_000_000i64;
+        let agents = serde_json::json!([
+            {"address": "0xAAA", "validUntil": now - 1000},
+            {"address": "0xBBB", "validUntil": now + 6 * 3600 * 1000},
+            {"address": "0xCCC", "validUntil": now + 7 * 24 * 3600 * 1000}
+        ]);
+        let expired = check_extra_agents_expiry(&agents, "0xaaa", now).unwrap();
+        assert!(expired.contains("已过期"));
+        let soon = check_extra_agents_expiry(&agents, "0xbbb", now).unwrap();
+        assert!(soon.contains("过期"));
+        assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
     }
 }

@@ -13,29 +13,52 @@ function tickDecimals(tick?: number | null): number | null {
   return Math.max(0, Math.min(8, -Math.floor(Math.log10(tick))));
 }
 
-/** Price: uses tick decimals when provided, otherwise adaptive 2–8 decimals. */
+function fmtHugeInteger(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  try {
+    return `${sign}${BigInt(Math.trunc(Math.abs(n))).toString()}`;
+  } catch {
+    return `${sign}${Math.trunc(Math.abs(n)).toLocaleString("en-US", { useGrouping: false })}`;
+  }
+}
+
+/** Price: uses tick decimals when provided, otherwise adaptive 2–8 decimals.
+ * Never outputs NaN/Infinity/scientific notation and never rounds >= 1e-8 to "0". */
 export function fmtPrice(px: number | null | undefined, tick?: number | null): string {
   if (px == null || !Number.isFinite(px)) return "—";
   const abs = Math.abs(px);
   if (abs === 0) return "0";
-  const dec = tickDecimals(tick) ?? (abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8);
-  return trimZeros(px.toFixed(dec));
+  if (abs >= 1e21) return fmtHugeInteger(px);
+  const dec =
+    tickDecimals(tick) ??
+    (abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2));
+  const out = trimZeros(px.toFixed(dec));
+  if (out === "-0") return "0";
+  return out;
 }
 
 /** Quantity / step size without scientific notation. */
 export function fmtQty(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  if (n === 0) return "0";
-  return trimZeros(n.toFixed(8));
+  const abs = Math.abs(n);
+  if (abs === 0) return "0";
+  if (abs >= 1e21) return fmtHugeInteger(n);
+  const dec = abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2);
+  const out = trimZeros(n.toFixed(dec));
+  if (out === "-0") return "0";
+  return out;
 }
 
-/** USD amount: `$12,345.67` (with optional explicit `+`/`-` sign). */
+const USD_FMT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+/** USD amount: `$12,345.67` (with optional explicit `+`/`-` sign). Never outputs `-$0.00`. */
 export function fmtUsd(n: number | null | undefined, signed = false): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  const abs = Math.abs(n).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  if (Math.abs(n) < 0.005) return "$0.00";
+  const abs = USD_FMT.format(Math.abs(n));
   if (n < 0) return `-$${abs}`;
   if (signed && n > 0) return `+$${abs}`;
   return `$${abs}`;
@@ -54,21 +77,27 @@ export function fmtUsdCompact(v: number | null | undefined): string {
 /** Percentage (input already in %, e.g. 12.34 -> "+12.34%"). */
 export function fmtPct(n: number | null | undefined, decimals = 2, signed = true): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  const prefix = signed && n >= 0 ? "+" : "";
-  return `${prefix}${trimZeros(n.toFixed(decimals))}%`;
+  const normalized = Object.is(n, -0) || Math.abs(n) < 10 ** -(decimals + 1) ? 0 : n;
+  const prefix = signed && normalized >= 0 ? "+" : "";
+  return `${prefix}${trimZeros(normalized.toFixed(decimals))}%`;
 }
 
 /** Basis points (e.g. 12.3 -> "+12.3 bps"). */
 export function fmtBps(n: number | null | undefined, decimals = 1, signed = false): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  const prefix = signed && n > 0 ? "+" : "";
-  return `${prefix}${trimZeros(n.toFixed(decimals))} bps`;
+  const normalized = Object.is(n, -0) ? 0 : n;
+  const prefix = signed && normalized > 0 ? "+" : "";
+  return `${prefix}${trimZeros(normalized.toFixed(decimals))} bps`;
 }
 
-/** `HH:MM:SS` (zh-CN, 24h); null -> `—`. */
+/** `HH:MM:SS` (24h, direct integer formatting — zero Intl allocation); null -> `—`. */
 export function fmtClock(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";
-  return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
 
 /** Full local date-time (`YYYY/MM/DD HH:MM:SS`, 24h); null -> `—`. */

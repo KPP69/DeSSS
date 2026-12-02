@@ -15,11 +15,44 @@ use super::sign::{
 use super::{AssetMeta, HyperliquidAdapter, ASSET_META_TTL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::signing::{self, Mp, NonceAllocator};
-use crate::core::types::{
-    Balance, Order, OrderInfo, OrderRequest, OrderStatus, Position, TradeInfo,
-};
+use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
+
+/// Align a Hyperliquid order price to the venue's 5-sigfig & `6 - szDecimals`
+/// tick rule (`hyperliquid_tick_size`) with directional rounding:
+/// - taker (`ioc` / trigger): buys round UP (`ceil`), sells round DOWN (`floor`).
+/// - maker (`limit` / `post_only`): buys round DOWN (`floor`), sells round UP (`ceil`).
+pub(crate) fn align_hl_price(
+    price: f64,
+    sz_decimals: u8,
+    is_buy: bool,
+    is_taker: bool,
+) -> Result<String, String> {
+    use crate::core::precision::{align_down, align_price_for_side, align_up, to_decimal};
+    use rust_decimal::Decimal;
+    if !price.is_finite() || price <= 0.0 {
+        return Err("价格必须为正有限实数".to_string());
+    }
+    let tick = super::catalog::hyperliquid_tick_size(price, sz_decimals as i64);
+    let p = to_decimal(price);
+    let t = to_decimal(tick);
+    let aligned = if t <= Decimal::ZERO {
+        p
+    } else if is_taker {
+        if is_buy {
+            align_up(p, t)
+        } else {
+            align_down(p, t)
+        }
+    } else {
+        align_price_for_side(p, t, is_buy)
+    };
+    if aligned <= Decimal::ZERO {
+        return Err("归整后价格必须大于 0".to_string());
+    }
+    Ok(crate::venues::common::format_decimal(aligned))
+}
 
 /// A wire price/size string: Decimal, at most 8 decimals (the SDK's
 /// `float_to_wire` rule), trailing zeros stripped.
@@ -382,12 +415,9 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
 }
 
 impl HyperliquidAdapter {
-    /// Resolve a catalog symbol to its asset index, using the cached
-    /// meta universe (5 min TTL). The symbol is used verbatim
-    /// (`io:NVDA` for Entropy — the `io` universe names already
-    /// carry the prefix); the asset is `dex_offset + index in that
-    /// dex's universe`, with the offset from [`dex_offset_for`].
-    async fn resolve_asset(&self, symbol: &str) -> Result<u32, VenueError> {
+    /// Resolve a catalog symbol to `(asset_index, sz_decimals)`, using the
+    /// cached meta universe (5 min TTL).
+    async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
         {
             let cache = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = cache.as_ref() {
@@ -396,7 +426,12 @@ impl HyperliquidAdapter {
                         .universe
                         .iter()
                         .position(|n| n == symbol)
-                        .map(|i| m.dex_offset + i as u32)
+                        .map(|i| {
+                            (
+                                m.dex_offset + i as u32,
+                                m.sz_decimals.get(i).copied().unwrap_or(0),
+                            )
+                        })
                         .ok_or_else(|| {
                             VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中"))
                         });
@@ -447,10 +482,10 @@ impl HyperliquidAdapter {
                 VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析交易对"))
             })?;
         }
-        let asset = universe
+        let (asset, sz_dec) = universe
             .iter()
             .position(|n| n == symbol)
-            .map(|i| dex_offset + i as u32)
+            .map(|i| (dex_offset + i as u32, sz_decimals.get(i).copied().unwrap_or(0)))
             .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
         *self.asset_meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
@@ -458,7 +493,11 @@ impl HyperliquidAdapter {
             sz_decimals,
             dex_offset,
         });
-        Ok(asset)
+        Ok((asset, sz_dec))
+    }
+
+    async fn resolve_asset(&self, symbol: &str) -> Result<u32, VenueError> {
+        self.resolve_asset_with_decimals(symbol).await.map(|(a, _)| a)
     }
 
     /// One `orderStatus` lookup. `numeric` posts the id as a JSON
@@ -546,6 +585,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        self.spawn_agent_expiry_preflight();
         Ok(())
     }
 
@@ -554,42 +594,6 @@ impl ExchangeAdapter for HyperliquidAdapter {
         self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
-    }
-
-    async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-    async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-
-    async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-        let (_, balance) = self
-            .fetch_account_state()
-            .await
-            .map_err(VenueError::transport)?;
-        Ok(vec![balance])
-    }
-
-    async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-        let (snap, _) = self
-            .fetch_account_state()
-            .await
-            .map_err(VenueError::transport)?;
-        Ok(snap
-            .positions
-            .iter()
-            .map(|p| Position {
-                adapter_id: self.id.clone(),
-                account_id: self.account_id.clone(),
-                symbol: p.symbol.clone(),
-                side: p.side.clone(),
-                qty: p.qty,
-                entry_price: p.entry_price,
-                mark_price: p.mark_price,
-                unrealized_pnl: p.unrealized_pnl,
-            })
-            .collect())
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -607,7 +611,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
         let (_secret, agent_addr) = self.signing_key()?;
-        let asset = self.resolve_asset(&req.symbol).await?;
+        let (asset, sz_decimals) = self.resolve_asset_with_decimals(&req.symbol).await?;
         let price = req
             .price
             .filter(|p| *p > 0.0)
@@ -615,23 +619,16 @@ impl ExchangeAdapter for HyperliquidAdapter {
         if req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
-        let price_wire = decimal_to_wire(price).map_err(VenueError::rejected)?;
+        let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+        let is_taker = (req.trigger_px.is_some() && trigger_is_market) || req.order_type == "ioc";
+        let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
+            .map_err(VenueError::rejected)?;
         let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
         let cloid = req
             .client_order_id
             .clone()
             .filter(|c| !c.is_empty())
             .unwrap_or_else(signing::generate_cloid);
-        // A trigger price turns this into a trigger (TP/SL) order:
-        // the wire "t" is the trigger variant and grouping is
-        // "positionTpsl" (tied to the position, not to an entry
-        // order). "p" stays the reference / worst-acceptable price —
-        // the caller sends it equal to the trigger price. Without a
-        // trigger price this is a plain limit order with its TIF.
-        // Declared without an initial value: only the trigger arm
-        // assigns it, and only there is it borrowed (the enum carries
-        // the borrow into build_order_action below). No dummy empty
-        // string, no assignment that is never read.
         let trigger_px_wire: String;
         let order_type = if let Some(tp) = req.trigger_px {
             if !(tp > 0.0) {
@@ -647,7 +644,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             };
             trigger_px_wire = decimal_to_wire(tp).map_err(VenueError::rejected)?;
             OrderTypeWire::Trigger {
-                is_market: req.is_market.unwrap_or(true),
+                is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
                 tpsl,
             }
@@ -1180,5 +1177,54 @@ mod tests {
         let unknown = serde_json::json!({"weird": 1});
         let e = parse_place_status(&unknown).unwrap_err();
         assert!(matches!(e, VenueError::UnknownOutcome(_)), "{e:?}");
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_hl_price_alignment_respects_decimals_and_direction(
+                price in 1.0f64..100_000.0f64,
+                sz_decimals in 0u8..=5u8,
+                is_buy in any::<bool>(),
+                is_taker in any::<bool>(),
+            ) {
+                let s = align_hl_price(price, sz_decimals, is_buy, is_taker).unwrap();
+                prop_assert!(!s.contains('e') && !s.contains('E'));
+                let decimals = s.split('.').nth(1).map(|f| f.len()).unwrap_or(0);
+                prop_assert!(decimals <= (6 - sz_decimals as usize));
+                let out: f64 = s.parse().unwrap();
+                prop_assert!(out > 0.0);
+                let expected_up = (is_taker && is_buy) || (!is_taker && !is_buy);
+                if expected_up {
+                    prop_assert!(out + 1e-9 >= price);
+                } else {
+                    prop_assert!(out <= price + 1e-9);
+                }
+            }
+
+            #[test]
+            fn prop_hl_adapter_normalizes_address_lowercase(
+                hex_part in "[0-9a-fA-F]{40}"
+            ) {
+                let raw = format!("0x{hex_part}");
+                let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+                let adapter = HyperliquidAdapter::new(
+                    "hyperliquid",
+                    None,
+                    raw.clone(),
+                    "acc-prop".to_string(),
+                    crate::bus::EventBus::new(4),
+                    sync.live_map(),
+                    sync.reconcile_state(),
+                    None,
+                    std::sync::Arc::new(crate::store::orders::OrderStore::new()),
+                    sync,
+                );
+                prop_assert_eq!(adapter.address, raw.to_lowercase());
+            }
+        }
     }
 }

@@ -50,10 +50,30 @@ impl HyperliquidAdapter {
             .await
             .map_err(|e| VenueError::UnknownOutcome(format!("下单请求未收到交易所响应：{e}")))?;
         if !resp.status().is_success() {
-            return Err(VenueError::UnknownOutcome(format!(
-                "交易所返回 HTTP {}，订单状态未知",
-                resp.status()
-            )));
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(200).collect();
+            return Err(match status.as_u16() {
+                429 => VenueError::RateLimited {
+                    code: Some(429),
+                    msg: if snippet.is_empty() {
+                        "Hyperliquid 请求过于频繁".to_string()
+                    } else {
+                        snippet
+                    },
+                },
+                400 => VenueError::Rejected {
+                    code: Some(400),
+                    msg: if snippet.is_empty() {
+                        "Hyperliquid 请求参数无效（HTTP 400）".to_string()
+                    } else {
+                        snippet
+                    },
+                },
+                _ => VenueError::UnknownOutcome(format!(
+                    "交易所返回 HTTP {status}，订单状态未知"
+                )),
+            });
         }
         resp.json().await.map_err(|e| {
             VenueError::UnknownOutcome(format!("交易所响应无法解析，订单状态未知：{e}"))

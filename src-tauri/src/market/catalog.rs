@@ -867,6 +867,13 @@ impl MarketCatalog {
         self.data.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// B6: O(1) exact instrument spec lookup by `(exchange_id, symbol)`.
+    pub fn get_exact(&self, exchange_id: &str, symbol: &str) -> Option<Instrument> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.get(&(exchange_id.to_string(), symbol.to_string()))
+            .map(|row| row.split().0)
+    }
+
     /// Match active instruments available on both `exchange_a` and `exchange_b`
     /// by normalized base symbol, compute cross-venue spread in bps, effective
     /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted

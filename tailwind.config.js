@@ -26,21 +26,15 @@ export default {
           "accent-soft": rgb("accent-soft"), // soft tint, use at low alpha
           "accent-contrast": rgb("accent-contrast"), // text on filled accent
           up: rgb("up"), // profit / bid / long
-          "up-hover": rgb("up-hover"),
           "up-soft": rgb("up-soft"),
-          "up-contrast": rgb("up-contrast"),
           down: rgb("down"), // loss / ask / short
           "down-hover": rgb("down-hover"),
           "down-soft": rgb("down-soft"),
           "down-contrast": rgb("down-contrast"),
           warn: rgb("warn"),
-          "warn-hover": rgb("warn-hover"),
           "warn-soft": rgb("warn-soft"),
-          "warn-contrast": rgb("warn-contrast"),
           info: rgb("info"),
-          "info-hover": rgb("info-hover"),
           "info-soft": rgb("info-soft"),
-          "info-contrast": rgb("info-contrast"),
           overlay: rgb("overlay"), // modal scrim, use at /50–/60
           "focus-ring": rgb("focus-ring"), // 2px focus ring on controls
           hover: rgb("hover"), // row + ghost hover surface

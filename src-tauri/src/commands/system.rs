@@ -35,33 +35,46 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                 crate::net::proxy::resolve_proxy().unwrap_or_else(|| "直连".to_string())
             ),
         );
+        // B8: Coalesce high-frequency `market://book` frames into a 33ms
+        // (30fps) latest-wins flush to the WebView, while keeping
+        // AccountLive / OrderUpdate / Log / CatalogUpdated immediate.
+        let mut dirty_books: std::collections::HashMap<
+            (String, String),
+            crate::core::types::OrderBook,
+        > = std::collections::HashMap::new();
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(33));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match rx.recv().await {
-                Ok(ev) => match ev {
-                    crate::bus::AppEvent::Book(b) => {
-                        let _ = handle.emit("market://book", b);
+            tokio::select! {
+                _ = flush_tick.tick(), if !dirty_books.is_empty() => {
+                    for (_, book) in dirty_books.drain() {
+                        let _ = handle.emit("market://book", book);
                     }
-                    crate::bus::AppEvent::AccountLive(a) => {
-                        let _ = handle.emit("account://live", a);
-                    }
-                    crate::bus::AppEvent::OrderUpdate(o) => {
-                        let _ = handle.emit("order://update", o);
-                    }
-                    crate::bus::AppEvent::Log(line) => {
-                        let _ = handle.emit("app://log", line);
-                    }
-                    crate::bus::AppEvent::CatalogUpdated => {
-                        let _ = handle.emit("catalog://updated", ());
-                    }
-                },
-                // A burst (book flood) must lag the forwarder, never kill
-                // it: dropping the loop here used to silence the console
-                // while live data still looked fine (snapshot restore).
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("[bus] forwarder lagged, skipped {n} events");
-                    continue;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                recv = rx.recv() => match recv {
+                    Ok(ev) => match ev {
+                        crate::bus::AppEvent::Book(b) => {
+                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                        }
+                        crate::bus::AppEvent::AccountLive(a) => {
+                            let _ = handle.emit("account://live", a);
+                        }
+                        crate::bus::AppEvent::OrderUpdate(o) => {
+                            let _ = handle.emit("order://update", o);
+                        }
+                        crate::bus::AppEvent::Log(line) => {
+                            let _ = handle.emit("app://log", line);
+                        }
+                        crate::bus::AppEvent::CatalogUpdated => {
+                            let _ = handle.emit("catalog://updated", ());
+                        }
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!("[bus] forwarder lagged, skipped {n} events");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     });
@@ -77,7 +90,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
 pub struct RuntimeSnapshot {
     pub books: Vec<crate::core::types::OrderBook>,
     pub live: Vec<crate::core::types::AccountLive>,
-    pub logs: Vec<crate::bus::LogLine>,
+    pub logs: Vec<crate::bus::LogEntry>,
 }
 
 #[tauri::command]

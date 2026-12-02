@@ -6,6 +6,7 @@ import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
 import { fmtTime } from "../lib/format";
 import { api } from "../lib/tauri";
+import { useAppStore } from "../store/useAppStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
@@ -14,11 +15,16 @@ const CARD = "bg-ds-panel border border-ds-line rounded-[10px] shadow-card p-4";
 export default function SystemPage() {
   const proxy = useInvoke(() => api.getProxy(), []);
   const catalog = useInvoke(() => api.getCatalogStatus(), []);
-  const appInfo = useInvoke(() => api.getAppInfo(), []);
+  const appInfo = useAppStore((s) => s.appInfo);
+  const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const [input, setInput] = useState("");
   const [saving, setSaving] = useState(false);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
+
+  useEffect(() => {
+    void loadAppInfo();
+  }, [loadAppInfo]);
 
   useEffect(() => {
     if (proxy.data) setInput(proxy.data.custom ?? "");
@@ -45,7 +51,7 @@ export default function SystemPage() {
   };
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <div className={CARD}>
         <div className="text-base font-semibold text-ds-text-1 mb-1">外观主题</div>
         <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
@@ -132,15 +138,15 @@ export default function SystemPage() {
         <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
           运行日志按大小轮转保存，遇到问题时把日志发给开发者。
         </div>
-        {appInfo.data && (
+        {appInfo && (
           <div className="text-[13px] text-ds-text-2 space-y-1 mb-3">
             <div>
-              应用：<span className="text-ds-text-1 font-medium">{appInfo.data.name}</span>{" "}
-              <span className="num">v{appInfo.data.version}</span>
-              {appInfo.data.portable ? " · Portable" : ""}
+              应用：<span className="text-ds-text-1 font-medium">{appInfo.name}</span>{" "}
+              <span className="num">v{appInfo.version}</span>
+              {appInfo.portable ? " · Portable" : ""}
             </div>
             <div className="text-xs text-ds-text-3 num break-all">
-              数据库：{appInfo.data.dbPath}
+              数据库：{appInfo.dbPath}
             </div>
           </div>
         )}

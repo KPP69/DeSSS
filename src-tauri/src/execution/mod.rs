@@ -34,7 +34,9 @@ use rust_decimal::Decimal;
 
 use crate::bus::{AppEvent, EventBus};
 use crate::core::error::{VenueError, UNKNOWN_OID};
-use crate::core::precision::{align_down, align_price_for_side, is_aligned, to_decimal};
+use crate::core::precision::{
+    align_down, align_price_for_order_type, align_price_for_side, is_aligned, to_decimal,
+};
 use crate::core::signing;
 use crate::core::types::{OrderInfo, OrderRequest, OrderStatus};
 use crate::data_engine::realtime::RealtimeEngine;
@@ -96,6 +98,9 @@ pub struct PlaceIntent {
     /// After the trigger fires, execute at market (default true;
     /// resolved in the adapter). Ignored for non-trigger orders.
     pub is_market: Option<bool>,
+    /// Explicit V3.1 market-vs-limit trigger execution flag (passed
+    /// through to `OrderRequest.trigger_is_market`).
+    pub trigger_is_market: Option<bool>,
     /// "manual", or "strategy:<id>" — carried onto the order record.
     pub origin: String,
 }
@@ -105,10 +110,7 @@ fn log(deps: &ExecDeps, level: &str, message: String) {
 }
 
 fn live_of(deps: &ExecDeps, account_id: &str) -> Option<crate::core::types::AccountLive> {
-    deps.sync
-        .live_states()
-        .into_iter()
-        .find(|s| s.account_id == account_id)
+    deps.sync.get_live(account_id)
 }
 
 /// D8: stop-loss slippage buffer, in basis points (3%). For a market
@@ -173,27 +175,29 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         deps.catalog.ensure_exchange_loaded(&exchange_id).await;
     }
 
-    // Tick / step from the catalog (case-insensitive symbol match).
-    // The order cannot be aligned without them.
-    let row = deps
-        .catalog
-        .search(query, std::slice::from_ref(&exchange_id))
-        .into_iter()
-        .find(|r| r.symbol.eq_ignore_ascii_case(query))
-        .ok_or_else(|| format!("{query} 不在 {exchange_id} 的品种目录中"))?;
-    // Canonical symbol from here on: the row's, verbatim.
-    let symbol = row.symbol.clone();
-    let tick = row
-        .tick_size
+    // Tick / step from the catalog: O(1) exact lookup first, falling
+    // back to case-insensitive search for manual inputs like "btc".
+    let (symbol, tick_opt, step_opt, min_notional_opt) =
+        if let Some(ins) = deps.catalog.get_exact(&exchange_id, query) {
+            (ins.symbol, ins.tick_size, ins.step_size, ins.min_notional)
+        } else {
+            let row = deps
+                .catalog
+                .search(query, std::slice::from_ref(&exchange_id))
+                .into_iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(query))
+                .ok_or_else(|| format!("{query} 不在 {exchange_id} 的品种目录中"))?;
+            (row.symbol, row.tick_size, row.step_size, row.min_notional)
+        };
+    let tick = tick_opt
         .map(to_decimal)
         .filter(|t| *t > Decimal::ZERO)
         .ok_or_else(|| format!("{symbol} 没有可用的 tick 数据，无法对齐价格"))?;
-    let step = row
-        .step_size
+    let step = step_opt
         .map(to_decimal)
         .filter(|s| *s > Decimal::ZERO)
         .ok_or_else(|| format!("{symbol} 没有可用的 step 数据，无法对齐数量"))?;
-    let min_notional = row.min_notional.map(to_decimal);
+    let min_notional = min_notional_opt.map(to_decimal);
 
     // `to_decimal` maps NaN / infinity to zero, so the > 0 check
     // below is also the validity check.
@@ -217,9 +221,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     } else {
         price_dec
     };
-    // Align first (buy rounds down, sell rounds up); the gateway
-    // re-verifies alignment, so a bug here is caught, not shipped.
-    let aligned_price = align_price_for_side(price_dec, tick, intent.side == "buy");
+    // Align price directionally by order type: taker ("ioc"/"market")
+    // rounds aggressively (buy UP, sell DOWN) so slippage protection is
+    // never wiped out; maker ("limit"/"post_only") rounds passively
+    // (buy DOWN, sell UP).
+    let aligned_price =
+        align_price_for_order_type(price_dec, tick, intent.side == "buy", &intent.order_type);
     // (3.1.2) a trigger price is a price too: align it the same way,
     // so a computed (or typed) trigger like 90072.18 on a tick-1
     // market is not rejected by the exchange. The stored trigger_px
@@ -284,11 +291,31 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     };
     deps.orders.insert(info.clone());
 
-    // The stream must be wanted before the freshness check means
-    // anything; the Trading page also subscribes on selection, so
-    // by the time the user clicks, the book is usually live.
-    deps.streams
-        .ensure_wanted((exchange_id.clone(), symbol.clone()));
+    // Only pin the stream temporarily when it is currently stale/cold;
+    // if a live book is already fresh (UI, strategy, or test inject),
+    // leave the stream untouched so dropping the guard never tears down
+    // an active book or clears `last_update`.
+    struct OrderPinGuard {
+        streams: Arc<RealtimeEngine>,
+        owner: String,
+    }
+    impl Drop for OrderPinGuard {
+        fn drop(&mut self) {
+            self.streams.release_all_for(&self.owner);
+        }
+    }
+    let stream_key = (exchange_id.clone(), symbol.clone());
+    let _pin_guard = if deps.streams.is_stale(&stream_key) {
+        let pin_owner = format!("order:{cloid}");
+        deps.streams
+            .ensure_wanted_for(&pin_owner, vec![stream_key.clone()]);
+        Some(OrderPinGuard {
+            streams: deps.streams.clone(),
+            owner: pin_owner,
+        })
+    } else {
+        None
+    };
 
     // F6: cold start — a freshly subscribed stream has no frame
     // yet. Wait up to 3s for the first one before the risk check
@@ -352,6 +379,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         trigger_px: aligned_trigger_px.map(|d| d.to_f64().unwrap_or(0.0)),
         tpsl: intent.tpsl.clone(),
         is_market: intent.is_market,
+        trigger_is_market: intent.trigger_is_market.or(intent.is_market),
     };
     info.transition(OrderStatus::Submitted, crate::core::util::now_ms())
         .ok();
@@ -391,11 +419,17 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     // so the userFills copy is recognised, not
                     // re-applied. No order-status query: the snapshot
                     // corrects within 5s if this disagrees.
-                    let oid = order.order_id.parse::<u64>().unwrap_or(0);
-                    let fresh =
-                        deps.orders
-                            .note_applied_fill(&info.account_id, oid, order.quantity, 0);
-                    if fresh
+                    let order_key = if !order.order_id.is_empty() {
+                        order.order_id.as_str()
+                    } else {
+                        info.client_order_id.as_str()
+                    };
+                    let fill_delta = deps.orders.note_applied_cum_fill(
+                        &info.account_id,
+                        order_key,
+                        order.quantity,
+                    );
+                    if fill_delta > 0.0
                         && deps
                             .orders
                             .fill_fresh(&info.account_id, std::time::Instant::now())
@@ -404,7 +438,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             &info.account_id,
                             &info.symbol,
                             &info.side,
-                            order.quantity,
+                            fill_delta,
                             order.price.unwrap_or(0.0),
                         ) {
                             deps.bus.publish(AppEvent::AccountLive(live));
@@ -704,13 +738,18 @@ async fn reconcile_unresolved(
                 if queried.status.is_terminal() {
                     deps.orders.clear_unknown_oid(&record.client_order_id);
                 }
-                let delta = (merged.filled_quantity - prev_filled).max(0.0);
-                if delta > 0.0 {
-                    let oid = merged.order_id.parse::<u64>().unwrap_or(0);
-                    let fresh = deps
-                        .orders
-                        .note_applied_fill(&record.account_id, oid, delta, 0);
-                    if fresh
+                if merged.filled_quantity > prev_filled {
+                    let order_key = if !merged.order_id.is_empty() {
+                        merged.order_id.as_str()
+                    } else {
+                        record.client_order_id.as_str()
+                    };
+                    let delta = deps.orders.note_applied_cum_fill(
+                        &record.account_id,
+                        order_key,
+                        merged.filled_quantity,
+                    );
+                    if delta > 0.0
                         && deps
                             .orders
                             .fill_fresh(&record.account_id, std::time::Instant::now())
@@ -807,7 +846,7 @@ mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::error::VenueResult;
-    use crate::core::types::{Balance, Order, Position};
+    use crate::core::types::Order;
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;
     use crate::market::sync::SyncManager;
@@ -957,6 +996,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1000,6 +1040,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1109,6 +1150,7 @@ mod tests {
                 trigger_px: Some(89000.0),
                 tpsl: Some("sl".to_string()),
                 is_market: Some(true),
+                trigger_is_market: Some(true),
                 origin: "manual".to_string(),
             },
         )
@@ -1146,6 +1188,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1178,6 +1221,7 @@ mod tests {
                 trigger_px: Some(91000.0),
                 tpsl: Some("tp".to_string()),
                 is_market: Some(true),
+                trigger_is_market: Some(true),
                 origin: "manual".to_string(),
             },
         )
@@ -1213,6 +1257,7 @@ mod tests {
                     trigger_px: tp,
                     tpsl,
                     is_market: Some(true),
+                    trigger_is_market: Some(true),
                     origin: "manual".to_string(),
                 },
             )
@@ -1340,6 +1385,7 @@ mod tests {
                 trigger_px: None,
                 tpsl: None,
                 is_market: None,
+                trigger_is_market: None,
                 origin: "manual".to_string(),
             },
         )
@@ -1474,18 +1520,6 @@ mod tests {
         }
         async fn disconnect(&self) -> VenueResult<()> {
             Ok(())
-        }
-        async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-            Ok(())
-        }
-        async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-            Ok(vec![])
-        }
-        async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-            Ok(vec![])
         }
         async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
             Ok(self.open.lock().unwrap_or_else(|e| e.into_inner()).clone())

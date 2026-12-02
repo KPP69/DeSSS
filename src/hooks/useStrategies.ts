@@ -15,7 +15,6 @@ import type {
   SaveStrategyInput,
   SpreadParams,
   StrategyFormValues,
-  StrategySchema,
   StrategyView,
 } from "../lib/types";
 import { useInvoke } from "./useInvoke";
@@ -28,13 +27,13 @@ const parseNumbers = (
   values: Record<string, string>,
   keys: readonly string[],
   errors: Record<string, string>,
-  optionalZeroKeys: Set<string>,
+  optionalDefaults: Record<string, number>,
 ): Record<string, number> => {
   const out: Record<string, number> = {};
   for (const k of keys) {
     const raw = (values[k] ?? "").trim();
-    if (raw === "" && optionalZeroKeys.has(k)) {
-      out[k] = 0;
+    if (raw === "" && k in optionalDefaults) {
+      out[k] = optionalDefaults[k];
       continue;
     }
     const n = Number(raw);
@@ -53,7 +52,6 @@ const parseNumbers = (
 
 export function useStrategies() {
   const list = useInvoke(() => api.listStrategies(), []);
-  const schemaReq = useInvoke(() => api.getStrategySchemas(), []);
   const { schemas: venueSchemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const accounts = useAccountStore((s) => s.accounts);
@@ -71,7 +69,6 @@ export function useStrategies() {
 
   const tradable = (venueSchemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
   const instances = list.data ?? [];
-  const strategySchemas: StrategySchema[] = schemaReq.data ?? [];
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -117,18 +114,35 @@ export function useStrategies() {
       }
     }
 
-    const optionalZero = new Set<string>(
-      isAuto
-        ? ["leverageA", "leverageB", "maxConsecutiveFailures", "feeBpsA", "feeBpsB", "tpBps", "slBps", "profitTargetPct"]
-        : ["maxConsecutiveFailures", "feeBpsA", "feeBpsB", "tpBps", "slBps", "profitTargetPct"],
-    );
-    const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalZero) as Record<
+    const optionalSpreadDefaults: Record<string, number> = {
+      ...(isAuto ? { leverageA: 0, leverageB: 0 } : {}),
+      maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
+      feeBpsA: 0,
+      feeBpsB: 0,
+      tpBps: 0,
+      slBps: 0,
+      profitTargetPct: 0,
+      inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 0,
+      inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.25,
+      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
+      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 25,
+      cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
+    };
+    const optionalInstantDefaults: Record<string, number> = {
+      sizeBase: 0,
+      maxPositionBase: 0,
+      longThresholdBps: DEFAULT_INSTANT_PARAMS.longThresholdBps ?? 0,
+      shortThresholdBps: DEFAULT_INSTANT_PARAMS.shortThresholdBps ?? 0,
+      cooldownSec: DEFAULT_INSTANT_PARAMS.cooldownSec ?? 0,
+      hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 25,
+    };
+    const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalSpreadDefaults) as Record<
       keyof SpreadParams,
       number
     >;
     const parsedInstant = (
       isInstant
-        ? parseNumbers(form.instantParams, INSTANT_PARAM_KEYS, errors, new Set(["sizeBase", "maxPositionBase"]))
+        ? parseNumbers(form.instantParams, INSTANT_PARAM_KEYS, errors, optionalInstantDefaults)
         : DEFAULT_INSTANT_PARAMS
     ) as Record<keyof InstantParams, number>;
 
@@ -256,7 +270,6 @@ export function useStrategies() {
     listLoading: list.loading,
     listError: list.error,
     refreshList: list.refresh,
-    strategySchemas,
     tradable,
     names,
     accounts,

@@ -22,12 +22,12 @@
 
 | 交易所 ID | 名称 | 下单 (`trading`) | 触发保护单 (`trigger_orders`) | 账户 WS (`account_ws`) | 杠杆设置 (`set_leverage`) | 签名与说明 |
 | --- | --- | :---: | :---: | :---: | :---: | --- |
-| `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 |
+| `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 + `extraAgents` 到期预检 |
 | `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名（与 HL 共用主钱包资金池） |
-| `lighter` | Lighter（主网） | ✅ | ❌ | ❌ | ❌ | 需同级放置 `lighter-signer-windows-amd64.dll`（已固定 SHA-256 校验） |
-| `lighter_robinhood` | RH Lighter | ✅ | ❌ | ❌ | ❌ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
-| `asterdex` | AsterDEX | ✅ | ❌ | ❌ | ✅ | V3 EIP-712 Agent 钱包签名 |
-| `arcus` | Arcus | ✅ | ❌ | ❌ | ✅ | Ed25519 签名（Scheme 1 下单/撤单，Scheme 2 设杠杆） |
+| `lighter` | Lighter（主网） | ✅ | ✅ | ❌ | ✅ | 需同级放置 `lighter-signer-windows-amd64.dll`（SL/TP + `SignUpdateLeverage`） |
+| `lighter_robinhood` | RH Lighter | ✅ | ✅ | ❌ | ✅ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
+| `asterdex` | AsterDEX | ✅ | ✅ | ❌ | ✅ | V3 EIP-712 Agent 钱包签名（`STOP`/`TAKE_PROFIT` + 设杠杆） |
+| `arcus` | Arcus | ✅ | ✅ | ❌ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` + Scheme 2 设杠杆 + `/v1/time` 预检） |
 
 ### 3. 内置策略引擎
 

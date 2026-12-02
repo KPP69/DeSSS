@@ -1,7 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { Button } from "./ui";
-import { useInvoke } from "../hooks/useInvoke";
-import { api } from "../lib/tauri";
 import { useAppStore, type PageKey } from "../store/useAppStore";
 
 const items: { key: PageKey; label: string }[] = [
@@ -13,8 +11,14 @@ const items: { key: PageKey; label: string }[] = [
 ];
 
 export default function Sidebar() {
-  const { page, setPage } = useAppStore();
-  const info = useInvoke(() => api.getAppInfo(), []);
+  const page = useAppStore((s) => s.page);
+  const setPage = useAppStore((s) => s.setPage);
+  const appInfo = useAppStore((s) => s.appInfo);
+  const loadAppInfo = useAppStore((s) => s.loadAppInfo);
+
+  useEffect(() => {
+    void loadAppInfo();
+  }, [loadAppInfo]);
 
   return (
     <aside className="w-56 shrink-0 h-full bg-ds-panel border-r border-ds-line flex flex-col">
@@ -46,9 +50,9 @@ export default function Sidebar() {
       </nav>
       <div className="mt-auto px-4 pb-3 text-xs text-ds-text-3 space-y-0.5">
         <div>
-          {info.data ? `${info.data.name} v${info.data.version}` : "DeSSS"}
+          {appInfo ? `${appInfo.name} v${appInfo.version}` : "DeSSS"}
         </div>
-        {info.data?.portable && <div>Portable</div>}
+        {appInfo?.portable && <div>Portable</div>}
       </div>
     </aside>
   );

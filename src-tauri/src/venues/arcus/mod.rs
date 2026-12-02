@@ -75,9 +75,7 @@ pub struct ArcusAdapter {
     last_error: Mutex<Option<String>>,
     last_rest_rtt: Mutex<Option<Duration>>,
     /// 429/5xx cool-down: the venue is unavailable for 2 minutes.
-    cool_until: Mutex<Option<Instant>>,
-    /// HTTP status code that triggered the active cool-down (429 vs 5xx).
-    cool_code: Mutex<Option<i64>>,
+    cool_down: crate::venues::common::CoolDown,
     /// The order store: a cloid's oid lives here, so
     /// `query_order_by_cloid` / `query_fills` can resolve it.
     orders: Arc<OrderStore>,
@@ -89,6 +87,9 @@ pub struct ArcusAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
+    /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
+    /// writes never arrive out of order at Arcus.
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
 impl ArcusAdapter {
@@ -115,12 +116,12 @@ impl ArcusAdapter {
             rest_ok: AtomicBool::new(false),
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),
-            cool_until: Mutex::new(None),
-            cool_code: Mutex::new(None),
+            cool_down: crate::venues::common::CoolDown::new(),
             orders,
             markets: Mutex::new(HashMap::new()),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -167,16 +168,10 @@ impl Venue for ArcusVenue {
         "Arcus"
     }
 
-    /// Orders are implemented; enabled by user order 2026-11-28.
-    /// No real-machine minimal order has passed yet.
-    fn supports_trading(&self) -> bool {
-        true
-    }
-
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities {
             trading: true,
-            trigger_orders: false,
+            trigger_orders: true,
             account_ws: false,
             set_leverage: true,
         }

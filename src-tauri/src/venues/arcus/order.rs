@@ -18,9 +18,10 @@ use serde_json::{json, Value};
 use super::sign;
 use super::{ArcusAdapter, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
-use crate::core::precision::{align_price_for_side, to_decimal};
+use crate::core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
+use crate::venues::common::{format_decimal, id_str, to_ms};
 
 /// Market row cache TTL (keeps mark_price fresh for the 10% deviation guard).
 const MARKET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -76,34 +77,56 @@ pub fn tick_for_price(tiers: &[TickTier], price: f64) -> Option<f64> {
     None
 }
 
-/// Directionally align a price to a multiple of `tick` (Decimal math):
-/// buys round down (floor, never pay more / keeps ALO passive), sells
-/// round up (ceil, never accept less / keeps ALO passive).
-pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool) -> f64 {
+/// Directionally align a price to a multiple of `tick` in `Decimal` math
+/// (no `f64` round-trip drift):
+/// - taker (`ioc` / `market`): buys round UP (`ceil`), sells round DOWN (`floor`) to cross.
+/// - maker (`limit` / `post_only`): buys round DOWN (`floor`), sells round UP (`ceil`) to stay passive.
+pub fn align_price_decimal(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> Decimal {
     let p = to_decimal(price);
     let t = to_decimal(tick);
     if t <= Decimal::ZERO {
-        return price;
+        return p;
     }
-    align_price_for_side(p, t, is_buy).to_f64().unwrap_or(price)
+    if is_taker {
+        if is_buy {
+            align_up(p, t)
+        } else {
+            align_down(p, t)
+        }
+    } else {
+        align_price_for_side(p, t, is_buy)
+    }
 }
 
-/// Exact conversion price → integer ticks (order §5: the signed
-/// `p` is `price ÷ tickSize` with no remainder). Errors when the
-/// price is not an exact multiple of the tick.
-pub fn to_ticks(price: f64, tick_size: f64) -> Result<i64, String> {
-    let p = to_decimal(price);
+/// Directionally align a price to a multiple of `tick`, returning `f64`.
+pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> f64 {
+    align_price_decimal(price, tick, is_buy, is_taker)
+        .to_f64()
+        .unwrap_or(price)
+}
+
+/// Exact conversion `Decimal` price → integer ticks (order §5: the signed
+/// `p` is `price ÷ tickSize` with no remainder). Keeping `Decimal` through
+/// this conversion avoids `f64` round-trip drift after tier alignment.
+pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
     let t = to_decimal(tick_size);
     if t <= Decimal::ZERO {
         return Err("tick 必须大于 0".to_string());
     }
     let ticks = p / t;
     if ticks.fract() != Decimal::ZERO {
-        return Err(format!("价格 {price} 不是 tick {tick_size} 的倍数"));
+        return Err(format!("价格 {p} 不是 tick {tick_size} 的倍数"));
     }
     ticks
         .to_i64()
-        .ok_or_else(|| format!("tick 数超出范围：{price} / {tick_size}"))
+        .ok_or_else(|| format!("tick 数超出范围：{p} / {tick_size}"))
+}
+
+/// Exact conversion `f64` price → integer ticks (order §5: the signed
+/// `p` is `price ÷ tickSize` with no remainder). Errors when the
+/// price is not an exact multiple of the tick.
+pub fn to_ticks(price: f64, tick_size: f64) -> Result<i64, String> {
+    to_ticks_decimal(to_decimal(price), tick_size)
 }
 
 /// Exact conversion size → integer quantums (`q` = size ÷
@@ -164,6 +187,14 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let reason = v["rejectionReason"].as_str().unwrap_or("");
     if reason == "ORDER_NOT_FOUND" {
         return VenueError::rejected(UNKNOWN_OID.to_string());
+    }
+    if reason == "FILL_WILL_EXCEED_TRADING_BOUND"
+        || msg.contains("FILL_WILL_EXCEED_TRADING_BOUND")
+    {
+        return VenueError::Rejected {
+            code: None,
+            msg: "超出 Arcus 盘后交易价格限制（FILL_WILL_EXCEED_TRADING_BOUND）".to_string(),
+        };
     }
     if status.as_u16() == 404 {
         return VenueError::rejected(UNKNOWN_OID.to_string());
@@ -237,32 +268,6 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
         tick_tiers: parse_tick_tiers(m),
         mark_price: f64_from(&m["markPrice"]),
     })
-}
-
-/// An id field that is a JSON number on the wire (`orderId`,
-/// `tradeId`): render it without quotes, accept a string too.
-fn id_str(v: &Value) -> String {
-    v.as_u64()
-        .map(|n| n.to_string())
-        .or_else(|| v.as_i64().map(|n| n.to_string()))
-        .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
-}
-
-/// Exact decimal string for a body field (no float residue).
-fn dec_str(v: f64) -> String {
-    to_decimal(v).to_string()
-}
-
-/// Arcus timestamps arrive in µs (orders, fills); normalize to ms.
-/// A value already in ms or seconds is converted, not divided blindly.
-fn to_ms(ts: i64) -> i64 {
-    if ts > 100_000_000_000_000 {
-        ts / 1000
-    } else if ts > 100_000_000_000 {
-        ts
-    } else {
-        ts * 1000
-    }
 }
 
 /// The canonical order type from an order object's `type` +
@@ -346,6 +351,44 @@ impl ArcusAdapter {
         sign::canonical_json(&pairs)
     }
 
+    /// The signed canonical payload for a `positionTpsl` batch place (`op = 4`).
+    #[allow(clippy::too_many_arguments)]
+    fn batch_tpsl_canonical(
+        address: &str,
+        market_id: u64,
+        side: i64,
+        tif: i64,
+        p: i64,
+        tp: i64,
+        q: i64,
+        tpsl: &str,
+        cloid: &str,
+        ts_ns: i64,
+        good_til_us: i64,
+    ) -> String {
+        let mut order_map = serde_json::Map::new();
+        if cloid.starts_with("0x") {
+            order_map.insert("c".to_string(), json!(cloid));
+        }
+        order_map.insert("g".to_string(), json!(good_til_us * 1000));
+        order_map.insert("m".to_string(), json!(market_id));
+        order_map.insert("p".to_string(), json!(p));
+        order_map.insert("q".to_string(), json!(q));
+        order_map.insert("r".to_string(), json!(1));
+        order_map.insert("s".to_string(), json!(side));
+        order_map.insert("t".to_string(), json!(tif));
+        order_map.insert("tp".to_string(), json!(tp));
+        order_map.insert("tt".to_string(), json!(tpsl));
+        sign::canonical_json(&[
+            ("ad", json!(address.to_lowercase())),
+            ("ai", json!(0)),
+            ("ct", json!(ts_ns)),
+            ("op", json!(4)),
+            ("os", Value::Array(vec![Value::Object(order_map)])),
+            ("v", json!(1)),
+        ])
+    }
+
     /// POST /v1/placeOrder (op 1): tick-rounded, exact ticks and
     /// quantums. A 202 (ACK) has no status → Submitted; a 200
     /// carries the definitive status.
@@ -364,16 +407,102 @@ impl ArcusAdapter {
         if req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
+        if let Some(trigger_px) = req.trigger_px {
+            if !(trigger_px > 0.0) {
+                return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+            }
+            let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+            let tpsl = match req.tpsl.as_deref() {
+                Some("tp") => "tp",
+                Some("sl") => "sl",
+                _ => "sl",
+            };
+            let exec_px = if is_market {
+                trigger_px * if side == 0 { 1.05 } else { 0.95 }
+            } else {
+                req.price.filter(|p| *p > 0.0).unwrap_or(trigger_px)
+            };
+            let market = self.market_row(&req.symbol).await?;
+            let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
+            let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
+            let rounded = rounded_dec.to_f64().unwrap_or(0.0);
+            if rounded <= 0.0 {
+                return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
+            }
+            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let tp = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
+            let (tif, order_type, time_in_force) = if is_market {
+                (2i64, "MARKET", "IOC")
+            } else {
+                (0i64, "LIMIT", "GTT")
+            };
+            let cloid = req.client_order_id.clone().unwrap_or_default();
+            let (ts, v) = {
+                let _write_guard = self.write_lock.lock().await;
+                let ts = sign::now_ns();
+                let good_til = sign::good_til_us();
+                let msg = Self::batch_tpsl_canonical(
+                    &self.address,
+                    market.market_id,
+                    side,
+                    tif,
+                    p,
+                    tp,
+                    q,
+                    tpsl,
+                    &cloid,
+                    ts,
+                    good_til,
+                );
+                let mut order_obj = json!({
+                    "marketId": market.market_id,
+                    "orderSide": side_str,
+                    "orderType": order_type,
+                    "quantity": format_decimal(to_decimal(req.quantity)),
+                    "price": format_decimal(rounded_dec),
+                    "triggerPrice": format_decimal(trigger_dec),
+                    "tpsl": tpsl,
+                    "timeInForce": time_in_force,
+                    "goodTilTime": good_til.to_string(),
+                    "reduceOnly": true,
+                });
+                if cloid.starts_with("0x") {
+                    order_obj["clientId"] = json!(cloid);
+                }
+                let body = json!({
+                    "address": self.address,
+                    "accountIndex": 0,
+                    "grouping": "positionTpsl",
+                    "timestamp": ts,
+                    "orders": [order_obj],
+                });
+                let body_str = serde_json::to_string(&body)
+                    .map_err(|e| VenueError::transport(format!("触发单请求构造失败：{e}")))?;
+                let v = self
+                    .signed_post("/v1/batchPlaceOrders", &msg, &body_str, ts)
+                    .await?;
+                (ts, v)
+            };
+            let first = v
+                .get("orders")
+                .and_then(|o| o.as_array())
+                .and_then(|a| a.first())
+                .unwrap_or(&v);
+            let mut info = self.parse_place_response(first, &req, rounded, ts);
+            info.trigger_px = Some(trigger_px);
+            info.tpsl = Some(tpsl.to_string());
+            return Ok(Order::from(&info));
+        }
         let (tif, order_type, time_in_force) = match req.order_type.as_str() {
             "limit" => (0i64, "LIMIT", "GTT"),
             "ioc" => (2i64, "LIMIT", "IOC"),
             "post_only" => (3i64, "LIMIT", "ALO"),
             "market" => (2i64, "MARKET", "IOC"),
-            "trigger" => {
-                return Err(VenueError::rejected(
-                    "Arcus 触发单当前下单入口不支持".to_string(),
-                ))
-            }
             other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
         };
         let price = req
@@ -383,7 +512,9 @@ impl ArcusAdapter {
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
             .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
-        let rounded = round_to_tick_for_side(price, tick, side == 0);
+        let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
+        let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
+        let rounded = rounded_dec.to_f64().unwrap_or(0.0);
         if rounded <= 0.0 {
             return Err(VenueError::rejected(
                 "归整后价格不大于 0，无法下单".to_string(),
@@ -395,44 +526,48 @@ impl ArcusAdapter {
                 "归整后价格偏离标记价超过 10%，无法下单".to_string(),
             ));
         }
-        let p = to_ticks(rounded, market.tick_size).map_err(VenueError::rejected)?;
+        let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
         let cloid = req.client_order_id.clone().unwrap_or_default();
-        let ts = sign::now_ns();
-        let good_til = sign::good_til_us();
-        let msg = Self::place_canonical(
-            &self.address,
-            market.market_id,
-            side,
-            tif,
-            p,
-            q,
-            req.reduce_only,
-            &cloid,
-            ts,
-            good_til,
-        );
-        let mut body = json!({
-            "address": self.address,
-            "accountIndex": 0,
-            "marketId": market.market_id,
-            "orderSide": side_str,
-            "orderType": order_type,
-            "quantity": dec_str(req.quantity),
-            "price": dec_str(rounded),
-            "timeInForce": time_in_force,
-            "goodTilTime": good_til.to_string(),
-            "timestamp": ts,
-            "reduceOnly": req.reduce_only,
-        });
-        if cloid.starts_with("0x") {
-            body["clientId"] = json!(cloid);
-        }
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
-        let v = self
-            .signed_post("/v1/placeOrder", &msg, &body_str, ts)
-            .await?;
+        let (ts, v) = {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            let good_til = sign::good_til_us();
+            let msg = Self::place_canonical(
+                &self.address,
+                market.market_id,
+                side,
+                tif,
+                p,
+                q,
+                req.reduce_only,
+                &cloid,
+                ts,
+                good_til,
+            );
+            let mut body = json!({
+                "address": self.address,
+                "accountIndex": 0,
+                "marketId": market.market_id,
+                "orderSide": side_str,
+                "orderType": order_type,
+                "quantity": format_decimal(to_decimal(req.quantity)),
+                "price": format_decimal(rounded_dec),
+                "timeInForce": time_in_force,
+                "goodTilTime": good_til.to_string(),
+                "timestamp": ts,
+                "reduceOnly": req.reduce_only,
+            });
+            if cloid.starts_with("0x") {
+                body["clientId"] = json!(cloid);
+            }
+            let body_str = serde_json::to_string(&body)
+                .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
+            let v = self
+                .signed_post("/v1/placeOrder", &msg, &body_str, ts)
+                .await?;
+            (ts, v)
+        };
         Ok(Order::from(
             &self.parse_place_response(&v, &req, rounded, ts),
         ))
@@ -489,29 +624,32 @@ impl ArcusAdapter {
             CancelId::Order => ("id", "orderId"),
         };
         let market = self.market_row(symbol).await?;
-        let ts = sign::now_ns();
-        let msg = sign::canonical_json(&[
-            ("ad", json!(self.address.to_lowercase())),
-            ("ai", json!(0)),
-            (signed_key, json!(order_id)),
-            ("ct", json!(ts)),
-            ("m", json!(market.market_id)),
-            ("op", json!(2)),
-            ("v", json!(1)),
-        ]);
-        let mut body = json!({
-            "address": self.address,
-            "accountIndex": 0,
-            "marketId": market.market_id,
-            "kind": kind,
-            "timestamp": ts,
-        });
-        // The id field is named by `kind` ("clientId" / "orderId").
-        body[kind] = json!(order_id);
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
-        self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
-            .await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            let msg = sign::canonical_json(&[
+                ("ad", json!(self.address.to_lowercase())),
+                ("ai", json!(0)),
+                (signed_key, json!(order_id)),
+                ("ct", json!(ts)),
+                ("m", json!(market.market_id)),
+                ("op", json!(2)),
+                ("v", json!(1)),
+            ]);
+            let mut body = json!({
+                "address": self.address,
+                "accountIndex": 0,
+                "marketId": market.market_id,
+                "kind": kind,
+                "timestamp": ts,
+            });
+            // The id field is named by `kind` ("clientId" / "orderId").
+            body[kind] = json!(order_id);
+            let body_str = serde_json::to_string(&body)
+                .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
+            self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
+                .await?;
+        }
         Ok(())
     }
 
@@ -533,9 +671,12 @@ impl ArcusAdapter {
             ("leverage", json!(leverage)),
             ("marketId", json!(market.market_id)),
         ]);
-        let ts = sign::now_ns();
-        self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
-            .await?;
+        {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
+                .await?;
+        }
         Ok(())
     }
 
@@ -723,14 +864,22 @@ mod tests {
 
     #[test]
     fn round_to_tick_is_directional() {
-        // Buys floor (never pay more / ALO passive); sells ceil (never accept less / ALO passive).
-        assert!((round_to_tick_for_side(60000.06, 0.1, true) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.04, 0.1, false) - 60000.1).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true) - 1_500_000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false) - 1_500_000.5).abs() < 1e-9);
-        // Already a multiple: unchanged in both directions.
-        assert!((round_to_tick_for_side(60000.2, 0.2, true) - 60000.2).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.2, 0.2, false) - 60000.2).abs() < 1e-9);
+        // Maker / passive (limit, post_only): buys floor, sells ceil.
+        assert!((round_to_tick_for_side(60000.06, 0.1, true, false) - 60000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.04, 0.1, false, false) - 60000.1).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true, false) - 1_500_000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false, false) - 1_500_000.5).abs() < 1e-9);
+        // Taker (ioc, market): buys ceil, sells floor (crosses spread).
+        assert!((round_to_tick_for_side(60000.01, 0.1, true, true) - 60000.1).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.09, 0.1, false, true) - 60000.0).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.1, 0.5, true, true) - 1_500_000.5).abs() < 1e-9);
+        assert!((round_to_tick_for_side(1_500_000.4, 0.5, false, true) - 1_500_000.0).abs() < 1e-9);
+        // Already a multiple: unchanged in all modes.
+        assert!((round_to_tick_for_side(60000.2, 0.2, true, false) - 60000.2).abs() < 1e-9);
+        assert!((round_to_tick_for_side(60000.2, 0.2, false, true) - 60000.2).abs() < 1e-9);
+        // Decimal pipeline avoids f64 round-trip drift into to_ticks_decimal.
+        let aligned = align_price_decimal(500_000.15, 0.2, true, true);
+        assert_eq!(to_ticks_decimal(aligned, 0.1), Ok(5_000_002));
     }
 
     #[test]
@@ -981,5 +1130,76 @@ mod tests {
         assert!((t.fee.unwrap() - 0.05).abs() < 1e-9);
         assert_eq!(t.fee_currency.as_deref(), Some("USDG"));
         assert_eq!(t.timestamp, 1795588490732);
+    }
+
+    #[test]
+    fn trading_bound_error_is_explicitly_classified() {
+        let e = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"FILL_WILL_EXCEED_TRADING_BOUND"}"#,
+        );
+        assert!(matches!(e, VenueError::Rejected { code: None, .. }));
+        assert!(e.to_string().contains("FILL_WILL_EXCEED_TRADING_BOUND"));
+    }
+
+    #[test]
+    fn batch_tpsl_canonical_op4_payload() {
+        let msg = ArcusAdapter::batch_tpsl_canonical(
+            "0x1111111111111111111111111111111111111111",
+            1,
+            1,
+            2,
+            570000,
+            600000,
+            100000,
+            "sl",
+            "0xabc",
+            1795588490732000000,
+            1799044490732000,
+        );
+        assert_eq!(
+            msg,
+            r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"ct":1795588490732000000,"op":4,"os":[{"c":"0xabc","g":1799044490732000000,"m":1,"p":570000,"q":100000,"r":1,"s":1,"t":2,"tp":600000,"tt":"sl"}],"v":1}"#
+        );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_arcus_tick_tiers_align_cleanly_to_base_ticks(
+                price in 1.0f64..12_000_000.0f64,
+                is_buy in any::<bool>(),
+                is_taker in any::<bool>(),
+            ) {
+                let t = tiers();
+                let tick = tick_for_price(&t, price).unwrap();
+                let aligned = align_price_decimal(price, tick, is_buy, is_taker);
+                // Every BTC-USD tier tick (0.1, 0.2, 0.5, 1, 2, 5) is a multiple of base tick 0.1.
+                let ticks = to_ticks_decimal(aligned, 0.1);
+                prop_assert!(ticks.is_ok(), "aligned={aligned}, tick={tick}, err={ticks:?}");
+            }
+
+            #[test]
+            fn prop_arcus_good_til_time_ge_32d_and_ns_scaled(
+                offset_days in 32i64..90i64,
+            ) {
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as i64)
+                    .unwrap_or(0);
+                let gtt_us = sign::good_til_us();
+                prop_assert!(gtt_us >= now_us + 32 * 24 * 3600 * 1_000_000);
+                let sample_gtt = now_us + offset_days * 24 * 3600 * 1_000_000;
+                let msg = ArcusAdapter::place_canonical(
+                    "0x1111111111111111111111111111111111111111",
+                    1, 0, 0, 600001, 100000, false, "0xabc", now_us * 1000, sample_gtt,
+                );
+                let needle = format!("\"g\":{}", sample_gtt * 1000);
+                prop_assert!(msg.contains(&needle));
+            }
+        }
     }
 }

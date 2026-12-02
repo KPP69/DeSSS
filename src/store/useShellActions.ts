@@ -9,8 +9,6 @@ import type { PageKey } from "./useAppStore";
 export type ShellContent = {
   left?: ReactNode;
   right?: ReactNode;
-  /** Legacy alias for left-aligned actions. */
-  actions?: ReactNode;
 };
 
 type S = {

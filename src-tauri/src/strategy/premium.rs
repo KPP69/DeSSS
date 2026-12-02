@@ -9,8 +9,9 @@
 //! pair deduplicate naturally. Rows live in SQLite
 //! (`premium_minutes`, 90-day retention, pruned at startup).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::Serialize;
 
@@ -46,10 +47,142 @@ pub fn pair_key(a: &LegRef, b: &LegRef) -> String {
 struct Minute {
     minute_ts: i64,
     premium_close: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     premium_mean: f64,
     sell_edge_max: f64,
     buy_edge_max: f64,
     samples: i64,
+}
+
+/// Default lookback hydrated into the in-memory midline ring cache (24h).
+const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
+
+/// Per-`(db_path, pair_key)` in-memory ring of qualifying minute closes
+/// (`samples >= MIN_SAMPLES`), ordered by ascending `minute_ts`.
+#[derive(Default)]
+struct MidlineRing {
+    points: VecDeque<(i64, f64)>,
+    window_ms: i64,
+}
+
+/// Global per-DB in-memory ring cache for `rolling_midline` / `recent_minute_count`.
+/// Keyed by `(db.paths.db_path, pair_key)` so parallel unit tests stay 100% isolated.
+static MIDLINE_CACHE: OnceLock<RwLock<HashMap<(PathBuf, String), MidlineRing>>> = OnceLock::new();
+
+fn midline_cache() -> &'static RwLock<HashMap<(PathBuf, String), MidlineRing>> {
+    MIDLINE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_push_minute(
+    db: &DataEngine,
+    pair_key: &str,
+    minute_ts: i64,
+    premium_close: f64,
+    samples: i64,
+) {
+    let key = (db.paths.db_path.clone(), pair_key.to_string());
+    let Ok(mut map) = midline_cache().write() else {
+        return;
+    };
+    let Some(ring) = map.get_mut(&key) else {
+        // Not hydrated yet; first `rolling_midline` / `recent_minute_count` will hydrate from SQLite.
+        return;
+    };
+    if samples < MIN_SAMPLES {
+        ring.points.retain(|&(ts, _)| ts != minute_ts);
+        return;
+    }
+    match ring.points.back_mut() {
+        Some((last_ts, last_close)) if *last_ts == minute_ts => {
+            *last_close = premium_close;
+        }
+        Some((last_ts, _)) if *last_ts < minute_ts => {
+            ring.points.push_back((minute_ts, premium_close));
+        }
+        None => {
+            ring.points.push_back((minute_ts, premium_close));
+        }
+        Some(_) => {
+            // Out-of-order insert: replace if present, else insert keeping ascending order.
+            if let Some((_, c)) = ring.points.iter_mut().find(|(ts, _)| *ts == minute_ts) {
+                *c = premium_close;
+            } else {
+                let pos = ring
+                    .points
+                    .iter()
+                    .position(|&(ts, _)| ts > minute_ts)
+                    .unwrap_or(ring.points.len());
+                ring.points.insert(pos, (minute_ts, premium_close));
+            }
+        }
+    }
+    let cutoff = minute_ts - ring.window_ms;
+    while matches!(ring.points.front(), Some(&(ts, _)) if ts < cutoff) {
+        ring.points.pop_front();
+    }
+}
+
+fn cache_clear_db(db: &DataEngine) {
+    if let Ok(mut map) = midline_cache().write() {
+        map.retain(|(p, _), _| p != &db.paths.db_path);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn invalidate_midline_cache(db: &DataEngine, pair_key: &str) {
+    if let Ok(mut map) = midline_cache().write() {
+        map.remove(&(db.paths.db_path.clone(), pair_key.to_string()));
+    }
+}
+
+/// Return qualifying `premium_close` values (`samples >= MIN_SAMPLES`) in the last
+/// `window_hours` from the per-`(db_path, pair_key)` RAM ring, hydrating lazily from
+/// SQLite on first access (or if a wider window is requested).
+fn cached_valid_closes(db: &DataEngine, pair_key: &str, window_hours: i64) -> Option<Vec<f64>> {
+    let now = now_ms();
+    let window_ms = window_hours.max(1) * 3_600_000;
+    let cutoff = now - window_ms;
+    let key = (db.paths.db_path.clone(), pair_key.to_string());
+
+    // Fast path: shared read lock, O(N_ram) scan, zero SQLite I/O.
+    if let Ok(map) = midline_cache().read() {
+        if let Some(ring) = map.get(&key) {
+            if ring.window_ms >= window_ms {
+                let valid: Vec<f64> = ring
+                    .points
+                    .iter()
+                    .filter(|&&(ts, _)| ts >= cutoff)
+                    .map(|&(_, close)| close)
+                    .collect();
+                return Some(valid);
+            }
+        }
+    }
+
+    // Cold path: hydrate from SQLite for max(window_ms, 24h) and populate cache.
+    let hydrate_window_ms = window_ms.max(DEFAULT_CACHE_WINDOW_MS);
+    let hydrate_since = now - hydrate_window_ms;
+    let rows = query_minutes(db, pair_key, hydrate_since).ok()?;
+    let points: VecDeque<(i64, f64)> = rows
+        .into_iter()
+        .filter(|r| r.samples >= MIN_SAMPLES)
+        .map(|r| (r.minute_ts, r.premium_close))
+        .collect();
+    let valid: Vec<f64> = points
+        .iter()
+        .filter(|&&(ts, _)| ts >= cutoff)
+        .map(|&(_, close)| close)
+        .collect();
+    if let Ok(mut map) = midline_cache().write() {
+        map.insert(
+            key,
+            MidlineRing {
+                points,
+                window_ms: hydrate_window_ms,
+            },
+        );
+    }
+    Some(valid)
 }
 
 /// One bandwidth tier's expected triggers per day of observation.
@@ -196,7 +329,7 @@ fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(),
     let var = (agg.premium_sum_sq / agg.samples as f64 - mean * mean).max(0.0);
     let conn = db.lock();
     conn.execute(
-        "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+        "INSERT OR REPLACE INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
            premium_open, premium_high, premium_low, premium_close, premium_mean,
            premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -219,6 +352,8 @@ fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(),
         ],
     )
     .map_err(|e| format!("写入溢价分钟数据失败：{e}"))?;
+    drop(conn);
+    cache_push_minute(db, pair_key, agg.minute_ts, agg.premium_close, agg.samples);
     Ok(())
 }
 
@@ -260,6 +395,8 @@ pub fn prune_old(db: &DataEngine) -> Result<(), String> {
         rusqlite::params![cutoff],
     )
     .map_err(|e| format!("清理旧溢价分钟数据失败：{e}"))?;
+    drop(conn);
+    cache_clear_db(db);
     Ok(())
 }
 
@@ -370,13 +507,7 @@ pub fn rolling_midline(
     window_hours: i64,
     min_minutes: usize,
 ) -> Option<(f64, usize)> {
-    let since = now_ms() - window_hours.max(1) * 3_600_000;
-    let rows = query_minutes(db, pair_key, since).ok()?;
-    let valid: Vec<f64> = rows
-        .into_iter()
-        .filter(|r| r.samples >= MIN_SAMPLES)
-        .map(|r| r.premium_close)
-        .collect();
+    let valid = cached_valid_closes(db, pair_key, window_hours)?;
     if valid.len() < min_minutes {
         return None;
     }
@@ -386,9 +517,8 @@ pub fn rolling_midline(
 /// Number of valid recorded minutes (`samples >= MIN_SAMPLES`) for
 /// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
 pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -> usize {
-    let since = now_ms() - window_hours.max(1) * 3_600_000;
-    query_minutes(db, pair_key, since)
-        .map(|rows| rows.into_iter().filter(|r| r.samples >= MIN_SAMPLES).count())
+    cached_valid_closes(db, pair_key, window_hours)
+        .map(|v| v.len())
         .unwrap_or(0)
 }
 
@@ -458,6 +588,8 @@ mod tests {
             ],
         )
         .expect("insert test row");
+        drop(conn);
+        invalidate_midline_cache(db, pair_key);
     }
 
     #[test]
@@ -585,5 +717,34 @@ mod tests {
         let (mid, count) = rolling_midline(&db, &key, 24, 30).expect("ready at 30 min");
         assert_eq!(count, 30);
         assert!((mid - 24.5).abs() < 1e-9, "median of 10..=39 is 24.5, got {mid}");
+    }
+
+    #[test]
+    fn rolling_midline_ring_cache_updates_on_recorder_rollover() {
+        let (db, _dir) = temp_db();
+        let (a, b) = legs();
+        let key = pair_key(&a, &b);
+        let base = (now_ms() - 40 * 60_000) / 60_000 * 60_000;
+        for i in 0..29 {
+            insert_row(&db, &key, base + i * 60_000, 10.0, 60);
+        }
+        // Hydrate the ring cache at 29 minutes (< 30).
+        assert_eq!(rolling_midline(&db, &key, 24, 30), None);
+        // Feed 10 one-second samples into minute 29, then roll over into minute 30 via Recorder.
+        let mut rec = Recorder::new();
+        let m29 = base + 29 * 60_000;
+        let ba = book("hyperliquid", "BTC", 100.1, 100.2, m29);
+        let bb = book("entropy", "io:BTC", 100.0, 100.1, m29);
+        for sec in 0..10 {
+            rec.sample(&db, &key, &ba, &bb, m29 + sec * 1_000)
+                .expect("sample m29");
+        }
+        // Trigger rollover into minute 30 -> insert_minute updates the ring cache incrementally.
+        rec.sample(&db, &key, &ba, &bb, base + 30 * 60_000)
+            .expect("rollover m30");
+        let (mid, count) =
+            rolling_midline(&db, &key, 24, 30).expect("ring cache updated on rollover");
+        assert_eq!(count, 30);
+        assert!((mid - 10.0).abs() < 0.2, "got {mid}");
     }
 }

@@ -47,6 +47,7 @@ pub async fn place_order(
             trigger_px: input.trigger_px,
             tpsl: input.tpsl,
             is_market: input.is_market,
+            trigger_is_market: input.trigger_is_market,
             origin: "manual".to_string(),
         },
     )

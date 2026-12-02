@@ -7,11 +7,7 @@ import { bookFresh, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
 import { toast } from "../../store/useToastStore";
 
-/**
- * Close / partial-reduce confirmation: supports editing quantity
- * (default = full position, must be > 0 and <= position qty) and sends
- * an IOC reduce-only order after re-checking live book freshness.
- */
+/** Close / partial-reduce confirmation (20 bps IOC reduce-only). */
 export default function CloseConfirm({
   target,
   onClose,
@@ -27,19 +23,19 @@ export default function CloseConfirm({
 
   useEffect(() => {
     if (!target) return;
-    setQtyInput(String(target.qty));
+    setQtyInput("");
     setQtyError(undefined);
   }, [target]);
 
   const confirm = async () => {
     if (!target || closing) return;
-    const qty = Number(qtyInput);
+    const qty = qtyInput.trim() === "" ? target.qty : Number(qtyInput);
     if (!Number.isFinite(qty) || qty <= 0) {
       setQtyError("平仓数量必须大于 0");
       return;
     }
     if (qty > target.qty) {
-      setQtyError(`平仓数量不能超过持仓 ${fmtQty(target.qty)}`);
+      setQtyError(`不能超过持仓 ${fmtQty(target.qty)}`);
       return;
     }
     setQtyError(undefined);
@@ -80,30 +76,25 @@ export default function CloseConfirm({
       message={
         target && (
           <div className="space-y-3">
-            <div className="space-y-1 text-[13px]">
-              <div className="text-ds-text-1 font-medium">
-                {displaySymbol(target.symbol)} ·{" "}
-                {target.side === "long" ? "平多（卖出）" : "平空（买入）"}
-              </div>
-              <div className="num text-ds-text-2">
-                持仓数量 {fmtQty(target.qty)} · IOC 限价 {fmtPrice(target.price)}（仅减仓）
-              </div>
+            <div className="flex items-center justify-between text-[13px]">
+              <span className="text-ds-text-1 font-medium num">
+                {displaySymbol(target.symbol)} · {target.side === "long" ? "平多" : "平空"}
+              </span>
+              <span className="num text-ds-text-2">
+                持仓 {fmtQty(target.qty)} · IOC {fmtPrice(target.price)}
+              </span>
             </div>
             <div>
-              <label className="block text-xs text-ds-text-2 mb-1">
-                平仓数量（可部分减仓，默认全平）
-              </label>
+              <label className="block text-xs text-ds-text-2 mb-1">平仓数量</label>
               <Input
                 type="number"
                 inputMode="decimal"
+                placeholder={`默认全部 (${fmtQty(target.qty)})`}
                 value={qtyInput}
                 disabled={closing}
                 error={qtyError}
                 onChange={(e) => setQtyInput(e.target.value)}
               />
-            </div>
-            <div className="text-xs text-ds-warn">
-              仓位归零后，挂着的保护单会随之失效，请在委托表里清除。
             </div>
           </div>
         )

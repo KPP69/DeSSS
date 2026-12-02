@@ -30,9 +30,13 @@ fn default_slippage_bps() -> f64 {
     50.0
 }
 
+fn default_hedge_slippage_bps() -> f64 {
+    20.0
+}
+
 /// Instant-spread parameters. `size_base` / `max_position_base` are
-/// in base units and must be > 0 (validated on save); the rest carry
-/// the spec defaults when the frontend omits them.
+/// in base units and must be >= 0 (0 = auto-derived from margin * leverage);
+/// the rest carry defaults when the frontend omits them.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstantParams {
@@ -50,6 +54,18 @@ pub struct InstantParams {
     pub fill_timeout_ms: f64,
     #[serde(default = "default_slippage_bps")]
     pub slippage_bps: f64,
+    /// Optional asymmetric Long threshold (bps); when `Some(v)` with `v > 0`, overrides `enter_bps`.
+    #[serde(default)]
+    pub long_threshold_bps: Option<f64>,
+    /// Optional asymmetric Short threshold (bps); when `Some(v)` with `v > 0`, overrides `enter_bps`.
+    #[serde(default)]
+    pub short_threshold_bps: Option<f64>,
+    /// Minimum seconds between filled rounds (0 = no cooldown).
+    #[serde(default)]
+    pub cooldown_sec: f64,
+    /// Hedge IOC / rescue slippage protection (bps, default 20).
+    #[serde(default = "default_hedge_slippage_bps")]
+    pub hedge_slippage_bps: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,19 +100,43 @@ pub fn evaluate(
         return None;
     }
     let fees = p.fee_maker_bps + p.fee_taker_bps;
+    let long_thresh = p
+        .long_threshold_bps
+        .filter(|v| *v > 0.0)
+        .unwrap_or(p.enter_bps);
+    let short_thresh = p
+        .short_threshold_bps
+        .filter(|v| *v > 0.0)
+        .unwrap_or(p.enter_bps);
     let tick_dec = to_decimal(tick);
     let long_px = (to_decimal(maker_ask) - tick_dec).to_f64()?;
     if long_px > 0.0 {
         let long_edge = (market_bid - long_px) / mid * 10_000.0 - fees;
-        if long_edge > p.enter_bps {
-            return Some((InstantDir::Long, long_px));
+        if long_edge > long_thresh {
+            let crossable: f64 = market
+                .bids
+                .iter()
+                .take_while(|&&(px, _)| (px - long_px) / mid * 10_000.0 - fees > long_thresh)
+                .map(|&(_, q)| q)
+                .sum();
+            if p.size_base <= 0.0 || crossable >= p.size_base {
+                return Some((InstantDir::Long, long_px));
+            }
         }
     }
     let short_px = (to_decimal(maker_bid) + tick_dec).to_f64()?;
     if short_px > 0.0 {
         let short_edge = (short_px - market_ask) / mid * 10_000.0 - fees;
-        if short_edge > p.enter_bps {
-            return Some((InstantDir::Short, short_px));
+        if short_edge > short_thresh {
+            let crossable: f64 = market
+                .asks
+                .iter()
+                .take_while(|&&(px, _)| (short_px - px) / mid * 10_000.0 - fees > short_thresh)
+                .map(|&(_, q)| q)
+                .sum();
+            if p.size_base <= 0.0 || crossable >= p.size_base {
+                return Some((InstantDir::Short, short_px));
+            }
         }
     }
     None
@@ -123,6 +163,10 @@ mod tests {
             fee_taker_bps: 3.0,
             fill_timeout_ms: 1500.0,
             slippage_bps: 50.0,
+            long_threshold_bps: None,
+            short_threshold_bps: None,
+            cooldown_sec: 0.0,
+            hedge_slippage_bps: 20.0,
         }
     }
 
@@ -195,5 +239,35 @@ mod tests {
         assert_eq!(evaluate(&maker, &market, 0.0, &p), None);
         assert_eq!(evaluate(&maker, &market, -0.1, &p), None);
         assert_eq!(evaluate(&maker, &market, f64::NAN, &p), None);
+    }
+
+    #[test]
+    fn insufficient_hedge_depth_blocks_signal() {
+        let p = params(); // size_base = 0.05
+        let maker = book(9965.0, 10000.0);
+        // Market bid clears enter_bps, but depth is only 0.02 < 0.05.
+        let thin_market = BookSnapshot {
+            bids: vec![(10020.0, 0.02), (9990.0, 10.0)],
+            asks: vec![(10025.0, 10.0)],
+            last_update_ms: 0,
+        };
+        assert_eq!(evaluate(&maker, &thin_market, 1.0, &p), None);
+    }
+
+    #[test]
+    fn asymmetric_long_and_short_thresholds_override_enter_bps() {
+        let mut p = params();
+        p.enter_bps = 10.0;
+        p.long_threshold_bps = Some(20.0);
+        p.short_threshold_bps = Some(5.0);
+        // Long edge is 11 bps (> enter_bps 10, but <= long_threshold_bps 20) -> blocked!
+        let maker = book(9965.0, 10000.0);
+        assert_eq!(evaluate(&maker, &book(10016.0, 10019.0), 1.0, &p), None);
+        // Short edge is 6 bps (< enter_bps 10, but > short_threshold_bps 5) -> fires!
+        let maker_s = book(9995.0, 10050.0);
+        assert_eq!(
+            evaluate(&maker_s, &book(9980.0, 9984.0), 1.0, &p),
+            Some((InstantDir::Short, 9996.0))
+        );
     }
 }

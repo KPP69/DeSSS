@@ -186,24 +186,6 @@ pub fn set_stream_symbols(
     state.streams.set_wanted(keys);
 }
 
-/// Return sorted distinct symbols for one exchange from the local catalog.
-#[tauri::command]
-pub fn list_venue_symbols(
-    exchange_id: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<Vec<String>, String> {
-    let mut symbols: Vec<String> = state
-        .db
-        .load_instruments()?
-        .into_iter()
-        .filter(|i| i.exchange_id == exchange_id)
-        .map(|i| i.symbol)
-        .collect();
-    symbols.sort();
-    symbols.dedup();
-    Ok(symbols)
-}
-
 /// Rank symbols traded on both `exchange_a` and `exchange_b` by cross-venue
 /// spread and liquidity, for Auto-mode strategy selection and UI display.
 #[tauri::command]

@@ -17,9 +17,9 @@ import type {
   OrderInfo,
   TradeInfo,
   VenueSchema,
-  StrategySchema,
   StrategyView,
   StrategyInstance,
+  StrategyRecord,
   SaveStrategyInput,
   SaveStrategyResult,
   PremiumAnalysis,
@@ -76,8 +76,6 @@ export const api = {
   // Market catalog & streaming
   searchMarketInfo: (query: string, exchangeIds: string[]) =>
     invoke<MarketInfo[]>("search_market_info", { query, exchangeIds }),
-  listVenueSymbols: (exchangeId: string) =>
-    invoke<string[]>("list_venue_symbols", { exchangeId }),
   rankCommonSymbols: (exchangeA: string, exchangeB: string, kind: string) =>
     invoke<CommonSymbolRank[]>("rank_common_symbols", { exchangeA, exchangeB, kind }),
   refreshMarketCatalog: (exchangeIds: string[]) =>
@@ -100,7 +98,10 @@ export const api = {
     triggerPx?: number;
     tpsl?: "tp" | "sl";
     isMarket?: boolean;
+    triggerIsMarket?: boolean;
   }) => invoke<OrderInfo>("place_order", { input }),
+  closeStrategyPositions: (strategyId: string) =>
+    invoke<string>("close_strategy_positions", { strategyId }),
   cancelOrder: (accountId: string, orderId: string, symbol: string) =>
     invoke<OrderInfo>("cancel_order", { accountId, orderId, symbol }),
   listOpenOrders: (accountId: string) =>
@@ -109,8 +110,9 @@ export const api = {
   listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
 
   // Strategies
-  getStrategySchemas: () => invoke<StrategySchema[]>("get_strategy_schemas"),
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),
+  listStrategyRecords: (limit?: number) =>
+    invoke<StrategyRecord[]>("list_strategy_records", limit != null ? { limit } : {}),
   saveStrategy: (input: SaveStrategyInput) =>
     invoke<SaveStrategyResult>("save_strategy", { input }),
   setStrategyEnabled: (id: string, enabled: boolean) =>

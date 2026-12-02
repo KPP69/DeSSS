@@ -1,41 +1,6 @@
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Tick {
-    pub adapter_id: String,
-    pub symbol: String,
-    pub bid: f64,
-    pub ask: f64,
-    pub last: f64,
-    pub volume24h: f64,
-    pub ts: i64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Balance {
-    pub adapter_id: String,
-    pub account_id: String,
-    pub asset: String,
-    pub free: f64,
-    pub locked: f64,
-    pub total: f64,
-    pub equity_usd: f64,
-    pub ts: i64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Position {
-    pub adapter_id: String,
-    pub account_id: String,
-    pub symbol: String,
-    pub side: String,
-    pub qty: f64,
-    pub entry_price: f64,
-    pub mark_price: f64,
-    pub unrealized_pnl: f64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OrderRequest {
     pub exchange_id: String,
     pub account_id: String,
@@ -65,6 +30,9 @@ pub struct OrderRequest {
     /// when a trigger is set (resolved in the adapter).
     #[serde(default)]
     pub is_market: Option<bool>,
+    /// Explicit trigger execution mode (`Some(true)` = market, `Some(false)` = limit).
+    #[serde(default)]
+    pub trigger_is_market: Option<bool>,
 }
 
 /// The `place_order` command's input, exactly as the Trading page sends
@@ -96,6 +64,9 @@ pub struct PlaceOrderInput {
     /// After the trigger fires, execute at market (default true).
     #[serde(default)]
     pub is_market: Option<bool>,
+    /// Explicit trigger execution mode (`Some(true)` = market, `Some(false)` = limit).
+    #[serde(default)]
+    pub trigger_is_market: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -470,6 +441,84 @@ fn default_source_rest() -> String {
     "rest".to_string()
 }
 
+/// C17: graceful shutdown barrier for the strategy runner. Prevents new
+/// rounds from starting once `request_stop()` is called and lets
+/// `RunEvent::Exit` await all in-flight rounds up to a bounded timeout.
+pub struct ShutdownBarrier {
+    cancel: std::sync::atomic::AtomicBool,
+    inflight: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+pub struct InflightGuard<'a> {
+    barrier: &'a ShutdownBarrier,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .barrier
+            .inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.barrier.notify.notify_waiters();
+        }
+    }
+}
+
+impl ShutdownBarrier {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn request_stop(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn enter(&self) -> Option<InflightGuard<'_>> {
+        if self.is_stopping() {
+            return None;
+        }
+        self.inflight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if self.is_stopping() {
+            if self
+                .inflight
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+            {
+                self.notify.notify_waiters();
+            }
+            return None;
+        }
+        Some(InflightGuard { barrier: self })
+    }
+
+    pub async fn wait_drained(&self, timeout: std::time::Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.notify.notified();
+                if self.inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +744,23 @@ mod tests {
         assert!(json.contains("\"origin\":\"manual\""), "{json}");
         assert!(!json.contains("client_order_id"), "{json}");
         assert!(!json.contains("filled_quantity"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_barrier_blocks_new_entries_and_waits_for_inflight() {
+        let b = ShutdownBarrier::new();
+        assert!(!b.is_stopping());
+        let guard = b.enter().expect("enter before stop");
+        b.request_stop();
+        assert!(b.is_stopping());
+        assert!(b.enter().is_none(), "no new entries after stop");
+
+        let b2 = b.clone();
+        let waiter = tokio::spawn(async move {
+            b2.wait_drained(std::time::Duration::from_secs(2)).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(guard);
+        waiter.await.expect("wait_drained completes on drop");
     }
 }

@@ -227,8 +227,10 @@ pub(crate) async fn fetch_asterdex(http: &reqwest::Client) -> Result<Vec<MarketI
     if specs_stale {
         let v = get_json(http, &format!("{ASTER_REST_URL}/fapi/v3/exchangeInfo")).await?;
         let specs = aster_specs_from(&v);
-        *SPECS.lock().unwrap_or_else(|e| e.into_inner()) = Some(specs);
-        *SPECS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if !specs.is_empty() {
+            *SPECS.lock().unwrap_or_else(|e| e.into_inner()) = Some(specs);
+            *SPECS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
     }
     let specs = SPECS
         .lock()

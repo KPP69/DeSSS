@@ -1,5 +1,14 @@
-import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, EmptyState } from "../ui";
+import React, { useMemo, useState } from "react";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  DataTable,
+  EmptyState,
+  SplitPair,
+  tdClsCompactLeft,
+  trCls,
+} from "../ui";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import type { OrderBook, OrderInfo, StrategyView } from "../../lib/types";
@@ -12,19 +21,34 @@ import {
   type PositionRow,
 } from "../../hooks/useTradingData";
 
+const HEADERS = ["交易所", "标的 / 方向 / 数量", "开仓价 / 标记价", "盈亏", "保护", "操作"];
+const COL_WIDTHS = ["13%", "20%", "21%", "18%", "15%", "13%"];
+
+const KIND_LABEL: Record<string, string> = {
+  spread: "价差均值回归",
+  spread_instant: "即时价差套利",
+};
+
+type Group = {
+  key: string;
+  strategy: StrategyView | null;
+  rows: PositionRow[];
+};
+
 export default function PositionsSection({
   positions,
   openOrders,
   books,
   tradable,
   degraded,
-  labelOf,
   venueName,
   strategyFor,
   expandedKey,
   onToggleExpand,
   onClose,
   onProtect,
+  onCloseStrategy,
+  closingStrategyId,
   cancelingId,
   onCancelOrder,
 }: {
@@ -33,17 +57,20 @@ export default function PositionsSection({
   books: Record<string, OrderBook>;
   tradable: Set<string>;
   degraded: boolean;
-  labelOf: (accountId: string) => string;
+  labelOf?: (accountId: string) => string;
   venueName: (id: string) => string;
   strategyFor: (accountId: string, symbol: string) => StrategyView | null;
   expandedKey: string | null;
   onToggleExpand: (key: string) => void;
   onClose: (p: PositionRow) => void;
   onProtect: (p: PositionRow) => void;
+  onCloseStrategy: (strategyId: string) => Promise<void>;
+  closingStrategyId: string | null;
   cancelingId: string | null;
   onCancelOrder: (o: OrderInfo) => void;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
+  const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
 
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
   const canTrade = (p: PositionRow) =>
@@ -51,8 +78,23 @@ export default function PositionsSection({
     Math.abs(p.qty) > 0 &&
     bookFresh(books[`${p.adapterId}:${p.symbol}`]);
 
-  const expanded =
-    expandedKey != null ? positions.find((x) => positionKey(x) === expandedKey) : undefined;
+  const groups = useMemo<Group[]>(() => {
+    const map = new Map<string, Group>();
+    for (const p of positions) {
+      const strat = strategyFor(p.accountId, p.symbol);
+      const key = strat ? strat.id : "__manual__";
+      const g = map.get(key);
+      if (g) g.rows.push(p);
+      else map.set(key, { key, strategy: strat, rows: [p] });
+    }
+    const list = [...map.values()];
+    list.sort((a, b) => {
+      if (a.strategy && !b.strategy) return -1;
+      if (!a.strategy && b.strategy) return 1;
+      return a.key.localeCompare(b.key);
+    });
+    return list;
+  }, [positions, strategyFor]);
 
   return (
     <div>
@@ -60,121 +102,212 @@ export default function PositionsSection({
         <div className="text-xs text-ds-text-3 mb-2">数据降级：REST 兜底</div>
       )}
       <DataTable
-        headers={["策略 · 交易所", "交易对", "方向", "数量", "开仓价 / 标记价", "未实现盈亏", "当前保护", "操作"]}
-        minWidth={680}
-        colWidths={["16%", "9%", "6%", "9%", "15%", "12%", "13%", "20%"]}
-        aligns={["left", "left", "center", "right", "right", "right", "right", "center"]}
+        headers={HEADERS}
+        minWidth={800}
+        colWidths={COL_WIDTHS}
         emptyText="暂无真实持仓 — 连接账户后，交易所同步到的当前持仓会显示在这里。"
-        onRowClick={(i) => onToggleExpand(positionKey(positions[i]))}
-        onRowKeyDown={(i, e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            onToggleExpand(positionKey(positions[i]));
-          }
-        }}
-        rows={positions.map((p) => {
-          const prot = protectionFor(p.accountId, p.symbol, openOrders, p);
-          const act = canTrade(p);
-          const key = positionKey(p);
-          const strategy = strategyFor(p.accountId, p.symbol);
-          const parts: string[] = [];
-          if (prot.tp != null) parts.push(`止盈 ${fmtPrice(prot.tp)}${prot.tpCount > 1 ? ` ×${prot.tpCount}` : ""}`);
-          if (prot.sl != null) parts.push(`止损 ${fmtPrice(prot.sl)}${prot.slCount > 1 ? ` ×${prot.slCount}` : ""}`);
-          const protectionText = parts.length > 0 ? parts.join(" / ") : "无";
-          return [
-            <span key="a">
-              <span className="block">
-                {strategy ? `策略 ${strategy.id.slice(0, 8)}` : "手动"}
-              </span>
-              <span className="block text-xs text-ds-text-2">
-                {strategy
-                  ? `${venueName(strategy.legA.exchangeId)} ↔ ${venueName(strategy.legB.exchangeId)}`
-                  : venueName(p.adapterId)}
-              </span>
-            </span>,
-            <span key="s" className="num">{displaySymbol(p.symbol)}</span>,
-            <span key="d">
-              <Badge tone={p.side === "long" ? "up" : "down"}>
-                {p.side === "long" ? "多" : "空"}
-              </Badge>
-            </span>,
-            <span key="q">{fmtQty(p.qty)}</span>,
-            <span key="px">
-              <span className="block">{fmtPrice(p.entryPrice)}</span>
-              <span className="block text-xs text-ds-text-2">{fmtPrice(p.markPrice)}</span>
-            </span>,
-            <span
-              key="p"
-              className={p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : ""}
-            >
-              {p.unrealizedPnl > 0 ? "+" : ""}
-              {p.unrealizedPnl.toFixed(2)} {p.currency}
-            </span>,
-            <span key="prot" className="text-ds-text-2">{protectionText}</span>,
-            <span key="ops" className="flex gap-1 justify-center" onClick={(e) => e.stopPropagation()}>
-              <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
-                平仓
-              </Button>
-              <Button variant="ghost" size="sm" disabled={!act} onClick={() => onProtect(p)}>
-                保护
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => onToggleExpand(key)}>
-                {expandedKey === key ? "收起" : "展开"}
-              </Button>
-            </span>,
-          ];
-        })}
-      />
-      <div className="mt-2 text-xs text-ds-text-3">
-        平仓按盘口反向 2 bps 的 IOC 限价单发出（支持部分减仓、仅减仓）；保护挂止盈 / 止损触发单（仅减仓）。
-      </div>
+      >
+        {groups.length === 0
+          ? undefined
+          : groups.flatMap((g) => {
+              const strat = g.strategy;
+              const groupSymbol = g.rows[0] ? displaySymbol(g.rows[0].symbol) : "";
+              const headerRow = (
+                <tr key={`grp:${g.key}`} className="border-t border-ds-line bg-ds-panel-2/60">
+                  <td colSpan={6} className="px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-ds-text-1">
+                        {strat
+                          ? `策略 : ${KIND_LABEL[strat.kind] ?? strat.kind}${groupSymbol ? ` · ${groupSymbol}` : ""}`
+                          : "策略 : 手动"}
+                      </span>
+                      {strat && (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          loading={closingStrategyId === strat.id}
+                          disabled={closingStrategyId !== null}
+                          onClick={() => setPendingStrategyClose(strat)}
+                        >
+                          策略平仓
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
 
-      {expanded && (
-        <div className="mt-4">
-          <div className="font-semibold text-[13px] text-ds-text-1 mb-2">
-            保护单 · {labelOf(expanded.accountId)} {displaySymbol(expanded.symbol)}
-            （{expanded.side === "long" ? "多" : "空"} {fmtQty(Math.abs(expanded.qty))}）
-          </div>
-          {(() => {
-            const prot = protectionFor(expanded.accountId, expanded.symbol, openOrders, expanded);
-            if (prot.orders.length === 0) {
-              return <EmptyState>当前无保护单 — 点「保护」挂止盈 / 止损触发单。</EmptyState>;
-            }
-            return (
-              <DataTable
-                headers={["订单号", "类型", "触发价", "数量", "状态", "操作"]}
-                minWidth={640}
-                aligns={["left", "center", "right", "right", "center", "center"]}
-                rows={prot.orders.map((o) => [
-                  <span key="o" className="num">{o.orderId || o.clientOrderId}</span>,
-                  <span key="t">
-                    <Badge tone={tpslLabel(o, expanded) === "tp" ? "up" : "down"}>
-                      {tpslLabel(o, expanded) === "tp" ? "止盈" : "止损"}
-                    </Badge>
-                  </span>,
-                  <span key="px">{fmtPrice(o.triggerPx)}</span>,
-                  <span key="q">{fmtQty(o.quantity)}</span>,
-                  <span key="st">
-                    <Badge tone={statusTone(o.status)}>
-                      {STATUS_LABEL[o.status] ?? o.status}
-                    </Badge>
-                  </span>,
-                  <span key="c">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={cancelingId === (o.orderId || o.clientOrderId)}
-                      onClick={() => setPendingCancel(o)}
+              const dataRows = g.rows.map((p) => {
+                const key = positionKey(p);
+                const isManual = strat === null;
+                const isExpanded = isManual && expandedKey === key;
+                const prot = isManual ? protectionFor(p.accountId, p.symbol, openOrders, p) : null;
+                const act = canTrade(p);
+                const pnlCls =
+                  p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : "";
+                const unrealizedText = `${p.unrealizedPnl > 0 ? "+" : ""}${p.unrealizedPnl.toFixed(2)}`;
+
+                return (
+                  <React.Fragment key={key}>
+                    <tr
+                      className={`${trCls}${isManual ? " cursor-pointer" : ""}`}
+                      tabIndex={isManual ? 0 : undefined}
+                      onClick={isManual ? () => onToggleExpand(key) : undefined}
+                      onKeyDown={
+                        isManual
+                          ? (e) => {
+                              if (e.key === "Enter" && e.target === e.currentTarget) {
+                                e.preventDefault();
+                                onToggleExpand(key);
+                              }
+                            }
+                          : undefined
+                      }
                     >
-                      {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
-                    </Button>
-                  </span>,
-                ])}
-              />
-            );
-          })()}
-        </div>
-      )}
+                      <td className={tdClsCompactLeft}>
+                        <span className="block truncate">{venueName(p.adapterId)}</span>
+                      </td>
+                      <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="num font-medium">{displaySymbol(p.symbol)}</span>
+                          <span className="text-ds-text-3">/</span>
+                          <Badge tone={p.side === "long" ? "up" : "down"}>
+                            {p.side === "long" ? "多" : "空"}
+                          </Badge>
+                          <span className="text-ds-text-3">/</span>
+                          <span className="num">{fmtQty(Math.abs(p.qty))}</span>
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+                        <SplitPair
+                          left={fmtPrice(p.entryPrice)}
+                          right={fmtPrice(p.markPrice)}
+                          rightClassName="text-ds-text-2"
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+                        <SplitPair
+                          left={unrealizedText}
+                          right="--"
+                          leftClassName={pnlCls}
+                          rightClassName="text-ds-text-3"
+                        />
+                      </td>
+                      <td
+                        className="px-2.5 py-2 text-[13px] whitespace-nowrap"
+                        onClick={
+                          isManual
+                            ? (e) => {
+                                e.stopPropagation();
+                                if (act) onProtect(p);
+                              }
+                            : undefined
+                        }
+                      >
+                        {isManual && prot ? (
+                          <span
+                            className={`block rounded px-1 py-0.5 transition-colors ${
+                              act ? "cursor-pointer hover:bg-ds-hover-strong" : "opacity-60"
+                            }`}
+                          >
+                            <SplitPair
+                              left={prot.tp != null ? fmtPrice(prot.tp) : "--"}
+                              right={prot.sl != null ? fmtPrice(prot.sl) : "--"}
+                              leftClassName={prot.tp != null ? "text-ds-up" : "text-ds-text-3"}
+                              rightClassName={prot.sl != null ? "text-ds-down" : "text-ds-text-3"}
+                            />
+                          </span>
+                        ) : null}
+                      </td>
+                      <td
+                        className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isManual ? (
+                          <span className="inline-flex items-center justify-start gap-1">
+                            <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
+                              平仓
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-label={isExpanded ? "收起保护" : "展开保护"}
+                              onClick={() => onToggleExpand(key)}
+                            >
+                              {isExpanded ? "▴" : "▾"}
+                            </Button>
+                          </span>
+                        ) : null}
+                      </td>
+                    </tr>
+                    {isExpanded && prot && (
+                      <tr className="border-t border-ds-line bg-ds-panel-2/40">
+                        <td colSpan={6} className="px-4 py-3 text-left">
+                          <div className="font-semibold text-[13px] text-ds-text-1 mb-2">保护</div>
+                          {prot.orders.length === 0 ? (
+                            <EmptyState>当前无保护单</EmptyState>
+                          ) : (
+                            <DataTable
+                              headers={["订单号", "类型", "触发价", "数量", "状态", "操作"]}
+                              minWidth={640}
+                              rows={prot.orders.map((o) => [
+                                <span key="o" className="num whitespace-nowrap">{o.orderId || o.clientOrderId}</span>,
+                                <span key="t" className="whitespace-nowrap">
+                                  <Badge tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
+                                    {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
+                                  </Badge>
+                                </span>,
+                                <span key="px" className="num whitespace-nowrap">{fmtPrice(o.triggerPx)}</span>,
+                                <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
+                                <span key="st" className="whitespace-nowrap">
+                                  <Badge tone={statusTone(o.status)}>
+                                    {STATUS_LABEL[o.status] ?? o.status}
+                                  </Badge>
+                                </span>,
+                                <span key="c" className="whitespace-nowrap">
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={cancelingId === (o.orderId || o.clientOrderId)}
+                                    onClick={() => setPendingCancel(o)}
+                                  >
+                                    {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
+                                  </Button>
+                                </span>,
+                              ])}
+                            />
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              });
+
+              return [headerRow, ...dataRows];
+            })}
+      </DataTable>
+
+      <ConfirmDialog
+        open={pendingStrategyClose != null}
+        title="确认策略平仓"
+        confirmText="确认策略平仓"
+        message={
+          pendingStrategyClose && (
+            <div className="text-[13px]">
+              将停用策略「{KIND_LABEL[pendingStrategyClose.kind] ?? pendingStrategyClose.kind}」并按
+              IOC 仅减仓平掉其两腿全部持仓。
+            </div>
+          )
+        }
+        onConfirm={async () => {
+          if (!pendingStrategyClose) return;
+          const id = pendingStrategyClose.id;
+          setPendingStrategyClose(null);
+          await onCloseStrategy(id);
+        }}
+        onCancel={() => setPendingStrategyClose(null)}
+      />
 
       <ConfirmDialog
         open={pendingCancel != null}
@@ -182,11 +315,8 @@ export default function PositionsSection({
         confirmText="确认撤单"
         message={
           pendingCancel && (
-            <div className="space-y-1 text-[13px]">
-              <div>
-                {displaySymbol(pendingCancel.symbol)} · 保护单 触发价 {fmtPrice(pendingCancel.triggerPx)}
-              </div>
-              <div className="text-ds-warn text-xs">撤单后该仓位将失去此笔保护。</div>
+            <div className="text-[13px]">
+              {displaySymbol(pendingCancel.symbol)} · 触发价 {fmtPrice(pendingCancel.triggerPx)}
             </div>
           )
         }

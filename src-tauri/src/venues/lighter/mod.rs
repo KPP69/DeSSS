@@ -30,7 +30,7 @@ pub mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -101,8 +101,6 @@ pub struct LighterAdapter {
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
-    /// symbol ("BTC"/"ETH") -> market_id, resolved from /api/v1/orderBooks.
-    market_ids: Mutex<HashMap<String, u64>>,
     /// market_id -> symbol, for naming positions that carry only a
     /// market id.
     symbols: Mutex<HashMap<u64, String>>,
@@ -120,7 +118,7 @@ pub struct LighterAdapter {
     orders: Arc<OrderStore>,
     /// Cool-down after a 429/5xx: order calls fail fast until it
     /// expires (same as Arcus).
-    cool_until: Mutex<Option<Instant>>,
+    cool_down: crate::venues::common::CoolDown,
     /// Per-symbol order precision, from /api/v1/orderBookDetails
     /// (session cache; decimals are static).
     precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
@@ -153,7 +151,6 @@ impl LighterAdapter {
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
-            market_ids: Mutex::new(HashMap::new()),
             symbols: Mutex::new(HashMap::new()),
             snapshot: Mutex::new(Snapshot::default()),
             rest_ok: AtomicBool::new(false),
@@ -162,7 +159,7 @@ impl LighterAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             orders,
-            cool_until: Mutex::new(None),
+            cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
         }
@@ -193,7 +190,7 @@ const LIGHTER_FIELDS: &[CredentialField] = &[
         secret: false,
         required: true,
         kind: CredentialKind::Number,
-        min: Some(0),
+        min: Some(1),
         max: None,
         forbidden: &[],
         hint: None,
@@ -229,7 +226,7 @@ const RH_FIELDS: &[CredentialField] = &[
         secret: false,
         required: true,
         kind: CredentialKind::Number,
-        min: Some(0),
+        min: Some(1),
         max: None,
         forbidden: &[],
         hint: None,
@@ -271,19 +268,12 @@ impl Venue for LighterVenue {
         }
     }
 
-    /// Orders are implemented; enabled by user order 2026-11-28.
-    /// No real-machine minimal order has passed yet. Covers both
-    /// Lighter and Lighter RH (one implementation).
-    fn supports_trading(&self) -> bool {
-        true
-    }
-
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities {
             trading: true,
-            trigger_orders: false,
+            trigger_orders: true,
             account_ws: false,
-            set_leverage: false,
+            set_leverage: true,
         }
     }
 
@@ -304,7 +294,7 @@ impl Venue for LighterVenue {
             crate::accounts::require_index(creds, "account_index", "Account Index")?;
         if let Some(v) = crate::venues::check_number_bounds(account_index, &fields[0]) {
             return Err(match v {
-                NumberViolation::BelowMin => "Account Index 不能为负数".to_string(),
+                NumberViolation::BelowMin => "Account Index 须大于等于 1".to_string(),
                 _ => "Account Index 无效".to_string(),
             });
         }
@@ -425,7 +415,7 @@ mod tests {
     fn validate_enforces_numeric_bounds() {
         let base = |idx: i64| {
             creds(serde_json::json!({
-                "account_index": 0,
+                "account_index": 1,
                 "api_key_index": idx,
                 "api_key_private_key": "0xkey"
             }))
@@ -442,7 +432,13 @@ mod tests {
         assert!(err.contains("157"), "{err}");
         assert!(LIGHTER_ROBINHOOD.validate_credentials(&base(156)).is_ok());
         assert!(LIGHTER_ROBINHOOD.validate_credentials(&base(158)).is_ok());
-        // A negative account index fails early.
+        // Zero and negative account index both fail early.
+        let zero = creds(serde_json::json!({
+            "account_index": 0,
+            "api_key_index": 4,
+            "api_key_private_key": "0xkey"
+        }));
+        assert!(LIGHTER.validate_credentials(&zero).is_err());
         let neg = creds(serde_json::json!({
             "account_index": -1,
             "api_key_index": 4,

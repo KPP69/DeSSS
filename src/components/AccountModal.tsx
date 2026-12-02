@@ -46,6 +46,8 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const isEdit = editing !== null;
   const { schemas, loading: schemasLoading, error: schemasError, fetchSchemas } = useVenueSchemas();
 
+  // Keep password/secret inputs strictly in component-local state (never persisted in Zustand).
+  const [secretValues, setSecretValues] = useState<Record<string, string>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -58,7 +60,11 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   );
   const fields = def?.fields ?? [];
 
+  const getRawValue = (f: VenueSchemaField) =>
+    f.kind === "password" ? (secretValues[f.key] ?? "") : (values[f.key] ?? "");
+
   function close() {
+    setSecretValues({});
     setFieldErrors({});
     setFormError(null);
     setSubmitting(false);
@@ -68,6 +74,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   function pickExchange(id: string) {
     if (isEdit) return;
     setExchangeId(id);
+    setSecretValues({});
     setFieldErrors({});
   }
 
@@ -80,12 +87,12 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       setFormError("交易所信息加载中，请稍后再试");
       return;
     }
-    const filled = fields.filter((f) => (values[f.key] ?? "").trim() !== "");
+    const filled = fields.filter((f) => getRawValue(f).trim() !== "");
     let credentials: CredentialMap | null = null;
 
     if (!isEdit || filled.length > 0) {
       for (const f of fields) {
-        const err = validateField(f, values[f.key] ?? "");
+        const err = validateField(f, getRawValue(f));
         if (err) errors[f.key] = err;
       }
       if (Object.keys(errors).length > 0) {
@@ -97,7 +104,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       }
       credentials = {};
       for (const f of fields) {
-        const raw = (values[f.key] ?? "").trim();
+        const raw = getRawValue(f).trim();
         credentials[f.key] = f.kind === "number" ? Number(raw) : raw;
       }
     }
@@ -144,7 +151,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
         </>
       }
     >
-      <div className="grid grid-cols-2 gap-6">
+      <div className="grid grid-cols-2 gap-4">
         <div className="space-y-4 min-w-0">
           <div>
             <label className={labelCls}>账户名</label>
@@ -213,9 +220,15 @@ export default function AccountModal({ open, editing, onClose }: Props) {
                 </label>
                 <Input
                   type={f.kind === "password" ? "password" : f.kind === "number" ? "number" : "text"}
-                  value={values[f.key] ?? ""}
+                  value={getRawValue(f)}
                   autoComplete="off"
-                  onChange={(e) => setFieldValue(f.key, e.target.value)}
+                  onChange={(e) => {
+                    if (f.kind === "password") {
+                      setSecretValues((s) => ({ ...s, [f.key]: e.target.value }));
+                    } else {
+                      setFieldValue(f.key, e.target.value);
+                    }
+                  }}
                   placeholder={isEdit ? "留空保留原凭证" : undefined}
                   error={fieldErrors[f.key]}
                 />

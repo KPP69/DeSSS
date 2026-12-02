@@ -56,6 +56,10 @@ pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 /// Measured with the monotonic clock (`Instant`), never wall-clock.
 pub const DEGRADED_AFTER: Duration = Duration::from_secs(10);
 
+/// Silence after which a half-open / zombie socket is actively closed and
+/// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
+pub const SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
+
 /// Reconnect backoff: 1s, doubling to 30s (Phase 3.3 §4). A session
 /// that lived ≥60s resets the backoff — a stable socket that drops
 /// once should not wait 30s.
@@ -119,6 +123,27 @@ impl WsState {
             Some(t) => now.duration_since(t) >= DEGRADED_AFTER,
             None => true,
         }
+    }
+    /// True when the socket has been silent for `>= SILENCE_DISCONNECT` (60s),
+    /// indicating a half-open / zombie connection that must be torn down.
+    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
+        if !self.connected {
+            return false;
+        }
+        match self.last_frame.or(self.connected_at) {
+            Some(t) => now.duration_since(t) >= SILENCE_DISCONNECT,
+            None => false,
+        }
+    }
+}
+/// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
+/// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
+pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
+    if dex.is_empty() {
+        !coin.contains(':')
+    } else {
+        coin.strip_prefix(dex)
+            .is_some_and(|rest| rest.starts_with(':'))
     }
 }
 
@@ -354,7 +379,18 @@ impl HyperliquidAdapter {
                         None => return Err("账户 WS 已关闭".to_string()),
                     }
                 }
-                _ = health_tick.tick() => self.ws_health_tick(),
+                _ = health_tick.tick() => {
+                    self.ws_health_tick();
+                    let zombie = self
+                        .ws_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_zombie_at(Instant::now());
+                    if zombie {
+                        let _ = ws.close(None).await;
+                        return Err("账户 WS 60 秒无帧，主动重连".to_string());
+                    }
+                }
                 _ = ping_tick.tick() => {
                     let _ = ws
                         .send(Message::Text("{\"method\":\"ping\"}".to_string().into()))
@@ -414,7 +450,7 @@ impl HyperliquidAdapter {
                 "" => legs.main = Some(snap),
                 _ => legs.io = Some(snap),
             }
-            legs.main.is_some() && legs.io.is_some()
+            legs.main.is_some()
         };
         self.note_ws_frame();
         if !ready {
@@ -479,7 +515,11 @@ impl HyperliquidAdapter {
     /// 3.3 §5). The Trading page polls the store, so the update shows
     /// there on its next refresh.
     fn on_order_updates_frame(&self, data: &Value) {
-        let updates = parse_order_updates_frame(data, &self.id, &self.account_id);
+        let dex = self.dex_name();
+        let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)
+            .into_iter()
+            .filter(|info| coin_matches_dex(&info.symbol, dex))
+            .collect();
         if updates.is_empty() {
             return;
         }
@@ -496,9 +536,13 @@ impl HyperliquidAdapter {
     /// never moves positions — the fills it replays are already in the
     /// base. The fill record itself is always appended.
     fn on_user_fills_frame(&self, data: &Value) {
-        let fills = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
+        let dex = self.dex_name();
+        let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
             self.orders.get_by_oid(oid).map(|o| o.client_order_id)
-        });
+        })
+        .into_iter()
+        .filter(|f| coin_matches_dex(&f.symbol, dex))
+        .collect();
         if fills.is_empty() {
             return;
         }
@@ -757,9 +801,9 @@ mod tests {
     fn clearinghouse_frame_replaces_positions_without_accumulating() {
         let (a, live, _) = adapter();
         a.on_clearinghouse_frame(&main_clearinghouse_data(), Instant::now());
-        // The io leg has not arrived yet: nothing publishes — a
-        // half-merged snapshot would silently drop a dex.
-        assert!(live.read().unwrap().get("acc-1").is_none());
+        // Main leg publishes immediately even before io arrives (so an io REST
+        // init failure never stalls main WS publishing).
+        assert_eq!(live_of(&live).positions.len(), 2);
         a.on_clearinghouse_frame(&io_clearinghouse_data(), Instant::now());
         let l = live_of(&live);
         assert_eq!(l.source, "ws");
@@ -984,5 +1028,73 @@ mod tests {
         }
         assert_eq!(subs[0]["subscription"]["dex"], "");
         assert_eq!(subs[1]["subscription"]["dex"], "io");
+    }
+
+    #[test]
+    fn coin_matches_dex_filters_main_vs_hip3() {
+        assert!(coin_matches_dex("BTC", ""));
+        assert!(coin_matches_dex("ETH", ""));
+        assert!(!coin_matches_dex("io:BTC", ""));
+        assert!(!coin_matches_dex("xyz:NVDA", ""));
+        assert!(coin_matches_dex("io:BTC", "io"));
+        assert!(coin_matches_dex("io:NVDA", "io"));
+        assert!(!coin_matches_dex("BTC", "io"));
+        assert!(!coin_matches_dex("xyz:NVDA", "io"));
+    }
+
+    #[test]
+    fn hl_ignores_io_updates_and_fills_and_entropy_ignores_main() {
+        let (hl, _, hl_orders) = adapter();
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let entropy_orders = Arc::new(OrderStore::new());
+        let entropy = Arc::new(HyperliquidAdapter::new(
+            "entropy",
+            Some("io"),
+            "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
+            "acc-io".to_string(),
+            EventBus::new(16),
+            sync.live_map(),
+            sync.reconcile_state(),
+            None,
+            entropy_orders.clone(),
+            sync,
+        ));
+
+        let mixed_updates = serde_json::json!([
+            {
+                "order": {"coin":"BTC","side":"B","limitPx":"90000.0","sz":"0.0","oid":2001,"timestamp":1795766763000i64,"origSz":"0.01","cloid":"0x1111","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            },
+            {
+                "order": {"coin":"io:BTC","side":"B","limitPx":"90000.0","sz":"0.0","oid":2002,"timestamp":1795766763000i64,"origSz":"0.01","cloid":"0x2222","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            }
+        ]);
+        let mixed_fills = serde_json::json!({
+            "isSnapshot": true,
+            "fills": [
+                {"coin":"BTC","px":"90000.0","sz":"0.01","side":"B","time":1795766764000i64,"oid":2001,"fee":"0.01","tid":3001,"feeToken":"USDC"},
+                {"coin":"io:BTC","px":"90000.0","sz":"0.01","side":"B","time":1795766764000i64,"oid":2002,"fee":"0.01","tid":3002,"feeToken":"USDC"}
+            ]
+        });
+
+        hl.on_order_updates_frame(&mixed_updates);
+        hl.on_user_fills_frame(&mixed_fills);
+        entropy.on_order_updates_frame(&mixed_updates);
+        entropy.on_user_fills_frame(&mixed_fills);
+
+        // HL only kept main-dex "BTC" order and fill; ignored "io:BTC".
+        assert!(hl_orders.get("0x1111").is_some());
+        assert!(hl_orders.get("0x2222").is_none());
+        assert_eq!(hl_orders.list_fills().len(), 1);
+        assert_eq!(hl_orders.list_fills()[0].symbol, "BTC");
+
+        // Entropy only kept "io:BTC" order and fill; ignored "BTC".
+        assert!(entropy_orders.get("0x2222").is_some());
+        assert!(entropy_orders.get("0x1111").is_none());
+        assert_eq!(entropy_orders.list_fills().len(), 1);
+        assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
     }
 }

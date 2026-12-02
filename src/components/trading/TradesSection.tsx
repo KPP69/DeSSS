@@ -43,31 +43,29 @@ export default function TradesSection({
   ) : (
     <DataTable
       headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "手续费", "来源"]}
-      minWidth={680}
-      colWidths={["11%", "24%", "10%", "7%", "9%", "12%", "13%", "14%"]}
-      aligns={["right", "left", "left", "center", "right", "right", "right", "left"]}
+      minWidth={840}
+      colWidths={["10%", "23%", "10%", "7%", "10%", "12%", "14%", "14%"]}
       rows={sorted.map((f) => {
         const origin = originByOrder.get(f.orderId) ?? originByOrder.get(f.clientOrderId);
         return [
-          <span key="t">{fmtClock(f.timestamp)}</span>,
+          <span key="t" className="num whitespace-nowrap">{fmtClock(f.timestamp)}</span>,
           <AccountCell
             key="a"
             accountId={f.accountId}
             exchangeId={f.exchangeId}
             labelOf={labelOf}
             venueName={venueName}
-            maxW="max-w-[130px]"
           />,
-          <span key="s" className="num">{displaySymbol(f.symbol)}</span>,
-          <span key="d">
+          <span key="s" className="block truncate num">{displaySymbol(f.symbol)}</span>,
+          <span key="d" className="whitespace-nowrap">
             <Badge tone={f.side === "buy" ? "up" : "down"}>{f.side === "buy" ? "买" : "卖"}</Badge>
           </span>,
-          <span key="q">{fmtQty(f.quantity)}</span>,
-          <span key="p">{fmtPrice(f.price)}</span>,
-          <span key="f">
+          <span key="q" className="num whitespace-nowrap">{fmtQty(f.quantity)}</span>,
+          <span key="p" className="num whitespace-nowrap">{fmtPrice(f.price)}</span>,
+          <span key="f" className="num whitespace-nowrap">
             {f.fee != null ? `${fmtQty(f.fee)} ${f.feeCurrency ?? ""}` : "—"}
           </span>,
-          <span key="o">{origin != null ? originLabel(origin) : "—"}</span>,
+          <span key="o" className="block truncate">{origin != null ? originLabel(origin) : "—"}</span>,
         ];
       })}
     />

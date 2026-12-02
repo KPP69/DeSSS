@@ -40,6 +40,55 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
 
 const HEADERS = ["名称", "交易所", "标识", "状态", "权益", "可用", "操作"];
 
+/**
+ * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
+ * Shared-wallet accounts merge non-null `availableUsd` / `pnlUsd` regardless of
+ * ordering; accounts without `walletKey` fall back to `account:${a.id}`.
+ */
+export function summarizeAccounts(
+  accounts: AccountView[],
+  live: Record<string, { equityUsd: number; availableUsd: number | null; pnlUsd: number | null; walletKey?: string | null }>,
+) {
+  const ordered = [...accounts].sort((a, b) => a.id.localeCompare(b.id));
+  const groups = new Map<
+    string,
+    { equity: number; available: number | null; pnl: number | null }
+  >();
+  for (const a of ordered) {
+    const lv = live[a.id];
+    if (!lv) continue;
+    const key = lv.walletKey ? `wallet:${lv.walletKey}` : `account:${a.id}`;
+    const prev = groups.get(key);
+    if (!prev) {
+      groups.set(key, {
+        equity: lv.equityUsd,
+        available: lv.availableUsd,
+        pnl: lv.pnlUsd,
+      });
+    } else {
+      if (prev.available == null && lv.availableUsd != null) {
+        prev.available = lv.availableUsd;
+      }
+      if (prev.pnl == null && lv.pnlUsd != null) {
+        prev.pnl = lv.pnlUsd;
+      }
+    }
+  }
+  let equity = 0;
+  let available = 0;
+  let availableKnown = false;
+  let pnl = 0;
+  for (const g of groups.values()) {
+    equity += g.equity;
+    if (g.available != null) {
+      available += g.available;
+      availableKnown = true;
+    }
+    if (g.pnl != null) pnl += g.pnl;
+  }
+  return { equity, available, availableKnown, pnl, count: groups.size };
+}
+
 export default function AccountPage() {
   const accounts = useAccountStore((s) => s.accounts);
   const loading = useAccountStore((s) => s.loading);
@@ -87,33 +136,7 @@ export default function AccountPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [register, unregister, openAdd, refreshing]);
 
-  const summary = useMemo(() => {
-    const seen = new Set<string>();
-    let equity = 0;
-    let available = 0;
-    let availableKnown = false;
-    let pnl = 0;
-    let count = 0;
-    for (const a of accounts) {
-      const lv = live[a.id];
-      if (!lv) continue;
-      const key = lv.walletKey
-        ? `wallet:${lv.walletKey}`
-        : a.exchangeId === "hyperliquid" || a.exchangeId === "entropy"
-          ? `wallet:${a.maskedIdentifier}`
-          : `account:${a.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      equity += lv.equityUsd;
-      if (lv.availableUsd != null) {
-        available += lv.availableUsd;
-        availableKnown = true;
-      }
-      if (lv.pnlUsd != null) pnl += lv.pnlUsd;
-      count++;
-    }
-    return { equity, available, availableKnown, pnl, count };
-  }, [accounts, live]);
+  const summary = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
 
   useEffect(() => {
     void fetchAll();
@@ -188,9 +211,8 @@ export default function AccountPage() {
         </div>
         <DataTable
           headers={HEADERS}
-          minWidth={680}
-          colWidths={["14%", "12%", "20%", "14%", "12%", "11%", "17%"]}
-          aligns={["left", "left", "left", "center", "right", "right", "center"]}
+          minWidth={760}
+          colWidths={["10%", "13%", "15%", "14%", "13%", "13%", "22%"]}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
@@ -223,7 +245,7 @@ export default function AccountPage() {
                   <span className="block truncate">{a.maskedIdentifier}</span>
                 </td>
                 <td className={tdClsCompact}>
-                  <div className="flex flex-col items-center gap-1">
+                  <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
                     {lv ? (
                       <Badge tone={STATUS_TONE[lv.status] ?? "neutral"}>
                         {STATUS_LABEL[lv.status] ?? lv.status}
@@ -231,11 +253,11 @@ export default function AccountPage() {
                     ) : (
                       <Badge tone="neutral">{isSyncable ? "未连接" : "暂不支持"}</Badge>
                     )}
-                    {lv && lv.degraded && lv.status === "connected" && (
-                      <Badge tone="warn">数据降级</Badge>
-                    )}
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
                       <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
+                    )}
+                    {lv && lv.degraded && lv.status === "connected" && (
+                      <Badge tone="warn">降级</Badge>
                     )}
                   </div>
                 </td>
@@ -249,8 +271,8 @@ export default function AccountPage() {
                     <span className="text-ds-text-3">—</span>
                   )}
                 </td>
-                <td className="text-center px-3 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
-                  <div className="flex items-center justify-center gap-1">
+                <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-start gap-1">
                     {connecting ? (
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中

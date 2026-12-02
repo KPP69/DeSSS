@@ -13,6 +13,3 @@ export const VENUE_DISPLAY_NAMES: Record<string, string> = {
   asterdex: "AsterDEX",
   arcus: "Arcus",
 };
-
-export const venueDisplayName = (id: string, fallback?: string): string =>
-  VENUE_DISPLAY_NAMES[id] ?? fallback ?? id;

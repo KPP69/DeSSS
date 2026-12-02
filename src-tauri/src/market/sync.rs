@@ -9,7 +9,7 @@
 //! that needs a secret: an Agent wallet's private key is passed to the
 //! adapter for V3 EIP-712 signing only; it is never logged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
@@ -184,17 +184,12 @@ impl SyncManager {
             .unwrap_or_default()
     }
 
-    /// Total equity across live accounts, counting each underlying
-    /// wallet once (see `AccountLive::wallet_key`): Hyperliquid main
-    /// and Entropy report the same aggregated wallet, so a plain sum
-    /// would double it. Used by the 10s drawdown sampler.
-    pub fn total_equity(&self) -> f64 {
-        let mut seen = HashSet::new();
-        self.live_states()
-            .iter()
-            .filter(|s| seen.insert(s.wallet_key.clone().unwrap_or_else(|| s.account_id.clone())))
-            .map(|s| s.equity_usd)
-            .sum()
+    /// B6: O(1) lookup of one account's live snapshot without cloning all accounts.
+    pub fn get_live(&self, account_id: &str) -> Option<AccountLive> {
+        self.live
+            .read()
+            .ok()
+            .and_then(|m| m.get(account_id).cloned())
     }
 
     pub fn is_running(&self, account_id: &str) -> bool {
@@ -465,30 +460,6 @@ mod tests {
         async fn disconnect(&self) -> crate::core::error::VenueResult<()> {
             Ok(())
         }
-        async fn subscribe_ticks(
-            &self,
-            _symbols: Vec<String>,
-        ) -> crate::core::error::VenueResult<()> {
-            Ok(())
-        }
-        async fn unsubscribe_ticks(
-            &self,
-            _symbols: Vec<String>,
-        ) -> crate::core::error::VenueResult<()> {
-            Ok(())
-        }
-        async fn get_balances(
-            &self,
-            _account_id: &str,
-        ) -> crate::core::error::VenueResult<Vec<crate::core::types::Balance>> {
-            unimplemented!()
-        }
-        async fn get_positions(
-            &self,
-            _account_id: &str,
-        ) -> crate::core::error::VenueResult<Vec<crate::core::types::Position>> {
-            unimplemented!()
-        }
         async fn get_open_orders(
             &self,
             _account_id: &str,
@@ -546,28 +517,5 @@ mod tests {
         assert!(!m.reconcile.in_grace("acc-1"));
         m.note_fill("acc-1");
         assert!(m.reconcile.in_grace("acc-1"));
-    }
-
-    #[test]
-    fn total_equity_counts_each_wallet_once() {
-        let m = SyncManager::new();
-        // Two accounts on the same wallet (HL main + Entropy): both
-        // report the aggregated 10000, counted once.
-        let mut main = live_with_positions();
-        main.account_id = "acc-hl".to_string();
-        main.wallet_key = Some("0xwallet".to_string());
-        let mut entropy = live_with_positions();
-        entropy.account_id = "acc-io".to_string();
-        entropy.wallet_key = Some("0xwallet".to_string());
-        // A third account with its own funds counts separately.
-        let mut other = live_with_positions();
-        other.account_id = "acc-arcus".to_string();
-        other.equity_usd = 5000.0;
-        if let Ok(mut map) = m.live.write() {
-            map.insert(main.account_id.clone(), main);
-            map.insert(entropy.account_id.clone(), entropy);
-            map.insert(other.account_id.clone(), other);
-        }
-        assert_eq!(m.total_equity(), 15000.0);
     }
 }

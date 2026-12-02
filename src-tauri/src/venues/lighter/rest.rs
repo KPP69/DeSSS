@@ -13,7 +13,7 @@ use super::{LighterAdapter, LighterNetwork, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{
-    AccountLive, Balance, LivePosition, Order, OrderInfo, OrderRequest, Position, TradeInfo,
+    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
 };
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
@@ -176,26 +176,21 @@ impl LighterAdapter {
                 body_snippet(&text, 500)
             )
         })?;
-        let mut ids = HashMap::new();
         let mut names = HashMap::new();
         for (sym, mid) in parsed {
-            if !ids.contains_key(&sym) {
-                names.insert(mid, sym.clone());
-                ids.insert(sym, mid);
-            }
+            names.entry(mid).or_insert(sym);
         }
-        if ids.is_empty() {
+        if names.is_empty() {
             return Err(format!(
                 "lighter market list has no active perps; body: {}",
                 body_snippet(&text, 500)
             ));
         }
-        *self.market_ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
         *self.symbols.lock().unwrap_or_else(|e| e.into_inner()) = names;
         Ok(())
     }
     /// One REST read of the public account endpoint.
-    async fn fetch_account(&self) -> Result<(Snapshot, Balance), String> {
+    async fn fetch_account(&self) -> Result<Snapshot, String> {
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.network.rest_base(),
@@ -215,24 +210,12 @@ impl LighterAdapter {
             return Err(format!("Lighter 账户 {} 不存在", self.account_index));
         };
         let (equity, available, pnl, positions) = self.parse_account(acc);
-        let snap = Snapshot {
+        Ok(Snapshot {
             equity,
             available,
             pnl,
             positions,
-        };
-        let currency = self.network.currency().to_string();
-        let balance = Balance {
-            adapter_id: self.id.clone(),
-            account_id: self.account_id.clone(),
-            asset: currency,
-            free: available,
-            locked: (equity - available).max(0.0),
-            total: equity,
-            equity_usd: equity,
-            ts: now_ms(),
-        };
-        Ok((snap, balance))
+        })
     }
     /// Parse one `/api/v1/account` account object (pure except
     /// for the market-id -> symbol lookup): equity, available, PnL
@@ -305,9 +288,12 @@ impl LighterAdapter {
         if self.reconcile.in_grace(&self.account_id) {
             return;
         }
+        if self.check_cool().is_err() {
+            return;
+        }
         let started = Instant::now();
         match self.fetch_account().await {
-            Ok((snap, _)) => {
+            Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 self.set_rest(true, Some(started.elapsed()));
             }
@@ -340,25 +326,29 @@ impl LighterAdapter {
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
+            if self
+                .symbols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                if let Err(e) = self.fetch_markets().await {
+                    self.log(
+                        "warn",
+                        format!("市场列表重试读取失败，持仓可能显示 market-id：{e}"),
+                    );
+                }
+            }
             self.poll_account().await;
         }
     }
-    /// 429/5xx cool-down (same as Arcus): order calls fail fast
-    /// until it lapses.
+    /// 429/5xx cool-down: order calls and account polling pause until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        let until = *self.cool_until.lock().unwrap_or_else(|e| e.into_inner());
-        if until.is_some_and(|u| Instant::now() < u) {
-            return Err(VenueError::Rejected {
-                code: Some(429),
-                msg: "Lighter 触发限流，冷却中，请 2 分钟后再试".to_string(),
-            });
-        }
-        Ok(())
+        self.cool_down.check("Lighter")
     }
     /// Record a 2-minute cool-down after a 429/5xx.
-    fn note_cool(&self) {
-        *self.cool_until.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Instant::now() + Duration::from_secs(super::order::COOL_DOWN_SECS));
+    fn note_cool(&self, code: i64) {
+        self.cool_down.note(Some(code), super::order::COOL_DOWN_SECS);
     }
     /// The `{code, message}` envelope: a non-200 code is a
     /// rejection (e.g. 20001: auth missing).
@@ -385,7 +375,7 @@ impl LighterAdapter {
             .map_err(|e| crate::net::http_error(&e))
             .map_err(VenueError::transport)?;
         if status.as_u16() == 429 || status.is_server_error() {
-            self.note_cool();
+            self.note_cool(status.as_u16() as i64);
         }
         if !status.is_success() {
             return Err(super::order::map_order_error(status, &text));
@@ -443,11 +433,11 @@ impl LighterAdapter {
             ))
         })?;
         if status.as_u16() == 429 {
-            self.note_cool();
+            self.note_cool(429);
             return Err(super::order::map_order_error(status, &text));
         }
         if status.is_server_error() {
-            self.note_cool();
+            self.note_cool(status.as_u16() as i64);
             return Err(VenueError::UnknownOutcome(format!(
                 "Lighter sendTx 返回 HTTP {status}，订单状态未知"
             )));
@@ -490,43 +480,8 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
         Ok(())
-    }
-
-    async fn subscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-    async fn unsubscribe_ticks(&self, _symbols: Vec<String>) -> VenueResult<()> {
-        Ok(())
-    }
-
-    async fn get_balances(&self, _account_id: &str) -> VenueResult<Vec<Balance>> {
-        let (_, balance) = self
-            .fetch_account()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(vec![balance])
-    }
-
-    async fn get_positions(&self, _account_id: &str) -> VenueResult<Vec<Position>> {
-        let (snap, _) = self
-            .fetch_account()
-            .await
-            .map_err(crate::core::error::VenueError::transport)?;
-        Ok(snap
-            .positions
-            .iter()
-            .map(|p| Position {
-                adapter_id: self.id.clone(),
-                account_id: self.account_id.clone(),
-                symbol: p.symbol.clone(),
-                side: p.side.clone(),
-                qty: p.qty,
-                entry_price: p.entry_price,
-                mark_price: p.mark_price,
-                unrealized_pnl: p.unrealized_pnl,
-            })
-            .collect())
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -556,6 +511,10 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         self.query_fills_lighter(cloid).await
+    }
+
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_lighter(symbol, leverage).await
     }
 
     async fn run(&self) {

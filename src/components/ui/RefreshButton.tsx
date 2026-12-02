@@ -1,12 +1,12 @@
 import React from "react";
 import Button from "./Button";
 
-/** Plain secondary sm refresh button with visible text `刷新` and no hover tooltip. */
+/** Plain secondary md refresh button matching all toolbar buttons (h-8, 13px). */
 export default function RefreshButton({
   onClick,
   loading = false,
   disabled = false,
-  size = "sm",
+  size = "md",
 }: {
   onClick: () => void;
   loading?: boolean;
