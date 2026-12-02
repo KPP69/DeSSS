@@ -51,9 +51,7 @@ fn default_mode() -> String {
     "manual".to_string()
 }
 
-fn default_profit_close_pct() -> f64 {
-    100.0
-}
+
 
 fn default_inventory_scale_bps() -> f64 {
     10.0
@@ -91,12 +89,7 @@ pub struct SpreadParams {
     pub fee_a_bps: Option<f64>,
     #[serde(default)]
     pub fee_b_bps: Option<f64>,
-    /// Take-profit / stop-loss distance from the fill price, in bps.
-    /// 0 = disabled (no protection order for that side).
-    #[serde(default)]
-    pub tp_bps: f64,
-    #[serde(default)]
-    pub sl_bps: f64,
+
     /// Margin allocated per leg, in USD (one pair). Shared by both
     /// strategy kinds; the per-order notional is margin * leverage.
     #[serde(default)]
@@ -110,15 +103,7 @@ pub struct SpreadParams {
     /// How many pairs may be open at once (>= 1).
     #[serde(default)]
     pub pairs: f64,
-    /// Profit target in percent (0 = disabled). When the pair's
-    /// unrealized PnL / occupied margin reaches this, the runner
-    /// closes `profit_close_pct` of the position (software-side only;
-    /// it does not survive a program restart).
-    #[serde(default)]
-    pub profit_target_pct: f64,
-    /// Percent of the position to close when the profit target hits.
-    #[serde(default = "default_profit_close_pct")]
-    pub profit_close_pct: f64,
+
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
     pub max_consecutive_failures: u32,
@@ -296,10 +281,7 @@ pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String>
                     p.pairs = 1.0;
                     changed = true;
                 }
-                if p.profit_close_pct == 0.0 {
-                    p.profit_close_pct = 100.0;
-                    changed = true;
-                }
+
             }
             if changed {
                 let _ = store_strategies(db, &list);
@@ -324,14 +306,12 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.max_notional_usd, "max_notional_usd"),
         (p.fee_bps_a, "fee_bps_a"),
         (p.fee_bps_b, "fee_bps_b"),
-        (p.tp_bps, "tp_bps"),
-        (p.sl_bps, "sl_bps"),
+
         (p.margin_per_leg_usd, "margin_per_leg_usd"),
         (p.leverage_a, "leverage_a"),
         (p.leverage_b, "leverage_b"),
         (p.pairs, "pairs"),
-        (p.profit_target_pct, "profit_target_pct"),
-        (p.profit_close_pct, "profit_close_pct"),
+
         (p.inventory_scale_bps, "inventory_scale_bps"),
         (p.inventory_floor_frac, "inventory_floor_frac"),
         (p.leg_slippage_bps, "leg_slippage_bps"),
@@ -366,29 +346,15 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if p.fee_bps_a < 0.0 || p.fee_bps_b < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
-    if p.tp_bps < 0.0 || p.sl_bps < 0.0 {
-        return Err("止盈/止损 bps 不能小于 0（0 表示不挂）".to_string());
-    }
     if p.margin_per_leg_usd <= 0.0 {
         return Err("保证金必须大于 0".to_string());
     }
-    if mode == "auto" {
-        if (p.leverage_a != 0.0 && p.leverage_a < 1.0)
-            || (p.leverage_b != 0.0 && p.leverage_b < 1.0)
-        {
-            return Err("自动模式下杠杆可填 0（自动最大）或 >= 1".to_string());
-        }
-    } else if p.leverage_a < 1.0 || p.leverage_b < 1.0 {
+    // N31: Auto mode always normalizes leverage to 0 (min of both venues' max leverage).
+    if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
         return Err("杠杆必须大于等于 1".to_string());
     }
     if p.pairs < 1.0 {
         return Err("配对必须大于等于 1".to_string());
-    }
-    if p.profit_target_pct < 0.0 {
-        return Err("收益目标不能小于 0（0 表示不启用）".to_string());
-    }
-    if !(p.profit_close_pct > 0.0 && p.profit_close_pct <= 100.0) {
-        return Err("平仓比例必须在 (0, 100] 之间".to_string());
     }
     if p.inventory_scale_bps < 0.0 {
         return Err("inventory_scale_bps 不能小于 0".to_string());
@@ -810,15 +776,14 @@ mod tests {
         // One mutation per illegal parameter (fn pointers so the
         // cases share one type).
         type ParamCase = (fn(&mut SpreadParams), &'static str);
-        let cases: [ParamCase; 14] = [
+        let cases: [ParamCase; 10] = [
             (|p: &mut SpreadParams| p.upper_bps = 0.0, "upper 0"),
             (|p: &mut SpreadParams| p.lower_bps = -1.0, "lower -1"),
             (|p: &mut SpreadParams| p.persist_sec = -1.0, "persist -1"),
             (|p: &mut SpreadParams| p.take_fraction = 0.0, "take 0"),
             (|p: &mut SpreadParams| p.take_fraction = 1.5, "take 1.5"),
             (|p: &mut SpreadParams| p.fee_bps_a = -1.0, "fee -1"),
-            (|p: &mut SpreadParams| p.tp_bps = -1.0, "tp -1"),
-            (|p: &mut SpreadParams| p.sl_bps = -1.0, "sl -1"),
+
             (
                 |p: &mut SpreadParams| p.margin_per_leg_usd = 0.0,
                 "margin 0",
@@ -826,11 +791,7 @@ mod tests {
             (|p: &mut SpreadParams| p.leverage_a = 0.5, "lev A 0.5"),
             (|p: &mut SpreadParams| p.leverage_b = 0.0, "lev B 0"),
             (|p: &mut SpreadParams| p.pairs = 0.0, "pairs 0"),
-            (|p: &mut SpreadParams| p.profit_close_pct = 0.0, "close 0"),
-            (
-                |p: &mut SpreadParams| p.profit_close_pct = 101.0,
-                "close 101",
-            ),
+
         ];
         for (mutate, why) in cases {
             let mut input = testkit::input();
@@ -1040,7 +1001,7 @@ mod tests {
         assert!((p.leverage_a - 1.0).abs() < 1e-12);
         assert!((p.leverage_b - 1.0).abs() < 1e-12);
         assert!((p.pairs - 1.0).abs() < 1e-12);
-        assert!((p.profit_close_pct - 100.0).abs() < 1e-12);
+
         // Migrated once: the stored JSON now carries the new fields.
         let again = load_strategies(&db).expect("load again");
         assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);

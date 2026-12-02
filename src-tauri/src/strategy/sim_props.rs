@@ -356,13 +356,22 @@ proptest! {
         prop_assert!(is_aligned(aligned_qty, step_d) && aligned_qty <= to_decimal(qty));
 
         // TP/SL ordering + alignment with 300 bps SL slippage buffer.
-        let (tp, sl) = spread::protection_triggers(fill_px, is_long, tp_bps, sl_bps);
+        let tp_raw = if is_long {
+            fill_px * (1.0 + tp_bps / 10_000.0)
+        } else {
+            fill_px * (1.0 - tp_bps / 10_000.0)
+        };
+        let sl_raw = if is_long {
+            fill_px * (1.0 - sl_bps / 10_000.0)
+        } else {
+            fill_px * (1.0 + sl_bps / 10_000.0)
+        };
         let close_is_buy = !is_long;
-        let tp_trig = align_price_for_side(to_decimal(tp.unwrap()), tick_d, close_is_buy);
-        let sl_trig = align_price_for_side(to_decimal(sl.unwrap()), tick_d, close_is_buy);
+        let tp_trig = align_price_for_side(to_decimal(tp_raw), tick_d, close_is_buy);
+        let sl_trig = align_price_for_side(to_decimal(sl_raw), tick_d, close_is_buy);
         let sl_buf_bps: i64 = if is_long { 10_000 - 300 } else { 10_000 + 300 };
         let sl_lim = align_price_for_side(
-            to_decimal(sl.unwrap()) * Decimal::new(sl_buf_bps, 4),
+            to_decimal(sl_raw) * Decimal::new(sl_buf_bps, 4),
             tick_d,
             close_is_buy,
         );

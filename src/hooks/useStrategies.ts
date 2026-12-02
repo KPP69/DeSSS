@@ -130,10 +130,7 @@ export function useStrategies() {
       maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
       feeBpsA: DEFAULT_PARAMS.feeBpsA,
       feeBpsB: DEFAULT_PARAMS.feeBpsB,
-      tpBps: DEFAULT_PARAMS.tpBps,
-      slBps: DEFAULT_PARAMS.slBps,
-      profitTargetPct: DEFAULT_PARAMS.profitTargetPct,
-      profitClosePct: DEFAULT_PARAMS.profitClosePct,
+
       inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
       inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
       legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 50,
@@ -175,12 +172,7 @@ export function useStrategies() {
       if (parsed.leverageB !== undefined && parsed.leverageB < 1) errors.leverageB = "杠杆必须大于等于 1。";
     }
     if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对数必须大于等于 1。";
-    if (
-      parsed.profitClosePct !== undefined &&
-      (parsed.profitClosePct <= 0 || parsed.profitClosePct > 100)
-    ) {
-      errors.profitClosePct = "平仓比例必须在 (0, 100] 之间。";
-    }
+
     if (isInstant) {
       if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {
         errors.enterBps = "进场门槛必须大于 0。";

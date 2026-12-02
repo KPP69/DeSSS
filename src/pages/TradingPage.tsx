@@ -123,9 +123,7 @@ export default function TradingPage() {
 
       {segment === "open" && (
         <OrdersSection
-          mode="open"
           openOrders={data.openOrders}
-          records={data.records}
           tradeAccounts={data.tradeAccounts}
           loading={data.listsLoading}
           error={data.listsError}

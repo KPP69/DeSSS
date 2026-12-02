@@ -112,10 +112,7 @@ export default function StrategyEditor({
       leverageA: lev,
       leverageB: lev,
       // Removed TP/SL & profit-target controls stay at safe backend defaults.
-      tpBps: String(DEFAULT_PARAMS.tpBps),
-      slBps: String(DEFAULT_PARAMS.slBps),
-      profitTargetPct: String(DEFAULT_PARAMS.profitTargetPct),
-      profitClosePct: String(DEFAULT_PARAMS.profitClosePct),
+
     };
     const out = await save(
       {

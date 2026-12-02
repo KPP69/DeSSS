@@ -159,7 +159,7 @@ impl HyperliquidAdapter {
     ) -> Self {
         let agent_address = agent_secret
             .as_ref()
-            .and_then(|s| crate::venues::asterdex::sign::try_address_from_secret(s).ok());
+            .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
         Self {
             id: id.to_string(),
             dex: dex.map(|d| d.to_string()),
@@ -290,7 +290,7 @@ impl Venue for HyperliquidVenue {
         // malformed key fails fast here, like AsterDEX.
         let agent_secret = match creds.get("agent_private_key").and_then(|v| v.as_str()) {
             Some(k) if !k.trim().is_empty() => Some(
-                crate::venues::asterdex::sign::decode_agent_secret(k)
+                crate::core::signing::decode_agent_secret(k)
                     .map_err(|e| format!("Agent 钱包私钥不正确：{e}"))?,
             ),
             _ => None,

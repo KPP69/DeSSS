@@ -20,7 +20,7 @@ use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
-use super::guard::{self, find_book, live_of, net_qty, spec_for, ReadyResult, POSITION_STALE_MS};
+use super::guard::{self, find_book, live_of, net_qty, spec_for, ReadyResult};
 use super::instant::{self, InstantDir};
 use super::premium::{self, RecorderState};
 use super::rescue;
@@ -34,12 +34,10 @@ use super::{
 /// below: it may predate the position snapshot, which can lag a fresh
 /// fill by up to one 10s poll. Split from POSITION_STALE_MS in Phase
 /// 3.3 — the two numbers mean different things now.
-const PROTECTION_STALE_MS: i64 = 15_000;
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
 const WARMUP_IDLE_MS: i64 = 60_000;
 /// Aggressive IOC slippage buffer for profit-target closes (10 bps).
-const PROFIT_CLOSE_SLIPPAGE_BPS: f64 = 10.0;
 const ROUND_MS: u64 = 200;
 
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
@@ -292,7 +290,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         {
             return;
         }
-        maybe_take_profit(deps, &effective, now).await;
+
         match effective.kind.as_str() {
             "spread_instant" => run_instant_instance(deps, &effective, now).await,
             _ => run_instance(deps, &effective, now).await,
@@ -807,154 +805,7 @@ fn to_exec_intent(
     }
 }
 
-/// (3.1.2) Place the TP/SL pair for one leg after an opening
-/// fill. `fill_px` is the leg's average fill price, `qty` the matched
-/// quantity. A side is placed only when its bps > 0 and no strategy
-/// trigger order with the same tpsl and (nearly) the same trigger
-/// price is already open for the leg — placing twice would double
-/// the protection. The orders are reduce-only, positionTpsl (the
-/// adapter derives the grouping from the trigger variant), market
-/// after trigger; the D8 stop-loss buffer is applied inside
-/// place_order. Returns false when any protection order failed: the
-/// position is then unprotected, which is logged and recorded, but
-/// does not disable the instance (the position still needs managing).
-#[allow(clippy::too_many_arguments)]
-async fn place_protection(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    leg: &LegRef,
-    spec: &MarketSpec,
-    fill_px: f64,
-    qty: f64,
-    is_long: bool,
-    origin: &str,
-) -> bool {
-    let mut ok = true;
-    let (tp, sl) =
-        spread::protection_triggers(fill_px, is_long, inst.params.tp_bps, inst.params.sl_bps);
-    // The protection order closes the position: opposite side.
-    let side = if is_long { "sell" } else { "buy" };
-    for (trigger_px, tpsl) in [(tp, "tp"), (sl, "sl")] {
-        let Some(trigger_px) = trigger_px else {
-            continue;
-        };
-        let tol = spec.tick_size.max(trigger_px * 1e-9);
-        let exists = deps.exec.orders.list().iter().any(|o| {
-            o.origin == origin
-                && o.account_id == leg.account_id
-                && o.symbol == leg.symbol
-                && o.tpsl.as_deref() == Some(tpsl)
-                && !o.status.is_terminal()
-                && o.trigger_px
-                    .map(|t| (t - trigger_px).abs() <= tol)
-                    .unwrap_or(false)
-        });
-        if exists {
-            log(
-                deps,
-                "info",
-                format!("策略 {} {} 腿已有 {tpsl} 保护单，跳过", inst.id, leg.symbol),
-            );
-            continue;
-        }
-        let intent = ExecIntent {
-            account_id: leg.account_id.clone(),
-            symbol: leg.symbol.clone(),
-            side: side.to_string(),
-            order_type: "trigger".to_string(),
-            quantity: qty,
-            price: trigger_px,
-            reduce_only: true,
-            trigger_px: Some(trigger_px),
-            tpsl: Some(tpsl.to_string()),
-            is_market: Some(true),
-            trigger_is_market: Some(true),
-            origin: origin.to_string(),
-        };
-        match execution::place_order(&deps.exec, intent).await {
-            Ok(info) => log(
-                deps,
-                "info",
-                format!(
-                    "策略 {} {} 腿挂 {tpsl} 保护单：trigger {trigger_px}（oid {}）",
-                    inst.id, leg.symbol, info.order_id
-                ),
-            ),
-            Err(e) => {
-                ok = false;
-                let msg = format!("{} 腿挂 {tpsl} 保护单失败：{e}", leg.symbol);
-                {
-                    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = stats.get_mut(&inst.id) {
-                        entry.last_error = Some(msg.clone());
-                    }
-                }
-                log(deps, "error", format!("策略 {} {msg}", inst.id));
-            }
-        }
-    }
-    ok
-}
 
-/// (3.1.2, item 4 fallback) Cancel stale strategy protection: a leg
-/// whose position is gone must not keep trigger orders — they could
-/// fire against a later position. The exchange is reported to cancel
-/// positionTpsl orders when the position closes, but the official
-/// docs do not state it, so the runner cancels explicitly (belt and
-/// braces; cancelling an already-gone order is a benign error,
-/// logged, never fatal). Only orders older than PROTECTION_STALE_MS
-/// are touched: a younger order may predate the position snapshot,
-/// which can lag a fresh fill by up to one 10s poll.
-async fn cleanup_protection(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
-    let origin = format!("strategy:{}", inst.id);
-    for leg in [&inst.leg_a, &inst.leg_b] {
-        let Some(live) = live_of(&deps.exec, &leg.account_id) else {
-            continue;
-        };
-        let Some(spec) = spec_for(&deps.exec, leg) else {
-            continue;
-        };
-        if net_qty(&live, &leg.symbol).abs() >= spec.step_size {
-            continue;
-        }
-        for o in deps.exec.orders.list() {
-            if o.origin != origin
-                || o.account_id != leg.account_id
-                || o.symbol != leg.symbol
-                || o.trigger_px.is_none()
-                || o.status.is_terminal()
-                || now - o.created_at <= PROTECTION_STALE_MS
-            {
-                continue;
-            }
-            let cancel_ref = if o.order_id.is_empty() {
-                o.client_order_id.as_str()
-            } else {
-                o.order_id.as_str()
-            };
-            match execution::cancel_order(&deps.exec, &leg.account_id, cancel_ref, &leg.symbol)
-                .await
-            {
-                Ok(_) => log(
-                    deps,
-                    "info",
-                    format!(
-                        "策略 {} 清除 {} 腿过期保护单 {}",
-                        inst.id, leg.symbol, o.client_order_id
-                    ),
-                ),
-                Err(e) => log(
-                    deps,
-                    "info",
-                    format!(
-                        "策略 {} 清除 {} 腿保护单 {} 失败（可能已撤销）：{e}",
-                        inst.id, leg.symbol, o.client_order_id
-                    ),
-                ),
-            }
-        }
-    }
-}
 
 fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
     r.as_ref().map(|info| info.filled_quantity).unwrap_or(0.0)
@@ -992,152 +843,6 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     log(deps, "error", format!("策略 {} 已停用：{reason}", inst.id));
 }
 
-/// Profit target (software-side, §四): each round, when a pair
-/// position is open, compare the pair's unrealized PnL / occupied
-/// margin against `profit_target_pct`. On reaching it, close
-/// `profit_close_pct` of each leg with a reduce-only IOC order.
-/// Each pair fires only once (`stats.profit_taken`); the flag resets
-/// when the pair goes flat. This does not survive a program restart —
-/// price TP/SL is the exchange's job (the protection orders).
-async fn maybe_take_profit(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
-    let p = &inst.params;
-    if p.profit_target_pct <= 0.0 {
-        return;
-    }
-    let Some(live_a) = live_of(&deps.exec, &inst.leg_a.account_id) else {
-        return;
-    };
-    let Some(live_b) = live_of(&deps.exec, &inst.leg_b.account_id) else {
-        return;
-    };
-    if live_a.status != "connected" || live_b.status != "connected" {
-        return;
-    }
-    if live_a.degraded || live_b.degraded {
-        return;
-    }
-    if now - live_a.ts > POSITION_STALE_MS || now - live_b.ts > POSITION_STALE_MS {
-        return;
-    }
-    let reset_taken = |deps: &RunnerDeps| {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = stats.get_mut(&inst.id) {
-            e.profit_taken = false;
-        }
-    };
-    let Some(spec_a) = spec_for(&deps.exec, &inst.leg_a) else {
-        return;
-    };
-    let Some(spec_b) = spec_for(&deps.exec, &inst.leg_b) else {
-        return;
-    };
-    let pos_a = live_a
-        .positions
-        .iter()
-        .find(|x| x.symbol == inst.leg_a.symbol);
-    let pos_b = live_b
-        .positions
-        .iter()
-        .find(|x| x.symbol == inst.leg_b.symbol);
-    let (Some(pa), Some(pb)) = (pos_a, pos_b) else {
-        reset_taken(deps);
-        return;
-    };
-    // A sub-step residual on either leg counts as flat.
-    let qty_a = net_qty(&live_a, &inst.leg_a.symbol);
-    let qty_b = net_qty(&live_b, &inst.leg_b.symbol);
-    if qty_a.abs() < spec_a.step_size || qty_b.abs() < spec_b.step_size {
-        reset_taken(deps);
-        return;
-    }
-    let taken = {
-        let stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        stats.get(&inst.id).map(|e| e.profit_taken).unwrap_or(false)
-    };
-    if taken {
-        return;
-    }
-    if p.leverage_a <= 0.0 || p.leverage_b <= 0.0 {
-        return;
-    }
-    if pa.mark_price <= 0.0 || pb.mark_price <= 0.0 {
-        return;
-    }
-    let pnl = pa.unrealized_pnl + pb.unrealized_pnl;
-    let margin =
-        qty_a.abs() * pa.mark_price / p.leverage_a + qty_b.abs() * pb.mark_price / p.leverage_b;
-    if margin <= 0.0 {
-        return;
-    }
-    let ret_pct = pnl / margin * 100.0;
-    if ret_pct < p.profit_target_pct {
-        return;
-    }
-    // Close `profit_close_pct` of each leg, reduce-only IOC, priced
-    // aggressively off the opposite top price with a small slippage buffer.
-    let origin = format!("strategy:{}", inst.id);
-    let mut legs_needed = 0usize;
-    let mut legs_ok = 0usize;
-    let slip = PROFIT_CLOSE_SLIPPAGE_BPS / 10_000.0;
-    for (leg, qty, spec, is_a) in [
-        (&inst.leg_a, qty_a, &spec_a, true),
-        (&inst.leg_b, qty_b, &spec_b, false),
-    ] {
-        let close_qty =
-            (qty.abs() * p.profit_close_pct / 100.0 / spec.step_size).floor() * spec.step_size;
-        if close_qty <= 0.0 {
-            continue;
-        }
-        legs_needed += 1;
-        let book = find_book(&deps.exec, leg);
-        let base_price = if qty > 0.0 {
-            book.and_then(|b| b.bids.first().map(|l| l.0))
-        } else {
-            book.and_then(|b| b.asks.first().map(|l| l.0))
-        }
-        .unwrap_or(if is_a { pa.mark_price } else { pb.mark_price });
-        let price = if qty > 0.0 {
-            base_price * (1.0 - slip)
-        } else {
-            base_price * (1.0 + slip)
-        };
-        let intent = SpreadIntent {
-            side: if qty > 0.0 {
-                "sell".into()
-            } else {
-                "buy".into()
-            },
-            order_type: "ioc".into(),
-            quantity: close_qty,
-            price,
-        };
-        match execution::place_order(&deps.exec, to_exec_intent(leg, &intent, &origin, true)).await
-        {
-            Ok(_) => legs_ok += 1,
-            Err(e) => {
-                log(
-                    deps,
-                    "error",
-                    format!("策略 {} 收益目标平仓失败（{}）：{e}", inst.id, leg.symbol),
-                );
-            }
-        }
-    }
-    if legs_needed > 0 && legs_ok == legs_needed {
-        {
-            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-            stats.entry(inst.id.clone()).or_default().profit_taken = true;
-        }
-        log(
-            deps,
-            "info",
-            format!(
-                "策略 {} 收益目标达成（{ret_pct:.2}% ≥ {:.2}%），已按 {:.0}% 平仓",
-                inst.id, p.profit_target_pct, p.profit_close_pct
-            ),
-        );
-    }
-}
 
 /// First-order check (M1 follow-up): the order just placed must be
 /// found on the exchange, under its cloid, on the intended coin.
@@ -1187,11 +892,7 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
 }
 
 async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
-    // (3.1.2) clear stale protection first, even on a stale-book
-    // round: it needs no book, only the live position snapshot.
-    // A record-only instance never holds protection, so this is a
-    // no-op for it.
-    cleanup_protection(deps, inst, now).await;
+
     let last_trade_ts = deps
         .stats
         .lock()
@@ -1515,47 +1216,9 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             .await;
         }
     }
-    // (3.1.2) protection: an opening fire (net was flat) that
-    // matched on both legs gets a TP/SL pair per leg, from each leg's
-    // average fill price. A closing fire gets none — its position is
-    // going away. A leg without an average fill price is skipped.
-    let mut protection_ok = true;
-    if matched > 0.0 && net.abs() < spec_a.step_size {
-        for (leg, intent, r, spec) in [
-            (&inst.leg_a, ia, &ra, &spec_a),
-            (&inst.leg_b, ib, &rb, &spec_b),
-        ] {
-            let Some(fill_px) = r.as_ref().ok().and_then(|i| i.average_fill_price) else {
-                log(
-                    deps,
-                    "info",
-                    format!("策略 {} {} 腿无成交价，跳过保护单", inst.id, leg.symbol),
-                );
-                continue;
-            };
-            if !place_protection(
-                deps,
-                inst,
-                leg,
-                spec,
-                fill_px,
-                matched,
-                intent.side == "buy",
-                &origin,
-            )
-            .await
-            {
-                protection_ok = false;
-            }
-        }
-    }
-    // A clean signal round clears a stale last error — but not when
-    // protection just failed: that error is current, not stale.
-    if protection_ok {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = stats.get_mut(&inst.id) {
-            entry.last_error = None;
-        }
+    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = stats.get_mut(&inst.id) {
+        entry.last_error = None;
     }
 }
 
@@ -2409,15 +2072,6 @@ mod tests {
         );
     }
 
-    /// Re-save the harness instance with TP/SL bps set.
-    fn set_protection(deps: &RunnerDeps, inst_id: &str, tp_bps: f64, sl_bps: f64) {
-        let mut input = testkit::input();
-        input.id = Some(inst_id.to_string());
-        input.params.tp_bps = tp_bps;
-        input.params.sl_bps = sl_bps;
-        crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save with tp/sl");
-        invalidate_strategy_cache(&deps.db);
-    }
 
     fn fill_both(h: &Harness) {
         for (fake, acc) in [(&h.fake_a, "acc-a"), (&h.fake_b, "acc-b")] {
@@ -2435,99 +2089,7 @@ mod tests {
             .clone()
     }
 
-    #[tokio::test]
-    async fn protection_placed_after_matched_opening_fill() {
-        let now = now_ms();
-        let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
-        fill_both(&h);
-        run_round(&h.deps, now).await;
-        // A fires sell (short) @ 90982, B fires buy (long) @ 90018;
-        // each leg then gets a TP + SL pair, reduce-only, trigger,
-        // market after trigger, origin strategy:<id>.
-        let placed_a = placed(&h.fake_a);
-        assert_eq!(placed_a.len(), 3, "entry + TP + SL on A");
-        assert_eq!(placed_a[0].side, "sell");
-        assert!(placed_a[0].trigger_px.is_none());
-        for (req, tpsl, want_trigger, want_px) in [
-            (&placed_a[1], "tp", 90071.0, 90071.0),
-            // SL p is the D8 buffer: trigger 92800 x 1.03 -> 95584 (A sold IOC @ 90981).
-            (&placed_a[2], "sl", 92800.0, 95584.0),
-        ] {
-            assert_eq!(req.order_type, "trigger", "{tpsl}");
-            assert!(req.reduce_only, "{tpsl} must be reduce-only");
-            assert_eq!(req.is_market, Some(true), "{tpsl}");
-            assert_eq!(req.tpsl.as_deref(), Some(tpsl));
-            assert_eq!(req.side, "buy", "protection closes the short");
-            assert_eq!(req.trigger_px, Some(want_trigger), "{tpsl} trigger");
-            assert_eq!(req.price, Some(want_px), "{tpsl} limit price");
-            // Entry qty is the two-leg cap min(5000/91000, 5000/90000)
-            // step-aligned: 0.054.
-            assert!((req.quantity - 0.054).abs() < 1e-12, "matched qty");
-        }
-        let placed_b = placed(&h.fake_b);
-        assert_eq!(placed_b.len(), 3, "entry + TP + SL on B");
-        assert_eq!(placed_b[0].side, "buy");
-        for (req, tpsl, want_trigger, want_px) in [
-            (&placed_b[1], "tp", 90919.0, 90919.0),
-            // SL p is the D8 buffer: trigger 88218 x 0.97 -> 85572.
-            (&placed_b[2], "sl", 88218.0, 85572.0),
-        ] {
-            assert_eq!(req.order_type, "trigger", "{tpsl}");
-            assert!(req.reduce_only, "{tpsl} must be reduce-only");
-            assert_eq!(req.tpsl.as_deref(), Some(tpsl));
-            assert_eq!(req.side, "sell", "protection closes the long");
-            assert_eq!(req.trigger_px, Some(want_trigger), "{tpsl} trigger");
-            assert_eq!(req.price, Some(want_px), "{tpsl} limit price");
-        }
-    }
 
-    #[tokio::test]
-    async fn protection_orders_do_not_block_the_next_fire() {
-        let now = now_ms();
-        let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
-        fill_both(&h);
-        run_round(&h.deps, now).await;
-        assert_eq!(placed(&h.fake_a).len(), 3);
-        // Flip the books so the spread now favours BuyA: the open
-        // short-A position may only close, and the close must fire
-        // even though the protection orders are still resting.
-        for b in [
-            book(
-                "hyperliquid",
-                "BTC",
-                &[(89990.0, 1.0)],
-                &[(90000.0, 1.0)],
-                now + 1,
-            ),
-            book(
-                "entropy",
-                "io:BTC",
-                &[(91000.0, 1.0)],
-                &[(91010.0, 1.0)],
-                now + 1,
-            ),
-        ] {
-            h.streams
-                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
-        }
-        run_round(&h.deps, now + 1).await;
-        let placed_a = placed(&h.fake_a);
-        assert_eq!(placed_a.len(), 4, "the close fires past resting protection");
-        assert_eq!(placed_a[3].side, "buy", "the close buys back the short A");
-        assert_eq!(placed_a[3].order_type, "ioc", "the close is IOC too");
-        // No new protection: a closing fire gets none.
-        assert_eq!(placed(&h.fake_b).len(), 4);
-        assert!(
-            placed(&h.fake_a)
-                .iter()
-                .filter(|r| r.trigger_px.is_some())
-                .count()
-                == 2,
-            "still only the round-1 TP/SL pair"
-        );
-    }
 
     #[tokio::test]
     async fn entry_orders_are_ioc() {
@@ -2550,7 +2112,6 @@ mod tests {
     async fn partial_fill_still_matches_and_hedges() {
         let now = now_ms();
         let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
         // Leg A fills in full, leg B half: matched is the smaller
         // fill, the A excess is hedged, protection covers matched.
         h.fake_a
@@ -2568,8 +2129,8 @@ mod tests {
         let placed_b = placed(&h.fake_b);
         assert_eq!(placed_a[0].order_type, "ioc");
         assert_eq!(placed_b[0].order_type, "ioc");
-        assert_eq!(placed_a.len(), 4, "entry + hedge + TP + SL on A");
-        assert_eq!(placed_b.len(), 3, "entry + TP + SL on B");
+        assert_eq!(placed_a.len(), 2, "entry + hedge on A");
+        assert_eq!(placed_b.len(), 1, "entry on B");
         // The orphan rescue is an aggressive reduce-only IOC order.
         // Quantities are floored to the step in the pipeline, so the
         // 0.0275 excess / matched become 0.027 (0.0005 sub-step dust).
@@ -2580,18 +2141,12 @@ mod tests {
             (placed_a[1].quantity - 0.027).abs() < 1e-12,
             "hedged excess"
         );
-        // Protection covers the matched 0.027 on both legs.
-        for req in [&placed_a[2], &placed_a[3], &placed_b[1], &placed_b[2]] {
-            assert_eq!(req.order_type, "trigger");
-            assert!((req.quantity - 0.027).abs() < 1e-12, "matched qty");
-        }
     }
 
     #[tokio::test]
     async fn no_fill_places_no_protection_and_keeps_evaluating() {
         let now = now_ms();
         let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
         run_round(&h.deps, now).await;
         // Nothing filled: no protection, no hedge, instance stays enabled.
         let placed_a = placed(&h.fake_a);
@@ -2621,124 +2176,7 @@ mod tests {
             .enabled
     }
 
-    #[tokio::test]
-    async fn protection_not_placed_twice_for_the_same_fill() {
-        let now = now_ms();
-        let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
-        fill_both(&h);
-        let inst = load_strategies(&h.deps.db)
-            .expect("load")
-            .into_iter()
-            .find(|i| i.id == h.inst_id)
-            .expect("instance");
-        let spec = spec_for(&h.deps.exec, &inst.leg_a).expect("spec");
-        let origin = format!("strategy:{}", h.inst_id);
-        // Same fill, twice: the second call must find the first
-        // call's orders in the store and skip.
-        assert!(
-            place_protection(
-                &h.deps,
-                &inst,
-                &inst.leg_a,
-                &spec,
-                90982.0,
-                0.055,
-                false,
-                &origin
-            )
-            .await
-        );
-        assert_eq!(placed(&h.fake_a).len(), 2, "TP + SL placed once");
-        assert!(
-            place_protection(
-                &h.deps,
-                &inst,
-                &inst.leg_a,
-                &spec,
-                90982.0,
-                0.055,
-                false,
-                &origin
-            )
-            .await
-        );
-        assert_eq!(
-            placed(&h.fake_a).len(),
-            2,
-            "the second call must not duplicate the pair"
-        );
-    }
 
-    #[tokio::test]
-    async fn stale_protection_cancelled_when_position_gone() {
-        let now = now_ms();
-        let h = harness(now).await;
-        set_protection(&h.deps, &h.inst_id, 100.0, 200.0);
-        fill_both(&h);
-        run_round(&h.deps, now).await;
-        assert_eq!(placed(&h.fake_a).len(), 3);
-        // Close the position (flip the books to the BuyA side) so
-        // the live snapshot goes flat again.
-        for b in [
-            book(
-                "hyperliquid",
-                "BTC",
-                &[(89990.0, 1.0)],
-                &[(90000.0, 1.0)],
-                now + 1,
-            ),
-            book(
-                "entropy",
-                "io:BTC",
-                &[(91000.0, 1.0)],
-                &[(91010.0, 1.0)],
-                now + 1,
-            ),
-        ] {
-            h.streams
-                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
-        }
-        run_round(&h.deps, now + 1).await;
-        assert_eq!(placed(&h.fake_a).len(), 4, "the close fired");
-        // 20s later the books are stale, but cleanup runs first and
-        // cancels the now-stale protection orders (the exchange is
-        // reported to do this itself; the runner does it explicitly).
-        run_round(&h.deps, now + 20_000).await;
-        let cancels_a = h
-            .fake_a
-            .cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        assert_eq!(cancels_a.len(), 2, "both stale protection orders on A");
-        let cancels_b = h
-            .fake_b
-            .cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        assert_eq!(cancels_b.len(), 2, "both stale protection orders on B");
-        // The cancelled ids are the protection orders' cloids, not
-        // the (Filled, terminal) entries'.
-        let origin = format!("strategy:{}", h.inst_id);
-        let protection_cloids: Vec<String> = h
-            .deps
-            .exec
-            .orders
-            .list()
-            .iter()
-            .filter(|o| o.origin == origin && o.trigger_px.is_some())
-            .map(|o| o.client_order_id.clone())
-            .collect();
-        assert_eq!(protection_cloids.len(), 4);
-        for (cloid, _) in cancels_a.iter().chain(cancels_b.iter()) {
-            assert!(
-                protection_cloids.contains(cloid),
-                "{cloid} is a protection order"
-            );
-        }
-    }
 
     #[tokio::test]
     async fn fresh_unresolved_blocks_the_next_fire() {
@@ -3149,34 +2587,27 @@ mod tests {
         }
     }
 
-    fn set_available_none(deps: &RunnerDeps, account_id: &str) {
-        let map = deps.exec.sync.live_map();
-        let mut m = map.write().unwrap();
-        if let Some(live) = m.get_mut(account_id) {
-            live.available_usd = None;
-        }
-    }
-
     fn set_position_pnl(
         deps: &RunnerDeps,
         account_id: &str,
         symbol: &str,
         side: &str,
         qty: f64,
-        mark_price: f64,
-        pnl: f64,
+        entry_price: f64,
+        unrealized_pnl: f64,
     ) {
-        let map = deps.exec.sync.live_map();
-        let mut m = map.write().unwrap();
-        if let Some(live) = m.get_mut(account_id) {
-            live.positions = vec![LivePosition {
+        let live_map = deps.exec.sync.live_map();
+        let mut map = live_map.write().unwrap();
+        if let Some(live) = map.get_mut(account_id) {
+            live.positions.retain(|p| p.symbol != symbol);
+            live.positions.push(crate::core::types::LivePosition {
                 symbol: symbol.to_string(),
                 side: side.to_string(),
                 qty,
-                entry_price: mark_price,
-                mark_price,
-                unrealized_pnl: pnl,
-            }];
+                entry_price,
+                mark_price: entry_price,
+                unrealized_pnl,
+            });
         }
     }
 
@@ -3187,20 +2618,40 @@ mod tests {
         lev_a: f64,
         lev_b: f64,
         pairs: f64,
-        target: f64,
-        close: f64,
     ) {
-        let mut input = testkit::input();
-        input.id = Some(inst_id.to_string());
+        let inst = load_strategies(&deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == inst_id)
+            .unwrap();
+        let mut input = crate::strategy::SaveStrategyInput {
+            id: Some(inst.id),
+            kind: inst.kind,
+            mode: inst.mode,
+            enabled: inst.enabled,
+            record_only: inst.record_only,
+            leg_a: inst.leg_a,
+            leg_b: inst.leg_b,
+            params: inst.params,
+            instant_params: inst.instant_params,
+        };
         input.params.margin_per_leg_usd = margin;
         input.params.leverage_a = lev_a;
         input.params.leverage_b = lev_b;
         input.params.pairs = pairs;
-        input.params.profit_target_pct = target;
-        input.params.profit_close_pct = close;
-        crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input).expect("save margin");
-        invalidate_strategy_cache(&deps.db);
+        crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input)
+            .unwrap();
     }
+
+    fn set_available_none(deps: &RunnerDeps, account_id: &str) {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        if let Some(live) = m.get_mut(account_id) {
+            live.available_usd = None;
+        }
+    }
+
+
 
     /// §三-17 (spread): required margin above the account's available
     /// margin rejects the fire — no orders, and the skip names it.
@@ -3251,7 +2702,7 @@ mod tests {
     async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
         let now = now_ms();
         let h = harness(now).await;
-        set_margin_params(&h.deps, &h.inst_id, 5000.0, 1.0, 1.0, 2.0, 0.0, 100.0);
+        set_margin_params(&h.deps, &h.inst_id, 5000.0, 1.0, 1.0, 2.0);
         // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
         // The wide books fire SellA, which would add to the short.
         set_position(&h.deps, "acc-a", "BTC", "short", 0.11);
@@ -3288,59 +2739,6 @@ mod tests {
         assert_eq!(placed(&h.fake_a)[0].side, "buy");
     }
 
-    /// §四-18/19: the pair's PnL / margin reaches the target, so the
-    /// runner closes 50% of each leg (reduce-only IOC) — and only
-    /// once per pair.
-    #[tokio::test]
-    async fn profit_target_closes_half_once() {
-        let now = now_ms();
-        let h = harness(now).await;
-        fill_both(&h);
-        set_margin_params(&h.deps, &h.inst_id, 100.0, 10.0, 10.0, 1.0, 5.0, 50.0);
-        // Pair: A long 0.01 @ 10000 (PnL +0.5), B short 0.01 @ 10000
-        // (PnL +0.5). Margin used = 0.01*10000/10 + 0.01*10000/10 = 20;
-        // return = 1.0 / 20 = 5% = target.
-        set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.01, 10000.0, 0.5);
-        set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.01, 10000.0, 0.5);
-        // Narrow books: no entry signal, so only the profit target acts.
-        for b in [
-            book(
-                "hyperliquid",
-                "BTC",
-                &[(10000.0, 1.0)],
-                &[(10010.0, 1.0)],
-                now,
-            ),
-            book(
-                "entropy",
-                "io:BTC",
-                &[(9990.0, 1.0)],
-                &[(10000.0, 1.0)],
-                now,
-            ),
-        ] {
-            h.streams
-                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
-        }
-        run_round(&h.deps, now).await;
-        let a = placed(&h.fake_a);
-        let b = placed(&h.fake_b);
-        assert_eq!(a.len(), 1, "one profit close on A");
-        assert_eq!(a[0].side, "sell", "close the long");
-        assert_eq!(a[0].order_type, "ioc");
-        assert!(a[0].reduce_only, "reduce-only");
-        assert!((a[0].quantity - 0.005).abs() < 1e-12, "50% of 0.01");
-        assert_eq!(b.len(), 1, "one profit close on B");
-        assert_eq!(b[0].side, "buy", "close the short");
-        assert_eq!(b[0].order_type, "ioc");
-        assert!(b[0].reduce_only, "reduce-only");
-        assert!((b[0].quantity - 0.005).abs() < 1e-12, "50% of 0.01");
-        // Second round: the same pair must not fire again.
-        run_round(&h.deps, now).await;
-        assert_eq!(placed(&h.fake_a).len(), 1, "no repeat close on A");
-        assert_eq!(placed(&h.fake_b).len(), 1, "no repeat close on B");
-        assert!(instance_enabled(&h.deps, &h.inst_id));
-    }
 
     #[tokio::test]
     async fn consecutive_failures_auto_disables_only_this_strategy() {

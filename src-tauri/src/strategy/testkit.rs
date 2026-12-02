@@ -294,14 +294,12 @@ pub fn params() -> SpreadParams {
         fee_bps_b: 0.0,
         fee_a_bps: None,
         fee_b_bps: None,
-        tp_bps: 0.0,
-        sl_bps: 0.0,
+
         margin_per_leg_usd: 5000.0,
         leverage_a: 1.0,
         leverage_b: 1.0,
         pairs: 1.0,
-        profit_target_pct: 0.0,
-        profit_close_pct: 100.0,
+
         max_consecutive_failures: 3,
         inventory_scale_bps: 10.0,
         inventory_floor_frac: 0.5,

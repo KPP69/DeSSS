@@ -291,6 +291,30 @@ pub fn generate_cloid() -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
+/// Decode and validate an EVM agent private key (64 hex chars, optional 0x prefix,
+/// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy and AsterDEX.
+pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
+    let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+    let bytes =
+        hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    k256::ecdsa::SigningKey::from_bytes((&arr[..]).into())
+        .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
+    Ok(arr)
+}
+
+/// Ethereum address of an EVM agent private key (lowercase, no checksum).
+/// Returns `Err` instead of panicking on invalid scalars.
+pub fn try_address_from_secret(secret: &[u8; 32]) -> Result<String, String> {
+    let sk = k256::ecdsa::SigningKey::from_bytes((&secret[..]).into())
+        .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
+    let pt = sk.verifying_key().to_encoded_point(false);
+    let hash = keccak256(&pt.as_bytes()[1..]);
+    Ok(format!("0x{}", hex::encode(&hash[12..])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

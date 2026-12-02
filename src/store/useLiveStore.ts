@@ -29,7 +29,7 @@ type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
   /** Incremented on every `order://update` push so TradingPage refreshes immediately. */
-  ordersVersion: number;
+
   lastOrderUpdate: OrderInfo | null;
   setLive: (a: AccountLive) => void;
   removeLive: (accountId: string) => void;
@@ -56,7 +56,7 @@ export const useLiveStore = create<S>((set) => {
   return {
     live: {},
     books: {},
-    ordersVersion: 0,
+
     lastOrderUpdate: null,
     setLive: (a) => set((s) => ({ live: { ...s.live, [a.accountId]: a } })),
     removeLive: (accountId) =>
@@ -71,6 +71,6 @@ export const useLiveStore = create<S>((set) => {
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
     pushOrderUpdate: (o) =>
-      set((s) => ({ ordersVersion: s.ordersVersion + 1, lastOrderUpdate: o })),
+      set({ lastOrderUpdate: o }),
   };
 });

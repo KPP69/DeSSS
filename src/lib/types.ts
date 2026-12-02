@@ -223,18 +223,14 @@ export type SpreadParams = {
   maxNotionalUsd: number;
   feeBpsA: number;
   feeBpsB: number;
-  tpBps: number;
-  slBps: number;
+
   /** Margin per leg, USD (one pair). Shared by both kinds. */
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
   /** How many pairs may be open at once (>= 1). */
   pairs: number;
-  /** Profit target % (0 = disabled). */
-  profitTargetPct: number;
-  /** % of the position to close on the profit target (0, 100]. */
-  profitClosePct: number;
+
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
   /** Advanced mean-reversion parameters (optional, backend defaults apply). */
@@ -271,14 +267,12 @@ export const DEFAULT_PARAMS: SpreadParams = {
   maxNotionalUsd: 5000,
   feeBpsA: 0,
   feeBpsB: 0,
-  tpBps: 0,
-  slBps: 0,
+
   marginPerLegUsd: 100,
   leverageA: 1,
   leverageB: 1,
   pairs: 1,
-  profitTargetPct: 0,
-  profitClosePct: 100,
+
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 10,
   inventoryFloorFrac: 0.5,
