@@ -22,9 +22,9 @@ export default function SplitPair({
 }) {
   return (
     <span
-      className={`inline-grid grid-cols-[1fr_auto_1fr] items-center gap-1 num w-full whitespace-nowrap ${className}`}
+      className={`inline-grid grid-cols-[minmax(4.75rem,max-content)_auto_auto] items-center gap-1 num whitespace-nowrap ${className}`}
     >
-      <span className={`text-right truncate ${leftClassName}`}>{left}</span>
+      <span className={`text-left truncate ${leftClassName}`}>{left}</span>
       <span className="text-ds-text-3 select-none">{separator}</span>
       <span className={`text-left truncate ${rightClassName}`}>{right}</span>
     </span>

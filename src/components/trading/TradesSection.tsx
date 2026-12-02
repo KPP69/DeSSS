@@ -45,7 +45,6 @@ export default function TradesSection({
       headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "手续费", "来源"]}
       minWidth={840}
       colWidths={["10%", "23%", "10%", "7%", "10%", "12%", "14%", "14%"]}
-      aligns={["right", "left", "left", "center", "right", "right", "right", "left"]}
       rows={sorted.map((f) => {
         const origin = originByOrder.get(f.orderId) ?? originByOrder.get(f.clientOrderId);
         return [

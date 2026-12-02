@@ -79,7 +79,6 @@ export default function OrdersSection({
               headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "状态", "来源", "操作"]}
               minWidth={840}
               colWidths={["10%", "18%", "10%", "7%", "10%", "11%", "10%", "12%", "12%"]}
-              aligns={["right", "left", "left", "center", "right", "right", "center", "left", "center"]}
               rows={openOrders.map((o) => [
                 <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
                 <AccountCell
@@ -137,7 +136,6 @@ export default function OrdersSection({
             headers={["时间", "账户 · 交易所", "交易对", "方向", "数量 / 已成交", "价格", "状态", "来源", "说明"]}
             minWidth={840}
             colWidths={["9%", "18%", "9%", "7%", "14%", "10%", "10%", "10%", "13%"]}
-            aligns={["right", "left", "left", "center", "right", "right", "center", "left", "left"]}
             rows={records.map((o) => [
               <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
               <AccountCell

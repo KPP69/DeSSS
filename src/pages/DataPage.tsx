@@ -22,8 +22,7 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const COL_WIDTHS = ["13%", "16%", "16%", "24%", "21%", "10%"];
-const COL_ALIGNS = ["left", "left", "right", "right", "right", "right"] as const;
+const COL_WIDTHS = ["13%", "16%", "14%", "24%", "21%", "12%"];
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -420,7 +419,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} aligns={[...COL_ALIGNS]}>
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
             {marketRowNodes({
               rows: orderedResults,
               expandedKey,

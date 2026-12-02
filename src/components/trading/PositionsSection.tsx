@@ -22,8 +22,7 @@ import {
 } from "../../hooks/useTradingData";
 
 const HEADERS = ["交易所", "标的 / 方向 / 数量", "开仓价 / 标记价", "盈亏", "保护", "操作"];
-const COL_WIDTHS = ["14%", "20%", "20%", "18%", "15%", "13%"];
-const COL_ALIGNS = ["left", "left", "center", "center", "center", "right"] as const;
+const COL_WIDTHS = ["13%", "20%", "21%", "18%", "15%", "13%"];
 
 const KIND_LABEL: Record<string, string> = {
   spread: "价差均值回归",
@@ -106,7 +105,6 @@ export default function PositionsSection({
         headers={HEADERS}
         minWidth={800}
         colWidths={COL_WIDTHS}
-        aligns={[...COL_ALIGNS]}
         emptyText="暂无真实持仓 — 连接账户后，交易所同步到的当前持仓会显示在这里。"
       >
         {groups.length === 0
@@ -222,11 +220,11 @@ export default function PositionsSection({
                         ) : null}
                       </td>
                       <td
-                        className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap"
+                        className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {isManual ? (
-                          <span className="inline-flex items-center justify-end gap-1">
+                          <span className="inline-flex items-center justify-start gap-1">
                             <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
                               平仓
                             </Button>
@@ -252,7 +250,6 @@ export default function PositionsSection({
                             <DataTable
                               headers={["订单号", "类型", "触发价", "数量", "状态", "操作"]}
                               minWidth={640}
-                              aligns={["left", "center", "right", "right", "center", "right"]}
                               rows={prot.orders.map((o) => [
                                 <span key="o" className="num whitespace-nowrap">{o.orderId || o.clientOrderId}</span>,
                                 <span key="t" className="whitespace-nowrap">

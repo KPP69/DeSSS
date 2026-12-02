@@ -57,7 +57,6 @@ export default function StrategyRecordsSection({
       headers={["完成时间", "策略", "交易对 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
       minWidth={840}
       colWidths={["10%", "14%", "22%", "10%", "11%", "10%", "13%", "10%"]}
-      aligns={["right", "left", "left", "right", "right", "right", "right", "center"]}
       rows={records.map((r) => {
         const pnlCls =
           r.netPnlUsd > 0 ? "text-ds-up" : r.netPnlUsd < 0 ? "text-ds-down" : "text-ds-text-1";

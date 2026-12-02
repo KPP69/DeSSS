@@ -212,8 +212,7 @@ export default function AccountPage() {
         <DataTable
           headers={HEADERS}
           minWidth={760}
-          colWidths={["14%", "12%", "17%", "13%", "12%", "11%", "21%"]}
-          aligns={["left", "left", "left", "center", "right", "right", "center"]}
+          colWidths={["10%", "13%", "15%", "14%", "13%", "13%", "22%"]}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
@@ -246,7 +245,7 @@ export default function AccountPage() {
                   <span className="block truncate">{a.maskedIdentifier}</span>
                 </td>
                 <td className={tdClsCompact}>
-                  <div className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap">
+                  <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
                     {lv ? (
                       <Badge tone={STATUS_TONE[lv.status] ?? "neutral"}>
                         {STATUS_LABEL[lv.status] ?? lv.status}
@@ -272,8 +271,8 @@ export default function AccountPage() {
                     <span className="text-ds-text-3">—</span>
                   )}
                 </td>
-                <td className="text-center px-3 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
-                  <div className="flex items-center justify-center gap-1">
+                <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-start gap-1">
                     {connecting ? (
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中

@@ -2,14 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import PageState from "../PageState";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
-export type ColumnAlign = "left" | "center" | "right";
-
-const alignCls: Record<ColumnAlign, string> = {
-  left: "text-left",
-  center: "text-center",
-  right: "text-right",
-};
-
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
@@ -43,7 +35,6 @@ export default function DataTable({
   minWidth = 680,
   children,
   colWidths,
-  aligns,
   onRowClick,
   onRowKeyDown,
 }: {
@@ -53,7 +44,6 @@ export default function DataTable({
   minWidth?: number;
   children?: React.ReactNode;
   colWidths?: (number | string)[];
-  aligns?: ColumnAlign[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
@@ -96,17 +86,14 @@ export default function DataTable({
             onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(absIndex, e) : undefined}
             className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
           >
-            {cells.map((cell, j) => {
-              const align = aligns?.[j] ?? "left";
-              return (
-                <td
-                  key={j}
-                  className={`${alignCls[align]} px-2.5 py-2 text-[13px] text-ds-text-1`}
-                >
-                  {cell}
-                </td>
-              );
-            })}
+            {cells.map((cell, j) => (
+              <td
+                key={j}
+                className="text-left px-2.5 py-2 text-[13px] text-ds-text-1"
+              >
+                {cell}
+              </td>
+            ))}
           </tr>
         );
       })
@@ -180,7 +167,7 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`${alignCls[aligns?.[i] ?? "left"]} font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
+                className={`text-left font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
                   virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
                 }`}
               >
@@ -216,6 +203,6 @@ export default function DataTable({
 
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
-export const tdClsCompact = "text-center px-2.5 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactRight = "num text-right px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-left px-2.5 py-2 text-[13px] text-ds-text-1";
 export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

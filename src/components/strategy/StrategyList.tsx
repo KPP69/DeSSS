@@ -91,7 +91,6 @@ export default function StrategyList({
         headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
         minWidth={840}
         colWidths={["6%", "16%", "16%", "18%", "9%", "12%", "7%", "16%"]}
-        aligns={["center", "left", "left", "center", "right", "center", "right", "center"]}
         rows={instances.map((v) => [
           <Switch
             key="sw"
@@ -106,7 +105,7 @@ export default function StrategyList({
           legCell(v.legA, v.mode, v.activeSymbol, names, accounts),
           legCell(v.legB, v.mode, v.activeSymbol, names, accounts),
           <div key="sum" className="space-y-0.5">
-            <div className="flex items-center justify-center gap-1 flex-wrap">
+            <div className="flex items-center justify-start gap-1 flex-wrap">
               <Badge tone="neutral">{kindName(v.kind)}</Badge>
               {v.mode === "auto" && <Badge tone="info">自动</Badge>}
               {v.recordOnly && <Badge tone="warn">试运行</Badge>}
@@ -128,7 +127,7 @@ export default function StrategyList({
             "—"
           ),
           <span key="ord" className="num whitespace-nowrap">{v.ordersPlaced}</span>,
-          <span key="ops" className="flex items-center justify-center gap-1 whitespace-nowrap">
+          <span key="ops" className="flex items-center justify-start gap-1 whitespace-nowrap">
             {v.kind !== "spread_instant" && (
               <Button
                 size="sm"
