@@ -1,6 +1,6 @@
 # DeSSS 永续合约 DEX 交易所接入文档
 
-> 对应分支 `test`（`src-tauri/src/venues/`）。  
+> 对应当前源码实现（`src-tauri/src/venues/`）。  
 > 全仓严格以 `VenueCapabilities` 驱动能力判断，**严禁在任何业务代码中硬编码 `exchange_id == "..."`**。
 
 ---
@@ -12,7 +12,7 @@
 | `hyperliquid` | Hyperliquid | ✅ | ✅（支持市价/限价触发） | ✅ | 私有 WS + REST 兜底 | 1h |
 | `entropy` | Entropy (`io`) | ✅ | ✅（支持市价/限价触发） | ✅ | 私有 WS + REST 兜底 | 1h |
 | `lighter` | Lighter | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | REST 轮询 | 8h（已换算 1h） |
-| `lighter_robinhood` | RH Lighter | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | REST 轮询 | 8h（已换算 1h） |
+| `lighter_robinhood` | Lighter RH | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | REST 轮询 | 8h（已换算 1h） |
 | `asterdex` | AsterDEX | ✅ | ✅（V3 `STOP`/`TAKE_PROFIT`） | ✅ | REST 轮询 | 按合约元信息 |
 | `arcus` | Arcus | ✅ | ✅（`batchPlaceOrders op=4`） | ✅ | REST 轮询 | 1h |
 
@@ -32,7 +32,7 @@
   - HTTP `400` → `Rejected`、`429` → `RateLimited`（不再误标 `UnknownOutcome`）；
   - 连接时异步执行 `extraAgents` `validUntil` 过期预检（过期或 24h 内到期输出告警）。
 
-### 2. Lighter & RH Lighter — `venues/lighter/`
+### 2. Lighter & Lighter RH — `venues/lighter/`
 - **端点与链 ID**：主网 `chainId: 304`；Robinhood 链 `chainId: 466324`。
 - **签名依赖**：Windows 需在程序同目录放置官方 `lighter-signer-windows-amd64.dll`（v1.0.13，启动加载前强制 `ring::digest::SHA256` 校验固定哈希）。
 - **并发与防坑**：
@@ -60,4 +60,4 @@
 ## 三、新增交易所 2 步标准配方
 
 1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`, `catalog.rs`, `stream.rs`, `rest.rs`, `order.rs`, `sign.rs`），实现 `Venue` 与 `ExchangeAdapter` trait（复用 `venues::common::{format_decimal, format_f64_decimal, id_str, to_ms, CoolDown}`）。
-2. 在 `src-tauri/src/venues/mod.rs` 的 `all_venues()` 注册 1 行。前端账户表单、数据筛选、策略选择与能力判断均由后端 `VenueSchema` 自动驱动，**前端零硬编码改动**。
+2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 注册 1 行。前端账户表单、数据筛选、策略选择与能力判断均由后端 `VenueSchema` 自动驱动，**前端零硬编码改动**。

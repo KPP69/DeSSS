@@ -1,6 +1,6 @@
 # DeSSS 前端设计与工程文档
 
-> 对应分支 `test`（React 18 + TypeScript + Vite 6 + Tailwind CSS 3.4 + Zustand 5 + Vitest / fast-check）。  
+> 对应当前源码实现（React 18 + TypeScript + Vite 6 + Tailwind CSS 3.4 + Zustand 5 + Vitest / fast-check）。  
 > 设计哲学融合现代极简桌面终端美学（借鉴 `shadcn/ui`、`Radix`、`Tailwind`、`Emil Kowalski`、`Impeccable` 等高信噪比克制设计原则）：**零视觉噪音、高信息密度、精确对齐、可预测交互**。
 
 ---
@@ -14,7 +14,7 @@
 2. **表格全站 100% 左对齐（编译期强制）**：
    - `DataTable` 已彻底删除 `aligns` 参数——所有表头 `<th>` 与单元格 `<td>` 强制 `text-left`，遵循“去掉线框但保留表格左缘对齐”的原理，彻底消灭“左右混排撞字”与“列间大黑洞”。
    - 表格统一单密度：`36px` 行高（`h-9`）、`px-2.5 py-2` 内边距、`13px` 正文；纯数字值使用 `.num`（`tabular-nums` 等宽数字），绝不把 `.num` 误套到中文文本。
-   - 不做表头鼠标拖拽调列宽，靠合理列宽比例与 `truncate` + `Tooltip` 保证默认 `1280×800`（内容区净宽 `1008px`）下零溢出、零叠行。
+   - 不做表头鼠标拖拽调列宽，靠合理列宽比例与 `truncate` + `Tooltip` 保证默认 `1280×800`（内容区净宽 `1040px`）下零溢出、零叠行。
 3. **成对数值防跳动（`<SplitPair>`）**：
    - 全站所有 `A / B` 组合数值（数据页 `买/卖`、持仓页 `开仓价 / 标记价`、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中 `/` + 右值，小数位变化时 `/` 绝不左右跳动。
 4. **控件高度与视觉统一**：
@@ -71,3 +71,32 @@
   4. `src/pages/__tests__/walletDedup.prop.test.ts`（钱包去重置换不变性）
   5. `src/hooks/__tests__/tradingHelpers.prop.test.ts`（止盈止损不等式与 20 bps 平仓保护价）
   6. `src/hooks/__tests__/useMarketSearch.prop.test.ts`（并发乱序搜索 `requestId` 竞态）
+
+---
+
+## 五、前端设计系统与交互原语规范（已全量落地）
+
+> **当前状态**：Phase 1–4 已全量落地至 `src/` 并通过静态与属性测试复核（0 Unicode 图标、0 `z-[9999]`/`z-40`/`shadow-2xl`、0 业务页裸 `<button>`/`<input>`、0 卡片嵌套），并由 CI 执行 `npm run build` 与 `npm test`（全部 6 套 `fast-check` 属性测试）。
+
+### 5.1 设计定位与硬性禁令（Operate 高密度桌面终端）
+- **零新增重型依赖**：吸收 `shadcn/ui`、`Radix UI`、`Tailwind CSS`、`Lucide` 思想，保持 `package.json` 零新增第三方 UI/动效/图标运行时依赖。
+- **严格零卡片套卡片（Zero Card-in-Card）**：已带边框/底色的容器内严禁再嵌圆角边框或虚线 `EmptyState` 盒，统一使用 1px 横向分割线、凹陷底色带（`bg-ds-bg-2`）或留白分组（`DataTable` 空态、`PositionsSection` 展开保护单子表、`StrategyPage` 选型页、`AccountModal` 只读信息区、`SystemPage` 内嵌 `PageState` 均已去嵌套）。
+- **禁止侧边单边色条与营销化居中卡**：`Sidebar` 已移除左侧 `w-0.5` 单边竖条，采用背景浅染 + 前置 `16px` 图标 + 语义字重；`StatCard` 统一为左对齐紧凑指标卡（与表格左缘严格齐平）。
+- **零 Unicode 图标与严禁 `.num` 误用**：全仓禁止用 `▾`/`▴`/`×`/`↑`/`↓` 等 Unicode 符号充当 UI 图标；`.num` 严格仅包裹数值/路径/地址，禁止套在中文标签上。
+
+### 5.2 Token 体系与浏览器原生表面（`tokens.css` / `tailwind.config.js` / `index.css`）
+- **双主题 WCAG AA 锁定**：保留 Dark 默认 / Warm 暖纸双主题（全部文本对比度 ≥ 4.5:1，控件边框 ≥ 3.0:1）。
+- **结构性 Token**：
+  - **锐利圆角**：`--ds-radius-xs: 4px` / `sm: 6px` / `md: 8px` / `pill: 9999px`（对应 `rounded-ds-{xs,sm,md,pill}`）。
+  - **投影与动效**：`--ds-shadow-{card,popover,modal}`（Warm 主题配低饱和暖投影）；快速动效 `--ds-dur-press: 100ms` / `fast: 140ms` / `normal: 180ms` + `cubic-bezier(0.16, 1, 0.3, 1)`（`duration-ds-*` / `ease-ds-out`）。
+  - **统一 `z-index` 层级阶梯**：`sticky (10) < drawer (30) < modal (40) < popover (50) < toast (60) < tooltip (70)`（`z-ds-*`），确保 Modal 始终浮于 `ConsoleDrawer` 之上、Modal 内下拉菜单浮于 Modal 之上、`Tooltip` 永远位于最顶层。
+- **浏览器原生表面与无障碍**：`src/index.css` 完整配置 `color-scheme`、`caret-color`、`::selection`、标准 `scrollbar-color` + WebKit 悬停态、统一 `.ds-focus-ring`、`@media (prefers-reduced-motion: reduce)` 与 `@media (prefers-contrast: more)`。
+
+### 5.3 布局规格与自托管核心原语
+- **AppShell 紧凑骨架**：`Sidebar` `w-48`（`192px`，1280×800 内容净宽 `1040px`），顶栏 `h-12`（`48px`），工具栏 `h-11`（`44px`）；`DataPage` 资金费/年化列已接入 `<SplitPair>`。
+- **自托管核心原语（`src/components/ui/`）**：
+  1. `Icon.tsx`：统一 `1.5px` 线宽几何 SVG 图标集（`chevron-down` / `chevron-up` / `close` / `refresh` / `arrow-up` / `arrow-down` / `check` / `terminal` / `wallet` / `layers` / `activity` / `database` / `settings` / `alert-circle` / `info` / `plus`）。
+  2. `useFloatingPosition.ts`：统一 `createPortal` + 底部/顶部视口碰撞翻转（Flip & Clamp）与 `transform-origin` 锚定，供 `Tooltip`、`SelectDropdown`、`MultiSelectDropdown` 复用。
+  3. `Modal.tsx`：`createPortal` + `Tab`/`Shift+Tab` 键盘焦点陷阱（Focus Trap）+ LIFO 栈关闭恢复原焦点。
+  4. `Skeleton.tsx`：提供 `Skeleton` / `TableSkeleton` 用于页面/表格/面板首次加载占位（按钮提交态保留内联 `Spinner`）。
+  5. **7 态交互控件矩阵**：`Button`/`SegmentedControl` 具备 100ms `:active scale(0.97/0.98)` 按压反馈；`Input` 显式 `text-[13px]` + `aria-invalid`/`aria-describedby`；下拉框具备 `error` 态与 `bg-ds-bg-disabled` 禁用态；`Switch (sm)` 滑块轨道精确对齐且使用禁用 Token。

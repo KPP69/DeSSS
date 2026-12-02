@@ -9,19 +9,21 @@ export type SegmentedOption = { value: string; label: string };
  * selected option; ←/→ moves focus (wrapping); Enter / Space
  * selects the focused option. The selected pill takes the accent
  * fill; focus uses the shared focus ring. Labels are 正文 (13px);
- * the group radius is the 控件档 (8px).
+ * the group radius is rounded-ds-sm (6px).
  */
 export default function SegmentedControl({
   options,
   value,
   onChange,
   ariaLabel,
+  disabled = false,
 }: {
   options: SegmentedOption[];
   value: string;
   onChange: (value: string) => void;
   /** Accessible name for the group (e.g. "视图切换"). */
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const focusOption = (i: number) => {
@@ -32,7 +34,8 @@ export default function SegmentedControl({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className="inline-flex h-8 items-center rounded-lg border border-ds-line bg-ds-panel p-0.5"
+      aria-disabled={disabled || undefined}
+      className="inline-flex h-8 items-center rounded-ds-sm border border-ds-line bg-ds-panel p-0.5"
     >
       {options.map((o, i) => {
         const selected = o.value === value;
@@ -42,8 +45,10 @@ export default function SegmentedControl({
             ref={(el) => {
               btnRefs.current[i] = el;
             }}
+            type="button"
             role="radio"
             aria-checked={selected}
+            disabled={disabled}
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => {
@@ -58,7 +63,7 @@ export default function SegmentedControl({
                 onChange(o.value);
               }
             }}
-            className={`h-full px-3 rounded-[6px] text-[13px] inline-flex items-center whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
+            className={`h-full px-3 rounded-ds-xs text-[13px] inline-flex items-center whitespace-nowrap transition-[transform,color,background-color] duration-ds-press ease-ds-out enabled:active:scale-[0.98] ds-focus-ring disabled:cursor-not-allowed disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled ${
               selected
                 ? "bg-ds-accent text-ds-accent-contrast"
                 : "text-ds-text-2 hover:text-ds-text-1"

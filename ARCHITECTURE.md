@@ -9,7 +9,11 @@
 
 系统采用严格单向依赖的分层架构：前端零直连交易所（受 Tauri CSP 约束），所有行情、账户、下单、策略逻辑均由 Rust 后端驱动，并通过事件总线单向推送到 UI。
 
-![DeSSS 四层单向架构图](./docs/assets/architecture.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture.svg">
+  <img alt="DeSSS v3.2 四层单向架构图" src="./docs/assets/architecture.svg">
+</picture>
 
 ### 各层职责边界
 
@@ -27,7 +31,11 @@
 
 ### 2.1 行情与盘口数据流（`<8ms` 搜索 + 33ms UI 合并）
 
-![DeSSS 行情与盘口双通道数据流图](./docs/assets/dataflow.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/dataflow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/dataflow.svg">
+  <img alt="DeSSS 行情与盘口双通道数据流图" src="./docs/assets/dataflow.svg">
+</picture>
 
 - **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，派生 10s 定时循环调用 `catalog.refresh_quotes`（每所独立互斥 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。
 - **Owner 集合幂等 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>` 与 `pinned: HashMap<StreamKey, HashSet<String>>`（按策略/订单所有者去重，杜绝引用计数泄漏）；`wait_for_first_frame` 走 `Notify`（<1ms 唤醒）；`EventBus` 转发前端时按 33ms（30fps）Latest-Wins 合并，策略内核零延迟直读。
@@ -44,7 +52,7 @@
 
 1. **统一入口**：手动下单（`commands/orders.rs::place_order`）或策略调度（`execution::place_order` / `execution::maker::place_maker_then_hedge`）均进入执行层。
 2. **硬安全不变量与单次发送**：`execution/mod.rs::place_order` 依次检查账户连接态、盘口就绪（冷启动最多等 3s 首帧）与新鲜度（`!reduce_only` 时拒绝陈旧盘口）、Decimal tick/step 对齐与最小名义额、`has_unresolved_duplicate` 防重；下单/撤单严格经 `net::send_write`（30s 超时、**永不重试**，避免重复成交）。
-3. **双层存储与实时推送**：`OrderStore::with_runtime`（`store/orders.rs`）在内存保存活跃订单与最多 **500** 条终态订单（超出按 `updated_at` 淘汰最旧记录），并将终态订单异步/同步持久化到 SQLite `order_history`（启动时保留最近 90 天并回填最多 500 条）。任何 `insert` / `apply_query` / `merge_open_orders` 变更均立即通过 `AppEvent::OrderUpdate` → **`order://update`** 推送到前端。
+3. **双层存储与实时推送**：`OrderStore::with_runtime`（`store/orders.rs`）在内存保存活跃订单与最多 **500** 条终态订单（超出按 `updated_at` 淘汰最旧记录），并通过独立后台写线程 **`desss-order-history`** 非阻塞持久化到 SQLite `order_history`（`load_order_history` 带 `Flush` 屏障；启动时异步清理 90 天前数据并回填最多 500 条）。任何 `insert` / `apply_query` / `merge_open_orders` 变更均立即通过 `AppEvent::OrderUpdate` → **`order://update`** 推送到前端。
 4. **后台挂单对账**：`lib.rs` 的挂单对账任务遍历所有已连接且 `v.capabilities().trading == true` 的账户（WS 降级每 10s、健康每 60s），调用 `execution::sync_open_orders` 拉取交易所真实挂单并合并至 `OrderStore`，对消失或 `Unresolved` 订单执行状态回查。
 
 ---
@@ -73,19 +81,19 @@ pub struct VenueCapabilities {
 | `asterdex` | ✅ | ✅ | 否 | ✅ | V3 Agent 钱包 EIP-712（`STOP`/`TAKE_PROFIT` 触发单 + `/fapi/v3/leverage`） |
 | `arcus` | ✅ | ✅ | 否 | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` 触发单 + Scheme 2 `/v1/setLeverage` + `/v1/time` 时钟偏差预检） |
 
-### 3.2 策略插件（`StrategySchema` + 手动/自动模式 + 孤腿平仓）
+### 3.2 策略插件（`StrategyInstance` + 手动/自动模式 + 孤腿平仓）
 
-- **Schema 驱动表单**：`strategy/mod.rs` 定义 `StrategySchema`（`kind`, `name`, `description`, `supports_calibration`, `fields: Vec<StrategyFieldSchema>`）并由 `get_strategy_schemas` 暴露给前端动态渲染，当前内置两种策略：
+- **策略模型与持久化**：`strategy/mod.rs` 定义 `StrategyInstance` / `SpreadParams` / `InstantParams` / `StrategyView`，持久化于 `settings["strategies"]`（通过 `list_strategies` / `save_strategy` / `set_strategy_enabled` / `delete_strategy` 管理，前端 `StrategyEditor.tsx` 渲染两套参数面板），当前内置两种策略：
   - `spread`（价差均值回归，`strategy/spread.rs` + `strategy/premium.rs`）
   - `spread_instant`（即时价差套利，`strategy/instant.rs`）
 - **手动 / 自动模式**：
   - `mode = "manual"`：交易用户指定的 `leg_a` / `leg_b` 合约。
   - `mode = "auto"`：调用 `MarketCatalog::rank_common_symbols(exchange_a, exchange_b, kind)` 按 `normalize_base_symbol` 匹配双所共有品种、计算跨所价差 `spread_bps` 与有效最大杠杆 `min(max_leverage_a, max_leverage_b)`（杠杆填 `0`/`None` 时自动采用有效最大杠杆）。
   - **持仓锁币**：一旦在某品种开仓，`active_symbol` 锁定该品种直至双腿平仓归零，防止持仓期间切币。
-  - **24h 滚动窗口录制**：`spread` 自动模式自动固定 Top-5 候选品种的 WS 并写入 `premium_minutes`；仅当 `rolling_midline(..., 24, 30)` 满 **≥ 30 分钟** 有效样本后才允许开仓（不足时状态显示录制进度）。
+  - **24h 滚动窗口录制与内存环形缓存**：`spread` 自动模式自动固定 Top-5 候选品种的 WS 并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），仅当 `rolling_midline(..., 24, 30)` 满 **≥ 30 分钟** 有效样本后才允许开仓（不足时状态显示录制进度）。
 - **内置安全与孤腿平仓**：
   - **单策略连续失败停用（`strategy/runner.rs::record_strategy_outcome`）**：每策略独立配置 `max_consecutive_failures`（默认 3，0 为关闭），达阈值仅自动停用该策略，不影响其他策略。
-  - **内置孤腿平仓（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan`）或持仓巡检发现单腿残留（`check_holding_orphan`），自动按 IOC 减仓平掉孤腿，杜绝裸露单边风险。
+  - **内置孤腿平仓（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan`）或持仓巡检发现单腿残留/同向双倍裸仓（`check_holding_orphan`，`net_a * net_b > 0`），按 **4 档滑点阶梯（`base → 2.5× → 5× → 150 bps`）** IOC 减仓平掉孤腿，杜绝裸露单边风险。
   - **一键急停**：`disable_all_strategies` 停用所有策略实例、释放全部策略 WS 固定计数并撤掉全部 `strategy:*` 挂单（不强制平掉现有持仓）。
 
 ---
@@ -119,15 +127,15 @@ PRAGMA foreign_keys=ON;
 
 - **本地加密凭证库（`vault/mod.rs`）**：`./data/vault.key`（32 字节 `OsRng` 随机密钥，Unix 原子 `0o600` 创建）+ `./data/vault.enc`（`12 字节随机 Nonce || AES-256-GCM 密文`），所有写入走临时文件 `sync_all()` + 原子 `rename()`。若 `vault.enc` 存在而 `vault.key` 缺失或解密失败，拒绝覆盖原文件并将错误透传至 `get_vault_status`。
 - **日志与崩溃兜底（`logging.rs`、`portable.rs`）**：`./data/logs/app.log` 采用 5 MB × 2 滚动写入（轮转前先关闭句柄避免 Windows 文件锁冲突）；`install_panic_hook` 将任意 panic 及回溯追加至 `./data/logs/crash.log`；`EventBus::log` 与 `net::http_error` 统一经 `net::redact_url_query` 剥离 URL 查询参数，防止签名泄露进日志。
-- **代理与热重置（`net/mod.rs`、`net/proxy.rs`、`net/ws.rs`）**：代理按 `./data/proxy.json` > 环境变量 > Windows 注册表（优先 `http=`/`https=`）解析；`set_proxy` 调用 `net::reset_http_client()` 立即重建共享 REST 客户端，WS 连接经 `connect_ws`（HTTP `CONNECT` + `rustls` + ALPN `http/1.1`）并在代理失败时自动回退直连。
+- **代理、统一 TLS 与热重置（`net/mod.rs`、`net/proxy.rs`、`net/ws.rs`）**：全栈统一使用 `ring` + `webpki-roots` TLS（`lib.rs` 启动时注册进程级 `rustls::crypto::ring::default_provider()`，WS 复用 `OnceLock<Arc<rustls::ClientConfig>>`）；代理按 `./data/proxy.json` > 环境变量 > Windows 注册表（优先 `http=`/`https=`）解析；`set_proxy` 调用 `net::reset_http_client()` 立即重建共享 REST 客户端，WS 连接经 `connect_ws`（HTTP `CONNECT` + `rustls` + ALPN `http/1.1`）并在代理失败时自动回退直连。
 - **严格 CSP（`tauri.conf.json`）**：`default-src 'self' customprotocol: asset:; img-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost`；Capabilities 仅授予 `main` 窗口 `core:default` 与 `opener:default`。
-- **优雅退出（`lib.rs`）**：`.build(...).run(|app_handle, event| ...)` 监听 `tauri::RunEvent::Exit`，中止所有已连接账户的同步任务并在 2s 超时保护下依次调用 `adapter.disconnect()`。
+- **优雅退出（`lib.rs` + `ShutdownBarrier`）**：`.build(...).run(|app_handle, event| ...)` 监听 `tauri::RunEvent::Exit`，先通过 `runner_shutdown.request_stop()` 停止新策略轮次并等待在途双腿/抢救任务排空（`wait_drained(7s)`），随后中止所有已连接账户的同步任务并在 2s 超时保护下依次调用 `adapter.disconnect()`。
 
 ---
 
 ## 5. 完整 IPC 契约表
 
-### 5.1 Tauri `invoke` 命令（共 32 个，注册于 `src-tauri/src/lib.rs:208-241`）
+### 5.1 Tauri `invoke` 命令（共 32 个，注册于 `src-tauri/src/lib.rs:229-262`）
 
 | 模块 | 命令名 | 类型 | 参数（前端 camelCase） | 返回类型 | 说明 |
 | --- | --- | :---: | --- | --- | --- |
@@ -152,7 +160,7 @@ PRAGMA foreign_keys=ON;
 | | `rank_common_symbols` | sync | `exchangeA`, `exchangeB`, `kind` | `Result<Vec<CommonSymbolRank>, String>` | 跨所共有品种价差与杠杆排行（Auto 模式选币） |
 | **orders** (5) | `place_order` | async | `input: PlaceOrderInput` | `Result<OrderInfo, String>` | 经执行层硬校验与单次发送下单（含 `triggerIsMarket`） |
 | | `cancel_order` | async | `accountId`, `orderId`, `symbol` | `Result<OrderInfo, String>` | 撤单并更新 `OrderStore` |
-| | `list_open_orders` | async | `accountId` | `Result<Vec<OrderInfo>, String>` | 读取 `OrderStore` 中该账户的非终态订单 |
+| | `list_open_orders` | async | `accountId` | `Result<Vec<OrderInfo>, String>` | 拉取交易所活跃挂单并与 `OrderStore` 记录合并返回 |
 | | `list_order_records` | sync | — | `Vec<OrderInfo>` | 返回全部订单记录（含历史回填，最新在前） |
 | | `list_order_fills` | sync | — | `Vec<TradeInfo>` | 返回内存成交明细（最新在前） |
 | **strategy** (8) | `list_strategies` | sync | — | `Result<Vec<StrategyView>, String>` | 列出持久化策略实例及实时运行统计 |

@@ -179,16 +179,19 @@ export default function AccountModal({ open, editing, onClose }: Props) {
             )}
           </div>
           {isEdit && (
-            <div className="rounded-lg border border-ds-line bg-ds-panel/60 p-3 text-xs text-ds-text-3 space-y-1">
-              <p>
-                标识：<span className="num text-ds-text-2">{editing.maskedIdentifier}</span>
-              </p>
-              <p>
-                凭证状态：
-                <span className="text-ds-text-2">
-                  {editing.credentialConfigured ? "已配置" : "未配置"}
-                </span>
-              </p>
+            <div className="pt-3 border-t border-ds-line text-xs text-ds-text-3 space-y-2">
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+                <div>
+                  <dt className="text-ds-text-3">标识</dt>
+                  <dd className="num text-ds-text-2 mt-0.5 truncate">{editing.maskedIdentifier}</dd>
+                </div>
+                <div>
+                  <dt className="text-ds-text-3">凭证状态</dt>
+                  <dd className="text-ds-text-2 mt-0.5">
+                    {editing.credentialConfigured ? "已配置" : "未配置"}
+                  </dd>
+                </div>
+              </dl>
               <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
             </div>
           )}
@@ -243,7 +246,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       </div>
 
       {formError && (
-        <div className="mt-4 text-xs text-ds-down bg-ds-panel border border-ds-down/40 rounded-lg px-3 py-2">
+        <div className="mt-4 text-xs text-ds-down bg-ds-panel border border-ds-down/40 rounded-ds-sm px-3 py-2">
           {formError}
         </div>
       )}

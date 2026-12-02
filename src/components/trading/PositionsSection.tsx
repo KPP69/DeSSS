@@ -4,7 +4,7 @@ import {
   Button,
   ConfirmDialog,
   DataTable,
-  EmptyState,
+  Icon,
   SplitPair,
   tdClsCompactLeft,
   trCls,
@@ -206,7 +206,7 @@ export default function PositionsSection({
                       >
                         {isManual && prot ? (
                           <span
-                            className={`block rounded px-1 py-0.5 transition-colors ${
+                            className={`block rounded-ds-xs px-1 py-0.5 transition-colors ${
                               act ? "cursor-pointer hover:bg-ds-hover-strong" : "opacity-60"
                             }`}
                           >
@@ -232,50 +232,98 @@ export default function PositionsSection({
                               variant="ghost"
                               size="sm"
                               aria-label={isExpanded ? "收起保护" : "展开保护"}
+                              aria-expanded={isExpanded}
                               onClick={() => onToggleExpand(key)}
                             >
-                              {isExpanded ? "▴" : "▾"}
+                              <Icon
+                                name="chevron-down"
+                                size={14}
+                                className={`transition-transform duration-ds-fast ease-ds-out ${isExpanded ? "rotate-180" : ""}`}
+                              />
                             </Button>
                           </span>
                         ) : null}
                       </td>
                     </tr>
                     {isExpanded && prot && (
-                      <tr className="border-t border-ds-line bg-ds-panel-2/40">
+                      <tr className="border-t border-ds-line bg-ds-bg-2">
                         <td colSpan={6} className="px-4 py-3 text-left">
-                          <div className="font-semibold text-[13px] text-ds-text-1 mb-2">保护</div>
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="font-semibold text-xs text-ds-text-2">保护单</span>
+                            {prot.orders.length > 0 && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={!act}
+                                onClick={() => onProtect(p)}
+                              >
+                                编辑保护
+                              </Button>
+                            )}
+                          </div>
                           {prot.orders.length === 0 ? (
-                            <EmptyState>当前无保护单</EmptyState>
+                            <div className="flex items-center justify-between gap-3 py-1 text-xs text-ds-text-3">
+                              <span>当前无保护单</span>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={!act}
+                                onClick={() => onProtect(p)}
+                              >
+                                添加保护
+                              </Button>
+                            </div>
                           ) : (
-                            <DataTable
-                              headers={["订单号", "类型", "触发价", "数量", "状态", "操作"]}
-                              minWidth={640}
-                              rows={prot.orders.map((o) => [
-                                <span key="o" className="num whitespace-nowrap">{o.orderId || o.clientOrderId}</span>,
-                                <span key="t" className="whitespace-nowrap">
-                                  <Badge tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
-                                    {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
-                                  </Badge>
-                                </span>,
-                                <span key="px" className="num whitespace-nowrap">{fmtPrice(o.triggerPx)}</span>,
-                                <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
-                                <span key="st" className="whitespace-nowrap">
-                                  <Badge tone={statusTone(o.status)}>
-                                    {STATUS_LABEL[o.status] ?? o.status}
-                                  </Badge>
-                                </span>,
-                                <span key="c" className="whitespace-nowrap">
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={cancelingId === (o.orderId || o.clientOrderId)}
-                                    onClick={() => setPendingCancel(o)}
-                                  >
-                                    {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
-                                  </Button>
-                                </span>,
-                              ])}
-                            />
+                            <div className="overflow-x-auto">
+                              <table className="w-full border-collapse text-left">
+                                <thead>
+                                  <tr className="border-b border-ds-line text-xs text-ds-text-3">
+                                    <th className="py-1.5 pr-3 font-medium">订单号</th>
+                                    <th className="py-1.5 pr-3 font-medium">类型</th>
+                                    <th className="py-1.5 pr-3 font-medium">触发价</th>
+                                    <th className="py-1.5 pr-3 font-medium">数量</th>
+                                    <th className="py-1.5 pr-3 font-medium">状态</th>
+                                    <th className="py-1.5 font-medium">操作</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {prot.orders.map((o) => {
+                                    const oid = o.orderId || o.clientOrderId;
+                                    const isCanceling = cancelingId === oid;
+                                    return (
+                                      <tr
+                                        key={oid}
+                                        className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1"
+                                      >
+                                        <td className="py-1.5 pr-3 num whitespace-nowrap">{oid}</td>
+                                        <td className="py-1.5 pr-3 whitespace-nowrap">
+                                          <Badge tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
+                                            {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
+                                          </Badge>
+                                        </td>
+                                        <td className="py-1.5 pr-3 num whitespace-nowrap">{fmtPrice(o.triggerPx)}</td>
+                                        <td className="py-1.5 pr-3 num whitespace-nowrap">{fmtQty(o.quantity)}</td>
+                                        <td className="py-1.5 pr-3 whitespace-nowrap">
+                                          <Badge tone={statusTone(o.status)}>
+                                            {STATUS_LABEL[o.status] ?? o.status}
+                                          </Badge>
+                                        </td>
+                                        <td className="py-1.5 whitespace-nowrap">
+                                          <Button
+                                            variant="ghost"
+                                            size="sm"
+                                            disabled={isCanceling}
+                                            onClick={() => setPendingCancel(o)}
+                                          >
+                                            {isCanceling ? "撤单中…" : "撤单"}
+                                          </Button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
                           )}
                         </td>
                       </tr>

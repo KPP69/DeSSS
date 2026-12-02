@@ -1,12 +1,12 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useFloatingPosition } from "./useFloatingPosition";
 
 const HOVER_DELAY_MS = 400;
 
 /**
- * Tooltip for icon explanations and truncated text only — never for
- * information the user must have. Hover shows after 400ms; keyboard
- * focus shows immediately (focus/blur bubble from any focusable child,
- * so the trigger itself needs no extra tab stop).
+ * Portal-mounted Tooltip with viewport collision flip/clamp, `role="tooltip"`
+ * + `aria-describedby`, Escape close, and unmount timer cleanup.
  */
 export default function Tooltip({
   content,
@@ -15,32 +15,79 @@ export default function Tooltip({
   content: React.ReactNode;
   children: React.ReactNode;
 }) {
+  const tipId = useId();
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  const floatingRef = useRef<HTMLSpanElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showSoon = () => {
-    timer.current = setTimeout(() => setOpen(true), HOVER_DELAY_MS);
-  };
-  const hide = () => {
+
+  const clearTimer = () => {
     if (timer.current) {
       clearTimeout(timer.current);
       timer.current = null;
     }
+  };
+
+  const showSoon = () => {
+    clearTimer();
+    timer.current = setTimeout(() => setOpen(true), HOVER_DELAY_MS);
+  };
+
+  const hide = () => {
+    clearTimer();
     setOpen(false);
   };
+
+  useEffect(() => () => clearTimer(), []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") hide();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const { style } = useFloatingPosition({
+    open,
+    triggerRef,
+    floatingRef,
+    placement: "top",
+    offset: 6,
+  });
+
   return (
-    <span
-      className="relative inline-flex"
-      onMouseEnter={showSoon}
-      onMouseLeave={hide}
-      onFocusCapture={() => setOpen(true)}
-      onBlurCapture={hide}
-    >
-      {children}
-      {open && (
-        <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 z-[9999] max-w-56 whitespace-normal break-words rounded border border-ds-line bg-ds-panel-2 px-2 py-1 text-xs text-ds-text-1 shadow-card pointer-events-none">
-          {content}
-        </span>
-      )}
-    </span>
+    <>
+      <span
+        ref={triggerRef}
+        aria-describedby={open ? tipId : undefined}
+        className="relative inline-flex max-w-full min-w-0"
+        onMouseEnter={showSoon}
+        onMouseLeave={hide}
+        onFocusCapture={() => {
+          clearTimer();
+          setOpen(true);
+        }}
+        onBlurCapture={hide}
+      >
+        {children}
+      </span>
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <span
+            ref={floatingRef}
+            id={tipId}
+            role="tooltip"
+            style={style}
+            className="fixed z-ds-tooltip max-w-60 whitespace-normal break-words rounded-ds-sm border border-ds-line-strong bg-ds-panel-2 px-2.5 py-1.5 text-xs text-ds-text-1 shadow-ds-popover pointer-events-none"
+          >
+            {content}
+          </span>,
+          document.body,
+        )}
+    </>
   );
 }

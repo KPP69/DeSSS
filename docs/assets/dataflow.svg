@@ -1,77 +1,152 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="DeSSS 行情与实时盘口数据流图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 428" width="960" height="428" role="img" aria-labelledby="dataflow-title dataflow-desc">
+  <title id="dataflow-title">DeSSS 行情与盘口双通道数据流</title>
+  <desc id="dataflow-desc">展示 DeSSS 两条并行行情管道：REST 批量报价预热经 MarketCatalog 与 SQLite 实现小于 8ms 的内存搜索；公有 WebSocket 经 RealtimeEngine 与 EventBus 零延迟直达策略内核，并按 33ms 合并推送至前端。</desc>
   <defs>
     <style>
-      .bg { fill: #ffffff; }
-      .title { font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
-      .box-title { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .box-sub { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #475569; }
-      .edge { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #64748b; }
-      .card-src { fill: #f8fafc; stroke: #c4b5fd; stroke-width: 1.25; rx: 8; }
-      .card-core { fill: #ffffff; stroke: #6ee7b7; stroke-width: 1.25; rx: 8; }
-      .card-ui { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.25; rx: 8; }
-      .card-db { fill: #fffbeb; stroke: #fcd34d; stroke-width: 1.25; rx: 8; }
-      .line { stroke: #94a3b8; stroke-width: 1.25; fill: none; }
+      .eyebrow { font: 600 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #6b7280; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #14171f; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #4b5563; }
+      .node-title { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #14171f; }
+      .node-sub { font: 400 11px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; fill: #4b5563; }
+      .tag-text { font: 600 9.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.06em; fill: #4b5563; }
+      .tag-text-accent { font: 600 9.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.06em; fill: #9a3412; }
+      .edge-label { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #4b5563; }
+      .edge-label-accent { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #c2410c; }
+      .edge-label-link { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #1d4ed8; }
+      .boundary-text { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #6b7280; }
+      .legend-text { font: 500 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; fill: #6b7280; }
     </style>
-    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    <pattern id="dataflow-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.8" fill="#e2e4e9"/>
+    </pattern>
+    <marker id="dataflow-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#4b5563"/>
+    </marker>
+    <marker id="dataflow-arr-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#c2410c"/>
+    </marker>
+    <marker id="dataflow-arr-link" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#1d4ed8"/>
     </marker>
   </defs>
 
-  <rect class="bg" width="960" height="280" rx="12"/>
-  <text x="32" y="34" class="title">行情与盘口双通道数据流</text>
-  <text x="32" y="52" class="subtitle">目录与报价走 REST 预热（内存检索 &lt;8ms）· 实时盘口走公有 WS（策略零延迟直读 · 前端 33ms 合并）</text>
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="427" rx="8" fill="#fafaf8" stroke="#e2e4e9" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="426" rx="8" fill="url(#dataflow-dots)" opacity="0.55"/>
 
-  <!-- Row 1: REST Catalog -->
-  <rect x="32" y="76" width="196" height="56" class="card-src"/>
-  <text x="48" y="99" class="box-title">6 所批量 REST</text>
-  <text x="48" y="117" class="box-sub">10s 报价预热 · 12h 目录</text>
+  <!-- Header -->
+  <text x="36" y="38" class="eyebrow">DATA FLOW · DUAL-CHANNEL MARKET PIPELINE</text>
+  <text x="36" y="64" class="title">行情与盘口双通道数据流</text>
+  <text x="36" y="84" class="subtitle">目录与报价走 REST 预热（内存检索 &lt;8ms）· 实时盘口走公有 WS（策略零延迟直读 · 前端 33ms 合并）</text>
 
-  <line x1="228" y1="104" x2="284" y2="104" class="line" marker-end="url(#arr)"/>
+  <!-- Connectors (drawn behind boxes) -->
+  <g>
+    <line x1="212" y1="148" x2="260" y2="148" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#dataflow-arr-link)"/>
+    <line x1="456" y1="148" x2="516" y2="148" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#dataflow-arr-muted)"/>
+    <path d="M 360 184 L 360 212 Q 360 220 368 220 L 784 220 Q 792 220 792 212 L 792 188" fill="none" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#dataflow-arr-link)"/>
+    <line x1="212" y1="332" x2="260" y2="332" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#dataflow-arr-link)"/>
+    <line x1="456" y1="332" x2="516" y2="332" stroke="#c2410c" stroke-width="1.75" marker-end="url(#dataflow-arr-accent)"/>
+    <line x1="684" y1="332" x2="744" y2="332" stroke="#c2410c" stroke-width="1.75" marker-end="url(#dataflow-arr-accent)"/>
+    <path d="M 602 296 L 602 264 Q 602 256 610 256 L 860 256 Q 868 256 868 248 L 868 188" fill="none" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#dataflow-arr-muted)"/>
+  </g>
 
-  <rect x="288" y="76" width="196" height="56" class="card-core"/>
-  <text x="304" y="99" class="box-title">MarketCatalog</text>
-  <text x="304" y="117" class="box-sub">内存 O(1) get_exact</text>
+  <!-- Connector Labels (opaque masks) -->
+  <g>
+    <rect x="464" y="122" width="48" height="18" rx="3" fill="#fafaf8"/>
+    <text x="488" y="134.5" text-anchor="middle" class="edge-label">落盘</text>
+  </g>
+  <g>
+    <rect x="488" y="194" width="168" height="18" rx="3" fill="#fafaf8"/>
+    <text x="572" y="206.5" text-anchor="middle" class="edge-label-link">内存零网络检索 (&lt;8ms)</text>
+  </g>
+  <g>
+    <rect x="656" y="264" width="164" height="18" rx="3" fill="#fafaf8"/>
+    <text x="738" y="276.5" text-anchor="middle" class="edge-label">33ms 合并 (30fps)</text>
+  </g>
+  <g>
+    <rect x="688" y="306" width="56" height="18" rx="3" fill="#fafaf8"/>
+    <text x="716" y="318.5" text-anchor="middle" class="edge-label-accent">零延迟</text>
+  </g>
 
-  <line x1="484" y1="104" x2="544" y2="104" class="line" marker-end="url(#arr)"/>
-  <text x="514" y="96" text-anchor="middle" class="edge">落盘</text>
+  <!-- Nodes (8 total, max 9) -->
+  <g>
+    <rect x="36" y="112" width="176" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="112" width="176" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="52" y="124" width="96" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="58" y="135.5" class="tag-text">REST SOURCE</text>
+    <text x="52" y="154" class="node-title">6 所批量 REST</text>
+    <text x="52" y="172" class="node-sub">10s 报价 · 12h 目录</text>
+  </g>
+  <g>
+    <rect x="264" y="112" width="192" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="264" y="112" width="192" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="280" y="124" width="92" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="286" y="135.5" class="tag-text">WARM CACHE</text>
+    <text x="280" y="154" class="node-title">MarketCatalog</text>
+    <text x="280" y="172" class="node-sub">内存 O(1) get_exact</text>
+  </g>
+  <g>
+    <rect x="520" y="112" width="164" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="520" y="112" width="164" height="72" rx="6" fill="#f3f4f6" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="536" y="124" width="76" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="542" y="135.5" class="tag-text">STORAGE</text>
+    <text x="536" y="154" class="node-title">SQLite WAL</text>
+    <text x="536" y="172" class="node-sub">./data · instruments</text>
+  </g>
+  <g>
+    <rect x="748" y="112" width="176" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="748" y="112" width="176" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="764" y="124" width="80" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="770" y="135.5" class="tag-text">FRONTEND</text>
+    <text x="764" y="154" class="node-title">前端 UI</text>
+    <text x="764" y="172" class="node-sub">DataPage · Trading</text>
+  </g>
+  <g>
+    <rect x="36" y="296" width="176" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="296" width="176" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="52" y="308" width="84" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="58" y="319.5" class="tag-text">WS STREAM</text>
+    <text x="52" y="338" class="node-title">6 所公有 WS</text>
+    <text x="52" y="356" class="node-sub">实时 L2 盘口帧</text>
+  </g>
+  <g>
+    <rect x="264" y="296" width="192" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="264" y="296" width="192" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="280" y="308" width="84" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="286" y="319.5" class="tag-text">WS ENGINE</text>
+    <text x="280" y="338" class="node-title">RealtimeEngine</text>
+    <text x="280" y="356" class="node-sub">ui ∪ owners(pinned)</text>
+  </g>
+  <g>
+    <rect x="520" y="296" width="164" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="520" y="296" width="164" height="72" rx="6" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <rect x="536" y="308" width="76" height="16" rx="2" fill="#ffedd5"/>
+    <text x="542" y="319.5" class="tag-text-accent">HOT BUS</text>
+    <text x="536" y="338" class="node-title">EventBus</text>
+    <text x="536" y="356" class="node-sub">Arc&lt;OrderBook&gt;</text>
+  </g>
+  <g>
+    <rect x="748" y="296" width="176" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="748" y="296" width="176" height="72" rx="6" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <rect x="764" y="308" width="56" height="16" rx="2" fill="#ffedd5"/>
+    <text x="770" y="319.5" class="tag-text-accent">CORE</text>
+    <text x="764" y="338" class="node-title">策略 / 执行内核</text>
+    <text x="764" y="356" class="node-sub">O(1) get_book</text>
+  </g>
 
-  <rect x="548" y="76" width="150" height="56" class="card-db"/>
-  <text x="564" y="99" class="box-title">SQLite WAL</text>
-  <text x="564" y="117" class="box-sub">instruments</text>
+  <!-- Legend -->
+  <line x1="36" y1="384" x2="924" y2="384" stroke="#d8dce3" stroke-width="1"/>
+  <g transform="translate(36, 398)">
+    <rect x="0" y="0" width="12" height="12" rx="2" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <text x="18" y="10" class="legend-text">零延迟策略热路径</text>
 
-  <path d="M 386 132 L 386 150 L 748 150 L 748 122 L 758 122" class="line" marker-end="url(#arr)"/>
-  <text x="568" y="146" text-anchor="middle" class="edge">内存零网络检索 (&lt;8ms)</text>
+    <line x1="168" y1="6" x2="192" y2="6" stroke="#1d4ed8" stroke-width="1.5"/>
+    <text x="200" y="10" class="legend-text">行情输入 / 内存检索</text>
 
-  <rect x="762" y="76" width="166" height="56" class="card-ui"/>
-  <text x="778" y="99" class="box-title">前端 UI</text>
-  <text x="778" y="117" class="box-sub">DataPage · Trading</text>
+    <line x1="364" y1="6" x2="388" y2="6" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4"/>
+    <text x="396" y="10" class="legend-text">33ms UI 合并 / 离线落盘</text>
 
-  <!-- Row 2: WS OrderBook -->
-  <rect x="32" y="184" width="196" height="56" class="card-src"/>
-  <text x="48" y="207" class="box-title">6 所公有 WS</text>
-  <text x="48" y="225" class="box-sub">实时 L2 盘口帧</text>
-
-  <line x1="228" y1="212" x2="284" y2="212" class="line" marker-end="url(#arr)"/>
-
-  <rect x="288" y="184" width="196" height="56" class="card-core"/>
-  <text x="304" y="207" class="box-title">RealtimeEngine</text>
-  <text x="304" y="225" class="box-sub">ui ∪ owners(pinned)</text>
-
-  <line x1="484" y1="212" x2="544" y2="212" class="line" marker-end="url(#arr)"/>
-
-  <rect x="548" y="184" width="150" height="56" class="card-core"/>
-  <text x="564" y="207" class="box-title">EventBus</text>
-  <text x="564" y="225" class="box-sub">Arc&lt;OrderBook&gt;</text>
-
-  <!-- Bus -> Strategy & Bus -> UI -->
-  <line x1="698" y1="212" x2="758" y2="212" class="line" marker-end="url(#arr)"/>
-  <text x="728" y="204" text-anchor="middle" class="edge">零延迟</text>
-
-  <rect x="762" y="184" width="166" height="56" class="card-core"/>
-  <text x="778" y="207" class="box-title">策略 / 执行内核</text>
-  <text x="778" y="225" class="box-sub">O(1) get_book</text>
-
-  <path d="M 623 184 L 623 166 L 845 166 L 845 136" class="line" marker-end="url(#arr)"/>
-  <text x="734" y="162" text-anchor="middle" class="edge">33ms Latest-Wins (30fps)</text>
+    <rect x="596" y="0" width="12" height="12" rx="2" fill="#f3f4f6" stroke="#cfd4dc" stroke-width="1"/>
+    <text x="614" y="10" class="legend-text">SQLite 离线目录</text>
+  </g>
 </svg>

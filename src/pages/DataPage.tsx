@@ -2,10 +2,12 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import {
   Button,
   DataTable,
+  Icon,
   Input,
   MultiSelectDropdown,
   RefreshButton,
   SplitPair,
+  TableSkeleton,
   Tooltip,
   tdClsCompactLeft,
   tdClsCompactRight,
@@ -241,19 +243,21 @@ function marketRowNodes({
             fallbackAsk={m.askPx}
             tickSize={m.tickSize}
           />
-          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+          <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
             {m.funding1h != null || m.fundingApr != null ? (
-              <>
-                <span className={rateCls}>
-                  {m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
-                </span>
-                {" / "}
-                <span className={aprCls}>
-                  {m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
-                </span>
-              </>
+              <SplitPair
+                left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
+                right={m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
+                leftClassName={rateCls}
+                rightClassName={aprCls}
+              />
             ) : (
-              <span className="text-ds-text-3">—</span>
+              <SplitPair
+                left="—"
+                right="—"
+                leftClassName="text-ds-text-3"
+                rightClassName="text-ds-text-3"
+              />
             )}
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
@@ -368,9 +372,10 @@ export default function DataPage() {
       variant="ghost"
       size="sm"
       onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
-      className="!px-1 !py-0 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
+      className="!px-1 !py-0 inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
     >
-      标记价 {priceSort === "desc" ? "↓" : "↑"}
+      <span>标记价</span>
+      <Icon name={priceSort === "desc" ? "arrow-down" : "arrow-up"} size={12} />
     </Button>,
     "买/卖",
     "资金费 / 年化",
@@ -410,7 +415,7 @@ export default function DataPage() {
       {!searched && !searching ? (
         <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>
       ) : searching && results.length === 0 ? (
-        <PageState loading loadingText="搜索中…" />
+        <TableSkeleton rows={6} cols={6} colWidths={COL_WIDTHS} />
       ) : notReady ? (
         <PageState empty>目录未就绪，正在拉取…</PageState>
       ) : searchError ? (

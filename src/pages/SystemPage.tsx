@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Button, Input } from "../components/ui";
-import PageState from "../components/PageState";
+import { Button, Input, Skeleton } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
 import { fmtTime } from "../lib/format";
@@ -10,7 +9,7 @@ import { useAppStore } from "../store/useAppStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const CARD = "bg-ds-panel border border-ds-line rounded-[10px] shadow-card p-4";
+const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
 
 export default function SystemPage() {
   const proxy = useInvoke(() => api.getProxy(), []);
@@ -79,15 +78,23 @@ export default function SystemPage() {
         </div>
         {proxy.loading && !proxy.data ? (
           <div className="mt-2">
-            <PageState loading loadingText="加载代理设置…" />
+            <Skeleton className="h-4 w-48" />
           </div>
         ) : proxy.error && !proxy.data ? (
-          <div className="mt-2">
-            <PageState error={`代理设置加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
+          <div className="mt-2 flex items-center gap-2 text-xs text-ds-down">
+            <span>代理设置加载失败：{proxy.error}</span>
+            <Button variant="ghost" size="sm" onClick={() => proxy.refresh()}>
+              重试
+            </Button>
           </div>
         ) : proxy.data ? (
-          <div className="text-xs text-ds-text-3 mt-2 num">
-            当前生效：{proxy.data.effective ?? "未使用代理（直连）"}
+          <div className="text-xs text-ds-text-3 mt-2">
+            当前生效：
+            {proxy.data.effective ? (
+              <span className="num">{proxy.data.effective}</span>
+            ) : (
+              "未使用代理（直连）"
+            )}
           </div>
         ) : null}
       </div>
@@ -98,28 +105,41 @@ export default function SystemPage() {
           品种目录落库保存，搜索不走网络；后台每 12 小时刷新一次。
         </div>
         {catalog.loading && !catalog.data ? (
-          <PageState loading loadingText="加载中…" />
+          <div className="space-y-2 py-1">
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-5/6" />
+            <Skeleton className="h-4 w-2/3" />
+          </div>
         ) : catalog.error && !catalog.data ? (
-          <PageState error={`目录状态加载失败：${catalog.error}`} onRetry={() => catalog.refresh()} />
+          <div className="flex items-center gap-2 text-xs text-ds-down">
+            <span>目录状态加载失败：{catalog.error}</span>
+            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+              重试
+            </Button>
+          </div>
         ) : catalog.data ? (
           <>
             <div className="text-[13px] text-ds-text-2 leading-relaxed space-y-1">
               {catalog.data.venues.map((v) => (
                 <div key={v.exchangeId} className="flex justify-between gap-2">
                   <span>{venueName(v.exchangeId)}</span>
-                  <span className="num">
-                    {v.rows} 个品种 ·{" "}
-                    {v.error
-                      ? "刷新失败"
-                      : v.updatedAt == null
-                        ? "未就绪"
-                        : `更新于 ${fmtTime(v.updatedAt)}`}
+                  <span>
+                    <span className="num">{v.rows}</span> 个品种 ·{" "}
+                    {v.error ? (
+                      "刷新失败"
+                    ) : v.updatedAt == null ? (
+                      "未就绪"
+                    ) : (
+                      <>
+                        更新于 <span className="num">{fmtTime(v.updatedAt)}</span>
+                      </>
+                    )}
                   </span>
                 </div>
               ))}
             </div>
-            <div className="text-xs text-ds-text-3 mt-3 num break-all">
-              数据目录：{catalog.data.dataDir}
+            <div className="text-xs text-ds-text-3 mt-3 break-all">
+              数据目录：<span className="num">{catalog.data.dataDir}</span>
             </div>
             <Button
               variant="secondary"
@@ -145,19 +165,24 @@ export default function SystemPage() {
               <span className="num">v{appInfo.version}</span>
               {appInfo.portable ? " · Portable" : ""}
             </div>
-            <div className="text-xs text-ds-text-3 num break-all">
-              数据库：{appInfo.dbPath}
+            <div className="text-xs text-ds-text-3 break-all">
+              数据库：<span className="num">{appInfo.dbPath}</span>
             </div>
           </div>
         )}
         {catalog.loading && !catalog.data ? (
-          <PageState loading loadingText="加载中…" />
+          <Skeleton className="h-4 w-56" />
         ) : catalog.error && !catalog.data ? (
-          <PageState error={`目录状态加载失败：${catalog.error}`} onRetry={() => catalog.refresh()} />
+          <div className="flex items-center gap-2 text-xs text-ds-down">
+            <span>目录状态加载失败：{catalog.error}</span>
+            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+              重试
+            </Button>
+          </div>
         ) : catalog.data ? (
           <>
-            <div className="text-xs text-ds-text-3 num break-all">
-              日志目录：{catalog.data.logDir}
+            <div className="text-xs text-ds-text-3 break-all">
+              日志目录：<span className="num">{catalog.data.logDir}</span>
             </div>
             <Button
               variant="secondary"

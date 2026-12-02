@@ -1,6 +1,6 @@
 # DeSSS Rust 后端工程文档
 
-> 对应分支 `test`（Tauri v2 + Rust 2021 + Tokio + bundled SQLite `rusqlite` + `mimalloc`）。
+> 对应当前源码实现（Tauri v2 + Rust 2021 + Tokio + bundled SQLite `rusqlite` + `mimalloc` + `ring` TLS）。
 
 ---
 

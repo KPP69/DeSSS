@@ -156,9 +156,13 @@ export default function ProtectionModal({
             />
           </div>
 
-          <div className="flex items-center gap-6 text-xs text-ds-text-2 num">
-            <span>开仓价 : {fmtPrice(target.entryPrice)}</span>
-            <span>标记价 : {fmtPrice(target.markPrice)}</span>
+          <div className="flex items-center gap-6 text-xs text-ds-text-2">
+            <span>
+              开仓价：<span className="num text-ds-text-1">{fmtPrice(target.entryPrice)}</span>
+            </span>
+            <span>
+              标记价：<span className="num text-ds-text-1">{fmtPrice(target.markPrice)}</span>
+            </span>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

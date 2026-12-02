@@ -1,6 +1,6 @@
 # DeSSS 量化策略引擎文档
 
-> 对应分支 `test`（`src-tauri/src/strategy/` + `src-tauri/src/execution/maker.rs`）。  
+> 对应当前源码实现（`src-tauri/src/strategy/` + `src-tauri/src/execution/maker.rs`）。  
 > 内置 **2 个实盘永续合约跨所套利策略**，均支持 **Manual / Auto** 选币模式、统一单腿保证金与统一杠杆、连续失败自动停用、**内置孤腿平仓**以及自动回合收益记账（`strategy_records`）。
 
 ---
@@ -24,13 +24,17 @@
 | `upperBps` / `lowerBps` | `4.0` / `4.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
-| `feeABps` / `feeBBps` | `0` / `0` | A/B 腿 Taker 手续费（bps） |
+| `feeABps` / `feeBBps` | `0` / `0` | A/B 腿 Taker 手续费（bps，兼容回退旧字段 `feeBpsA` / `feeBpsB`） |
+| `tpBps` / `slBps` | `0` / `0` | 止盈 / 止损触发单距离（bps，`0` 表示不挂） |
+| `profitTargetPct` / `profitClosePct` | `0` / `100.0` | 软件侧收益率止盈目标（%，`0` 关闭）与触发时平仓比例 `(0, 100]` |
 | `inventoryScaleBps` | `10.0` | 高级：库存偏斜最大附加门槛（bps） |
-| `inventoryFloorFrac` | `0.5` | 高级：库存附加起算仓位比例 `[0, 1)` |
+| `inventoryFloorFrac` | `0.5` | 高级：库存附加起算仓位比例 `[0, 1]` |
 | `legSlippageBps` | `50.0` | 高级：开平仓 IOC 限价保护滑点（bps） |
 | `hedgeSlippageBps` | `20.0` | 高级：孤腿平仓起始滑点（bps，后续阶梯升级至 150 bps） |
 | `cooldownSec` | `0.0` | 高级：成交后冷却秒数 |
 | `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭；任意单腿失败即累计） |
+
+*(注：`StrategyInstance` 另含实例级 `recordOnly` 开关，开启后仅录盘口与溢价、不发任何下单请求。)*
 
 ---
 

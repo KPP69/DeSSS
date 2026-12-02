@@ -1,5 +1,4 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import PageState from "../PageState";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
 const VIRTUAL_THRESHOLD = 200;
@@ -150,7 +149,7 @@ export default function DataTable({
     <div
       ref={virtualized ? scrollRef : undefined}
       onScroll={virtualized ? onScroll : undefined}
-      className={`bg-ds-panel border border-ds-line rounded-[10px] shadow-card overflow-x-auto ${
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto ${
         virtualized ? "max-h-[560px] overflow-y-auto" : ""
       }`}
     >
@@ -168,7 +167,7 @@ export default function DataTable({
               <th
                 key={i}
                 className={`text-left font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
-                  virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
+                  virtualized ? "sticky top-0 bg-ds-panel z-ds-sticky" : ""
                 }`}
               >
                 {h}
@@ -190,8 +189,8 @@ export default function DataTable({
           )}
           {isEmpty && (
             <tr className="border-t border-ds-line">
-              <td colSpan={headers.length} className="px-4 py-4">
-                <PageState empty>{emptyText ?? "暂无数据"}</PageState>
+              <td colSpan={headers.length} className="py-10 px-4 text-center text-[13px] text-ds-text-3">
+                {emptyText ?? "暂无数据"}
               </td>
             </tr>
           )}

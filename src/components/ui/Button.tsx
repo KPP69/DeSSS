@@ -4,14 +4,14 @@ import Spinner from "./Spinner";
 type Variant = "primary" | "secondary" | "danger" | "ghost";
 type Size = "sm" | "md";
 
-// Controls are 32px tall (md) with 8px radius; table actions use sm (28px).
+// Controls are 32px tall (md) with 6px radius (rounded-ds-sm); table actions use sm (28px).
 // Disabled uses the disabled tokens (never just opacity, so the label
-// stays legible); focus uses the shared focus-ring token, keyboard-only
+// stays legible); focus uses the shared .ds-focus-ring utility, keyboard-only
 // (focus-visible) so mouse clicks do not draw a ring.
 // Loading keeps the label in the layout (invisible) and centers a
 // spinner over it, so the width never jumps.
 const base =
-  "relative inline-flex items-center justify-center font-medium transition-colors disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50";
+  "relative inline-flex items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:cursor-not-allowed ds-focus-ring";
 
 const variants: Record<Variant, string> = {
   primary: "bg-ds-accent text-ds-accent-contrast hover:bg-ds-accent-hover active:bg-ds-accent/80",
@@ -21,8 +21,8 @@ const variants: Record<Variant, string> = {
 };
 
 const sizes: Record<Size, string> = {
-  sm: "h-7 px-2.5 text-xs rounded-lg",
-  md: "h-8 px-3.5 text-[13px] rounded-lg",
+  sm: "h-7 px-2.5 text-xs rounded-ds-sm",
+  md: "h-8 px-3.5 text-[13px] rounded-ds-sm",
 };
 
 export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> & {

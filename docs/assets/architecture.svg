@@ -1,103 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="DeSSS 四层单向技术架构图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 628" width="960" height="628" role="img" aria-labelledby="architecture-title architecture-desc">
+  <title id="architecture-title">DeSSS v3.2 四层单向架构</title>
+  <desc id="architecture-desc">展示 DeSSS v3.2 前端展示层、Tauri v2 IPC 边界、Rust 策略与执行核心、6 家永续合约 DEX 适配器以及底层网络、内存总线与 SQLite 便携存储的单向架构关系。</desc>
   <defs>
     <style>
-      .bg { fill: #ffffff; }
-      .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
-      .layer-label { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; letter-spacing: 0.04em; fill: #475569; }
-      .box-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .box-sub { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #475569; }
-      .pill-text { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", sans-serif; fill: #334155; }
-      .edge-label { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #64748b; }
-      .band { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; rx: 10; }
-      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 8; }
-      .card-accent-blue { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.25; rx: 8; }
-      .card-accent-green { fill: #ffffff; stroke: #6ee7b7; stroke-width: 1.25; rx: 8; }
-      .card-accent-violet { fill: #ffffff; stroke: #c4b5fd; stroke-width: 1.25; rx: 8; }
-      .card-accent-amber { fill: #ffffff; stroke: #fcd34d; stroke-width: 1.25; rx: 8; }
-      .ipc-bar { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1; stroke-dasharray: 4 3; rx: 6; }
-      .line { stroke: #94a3b8; stroke-width: 1.25; fill: none; }
+      .eyebrow { font: 600 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #6b7280; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #14171f; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #4b5563; }
+      .node-title { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #14171f; }
+      .node-sub { font: 400 11px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; fill: #4b5563; }
+      .tag-text { font: 600 9.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.06em; fill: #4b5563; }
+      .tag-text-accent { font: 600 9.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.06em; fill: #9a3412; }
+      .edge-label { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #4b5563; }
+      .edge-label-accent { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #c2410c; }
+      .edge-label-link { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.03em; fill: #1d4ed8; }
+      .boundary-text { font: 600 10px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #6b7280; }
+      .legend-text { font: 500 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; fill: #6b7280; }
     </style>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    <pattern id="architecture-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.8" fill="#e2e4e9"/>
+    </pattern>
+    <marker id="architecture-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#4b5563"/>
+    </marker>
+    <marker id="architecture-arr-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#c2410c"/>
+    </marker>
+    <marker id="architecture-arr-link" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#1d4ed8"/>
     </marker>
   </defs>
 
   <!-- Canvas -->
-  <rect class="bg" width="960" height="540" rx="12"/>
+  <rect x="0.5" y="0.5" width="959" height="627" rx="8" fill="#fafaf8" stroke="#e2e4e9" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="626" rx="8" fill="url(#architecture-dots)" opacity="0.55"/>
 
   <!-- Header -->
-  <text x="32" y="36" class="title">DeSSS 四层单向架构</text>
-  <text x="32" y="55" class="subtitle">Tauri v2 (Rust) · React 18 · TypeScript · Zustand · SQLite WAL · 前端零直连交易所</text>
+  <text x="36" y="38" class="eyebrow">ARCHITECTURE · DESSS V3.2</text>
+  <text x="36" y="64" class="title">DeSSS 四层单向架构</text>
+  <text x="36" y="84" class="subtitle">Tauri v2 (Rust + Tokio + mimalloc) · React 18 · Zustand · SQLite WAL · 前端零直连交易所</text>
 
-  <!-- Layer 1: Frontend -->
-  <rect x="32" y="74" width="896" height="78" class="band"/>
-  <text x="48" y="94" class="layer-label">01  前端展示层 · REACT 18 + ZUSTAND + TAILWIND</text>
-  <rect x="48" y="104" width="160" height="36" class="card-accent-blue"/>
-  <text x="128" y="126" text-anchor="middle" class="box-title">账户 Account</text>
-  <rect x="224" y="104" width="160" height="36" class="card-accent-blue"/>
-  <text x="304" y="126" text-anchor="middle" class="box-title">数据 Data</text>
-  <rect x="400" y="104" width="160" height="36" class="card-accent-blue"/>
-  <text x="480" y="126" text-anchor="middle" class="box-title">交易 Trading</text>
-  <rect x="576" y="104" width="160" height="36" class="card-accent-blue"/>
-  <text x="656" y="126" text-anchor="middle" class="box-title">策略 Strategy</text>
-  <rect x="752" y="104" width="160" height="36" class="card-accent-blue"/>
-  <text x="832" y="126" text-anchor="middle" class="box-title">系统 System</text>
+  <!-- Trust Boundary -->
+  <line x1="36" y1="208" x2="924" y2="208" stroke="#d8dce3" stroke-width="1" stroke-dasharray="4,4"/>
+  <rect x="300" y="198" width="248" height="20" rx="3" fill="#fafaf8"/>
+  <text x="424" y="211.5" text-anchor="middle" class="boundary-text">TAURI V2 IPC · CSP ISOLATED</text>
 
-  <!-- IPC Boundary -->
-  <line x1="480" y1="152" x2="480" y2="174" class="line" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <rect x="180" y="176" width="600" height="30" class="ipc-bar"/>
-  <text x="480" y="195" text-anchor="middle" class="pill-text">Tauri v2 IPC 边界 · 32 个 invoke 命令 · 5 个实时事件推送（33ms 盘口合并）</text>
-  <line x1="480" y1="206" x2="480" y2="228" class="line" marker-end="url(#arrow)"/>
+  <!-- Connectors (drawn behind boxes) -->
+  <g>
+    <line x1="224" y1="176" x2="224" y2="236" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#architecture-arr-link)"/>
+    <line x1="624" y1="176" x2="624" y2="236" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#architecture-arr-link)"/>
+    <line x1="400" y1="278" x2="440" y2="278" stroke="#c2410c" stroke-width="1.75" marker-end="url(#architecture-arr-accent)"/>
+    <line x1="524" y1="316" x2="524" y2="360" stroke="#c2410c" stroke-width="1.75" marker-end="url(#architecture-arr-accent)"/>
+    <line x1="724" y1="316" x2="724" y2="360" stroke="#4b5563" stroke-width="1.5" marker-end="url(#architecture-arr-muted)"/>
+    <line x1="592" y1="400" x2="628" y2="400" stroke="#4b5563" stroke-width="1.5" marker-end="url(#architecture-arr-muted)"/>
+    <line x1="292" y1="436" x2="292" y2="480" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#architecture-arr-link)"/>
+    <line x1="340" y1="484" x2="340" y2="440" stroke="#1d4ed8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#architecture-arr-link)"/>
+    <line x1="780" y1="436" x2="780" y2="480" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#architecture-arr-muted)"/>
+    <line x1="896" y1="364" x2="896" y2="180" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#architecture-arr-muted)"/>
+  </g>
 
-  <!-- Layer 2: Strategy & Execution -->
-  <rect x="32" y="230" width="896" height="92" class="band"/>
-  <text x="48" y="250" class="layer-label">02  交易与策略内核 · RUST + TOKIO + MIMALLOC</text>
-  <rect x="48" y="260" width="410" height="48" class="card-accent-green"/>
-  <text x="64" y="280" class="box-title">策略引擎（strategy/）</text>
-  <text x="64" y="298" class="box-sub">价差均值回归 · 即时套利 · Auto 锁币 · 24h 环形中轴 · 孤腿平仓</text>
+  <!-- Connector Labels (opaque masks) -->
+  <g>
+    <rect x="232" y="182" width="76" height="18" rx="3" fill="#fafaf8"/>
+    <text x="238" y="194.5" text-anchor="start" class="edge-label-link">32 INVOKE</text>
+  </g>
+  <g>
+    <rect x="632" y="182" width="68" height="18" rx="3" fill="#fafaf8"/>
+    <text x="638" y="194.5" text-anchor="start" class="edge-label-link">手动下单</text>
+  </g>
+  <g>
+    <rect x="436" y="331" width="80" height="18" rx="3" fill="#fafaf8"/>
+    <text x="476" y="343.5" text-anchor="middle" class="edge-label-accent">单次写入</text>
+  </g>
+  <g>
+    <rect x="732" y="331" width="68" height="18" rx="3" fill="#fafaf8"/>
+    <text x="738" y="343.5" text-anchor="start" class="edge-label">订单状态</text>
+  </g>
+  <g>
+    <rect x="192" y="451" width="92" height="18" rx="3" fill="#fafaf8"/>
+    <text x="238" y="463.5" text-anchor="middle" class="edge-label-link">REST / 下单</text>
+  </g>
+  <g>
+    <rect x="348" y="451" width="68" height="18" rx="3" fill="#fafaf8"/>
+    <text x="354" y="463.5" text-anchor="start" class="edge-label-link">WS 推送</text>
+  </g>
+  <g>
+    <rect x="788" y="451" width="68" height="18" rx="3" fill="#fafaf8"/>
+    <text x="794" y="463.5" text-anchor="start" class="edge-label">异步落盘</text>
+  </g>
+  <g>
+    <rect x="822" y="269" width="66" height="18" rx="3" fill="#fafaf8"/>
+    <text x="855" y="281.5" text-anchor="middle" class="edge-label">5 EVENTS</text>
+  </g>
 
-  <line x1="458" y1="284" x2="498" y2="284" class="line" marker-end="url(#arrow)"/>
+  <!-- Nodes (7 total, max 9) -->
+  <g>
+    <rect x="36" y="104" width="888" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="104" width="888" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="52" y="116" width="112" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="58" y="127.5" class="tag-text">01 · FRONTEND</text>
+    <text x="52" y="146" class="node-title">React 18 + Zustand 前端</text>
+    <text x="52" y="164" class="node-sub">5 业务页 (账户 · 数据 · 交易 · 策略 · 系统) · 左对齐 DataTable · 前端零直连交易所</text>
+  </g>
+  <g>
+    <rect x="36" y="240" width="364" height="76" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="240" width="364" height="76" rx="6" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <rect x="52" y="252" width="112" height="16" rx="2" fill="#ffedd5"/>
+    <text x="58" y="263.5" class="tag-text-accent">02 · STRATEGY</text>
+    <text x="52" y="282" class="node-title">策略引擎  strategy/</text>
+    <text x="52" y="300" class="node-sub">均值回归 · 即时套利 · Auto 锁币 · 孤腿平仓</text>
+  </g>
+  <g>
+    <rect x="444" y="240" width="360" height="76" rx="6" fill="#fafaf8"/>
+    <rect x="444" y="240" width="360" height="76" rx="6" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <rect x="460" y="252" width="120" height="16" rx="2" fill="#ffedd5"/>
+    <text x="466" y="263.5" class="tag-text-accent">02 · EXECUTION</text>
+    <text x="460" y="282" class="node-title">执行路由  execution/</text>
+    <text x="460" y="300" class="node-sub">Decimal 对齐 · 硬守卫 · Maker Notify · 对账</text>
+  </g>
+  <g>
+    <rect x="36" y="364" width="556" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="364" width="556" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="52" y="376" width="172" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="58" y="387.5" class="tag-text">03 · PERP DEX ADAPTERS</text>
+    <text x="52" y="406" class="node-title">6 家永续合约 DEX 适配器  venues/</text>
+    <text x="52" y="424" class="node-sub">Hyperliquid · Entropy (io) · Lighter · RH Lighter · AsterDEX V3 · Arcus</text>
+  </g>
+  <g>
+    <rect x="632" y="364" width="292" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="632" y="364" width="292" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="648" y="376" width="120" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="654" y="387.5" class="tag-text">04 · STATE BUS</text>
+    <text x="648" y="406" class="node-title">内存与事件总线  bus/ · store/</text>
+    <text x="648" y="424" class="node-sub">EventBus · OrderStore · Catalog · Sync</text>
+  </g>
+  <g>
+    <rect x="36" y="484" width="556" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="36" y="484" width="556" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="52" y="496" width="104" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="58" y="507.5" class="tag-text">04 · NETWORK</text>
+    <text x="52" y="526" class="node-title">网络与实时流  net/ · realtime</text>
+    <text x="52" y="544" class="node-sub">ring TLS · HTTP/2 保活 · Owner 幂等 WS · 代理热重置</text>
+  </g>
+  <g>
+    <rect x="632" y="484" width="292" height="72" rx="6" fill="#fafaf8"/>
+    <rect x="632" y="484" width="292" height="72" rx="6" fill="#f3f4f6" stroke="#cfd4dc" stroke-width="1"/>
+    <rect x="648" y="496" width="104" height="16" rx="2" fill="#f1f3f5"/>
+    <text x="654" y="507.5" class="tag-text">04 · STORAGE</text>
+    <text x="648" y="526" class="node-title">便携持久化  ./data</text>
+    <text x="648" y="544" class="node-sub">SQLite WAL (6 表) · AES-256-GCM Vault</text>
+  </g>
 
-  <rect x="502" y="260" width="410" height="48" class="card-accent-green"/>
-  <text x="518" y="280" class="box-title">执行路由（execution/）</text>
-  <text x="518" y="298" class="box-sub">Decimal 方向对齐 · 硬安全守卫 · Maker Notify (&lt;0.1ms) · 挂单对账</text>
+  <!-- Legend -->
+  <line x1="36" y1="572" x2="924" y2="572" stroke="#d8dce3" stroke-width="1"/>
+  <g transform="translate(36, 588)">
+    <rect x="0" y="0" width="12" height="12" rx="2" fill="#fff7ed" stroke="#dd571c" stroke-width="1.5"/>
+    <text x="18" y="10" class="legend-text">核心策略 / 执行 (Rust + Tokio + mimalloc)</text>
 
-  <!-- Arrow L2 -> L3 -->
-  <line x1="480" y1="322" x2="480" y2="344" class="line" marker-end="url(#arrow)"/>
+    <line x1="316" y1="6" x2="340" y2="6" stroke="#1d4ed8" stroke-width="1.5"/>
+    <text x="348" y="10" class="legend-text">IPC / 网络调用</text>
 
-  <!-- Layer 3: 6 Venues -->
-  <rect x="32" y="346" width="896" height="72" class="band"/>
-  <text x="48" y="366" class="layer-label">03  交易所插件层 · 6 家永续合约 DEX（开平仓 · 原生止盈止损 · 调杠杆全支持）</text>
-  <rect x="48" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="115" y="395" text-anchor="middle" class="pill-text">Hyperliquid</text>
-  <rect x="194" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="261" y="395" text-anchor="middle" class="pill-text">Entropy (io)</text>
-  <rect x="340" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="407" y="395" text-anchor="middle" class="pill-text">Lighter</text>
-  <rect x="486" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="553" y="395" text-anchor="middle" class="pill-text">RH Lighter</text>
-  <rect x="632" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="699" y="395" text-anchor="middle" class="pill-text">AsterDEX V3</text>
-  <rect x="778" y="376" width="134" height="30" class="card-accent-violet"/>
-  <text x="845" y="395" text-anchor="middle" class="pill-text">Arcus</text>
+    <line x1="464" y1="6" x2="488" y2="6" stroke="#4b5563" stroke-width="1.5" stroke-dasharray="5,4"/>
+    <text x="496" y="10" class="legend-text">异步推送 / 落盘</text>
 
-  <!-- Arrow L3 -> L4 -->
-  <line x1="480" y1="418" x2="480" y2="438" class="line" marker-end="url(#arrow)"/>
-
-  <!-- Layer 4: Infra & Storage -->
-  <rect x="32" y="440" width="896" height="80" class="band"/>
-  <text x="48" y="460" class="layer-label">04  基础设施与便携持久化 · ./DATA</text>
-
-  <rect x="48" y="470" width="276" height="38" class="card-accent-amber"/>
-  <text x="64" y="486" class="box-title">网络与实时流（net/ · realtime）</text>
-  <text x="64" y="501" class="box-sub">HTTP/2 保活 · ring TLS · Owner 幂等 WS</text>
-
-  <rect x="342" y="470" width="276" height="38" class="card-accent-amber"/>
-  <text x="358" y="486" class="box-title">内存与事件总线（bus/ · store/）</text>
-  <text x="358" y="501" class="box-sub">EventBus · OrderStore · Catalog · Sync</text>
-
-  <rect x="636" y="470" width="276" height="38" class="card-accent-amber"/>
-  <text x="652" y="486" class="box-title">便携持久化（SQLite · Vault）</text>
-  <text x="652" y="501" class="box-sub">WAL 6 表 · 异步写线程 · AES-256-GCM</text>
+    <rect x="624" y="0" width="12" height="12" rx="2" fill="#f3f4f6" stroke="#cfd4dc" stroke-width="1"/>
+    <text x="642" y="10" class="legend-text">本地便携存储 (./data)</text>
+  </g>
 </svg>

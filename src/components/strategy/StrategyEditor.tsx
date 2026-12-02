@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
+  Icon,
   Input,
   SegmentedControl,
   SelectDropdown,
@@ -174,7 +175,7 @@ export default function StrategyEditor({
   );
 
   return (
-    <div className="rounded-[10px] border border-ds-line bg-ds-panel p-5 shadow-card">
+    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-5 shadow-ds-card">
       {/* Header: strategy kind + manual/auto toggle + back to list */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-5 border-b border-ds-line">
         <div className="flex items-center gap-3">
@@ -253,8 +254,8 @@ export default function StrategyEditor({
               <div className="flex items-center gap-2 h-8">
                 <Badge tone="info" size="md">自动选择最优标的</Badge>
                 {instance?.activeSymbol && (
-                  <span className="text-xs text-ds-text-2 num">
-                    当前锁定：{displaySymbol(instance.activeSymbol)}
+                  <span className="text-xs text-ds-text-2">
+                    当前锁定：<span className="num">{displaySymbol(instance.activeSymbol)}</span>
                   </span>
                 )}
               </div>
@@ -281,7 +282,7 @@ export default function StrategyEditor({
           </div>
 
           {/* Permanent 2-row Info Box — always rendered so layout never jumps */}
-          <div className="rounded-lg border border-ds-line bg-ds-panel-2/60 p-3 text-xs">
+          <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-2.5 text-xs">
             <div className="grid grid-cols-4 gap-2 text-ds-text-3 pb-1.5 border-b border-ds-line/70">
               <span>交易所</span>
               <span>账户</span>
@@ -396,10 +397,16 @@ export default function StrategyEditor({
             <Button
               variant="ghost"
               size="sm"
+              aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
-              className="!px-0 text-xs text-ds-text-2 hover:text-ds-text-1"
+              className="!px-0 inline-flex items-center gap-1 text-xs text-ds-text-2 hover:text-ds-text-1"
             >
-              高级参数 {showAdvanced ? "▴" : "▾"}
+              <span>高级参数</span>
+              <Icon
+                name="chevron-down"
+                size={14}
+                className={`transition-transform duration-ds-fast ease-ds-out ${showAdvanced ? "rotate-180" : ""}`}
+              />
             </Button>
             {showAdvanced && (
               <div className="mt-3 grid grid-cols-2 gap-3">
@@ -512,7 +519,7 @@ export default function StrategyEditor({
           </div>
 
           {formWarning && (
-            <div className="rounded-lg border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
+            <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
               {formWarning}
             </div>
           )}

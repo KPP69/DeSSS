@@ -1,22 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import Icon from "./Icon";
+import { useFloatingPosition } from "./useFloatingPosition";
 
 export type SelectOption = { value: string; label: string };
 
-type Pos = { top: number; left: number; width: number };
-
 /**
- * Dropdown rendered through a React Portal on document.body, positioned
- * with position:fixed from the trigger's bounding rect. The option list
- * scrolls independently (max-h-56 + overflow-y-auto) and can never stretch
- * or be clipped by an ancestor's overflow. Supports mouse, outside-click
- * close, Esc, and ArrowUp/ArrowDown + Enter keyboard selection. While
- * open, its position tracks window scroll/resize. Highlight uses the
- * hover token; the selected option uses accent-soft/10. Options are
- * arrow-key navigated (tabIndex -1); the trigger holds the tab stop.
- *
- * When `disabled`, the trigger is greyed out and cannot open (used for the
- * locked exchange selector in edit mode).
+ * Portal-mounted SelectDropdown with automatic viewport collision flip,
+ * `z-ds-popover`, rotating `chevron-down` Icon, `error` state, and disabled tokens.
  */
 export default function SelectDropdown({
   options,
@@ -24,35 +15,40 @@ export default function SelectDropdown({
   onChange,
   disabled = false,
   placeholder = "请选择",
+  error,
 }: {
   options: SelectOption[];
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
   placeholder?: string;
+  error?: string;
 }) {
+  const errId = useId();
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<Pos>({ top: 0, left: 0, width: 0 });
   const [highlight, setHighlight] = useState(0);
 
   const selected = options.find((o) => o.value === value);
 
-  const updatePos = useCallback(() => {
-    const rect = btnRef.current?.getBoundingClientRect();
-    if (rect) setPos({ top: rect.bottom + 4, left: rect.left, width: rect.width });
-  }, []);
-
   const openMenu = useCallback(() => {
     if (disabled) return;
-    updatePos();
     const idx = options.findIndex((o) => o.value === value);
     setHighlight(idx >= 0 ? idx : 0);
     setOpen(true);
-  }, [disabled, options, value, updatePos]);
+  }, [disabled, options, value]);
 
   const close = useCallback(() => setOpen(false), []);
+
+  const { style } = useFloatingPosition({
+    open,
+    triggerRef: btnRef,
+    floatingRef: menuRef,
+    placement: "bottom-start",
+    offset: 4,
+    matchWidth: true,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -65,15 +61,11 @@ export default function SelectDropdown({
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKey);
-    window.addEventListener("resize", updatePos);
-    window.addEventListener("scroll", updatePos, true);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", updatePos);
-      window.removeEventListener("scroll", updatePos, true);
     };
-  }, [open, close, updatePos]);
+  }, [open, close]);
 
   const onTriggerKey = (e: React.KeyboardEvent) => {
     if (disabled) return;
@@ -100,7 +92,7 @@ export default function SelectDropdown({
   };
 
   return (
-    <>
+    <span className="block">
       <button
         ref={btnRef}
         type="button"
@@ -109,23 +101,43 @@ export default function SelectDropdown({
         onKeyDown={onTriggerKey}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`w-full h-8 px-3 rounded-lg border flex items-center justify-between gap-2 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50 ${
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${
           disabled
-            ? "bg-ds-panel/50 border-ds-control-line text-ds-text-3 cursor-not-allowed"
-            : "bg-ds-panel border-ds-control-line text-ds-text-1 hover:border-ds-text-3"
+            ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
+            : error
+              ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
+              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
         }`}
       >
-        <span className="truncate">{selected?.label ?? placeholder}</span>
-        {!disabled && <span className="shrink-0 text-ds-text-3">▾</span>}
+        <span className={`truncate ${selected ? "" : "text-ds-text-3"}`}>
+          {selected?.label ?? placeholder}
+        </span>
+        {!disabled && (
+          <Icon
+            name="chevron-down"
+            size={14}
+            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${
+              open ? "rotate-180" : ""
+            }`}
+          />
+        )}
       </button>
+      {error && (
+        <span id={errId} className="mt-1 block text-xs text-ds-down">
+          {error}
+        </span>
+      )}
       {open &&
         !disabled &&
+        typeof document !== "undefined" &&
         createPortal(
           <div
             ref={menuRef}
             role="listbox"
-            className="fixed z-[9999] max-h-56 overflow-y-auto bg-ds-panel-2 border border-ds-line rounded shadow-2xl py-1"
-            style={{ top: pos.top, left: pos.left, width: pos.width }}
+            style={style}
+            className="fixed z-ds-popover max-h-56 overflow-y-auto bg-ds-panel-2 border border-ds-line-strong rounded-ds-md shadow-ds-popover py-1"
           >
             {options.map((o, i) => (
               <button
@@ -139,7 +151,7 @@ export default function SelectDropdown({
                   onChange(o.value);
                   close();
                 }}
-                className={`block w-full text-left px-3 py-2 text-ds-text-1 ${
+                className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
                   i === highlight
                     ? "bg-ds-hover"
                     : o.value === value
@@ -151,8 +163,8 @@ export default function SelectDropdown({
               </button>
             ))}
           </div>,
-          document.body
+          document.body,
         )}
-    </>
+    </span>
   );
 }

@@ -8,6 +8,7 @@ import {
   DataTable,
   RefreshButton,
   StatCard,
+  TableSkeleton,
   Tooltip,
   tdClsCompact,
   tdClsCompactLeft,
@@ -39,6 +40,7 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
 };
 
 const HEADERS = ["名称", "交易所", "标识", "状态", "权益", "可用", "操作"];
+const COL_WIDTHS = ["10%", "13%", "15%", "14%", "13%", "13%", "22%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -176,7 +178,7 @@ export default function AccountPage() {
 
   const body =
     loading && accounts.length === 0 ? (
-      <PageState loading loadingText="加载账户…" />
+      <TableSkeleton rows={5} cols={HEADERS.length} colWidths={COL_WIDTHS} />
     ) : listError && accounts.length === 0 ? (
       <PageState error={`账户列表加载失败：${listError}`} onRetry={() => void fetchAll()} />
     ) : accounts.length === 0 ? (
@@ -212,7 +214,7 @@ export default function AccountPage() {
         <DataTable
           headers={HEADERS}
           minWidth={760}
-          colWidths={["10%", "13%", "15%", "14%", "13%", "13%", "22%"]}
+          colWidths={COL_WIDTHS}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
