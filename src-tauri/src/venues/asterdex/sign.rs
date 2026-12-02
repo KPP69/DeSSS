@@ -49,23 +49,34 @@ pub(crate) fn eip712_digest(msg: &str) -> [u8; 32] {
     keccak256(&d)
 }
 
-/// Decode an agent private key (64 hex chars, optional 0x prefix).
+/// Decode and validate an agent private key (64 hex chars, optional 0x prefix,
+/// and a valid non-zero secp256k1 scalar < N) (N7).
 pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
     let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     let bytes =
         hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
-    bytes
+    let arr: [u8; 32] = bytes
         .try_into()
-        .map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())
+        .map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    k256::ecdsa::SigningKey::from_bytes((&arr[..]).into())
+        .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
+    Ok(arr)
 }
 
 /// Ethereum address of an agent private key (lowercase, no checksum).
-pub fn address_from_secret(secret: &[u8; 32]) -> String {
+/// Returns `Err` instead of panicking if the 32 bytes are not a valid secp256k1 scalar (N7).
+pub fn try_address_from_secret(secret: &[u8; 32]) -> Result<String, String> {
     let sk = k256::ecdsa::SigningKey::from_bytes((&secret[..]).into())
-        .expect("a validated 32-byte secret is a valid key");
+        .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
     let pt = sk.verifying_key().to_encoded_point(false);
     let hash = keccak256(&pt.as_bytes()[1..]);
-    format!("0x{}", hex::encode(&hash[12..]))
+    Ok(format!("0x{}", hex::encode(&hash[12..])))
+}
+
+/// Ethereum address of a validated agent private key (lowercase, no checksum).
+#[cfg(test)]
+pub fn address_from_secret(secret: &[u8; 32]) -> String {
+    try_address_from_secret(secret).expect("test secret must be valid secp256k1 scalar")
 }
 
 /// Sign a V3 parameter string with the agent private key.

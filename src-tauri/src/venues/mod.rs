@@ -254,6 +254,21 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> VenueResult<()> {
         Err(VenueError::Unsupported("set_leverage"))
     }
+    /// True when `symbol` on this venue is isolated-only (Entropy HIP-3 or
+    /// Hyperliquid main-dex `onlyIsolated` coins) (N36/N37).
+    async fn is_isolated_symbol(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// Add (`delta_usd > 0`) or remove (`delta_usd < 0`) isolated margin on an
+    /// open isolated position (Hyperliquid/Entropy `updateIsolatedMargin`) (N37).
+    async fn update_isolated_margin(
+        &self,
+        _symbol: &str,
+        _is_buy: bool,
+        _delta_usd: f64,
+    ) -> VenueResult<()> {
+        Ok(())
+    }
     /// Long-running read loop (WS + REST polling). Default is a no-op; real
     /// adapters override it. The caller spawns it once after connect().
     async fn run(&self) {}

@@ -290,7 +290,13 @@ pub fn evaluate(
         (None, Some(ask)) => ask,
         (None, None) => 0.0,
     };
-    let per_pair = p.margin_per_leg_usd * p.leverage_a;
+    // N16a: cap per-pair notional by the tighter of both legs' leverages.
+    let eff_lev = if p.leverage_b > 0.0 {
+        p.leverage_a.min(p.leverage_b)
+    } else {
+        p.leverage_a
+    };
+    let per_pair = p.margin_per_leg_usd * eff_lev;
     let pairs_open = if per_pair > 0.0 && mid_a > 0.0 {
         net_qty.abs() * mid_a / per_pair
     } else {
@@ -367,9 +373,10 @@ pub fn evaluate(
     // (not just fees + protection), capped, step-aligned. Only clear
     // `st` once all sizing checks pass so temporary depth/min-notional
     // skips do not wipe the `persist_sec` arming timer.
+    // N16b: include inventory skew in the multi-level depth threshold.
     let required_band = match dir {
-        Dir::SellA => (p.midline_bps + p.upper_bps) / 10_000.0,
-        Dir::BuyA => (p.lower_bps - p.midline_bps) / 10_000.0,
+        Dir::SellA => (p.midline_bps + p.upper_bps + skew_sell_a) / 10_000.0,
+        Dir::BuyA => (p.lower_bps - p.midline_bps + skew_buy_a) / 10_000.0,
     };
     let fee_a = p.effective_fee_a() / 10_000.0;
     let fee_b = p.effective_fee_b() / 10_000.0;

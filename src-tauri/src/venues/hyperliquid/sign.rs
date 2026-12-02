@@ -151,6 +151,39 @@ pub(crate) fn update_leverage_action_json(asset: u32, is_cross: bool, leverage: 
     })
 }
 
+/// The `updateIsolatedMargin` L1 action (`Exchange.update_isolated_margin` in the
+/// official Python SDK): key order `type`, `asset`, `isBuy`, `ntli` (N37).
+/// `ntli` is signed micro-USD (1 USD = 1_000_000).
+pub(crate) fn update_isolated_margin_action_mp(asset: u32, is_buy: bool, ntli: i64) -> Mp<'static> {
+    Mp::Map(vec![
+        ("type", Mp::Str("updateIsolatedMargin")),
+        ("asset", Mp::UInt(asset as u64)),
+        ("isBuy", Mp::Bool(is_buy)),
+        ("ntli", Mp::Int(ntli)),
+    ])
+}
+
+pub(crate) fn update_isolated_margin_action_json(asset: u32, is_buy: bool, ntli: i64) -> Value {
+    serde_json::json!({
+        "type": "updateIsolatedMargin",
+        "asset": asset,
+        "isBuy": is_buy,
+        "ntli": ntli,
+    })
+}
+
+/// Convert a USD delta to Hyperliquid `ntli` (6-decimal integer micro-USD).
+pub(crate) fn usd_to_ntli(delta_usd: f64) -> Result<i64, String> {
+    if !delta_usd.is_finite() {
+        return Err("逐仓保证金划转金额无效".to_string());
+    }
+    let scaled = (delta_usd * 1_000_000.0).round();
+    if scaled.abs() > (i64::MAX as f64) * 0.5 {
+        return Err("逐仓保证金划转金额超出范围".to_string());
+    }
+    Ok(scaled as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,15 +3,28 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Process-wide strictly increasing microsecond nonce per agent `signer`
 /// address, so two accounts sharing the same agent wallet never collide.
 static SIGNER_NONCES: OnceLock<Mutex<HashMap<String, u128>>> = OnceLock::new();
+static SIGNER_WRITE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 
 fn signer_nonces() -> &'static Mutex<HashMap<String, u128>> {
     SIGNER_NONCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn signer_write_lock(signer: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = SIGNER_WRITE_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(signer.to_lowercase())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
 use async_trait::async_trait;

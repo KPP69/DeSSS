@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use super::sign::{
     cancel_action_json, cancel_action_mp, cancel_by_cloid_action_json, cancel_by_cloid_action_mp,
-    update_leverage_action_json, update_leverage_action_mp,
+    update_isolated_margin_action_json, update_isolated_margin_action_mp,
+    update_leverage_action_json, update_leverage_action_mp, usd_to_ntli,
 };
 use super::{AssetMeta, HyperliquidAdapter, ASSET_META_TTL};
 use crate::core::error::{VenueError, VenueResult};
@@ -415,9 +416,11 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
 }
 
 impl HyperliquidAdapter {
-    /// Resolve a catalog symbol to `(asset_index, sz_decimals)`, using the
-    /// cached meta universe (5 min TTL).
-    async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
+    /// Resolve a catalog symbol to `(asset_index, sz_decimals, only_isolated)`,
+    /// using the cached meta universe (5 min TTL) (N36).
+    async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
+        let dex = self.dex_name();
+        let dex_is_isolated = !dex.is_empty();
         {
             let cache = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = cache.as_ref() {
@@ -430,6 +433,8 @@ impl HyperliquidAdapter {
                             (
                                 m.dex_offset + i as u32,
                                 m.sz_decimals.get(i).copied().unwrap_or(0),
+                                dex_is_isolated
+                                    || m.only_isolated.get(i).copied().unwrap_or(false),
                             )
                         })
                         .ok_or_else(|| {
@@ -438,7 +443,6 @@ impl HyperliquidAdapter {
                 }
             }
         }
-        let dex = self.dex_name();
         let mut meta_body = serde_json::json!({"type": "meta"});
         if !dex.is_empty() {
             meta_body["dex"] = Value::String(dex.to_string());
@@ -457,6 +461,14 @@ impl HyperliquidAdapter {
             .map(|arr| {
                 arr.iter()
                     .map(|u| u["szDecimals"].as_u64().unwrap_or(0) as u8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let only_isolated: Vec<bool> = meta["universe"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|u| dex_is_isolated || u["onlyIsolated"].as_bool().unwrap_or(false))
                     .collect()
             })
             .unwrap_or_default();
@@ -482,22 +494,33 @@ impl HyperliquidAdapter {
                 VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析交易对"))
             })?;
         }
-        let (asset, sz_dec) = universe
+        let (asset, sz_dec, iso) = universe
             .iter()
             .position(|n| n == symbol)
-            .map(|i| (dex_offset + i as u32, sz_decimals.get(i).copied().unwrap_or(0)))
+            .map(|i| {
+                (
+                    dex_offset + i as u32,
+                    sz_decimals.get(i).copied().unwrap_or(0),
+                    only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
+                )
+            })
             .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
         *self.asset_meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
             sz_decimals,
+            only_isolated,
             dex_offset,
         });
-        Ok((asset, sz_dec))
+        Ok((asset, sz_dec, iso))
+    }
+
+    async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
+        self.resolve_asset_info(symbol).await.map(|(a, d, _)| (a, d))
     }
 
     async fn resolve_asset(&self, symbol: &str) -> Result<u32, VenueError> {
-        self.resolve_asset_with_decimals(symbol).await.map(|(a, _)| a)
+        self.resolve_asset_info(symbol).await.map(|(a, _, _)| a)
     }
 
     /// One `orderStatus` lookup. `numeric` posts the id as a JSON
@@ -642,7 +665,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
                     ))
                 }
             };
-            trigger_px_wire = decimal_to_wire(tp).map_err(VenueError::rejected)?;
+            trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", false)
+                .map_err(VenueError::rejected)?;
             OrderTypeWire::Trigger {
                 is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
@@ -805,9 +829,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
         }
         let (_secret, agent_addr) = self.signing_key()?;
-        let asset = self.resolve_asset(symbol).await?;
-        // Main dex uses cross margin; HIP-3 builder dex (e.g. Entropy `io`) uses isolated.
-        let is_cross = self.dex_name().is_empty();
+        let (asset, _sz_dec, only_isolated) = self.resolve_asset_info(symbol).await?;
+        // N36: main-dex `onlyIsolated` coins and HIP-3 builder dexes must send `isCross: false`.
+        let is_cross = !only_isolated;
         let nonce = NonceAllocator::next(&agent_addr);
         let action_mp = update_leverage_action_mp(asset, is_cross, leverage);
         let action_json = update_leverage_action_json(asset, is_cross, leverage);
@@ -820,6 +844,44 @@ impl ExchangeAdapter for HyperliquidAdapter {
             ))),
             _ => Err(VenueError::UnknownOutcome(
                 "设置杠杆响应状态无法识别".to_string(),
+            )),
+        }
+    }
+
+    async fn is_isolated_symbol(&self, symbol: &str) -> bool {
+        if !self.dex_name().is_empty() {
+            return true;
+        }
+        self.resolve_asset_info(symbol)
+            .await
+            .map(|(_, _, iso)| iso)
+            .unwrap_or(false)
+    }
+
+    async fn update_isolated_margin(
+        &self,
+        symbol: &str,
+        is_buy: bool,
+        delta_usd: f64,
+    ) -> VenueResult<()> {
+        let ntli = usd_to_ntli(delta_usd).map_err(VenueError::rejected)?;
+        if ntli == 0 {
+            return Ok(());
+        }
+        let (_secret, agent_addr) = self.signing_key()?;
+        let asset = self.resolve_asset(symbol).await?;
+        let nonce = NonceAllocator::next(&agent_addr);
+        let action_mp = update_isolated_margin_action_mp(asset, is_buy, ntli);
+        let action_json = update_isolated_margin_action_json(asset, is_buy, ntli);
+        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        match v["status"].as_str() {
+            Some("ok") => Ok(()),
+            Some("err") => Err(VenueError::rejected(format!(
+                "交易所拒绝划转逐仓保证金：{}",
+                v["response"].as_str().unwrap_or("未知原因")
+            ))),
+            _ => Err(VenueError::UnknownOutcome(
+                "划转逐仓保证金响应状态无法识别".to_string(),
             )),
         }
     }

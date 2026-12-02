@@ -83,18 +83,25 @@ pub(crate) struct WsLegs {
     pub(crate) spot: Option<Vec<SpotBalance>>,
 }
 
+/// Per-connection session timestamps (N1). Replaced wholesale on every
+/// connect/disconnect so a previous dead socket's `last_frame` can never leak
+/// into a freshly dialed session.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionState {
+    /// When the current socket was dialed, for first-frame latency and zombie grace.
+    pub(crate) connected_at: Instant,
+    /// Last account data frame received (monotonic clock).
+    pub(crate) last_frame: Option<Instant>,
+    /// Dial → first position frame, logged once per connection.
+    pub(crate) first_frame_ms: Option<u128>,
+}
+
 /// Account-WS connection state. Starts degraded: before the first WS
 /// frame the account is REST-only, and the strategy must not open on
 /// REST-only data.
 pub(crate) struct WsState {
-    /// Socket currently up.
-    pub(crate) connected: bool,
-    /// Last account data frame received (monotonic clock).
-    pub(crate) last_frame: Option<Instant>,
-    /// When the current socket was dialed, for first-frame latency.
-    pub(crate) connected_at: Option<Instant>,
-    /// Dial → first position frame, logged once per connection.
-    pub(crate) first_frame_ms: Option<u128>,
+    /// Active WS session (`None` while disconnected).
+    pub(crate) session: Option<SessionState>,
     /// True while the account data is REST fallback.
     pub(crate) degraded: bool,
 }
@@ -102,38 +109,59 @@ pub(crate) struct WsState {
 impl Default for WsState {
     fn default() -> Self {
         Self {
-            connected: false,
-            last_frame: None,
-            connected_at: None,
-            first_frame_ms: None,
+            session: None,
             degraded: true,
         }
     }
 }
 
 impl WsState {
+    pub(crate) fn on_connect(&mut self, now: Instant) {
+        self.session = Some(SessionState {
+            connected_at: now,
+            last_frame: None,
+            first_frame_ms: None,
+        });
+    }
+
+    pub(crate) fn on_frame(&mut self, now: Instant) {
+        match &mut self.session {
+            Some(s) => s.last_frame = Some(now),
+            None => {
+                self.session = Some(SessionState {
+                    connected_at: now,
+                    last_frame: Some(now),
+                    first_frame_ms: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn on_disconnect(&mut self) {
+        self.session = None;
+    }
+
     /// Degraded at `now`: socket down, or no frame for 10s. Monotonic
     /// clock only — wall-clock jumps never flip it. Pure, so tests can
     /// drive it with constructed `Instant`s.
     pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
-        if !self.connected {
+        let Some(s) = self.session else {
             return true;
-        }
-        match self.last_frame {
-            Some(t) => now.duration_since(t) >= DEGRADED_AFTER,
+        };
+        match s.last_frame {
+            Some(t) => now.saturating_duration_since(t) >= DEGRADED_AFTER,
             None => true,
         }
     }
+
     /// True when the socket has been silent for `>= SILENCE_DISCONNECT` (60s),
     /// indicating a half-open / zombie connection that must be torn down.
     pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
-        if !self.connected {
+        let Some(s) = self.session else {
             return false;
-        }
-        match self.last_frame.or(self.connected_at) {
-            Some(t) => now.duration_since(t) >= SILENCE_DISCONNECT,
-            None => false,
-        }
+        };
+        let anchor = s.last_frame.unwrap_or(s.connected_at);
+        now.saturating_duration_since(anchor) >= SILENCE_DISCONNECT
     }
 }
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
@@ -340,10 +368,7 @@ impl HyperliquidAdapter {
             .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
         {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.connected = true;
-            st.connected_at = Some(Instant::now());
-            st.last_frame = None;
-            st.first_frame_ms = None;
+            st.on_connect(Instant::now());
         }
         // Reconnect snapshot first, then the increments.
         self.poll_account().await;
@@ -476,21 +501,20 @@ impl HyperliquidAdapter {
         // First-frame instrumentation (Phase 3.3 §17): dial → frame
         // plus frame → published position, logged once per connection.
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.first_frame_ms.is_none() {
-            let connect_ms = st
-                .connected_at
-                .map(|t| recv.duration_since(t).as_millis())
-                .unwrap_or(0);
-            st.first_frame_ms = Some(connect_ms);
-            let apply_ms = recv.elapsed().as_millis();
-            drop(st);
-            self.log(
-                "info",
-                format!(
-                    "账户 {} 私有 WS 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                    self.account_id
-                ),
-            );
+        if let Some(sess) = st.session.as_mut() {
+            if sess.first_frame_ms.is_none() {
+                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
+                sess.first_frame_ms = Some(connect_ms);
+                let apply_ms = recv.elapsed().as_millis();
+                drop(st);
+                self.log(
+                    "info",
+                    format!(
+                        "账户 {} 私有 WS 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
+                        self.account_id
+                    ),
+                );
+            }
         }
     }
 
@@ -584,8 +608,7 @@ impl HyperliquidAdapter {
     fn note_ws_frame(&self) {
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         let was_degraded = st.degraded;
-        st.last_frame = Some(Instant::now());
-        st.connected = true;
+        st.on_frame(Instant::now());
         if was_degraded {
             st.degraded = false;
             drop(st);
@@ -601,9 +624,7 @@ impl HyperliquidAdapter {
     fn mark_ws_disconnected(&self) {
         {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.connected = false;
-            st.connected_at = None;
-            st.last_frame = None;
+            st.on_disconnect();
         }
         self.set_ws_degraded("WS 已断开");
     }
@@ -985,13 +1006,13 @@ mod tests {
         assert!(st.degraded);
         assert!(st.is_degraded_at(Instant::now()));
         let now = Instant::now();
-        st.connected = true;
-        st.last_frame = Some(now);
+        st.on_connect(now);
+        st.on_frame(now);
         assert!(!st.is_degraded_at(now));
         assert!(!st.is_degraded_at(now + Duration::from_secs(9)));
         assert!(st.is_degraded_at(now + Duration::from_secs(10)));
         assert!(st.is_degraded_at(now + Duration::from_secs(11)));
-        st.connected = false;
+        st.on_disconnect();
         assert!(st.is_degraded_at(now));
     }
 

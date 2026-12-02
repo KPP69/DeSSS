@@ -107,9 +107,9 @@ pub struct AsterdexAdapter {
     reconcile: Arc<ReconcileState>,
     /// Woken by `wake_sync` for an immediate out-of-cycle poll.
     wake: Arc<tokio::sync::Notify>,
-    /// Serializes EIP-712 signing + `send_write` for POST/DELETE so
-    /// concurrent writes never arrive out of nonce order.
-    pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Signer-scoped write lock shared across all accounts using the same
+    /// agent private key so concurrent writes never race on nonce ordering (N30).
+    pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AsterdexAdapter {
@@ -131,7 +131,7 @@ impl AsterdexAdapter {
             account_id,
             agent: AgentCreds {
                 user,
-                signer,
+                signer: signer.clone(),
                 secret,
             },
             http: crate::net::shared_http_client(),
@@ -149,7 +149,7 @@ impl AsterdexAdapter {
             orders,
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
-            write_lock: tokio::sync::Mutex::new(()),
+            write_lock: rest::signer_write_lock(&signer),
         }
     }
 }
@@ -232,7 +232,7 @@ impl Venue for AsterdexVenue {
             .ok_or_else(|| "保存的凭证缺少 Agent 钱包私钥".to_string())?;
         let secret = sign::decode_agent_secret(secret_hex)?;
         // The agent (signer) address is derived from the key.
-        let signer = sign::address_from_secret(&secret);
+        let signer = sign::try_address_from_secret(&secret)?;
         Ok(Arc::new(AsterdexAdapter::new_agent(
             self.id(),
             ctx.account_id.clone(),

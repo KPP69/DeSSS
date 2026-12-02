@@ -96,16 +96,26 @@ pub struct StreamKeyInput {
     pub symbol: String,
 }
 
+/// Atomic registry holding UI wanted keys, owner-scoped pinned keys, and
+/// active stream tasks under one mutex (N6: eliminates cross-lock race where
+/// `set_wanted` could abort a freshly pinned task).
+#[derive(Default)]
+struct StreamRegistry {
+    ui: HashSet<StreamKey>,
+    pinned: HashMap<StreamKey, HashSet<String>>,
+    tasks: HashMap<StreamKey, JoinHandle<()>>,
+}
+
+impl StreamRegistry {
+    fn is_wanted(&self, key: &StreamKey) -> bool {
+        self.ui.contains(key) || self.pinned.contains_key(key)
+    }
+}
+
 pub struct RealtimeEngine {
     bus: EventBus,
     catalog: Arc<MarketCatalog>,
-    /// Data-page rows, replaced wholesale by `set_wanted` (F4.4).
-    ui: Mutex<HashSet<StreamKey>>,
-    /// Strategy legs + pre-order ensures, owner-scoped (`owner` -> set) by
-    /// `ensure_wanted_for` / `release_pinned_for` / `release_all_for`, and
-    /// never removed by `set_wanted`. The running streams are ui ∪ pinned.
-    pinned: Mutex<HashMap<StreamKey, HashSet<String>>>,
-    tasks: Mutex<HashMap<StreamKey, JoinHandle<()>>>,
+    registry: Mutex<StreamRegistry>,
     /// Last accepted frame per key, in wall-clock ms.
     last_update: RwLock<HashMap<StreamKey, i64>>,
     /// Position reconciliation hook (spec §3): when a stream drops and
@@ -127,9 +137,7 @@ impl RealtimeEngine {
         Self {
             bus,
             catalog,
-            ui: Mutex::new(HashSet::new()),
-            pinned: Mutex::new(HashMap::new()),
-            tasks: Mutex::new(HashMap::new()),
+            registry: Mutex::new(StreamRegistry::default()),
             last_update: RwLock::new(HashMap::new()),
             sync,
             dropped: Mutex::new(HashSet::new()),
@@ -147,23 +155,20 @@ impl RealtimeEngine {
     pub fn set_wanted(self: &Arc<Self>, keys: Vec<StreamKey>) {
         let new_ui: HashSet<StreamKey> = keys.into_iter().collect();
         let clearing = new_ui.is_empty();
-        let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-        let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        let old_effective: HashSet<StreamKey> = ui.iter().chain(pinned.keys()).cloned().collect();
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let old_effective: HashSet<StreamKey> =
+            reg.ui.iter().chain(reg.pinned.keys()).cloned().collect();
         let new_effective: HashSet<StreamKey> =
-            new_ui.iter().chain(pinned.keys()).cloned().collect();
+            new_ui.iter().chain(reg.pinned.keys()).cloned().collect();
         let removed: Vec<StreamKey> = old_effective.difference(&new_effective).cloned().collect();
         let added: Vec<StreamKey> = new_effective.difference(&old_effective).cloned().collect();
-        *ui = new_ui;
-        drop(ui);
-        drop(pinned);
+        reg.ui = new_ui;
         if removed.is_empty() && added.is_empty() {
             return;
         }
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed_count = 0;
         for key in removed {
-            if let Some(handle) = tasks.remove(&key) {
+            if let Some(handle) = reg.tasks.remove(&key) {
                 handle.abort();
                 removed_count += 1;
                 self.bus.log(
@@ -184,8 +189,11 @@ impl RealtimeEngine {
             );
         }
         for key in added {
+            if reg.tasks.contains_key(&key) {
+                continue;
+            }
             let this = Arc::clone(self);
-            tasks.insert(
+            reg.tasks.insert(
                 key.clone(),
                 tauri::async_runtime::spawn(async move { this.run_stream(key).await }),
             );
@@ -194,56 +202,89 @@ impl RealtimeEngine {
 
     /// True when the key is wanted on either half (ui ∪ pinned).
     pub fn is_wanted(&self, key: &StreamKey) -> bool {
-        if self.ui.lock().map(|m| m.contains(key)).unwrap_or(false) {
-            return true;
-        }
-        self.pinned
+        self.registry
             .lock()
-            .map(|m| m.contains_key(key))
+            .map(|r| r.is_wanted(key))
             .unwrap_or(false)
     }
 
     /// Pin `keys` for `owner` (idempotent per owner): repeating the same
     /// `(owner, key)` never leaks a refcount. Spawns a stream task for any
-    /// newly active key.
+    /// newly active key atomically under the single registry lock (N6).
     pub fn ensure_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
-        let mut newly_pinned = Vec::new();
-        {
-            let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-            for key in keys {
-                let owners = pinned.entry(key.clone()).or_default();
-                let was_empty = owners.is_empty();
-                owners.insert(owner.to_string());
-                if was_empty {
-                    newly_pinned.push(key);
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            reg.pinned
+                .entry(key.clone())
+                .or_default()
+                .insert(owner.to_string());
+            if !reg.tasks.contains_key(&key) {
+                let this = Arc::clone(self);
+                let k = key.clone();
+                reg.tasks.insert(
+                    key,
+                    tauri::async_runtime::spawn(async move { this.run_stream(k).await }),
+                );
+            }
+        }
+    }
+
+    /// Replace the entire pinned set owned by `owner` with `keys` atomically (N34):
+    /// spawns tasks for newly added keys and aborts tasks for keys no longer wanted
+    /// by `owner`, any other owner, or the UI.
+    pub fn replace_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        let new_set: HashSet<StreamKey> = keys.into_iter().collect();
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let old_keys: Vec<StreamKey> = reg
+            .pinned
+            .iter()
+            .filter(|(_, owners)| owners.contains(owner))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in old_keys {
+            if new_set.contains(&key) {
+                continue;
+            }
+            let empty = if let Some(owners) = reg.pinned.get_mut(&key) {
+                owners.remove(owner);
+                owners.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                reg.pinned.remove(&key);
+                if !reg.ui.contains(&key) {
+                    if let Some(handle) = reg.tasks.remove(&key) {
+                        handle.abort();
+                    }
+                    if let Ok(mut m) = self.last_update.write() {
+                        m.remove(&key);
+                    }
                 }
             }
         }
-        if newly_pinned.is_empty() {
-            return;
-        }
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        for key in newly_pinned {
-            if tasks.contains_key(&key) {
-                continue;
+        for key in new_set {
+            reg.pinned
+                .entry(key.clone())
+                .or_default()
+                .insert(owner.to_string());
+            if !reg.tasks.contains_key(&key) {
+                let this = Arc::clone(self);
+                let k = key.clone();
+                reg.tasks.insert(
+                    key,
+                    tauri::async_runtime::spawn(async move { this.run_stream(k).await }),
+                );
             }
-            let this = Arc::clone(self);
-            tasks.insert(
-                key.clone(),
-                tauri::async_runtime::spawn(async move { this.run_stream(key).await }),
-            );
         }
     }
 
     /// Release `keys` pinned by `owner`. If no other owner holds a key and it
     /// is not on the `ui` half, abort its stream task immediately.
     pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey]) {
-        // Locks in the same order as set_wanted (ui, pinned, tasks).
-        let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            let Some(owners) = pinned.get_mut(key) else {
+            let Some(owners) = reg.pinned.get_mut(key) else {
                 continue;
             };
             if !owners.remove(owner) {
@@ -252,9 +293,9 @@ impl RealtimeEngine {
             if !owners.is_empty() {
                 continue;
             }
-            pinned.remove(key);
-            if !ui.contains(key) {
-                if let Some(handle) = tasks.remove(key) {
+            reg.pinned.remove(key);
+            if !reg.ui.contains(key) {
+                if let Some(handle) = reg.tasks.remove(key) {
                     handle.abort();
                 }
                 if let Ok(mut m) = self.last_update.write() {
@@ -272,8 +313,8 @@ impl RealtimeEngine {
     /// Release every key currently pinned by `owner`.
     pub fn release_all_for(&self, owner: &str) {
         let keys: Vec<StreamKey> = {
-            let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-            pinned
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.pinned
                 .iter()
                 .filter(|(_, owners)| owners.contains(owner))
                 .map(|(k, _)| k.clone())
@@ -526,16 +567,22 @@ impl RealtimeEngine {
         let mut book = BookState::new();
         // Keepalive: send a WS ping every 5s so quiet markets (e.g. stock
         // perps on Entropy) refresh `alive_ts` on Pong and never false-stale.
+        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
         let mut ping = tokio::time::interval(Duration::from_secs(5));
         ping.tick().await;
+        let mut last_rx = std::time::Instant::now();
         loop {
             tokio::select! {
                 _ = ping.tick() => {
+                    if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                        return Err("公共行情流 45 秒无收包（半开连接），主动重连".to_string());
+                    }
                     if write.send(Message::Ping(Default::default())).await.is_err() {
                         return Err("心跳发送失败".to_string());
                     }
                 }
                 msg = read.next() => {
+                    last_rx = std::time::Instant::now();
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             self.touch_alive(key);
@@ -619,9 +666,9 @@ impl RealtimeEngine {
     /// Test-only seam: whether a stream task exists for the key.
     #[cfg(test)]
     fn has_task(&self, key: &StreamKey) -> bool {
-        self.tasks
+        self.registry
             .lock()
-            .map(|m| m.contains_key(key))
+            .map(|r| r.tasks.contains_key(key))
             .unwrap_or(false)
     }
 
@@ -676,8 +723,12 @@ impl RealtimeEngine {
                         nonce,
                         bids,
                         asks,
-                    } => match book.apply_delta(&bids, &asks, Some(begin_nonce), Some(nonce)) {
-                        Ok(()) => FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms())),
+                    } => {
+                        if !book.is_synced() {
+                            return FrameAction::None;
+                        }
+                        match book.apply_delta(&bids, &asks, Some(begin_nonce), Some(nonce)) {
+                            Ok(()) => FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms())),
                         Err(gap) => {
                             self.bus.log(
                                 "warn",
@@ -686,6 +737,7 @@ impl RealtimeEngine {
                             );
                             FrameAction::Resubscribe
                         }
+                    }
                     },
                 }
             }

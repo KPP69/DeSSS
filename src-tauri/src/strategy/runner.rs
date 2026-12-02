@@ -104,6 +104,8 @@ pub struct RunnerDeps {
     pub open_rounds: Arc<Mutex<HashMap<String, OpenRound>>>,
     /// Graceful shutdown barrier (drained on `RunEvent::Exit`).
     pub shutdown: Arc<ShutdownBarrier>,
+    /// Stable Top-5 auto-mode recording candidate pool per strategy id (N34/N35).
+    pub auto_pools: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl RunnerDeps {
@@ -118,6 +120,7 @@ impl RunnerDeps {
             active_instant: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
+            auto_pools: Default::default(),
         }
     }
 }
@@ -338,6 +341,142 @@ fn record_strategy_outcome(
 /// Resolve an auto-mode strategy's active symbol, rolling midline (for
 /// `spread`), and auto-leverage. Manual-mode strategies pass straight
 /// through unchanged.
+/// Maintain a stable Top-N recording pool with hysteresis (N34/N35):
+/// keep existing pool entries that remain valid (prioritizing those with
+/// recorded minutes > 0), then backfill from `ranked_bases` up to `max_len`.
+pub(crate) fn update_auto_recording_pool(
+    pool: &mut Vec<String>,
+    ranked_bases: &[String],
+    progress: &HashMap<String, usize>,
+    max_len: usize,
+) {
+    let valid: HashSet<&str> = ranked_bases.iter().map(|s| s.as_str()).collect();
+    pool.retain(|s| valid.contains(s.as_str()));
+    let mut kept_with_progress = Vec::new();
+    let mut kept_zero = Vec::new();
+    for s in pool.drain(..) {
+        if progress.get(&s).copied().unwrap_or(0) > 0 {
+            kept_with_progress.push(s);
+        } else {
+            kept_zero.push(s);
+        }
+    }
+    for s in kept_with_progress.into_iter().chain(kept_zero) {
+        if pool.len() >= max_len {
+            break;
+        }
+        if !pool.contains(&s) {
+            pool.push(s);
+        }
+    }
+    for s in ranked_bases {
+        if pool.len() >= max_len {
+            break;
+        }
+        if !pool.contains(s) {
+            pool.push(s.clone());
+        }
+    }
+}
+
+/// Pure isolated-margin top-up formula (N37):
+/// `max(0, (avail_usd - consumed_this_fill) - remaining_pairs * margin_per_leg - 1)`.
+pub(crate) fn isolated_margin_top_up_usd(
+    avail_usd: f64,
+    remaining_pairs: f64,
+    margin_per_leg_usd: f64,
+    consumed_this_fill_usd: f64,
+) -> f64 {
+    if !avail_usd.is_finite()
+        || !remaining_pairs.is_finite()
+        || !margin_per_leg_usd.is_finite()
+        || !consumed_this_fill_usd.is_finite()
+    {
+        return 0.0;
+    }
+    let eff_avail = (avail_usd - consumed_this_fill_usd.max(0.0)).max(0.0);
+    let reserve = remaining_pairs.max(0.0) * margin_per_leg_usd.max(0.0) + 1.0;
+    (eff_avail - reserve).max(0.0)
+}
+
+/// After an open/add fill, top up any isolated-only leg (Entropy / HL `onlyIsolated`)
+/// so its effective liquidation buffer matches cross-margin legs (N37).
+async fn top_up_isolated_legs_after_open(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    side_a: &str,
+    side_b: &str,
+    new_abs_qty: f64,
+    px_a: f64,
+    px_b: f64,
+) {
+    let eff_lev = if inst.params.leverage_b > 0.0 {
+        inst.params.leverage_a.min(inst.params.leverage_b)
+    } else {
+        inst.params.leverage_a
+    };
+    let per_pair = inst.params.margin_per_leg_usd * eff_lev;
+    let pairs_open = if per_pair > 0.0 && px_a > 0.0 {
+        (new_abs_qty * px_a / per_pair).min(inst.params.pairs)
+    } else {
+        inst.params.pairs
+    };
+    let remaining_pairs = (inst.params.pairs - pairs_open).max(0.0);
+    for (leg, side, _px) in [
+        (&inst.leg_a, side_a, px_a),
+        (&inst.leg_b, side_b, px_b),
+    ] {
+        let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
+            continue;
+        };
+        if !adapter.is_isolated_symbol(&leg.symbol).await {
+            continue;
+        }
+        let Some(avail_usd) = deps
+            .exec
+            .sync
+            .live_map()
+            .read()
+            .ok()
+            .and_then(|m| m.get(&leg.account_id).and_then(|s| s.available_usd))
+        else {
+            continue;
+        };
+        let top_up = isolated_margin_top_up_usd(
+            avail_usd,
+            remaining_pairs,
+            inst.params.margin_per_leg_usd,
+            inst.params.margin_per_leg_usd,
+        );
+        if top_up < 1.0 {
+            continue;
+        }
+        let is_buy = side == "buy";
+        if let Err(e) = adapter
+            .update_isolated_margin(&leg.symbol, is_buy, top_up)
+            .await
+        {
+            log(
+                deps,
+                "warn",
+                format!(
+                    "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
+                    inst.id, leg.symbol
+                ),
+            );
+        } else {
+            log(
+                deps,
+                "info",
+                format!(
+                    "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
+                    inst.id, leg.symbol
+                ),
+            );
+        }
+    }
+}
+
 fn resolve_auto_instance(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -486,14 +625,47 @@ fn resolve_auto_instance(
     }
 
     if inst.kind == "spread" {
-        let top5: Vec<_> = ranked.iter().take(5).collect();
+        // N34/N35: maintain a stable Top-5 recording pool with hysteresis so
+        // symbols already making progress are never evicted by transient rank
+        // jitter, and release WS streams cleanly via `replace_wanted_for`.
+        let ranked_by_base: HashMap<&str, _> = ranked
+            .iter()
+            .map(|c| (c.base_symbol.as_str(), c))
+            .collect();
+        let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
+        let progress_map: HashMap<String, usize> = ranked
+            .iter()
+            .map(|cand| {
+                let pk = format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+                );
+                (
+                    cand.base_symbol.clone(),
+                    premium::recent_minute_count(&deps.db, &pk, 24),
+                )
+            })
+            .collect();
+        let pool_bases = {
+            let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = pools.entry(inst.id.clone()).or_default();
+            update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
+            pool.clone()
+        };
+        let top5: Vec<_> = pool_bases
+            .iter()
+            .filter_map(|b| ranked_by_base.get(b.as_str()).copied())
+            .collect();
+        if top5.is_empty() {
+            return None;
+        }
         let owner = format!("strategy:{}", inst.id);
         let mut top5_keys = Vec::with_capacity(top5.len() * 2);
         for cand in &top5 {
             top5_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
             top5_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
         }
-        deps.exec.streams.ensure_wanted_for(&owner, top5_keys);
+        deps.exec.streams.replace_wanted_for(&owner, top5_keys);
 
         let mut chosen: Option<StrategyInstance> = None;
         for cand in &top5 {
@@ -521,6 +693,14 @@ fn resolve_auto_instance(
             }
         }
         if let Some(sel) = chosen {
+            // Once selected, narrow the strategy's WS pin to just the chosen pair.
+            deps.exec.streams.replace_wanted_for(
+                &owner,
+                vec![
+                    (sel.leg_a.exchange_id.clone(), sel.leg_a.symbol.clone()),
+                    (sel.leg_b.exchange_id.clone(), sel.leg_b.symbol.clone()),
+                ],
+            );
             set_status_note(
                 deps,
                 &inst.id,
@@ -530,19 +710,25 @@ fn resolve_auto_instance(
             );
             return Some(sel);
         }
+        // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
         let (best_sym, best_mins) = top5
             .iter()
-            .map(|cand| {
+            .enumerate()
+            .map(|(idx, cand)| {
                 let pk = format!(
                     "{}|{}|{}|{}",
                     inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
                 );
                 (
+                    idx,
                     cand.base_symbol.as_str(),
                     premium::recent_minute_count(&deps.db, &pk, 24),
                 )
             })
-            .max_by_key(|&(_, mins)| mins)
+            .max_by(|(idx_a, _, mins_a), (idx_b, _, mins_b)| {
+                mins_a.cmp(mins_b).then_with(|| idx_b.cmp(idx_a))
+            })
+            .map(|(_, sym, mins)| (sym, mins))
             .unwrap_or((top5[0].base_symbol.as_str(), 0));
         let note = format!("录制中 {best_sym} {best_mins}/30 分钟");
         set_status_note(deps, &inst.id, Some(note.clone()));
@@ -1304,13 +1490,29 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             .ok()
             .and_then(|i| i.average_fill_price.or(i.price))
             .unwrap_or(ib.price);
+        let closing = !is_flat(net, spec_a.step_size)
+            && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
         if is_flat(net, spec_a.step_size) {
             record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
-        } else {
-            let closing = (net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy");
-            if closing {
-                record_round_close(deps, inst, px_a, px_b, "signal_close", now);
-            }
+        } else if closing {
+            record_round_close(deps, inst, px_a, px_b, "signal_close", now);
+        }
+        if !closing {
+            let new_abs_qty = if is_flat(net, spec_a.step_size) {
+                matched
+            } else {
+                net.abs() + matched
+            };
+            top_up_isolated_legs_after_open(
+                deps,
+                inst,
+                &ia.side,
+                &ib.side,
+                new_abs_qty,
+                px_a,
+                px_b,
+            )
+            .await;
         }
     }
     // (3.1.2) protection: an opening fire (net was flat) that
@@ -1453,7 +1655,9 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.entry(inst.id.clone()).or_default().last_eval_ms = Some(now);
     }
-    let Some((dir, maker_price)) = instant::evaluate(&snap_a, &snap_b, spec_a.tick_size, p) else {
+    let Some((dir, maker_price)) =
+        instant::evaluate_with_size(&snap_a, &snap_b, spec_a.tick_size, p, size_base)
+    else {
         return;
     };
     let is_long = dir == InstantDir::Long;
@@ -1563,20 +1767,37 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
             let filled_f = maker_filled.to_f64().unwrap_or(0.0);
             if filled_f > 0.0 {
                 let side_a = if is_long { "buy" } else { "sell" };
+                let closing = !is_flat(pos_a, spec_a.step_size)
+                    && ((pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long));
                 if is_flat(pos_a, spec_a.step_size) {
                     record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
-                } else {
-                    let closing = (pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long);
-                    if closing {
-                        record_round_close(
-                            deps,
-                            inst,
-                            maker_price,
-                            hedge_price,
-                            "instant_close",
-                            now,
-                        );
-                    }
+                } else if closing {
+                    record_round_close(
+                        deps,
+                        inst,
+                        maker_price,
+                        hedge_price,
+                        "instant_close",
+                        now,
+                    );
+                }
+                if !closing {
+                    let side_b = if is_long { "sell" } else { "buy" };
+                    let new_abs_qty = if is_flat(pos_a, spec_a.step_size) {
+                        filled_f
+                    } else {
+                        pos_a.abs() + filled_f
+                    };
+                    top_up_isolated_legs_after_open(
+                        deps,
+                        inst,
+                        side_a,
+                        side_b,
+                        new_abs_qty,
+                        maker_price,
+                        hedge_price,
+                    )
+                    .await;
                 }
             }
             if inst.mode == "auto" {

@@ -273,8 +273,9 @@ proptest! {
         prop_assert_eq!(is_flat(net_a1, step), is_flat(-net_a1, step));
 
         let rec = ReconcileState::new();
-        rec.note_fill_at("acc-a", 10_000);
-        let in_grace = rec.in_grace_at("acc-a", 10_000 + grace_age_ms);
+        let t0 = std::time::Instant::now();
+        rec.note_fill_at("acc-a", t0);
+        let in_grace = rec.in_grace_at("acc-a", t0 + std::time::Duration::from_millis(grace_age_ms as u64));
         prop_assert_eq!(in_grace, grace_age_ms < RECONCILE_GRACE_MS);
 
         let is_anomaly = |a: f64, b: f64| {

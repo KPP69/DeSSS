@@ -175,16 +175,25 @@ async fn close_residual(
     residual: Decimal,
     origin: &str,
 ) -> Result<Decimal, String> {
-    let close_side = if maker_side == "buy" { "sell" } else { "buy" };
-    let price = counter_price(
+    // N11: use the 4-step reduce-only rescue ladder so residual exposure is
+    // flattened down to `is_flat` instead of accepting a tiny partial fill.
+    let residual_f = residual.to_f64().unwrap_or(0.0);
+    if residual_f <= 0.0 {
+        return Ok(Decimal::ZERO);
+    }
+    let fallback_px = params.maker_price.to_f64().unwrap_or(0.0);
+    let base_slip = params.hedge_protection_bps.to_f64().unwrap_or(20.0);
+    crate::strategy::rescue::rescue_orphan_with_base(
         deps,
         &params.maker,
-        close_side,
-        params.hedge_protection_bps,
-        2,
+        maker_side,
+        residual_f,
+        fallback_px,
+        origin,
+        base_slip,
     )
-    .ok_or_else(|| "maker 腿盘口不新鲜，无法定价 reduce-only".to_string())?;
-    place_ioc(deps, &params.maker, close_side, residual, price, true, origin).await
+    .await?;
+    Ok(residual)
 }
 
 pub async fn place_maker_then_hedge(
@@ -298,6 +307,7 @@ pub async fn place_maker_then_hedge(
     // that returns Filled lost the race — the fill stands, and no
     // second cancel is ever sent.
     let mut maker_filled = to_decimal(latest.filled_quantity);
+    let mut cancel_err: Option<String> = None;
     if matches!(exit, WaitExit::Timeout) {
         let oid = if latest.order_id.is_empty() {
             cloid.clone()
@@ -308,7 +318,17 @@ pub async fn place_maker_then_hedge(
             Ok(info) => {
                 maker_filled = to_decimal(info.filled_quantity);
             }
-            Err(e) => return failed(Stage::Cancel, e),
+            Err(e) => {
+                // N11: even if cancel failed, inspect the latest order state so
+                // any partial fill is still hedged instead of left as naked exposure.
+                if let Some(rec) = deps.orders.get(&cloid) {
+                    maker_filled = maker_filled.max(to_decimal(rec.filled_quantity));
+                }
+                if maker_filled <= qty_eps() {
+                    return failed(Stage::Cancel, e);
+                }
+                cancel_err = Some(e);
+            }
         }
     }
     if maker_filled <= qty_eps() {
@@ -401,6 +421,12 @@ pub async fn place_maker_then_hedge(
             "warn",
             "maker",
             format!("maker/hedge 数量差超过一步长：maker {maker_filled} vs hedge {hedge_filled}"),
+        );
+    }
+    if let Some(err) = cancel_err {
+        return failed(
+            Stage::Cancel,
+            format!("撤单失败（{err}），但已对冲已成交部分 {hedge_filled}/{maker_filled}"),
         );
     }
     if maker_filled + qty_eps() >= qty {

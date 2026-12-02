@@ -509,6 +509,8 @@ impl ShutdownBarrier {
         let _ = tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
                     return;
                 }

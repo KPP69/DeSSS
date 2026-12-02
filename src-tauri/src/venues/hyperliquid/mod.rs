@@ -134,6 +134,9 @@ struct AssetMeta {
     /// `szDecimals` parallel to `universe` (D10 §6: one quantity step
     /// per symbol, for the reconcile-mismatch check).
     sz_decimals: Vec<u8>,
+    /// `onlyIsolated` parallel to `universe` (N36: main-dex isolated-only coins
+    /// and all HIP-3 builder dex markets must send `isCross: false`).
+    only_isolated: Vec<bool>,
     dex_offset: u32,
 }
 
@@ -156,7 +159,7 @@ impl HyperliquidAdapter {
     ) -> Self {
         let agent_address = agent_secret
             .as_ref()
-            .map(crate::venues::asterdex::sign::address_from_secret);
+            .and_then(|s| crate::venues::asterdex::sign::try_address_from_secret(s).ok());
         Self {
             id: id.to_string(),
             dex: dex.map(|d| d.to_string()),

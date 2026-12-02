@@ -305,7 +305,9 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         }
     }
     let stream_key = (exchange_id.clone(), symbol.clone());
-    let _pin_guard = if deps.streams.is_stale(&stream_key) {
+    // N5: reduce_only (emergency close / orphan rescue) bypasses stream pinning
+    // and the 3s first-frame wait so naked positions can always exit immediately.
+    let _pin_guard = if !intent.reduce_only && deps.streams.is_stale(&stream_key) {
         let pin_owner = format!("order:{cloid}");
         deps.streams
             .ensure_wanted_for(&pin_owner, vec![stream_key.clone()]);
@@ -320,14 +322,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     // F6: cold start — a freshly subscribed stream has no frame
     // yet. Wait up to 3s for the first one before the risk check
     // (which would only see "stale"); on timeout the order is
-    // Rejected, never sent on an empty book.
-    if !deps
-        .streams
-        .wait_for_first_frame(
-            &(exchange_id.clone(), symbol.clone()),
-            std::time::Duration::from_secs(3),
-        )
-        .await
+    // Rejected, never sent on an empty book. Skipped for reduce_only (N5).
+    if !intent.reduce_only
+        && !deps
+            .streams
+            .wait_for_first_frame(
+                &(exchange_id.clone(), symbol.clone()),
+                std::time::Duration::from_secs(3),
+            )
+            .await
     {
         let err = "行情尚未就绪，请稍后重试".to_string();
         info.transition(OrderStatus::Rejected, now).ok();
@@ -469,6 +472,32 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     );
                     Ok(info)
                 }
+                OrderStatus::PartiallyFilled => {
+                    // N12: record synchronous partial fill quantity & D10 position update.
+                    let filled = order.quantity.min(info.quantity);
+                    if filled > 0.0 {
+                        apply_cum_fill_deduped(
+                            deps,
+                            &info.account_id,
+                            if !order.order_id.is_empty() {
+                                order.order_id.as_str()
+                            } else {
+                                info.client_order_id.as_str()
+                            },
+                            &info.symbol,
+                            &info.side,
+                            filled,
+                            order.price.unwrap_or(0.0),
+                        );
+                        info.filled_quantity = filled;
+                        info.average_fill_price = order.price;
+                        info.remaining_quantity = (info.quantity - filled).max(0.0);
+                    }
+                    info.transition(OrderStatus::PartiallyFilled, crate::core::util::now_ms())
+                        .ok();
+                    deps.orders.insert(info.clone());
+                    Ok(info)
+                }
                 other => {
                     info.transition(other, crate::core::util::now_ms()).ok();
                     deps.orders.insert(info.clone());
@@ -551,6 +580,34 @@ async fn query_order_latest(
 /// post-fire extra REST poll; the snapshot corrects within 5s).
 /// Returns the merged record; on any query failure the order stays
 /// exactly as it was (Unresolved is never guessed away).
+/// Single deduped fill-accounting entry point (N4): ensures every execution
+/// path (`place_order`, `reconcile_order`, `reconcile_unresolved_orders`)
+/// passes through `note_applied_cum_fill` + `fill_fresh` before mutating
+/// `SyncManager` positions.
+fn apply_cum_fill_deduped(
+    deps: &ExecDeps,
+    account_id: &str,
+    order_key: &str,
+    symbol: &str,
+    side: &str,
+    cum_qty: f64,
+    fill_price: f64,
+) {
+    let delta = deps.orders.note_applied_cum_fill(account_id, order_key, cum_qty);
+    if delta > 0.0
+        && deps
+            .orders
+            .fill_fresh(account_id, std::time::Instant::now())
+    {
+        if let Some(live) = deps
+            .sync
+            .apply_fill(account_id, symbol, side, delta, fill_price)
+        {
+            deps.bus.publish(AppEvent::AccountLive(live));
+        }
+    }
+}
+
 async fn reconcile_order(
     deps: &ExecDeps,
     adapter: &Arc<dyn ExchangeAdapter>,
@@ -572,17 +629,22 @@ async fn reconcile_order(
                 {
                     deps.orders.record_fills(&info.client_order_id, fills);
                 }
-                if let Some(live) = deps.sync.apply_fill(
+                let order_key = if !merged.order_id.is_empty() {
+                    merged.order_id.as_str()
+                } else {
+                    info.client_order_id.as_str()
+                };
+                apply_cum_fill_deduped(
+                    deps,
                     &info.account_id,
+                    order_key,
                     &info.symbol,
                     &info.side,
-                    delta,
+                    merged.filled_quantity,
                     merged
                         .average_fill_price
                         .unwrap_or(merged.price.unwrap_or(0.0)),
-                ) {
-                    deps.bus.publish(AppEvent::AccountLive(live));
-                }
+                );
                 log(
                     deps,
                     "info",

@@ -198,15 +198,22 @@ impl OrderStore {
     /// fill the WS already delivered (the frame can beat the HTTP
     /// response, so a time-0 record also matches any earlier copy).
     pub fn note_applied_fill(&self, account_id: &str, oid: u64, sz: f64, time: i64) -> bool {
-        let key = (oid, sz.to_bits(), time);
+        let sz_bits = sz.to_bits();
+        let key = (oid, sz_bits, time);
         let Ok(mut m) = self.applied_fills.lock() else {
             return false;
         };
         let set = m.entry(account_id.to_string()).or_default();
-        let seen = set.contains(&key)
-            || set.contains(&(oid, sz.to_bits(), 0))
-            || (time == 0 && set.iter().any(|(o, s, _)| *o == oid && *s == sz.to_bits()));
-        if seen {
+        if set.contains(&key) {
+            return false;
+        }
+        // N13: consume the time-0 placeholder when the real WS timestamp arrives
+        // so a second equal-size partial fill on the same order is not dropped.
+        if time != 0 && set.remove(&(oid, sz_bits, 0)) {
+            set.insert(key);
+            return false;
+        }
+        if time == 0 && set.iter().any(|(o, s, _)| *o == oid && *s == sz_bits) {
             return false;
         }
         set.insert(key);

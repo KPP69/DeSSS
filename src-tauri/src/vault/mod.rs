@@ -119,12 +119,20 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp_os);
-    {
+    let write_res: VaultResult<()> = (|| {
         let mut f = create_tmp_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -133,12 +141,15 @@ fn write_key_file(path: &Path, key: &[u8; KEY_LEN]) -> VaultResult<()> {
 }
 
 fn read_key_file(path: &Path) -> VaultResult<[u8; KEY_LEN]> {
-    let bytes = std::fs::read(path)?;
+    let mut bytes = std::fs::read(path)?;
     if bytes.len() != KEY_LEN {
-        return Err(VaultError::InvalidKeyLength(bytes.len()));
+        let len = bytes.len();
+        zeroize_bytes(&mut bytes);
+        return Err(VaultError::InvalidKeyLength(len));
     }
     let mut key = [0u8; KEY_LEN];
     key.copy_from_slice(&bytes);
+    zeroize_bytes(&mut bytes);
     Ok(key)
 }
 

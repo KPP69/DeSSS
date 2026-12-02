@@ -119,13 +119,30 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
         return Err(format!("不支持的行情地址：{url}"));
     };
     let hostport = rest.split(['/', '?']).next().unwrap_or("");
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| format!("行情地址端口无效：{url}"))?,
-        ),
-        None => (hostport.to_string(), if tls { 443 } else { 80 }),
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{url}"))?;
+        let p = if let Some(port_str) = tail.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("行情地址端口无效：{url}"))?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(format!("行情地址无效：{url}"));
+        };
+        (h.to_string(), p)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| format!("行情地址端口无效：{url}"))?,
+            ),
+            None => (hostport.to_string(), default_port),
+        }
     };
     if host.is_empty() {
         return Err(format!("行情地址无效：{url}"));
@@ -165,7 +182,8 @@ async fn connect_via_proxy(
     if status.is_empty() {
         return Err("代理关闭了 CONNECT 连接".to_string());
     }
-    if !status.contains(" 200 ") {
+    let status_code = status.split_whitespace().nth(1);
+    if status_code != Some("200") {
         return Err(format!("代理拒绝 CONNECT：{}", status.trim()));
     }
     loop {

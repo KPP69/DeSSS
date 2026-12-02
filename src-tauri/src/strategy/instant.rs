@@ -88,6 +88,24 @@ pub fn evaluate(
     tick: f64,
     p: &InstantParams,
 ) -> Option<(InstantDir, f64)> {
+    evaluate_with_size(maker, market, tick, p, p.size_base)
+}
+
+/// Evaluate an instant maker-hedge opportunity using the actual order size
+/// `effective_size_base` (derived from `margin_per_leg_usd * leverage / px`
+/// when `p.size_base == 0.0`) so depth checks are never bypassed (N8).
+pub fn evaluate_with_size(
+    maker: &BookSnapshot,
+    market: &BookSnapshot,
+    tick: f64,
+    p: &InstantParams,
+    effective_size_base: f64,
+) -> Option<(InstantDir, f64)> {
+    let min_depth = if effective_size_base > 0.0 {
+        effective_size_base
+    } else {
+        p.size_base
+    };
     if !(tick > 0.0 && tick.is_finite()) {
         return None;
     }
@@ -119,7 +137,7 @@ pub fn evaluate(
                 .take_while(|&&(px, _)| (px - long_px) / mid * 10_000.0 - fees > long_thresh)
                 .map(|&(_, q)| q)
                 .sum();
-            if p.size_base <= 0.0 || crossable >= p.size_base {
+            if min_depth <= 0.0 || crossable >= min_depth {
                 return Some((InstantDir::Long, long_px));
             }
         }
@@ -134,7 +152,7 @@ pub fn evaluate(
                 .take_while(|&&(px, _)| (short_px - px) / mid * 10_000.0 - fees > short_thresh)
                 .map(|&(_, q)| q)
                 .sum();
-            if p.size_base <= 0.0 || crossable >= p.size_base {
+            if min_depth <= 0.0 || crossable >= min_depth {
                 return Some((InstantDir::Short, short_px));
             }
         }
