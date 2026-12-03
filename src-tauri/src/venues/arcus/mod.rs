@@ -22,6 +22,7 @@
 //!   `adapters/arcus.rs`; the catalog moved from
 //!   `adapters/market_catalog.rs`. One registry entry.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -90,6 +91,11 @@ pub struct ArcusAdapter {
     /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
     /// writes never arrive out of order at Arcus.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    pub(crate) sync: Arc<crate::market::sync::SyncManager>,
+    pub(crate) stop: Arc<tokio::sync::Notify>,
+    pub(crate) ws_state: Mutex<crate::venues::common::WsSessionState>,
+    pub(crate) ws_post: crate::venues::common::WsPostHub,
+    pub(crate) last_poll: Mutex<Option<Instant>>,
 }
 
 impl ArcusAdapter {
@@ -103,6 +109,7 @@ impl ArcusAdapter {
         live: Arc<RwLock<HashMap<String, AccountLive>>>,
         orders: Arc<OrderStore>,
         reconcile: Arc<ReconcileState>,
+        sync: Arc<crate::market::sync::SyncManager>,
     ) -> Self {
         Self {
             id: id.to_string(),
@@ -123,6 +130,14 @@ impl ArcusAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            sync,
+            stop: Arc::new(tokio::sync::Notify::new()),
+            ws_state: Mutex::new(crate::venues::common::WsSessionState::new(
+                account_ws::DEGRADED_AFTER,
+                account_ws::SILENCE_DISCONNECT,
+            )),
+            ws_post: crate::venues::common::WsPostHub::new(),
+            last_poll: Mutex::new(None),
         }
     }
 }
@@ -173,7 +188,7 @@ impl Venue for ArcusVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            account_ws: true,
             set_leverage: true,
         }
     }
@@ -213,6 +228,7 @@ impl Venue for ArcusVenue {
             ctx.live.clone(),
             ctx.orders.clone(),
             ctx.reconcile.clone(),
+            ctx.sync.clone(),
         )))
     }
 

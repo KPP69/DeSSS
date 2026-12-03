@@ -150,6 +150,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             OrderStatus::Open
         } else if fraction > 0.0 {
             OrderStatus::Filled
+        } else if req.order_type == "ioc" {
+            OrderStatus::Canceled
         } else {
             OrderStatus::Open
         };

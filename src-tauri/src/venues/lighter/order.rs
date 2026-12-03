@@ -336,7 +336,7 @@ impl LighterAdapter {
     /// store key to use (the place/query path's cloid); when empty
     /// the response's own client order id is used (open-orders
     /// import). The exchange order index is the `order_id`.
-    fn parse_order_object(&self, v: &Value, cloid: &str) -> OrderInfo {
+    pub(crate) fn parse_order_object(&self, v: &Value, cloid: &str) -> OrderInfo {
         let filled = f64_from(&v["filled_base_amount"]);
         let qty = f64_from(&v["initial_base_amount"]);
         let price = f64_from(&v["price"]);
@@ -1023,6 +1023,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(OrderStore::new()),
             Arc::new(ReconcileState::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
         )
     }
 

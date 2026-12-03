@@ -123,6 +123,8 @@ pub struct HyperliquidAdapter {
     /// Consecutive empty `assetPositions` REST responses while a previous
     /// non-zero position snapshot existed (flash-0 stickiness: require 2).
     empty_pos_streak: Mutex<u8>,
+    /// Active Private WS RPC hub for low-latency `method: "post"` writes.
+    pub(crate) ws_post: crate::venues::common::WsPostHub,
 }
 
 /// Cached `meta` universe for one dex: symbol order IS the asset
@@ -186,6 +188,7 @@ impl HyperliquidAdapter {
             ws_state: Mutex::new(WsState::default()),
             last_poll: Mutex::new(None),
             empty_pos_streak: Mutex::new(0),
+            ws_post: crate::venues::common::WsPostHub::new(),
         }
     }
 

@@ -36,6 +36,7 @@
 //! `adapters/market_catalog.rs`. One registry entry, agent wallets
 //! only — see the module doc above.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -45,7 +46,7 @@ pub mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -110,6 +111,10 @@ pub struct AsterdexAdapter {
     /// Signer-scoped write lock shared across all accounts using the same
     /// agent private key so concurrent writes never race on nonce ordering (N30).
     pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) sync: Arc<crate::market::sync::SyncManager>,
+    pub(crate) stop: Arc<tokio::sync::Notify>,
+    pub(crate) ws_state: Mutex<crate::venues::common::WsSessionState>,
+    pub(crate) last_poll: Mutex<Option<Instant>>,
 }
 
 impl AsterdexAdapter {
@@ -126,6 +131,7 @@ impl AsterdexAdapter {
         live: Arc<RwLock<HashMap<String, AccountLive>>>,
         orders: Arc<OrderStore>,
         reconcile: Arc<ReconcileState>,
+        sync: Arc<crate::market::sync::SyncManager>,
     ) -> Self {
         Self {
             id: id.to_string(),
@@ -151,6 +157,13 @@ impl AsterdexAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: rest::signer_write_lock(&signer),
+                    sync,
+            stop: Arc::new(tokio::sync::Notify::new()),
+            ws_state: Mutex::new(crate::venues::common::WsSessionState::new(
+                account_ws::DEGRADED_AFTER,
+                account_ws::SILENCE_DISCONNECT,
+            )),
+            last_poll: Mutex::new(None),
         }
     }
 }
@@ -199,7 +212,7 @@ impl Venue for AsterdexVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            account_ws: true,
             set_leverage: true,
         }
     }
@@ -244,6 +257,7 @@ impl Venue for AsterdexVenue {
             ctx.live.clone(),
             ctx.orders.clone(),
             ctx.reconcile.clone(),
+            ctx.sync.clone(),
         )))
     }
 

@@ -377,6 +377,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             orders,
             Arc::new(ReconcileState::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
         )
     }
 

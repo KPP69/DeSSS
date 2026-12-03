@@ -88,10 +88,22 @@ impl LighterAdapter {
             .map(|r| r.as_millis() as u64)
     }
     /// One console log line for the in-app drawer.
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, self.name(), message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn touch_live_ts(&self) {
+        let mut map = self.live.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.account_id) {
+            entry.ts = now_ms();
+            entry.degraded = false;
+        }
+    }
+
+    pub(crate) fn publish_live(&self) {
+        self.publish_live_with_source("rest");
+    }
+
+    pub(crate) fn publish_live_with_source(&self, source: &str) {
         let snap = self
             .snapshot
             .lock()
@@ -121,8 +133,8 @@ impl LighterAdapter {
             pnl_usd: snap.pnl,
             currency: self.network.currency().to_string(),
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: source.to_string(),
+            degraded: self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded,
             error,
             ts: now_ms(),
         };
@@ -281,7 +293,7 @@ impl LighterAdapter {
         (equity, available, pnl_known.then_some(pnl_sum), positions)
     }
 
-    async fn poll_account(&self) {
+    pub(crate) async fn poll_account(&self) {
         // Post-fill grace (spec §3): a poll landing inside the window
         // would return a pre-fill snapshot and overwrite the fresh
         // local estimate — skip the round entirely.
@@ -339,7 +351,17 @@ impl LighterAdapter {
                     );
                 }
             }
-            self.poll_account().await;
+            let ws_degraded = self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded;
+            let due = self
+                .last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= if ws_degraded { POLL_INTERVAL } else { Duration::from_secs(60) })
+                .unwrap_or(true);
+            if due {
+                self.poll_account().await;
+                *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
         }
     }
     /// 429/5xx cool-down: order calls and account polling pause until it lapses.
@@ -410,6 +432,61 @@ impl LighterAdapter {
     /// A transport failure is `UnknownOutcome` (the tx may have
     /// been accepted). Returns the accepted tx hash.
     pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+        let ws_id = self.ws_post.next_req_id().to_string();
+        let tx_info_val: Value = serde_json::from_str(tx_info)
+            .unwrap_or_else(|_| Value::String(tx_info.to_string()));
+        let ws_frame = serde_json::json!({
+            "type": "jsonapi/sendtx",
+            "data": {
+                "id": ws_id,
+                "tx_type": tx_type,
+                "tx_info": tx_info_val,
+            }
+        });
+        match self
+            .ws_post
+            .request(ws_id, ws_frame.to_string(), Duration::from_secs(10))
+            .await
+        {
+            Ok(v) => {
+                let inner = v.get("data").unwrap_or(&v);
+                if let Some(code) = inner.get("code").and_then(|c| c.as_i64()) {
+                    if code != 200 {
+                        let msg = inner["message"]
+                            .as_str()
+                            .unwrap_or("Lighter WS sendtx 拒单")
+                            .to_string();
+                        return Err(VenueError::Rejected { code: Some(code), msg });
+                    }
+                }
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    return Err(VenueError::rejected(err.to_string()));
+                }
+                let hash = inner["tx_hash"]
+                    .as_str()
+                    .or_else(|| v["tx_hash"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !hash.is_empty() {
+                    return Ok(hash);
+                }
+                return Err(VenueError::UnknownOutcome(
+                    "Lighter WS sendtx 响应缺少 tx_hash，订单状态未知".to_string(),
+                ));
+            }
+            Err(crate::venues::common::WsPostError::NotConnected)
+            | Err(crate::venues::common::WsPostError::SendFailed) => {}
+            Err(crate::venues::common::WsPostError::Timeout) => {
+                return Err(VenueError::UnknownOutcome(
+                    "Lighter WS sendtx 超时未收到确认，订单状态未知".to_string(),
+                ));
+            }
+            Err(crate::venues::common::WsPostError::Closed(msg)) => {
+                return Err(VenueError::UnknownOutcome(format!(
+                    "Lighter WS sendtx 途中连接断开，订单状态未知：{msg}"
+                )));
+            }
+        }
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
             .http
@@ -500,8 +577,13 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -541,7 +623,7 @@ impl ExchangeAdapter for LighterAdapter {
         // Account sync is REST polling only: no market WS is opened for
         // an account (public market data comes from the on-demand
         // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
     }
 
     fn wake_sync(&self) {
@@ -628,6 +710,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(ReconcileState::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
         )
     }
 

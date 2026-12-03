@@ -193,10 +193,22 @@ impl AsterdexAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|r| r.as_millis() as u64)
     }
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, self.name(), message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn touch_live_ts(&self) {
+        let mut map = self.live.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.account_id) {
+            entry.ts = now_ms();
+            entry.degraded = false;
+        }
+    }
+
+    pub(crate) fn publish_live(&self) {
+        self.publish_live_with_source("rest");
+    }
+
+    pub(crate) fn publish_live_with_source(&self, source: &str) {
         let snap = self
             .snapshot
             .lock()
@@ -226,8 +238,8 @@ impl AsterdexAdapter {
             pnl_usd: Some(snap.pnl_usd),
             currency: snap.currency,
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: source.to_string(),
+            degraded: self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded,
             error,
             ts: now_ms(),
         };
@@ -402,7 +414,7 @@ impl AsterdexAdapter {
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         self.fetch_account_state_v3().await
     }
-    async fn poll_account(&self) {
+    pub(crate) async fn poll_account(&self) {
         // Post-fill grace (spec §3): a poll landing inside the window
         // would return a pre-fill snapshot and overwrite the fresh
         // local estimate — skip the round entirely.
@@ -444,8 +456,44 @@ impl AsterdexAdapter {
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
-            self.poll_account().await;
+            let ws_degraded = self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded;
+            let due = self
+                .last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= if ws_degraded { POLL_INTERVAL } else { Duration::from_secs(60) })
+                .unwrap_or(true);
+            if due {
+                self.poll_account().await;
+                *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
         }
+    }
+
+    pub(crate) async fn create_listen_key_v3(&self) -> Result<String, String> {
+        let v = self
+            .signed_order_v3(reqwest::Method::POST, "/fapi/v3/listenKey", "")
+            .await
+            .map_err(|e| e.to_string())?;
+        v["listenKey"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "listenKey 响应缺少 listenKey 字段".to_string())
+    }
+
+    pub(crate) async fn keepalive_listen_key_v3(&self) -> Result<(), String> {
+        self.signed_order_v3(reqwest::Method::PUT, "/fapi/v3/listenKey", "")
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn delete_listen_key_v3(&self) -> Result<(), String> {
+        self.signed_order_v3(reqwest::Method::DELETE, "/fapi/v3/listenKey", "")
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -465,8 +513,13 @@ impl ExchangeAdapter for AsterdexAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -500,7 +553,7 @@ impl ExchangeAdapter for AsterdexAdapter {
         // Account sync is REST polling only: no market WS is opened for
         // an account (public market data comes from the on-demand
         // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
     }
 
     fn wake_sync(&self) {

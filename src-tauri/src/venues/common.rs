@@ -85,6 +85,205 @@ impl CoolDown {
     }
 }
 
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-connection session timestamps (N1). Replaced wholesale on every
+/// connect/disconnect so a previous dead socket's `last_frame` can never leak
+/// into a freshly dialed session.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionTimestamps {
+    pub(crate) connected_at: Instant,
+    pub(crate) last_frame: Option<Instant>,
+}
+
+/// Shared Private WS connection health state (N1 + N14).
+pub(crate) struct WsSessionState {
+    pub(crate) session: Option<SessionTimestamps>,
+    pub(crate) degraded: bool,
+    pub(crate) degraded_after: Duration,
+    pub(crate) silence_disconnect: Duration,
+}
+
+impl WsSessionState {
+    pub(crate) fn new(degraded_after: Duration, silence_disconnect: Duration) -> Self {
+        Self {
+            session: None,
+            degraded: true,
+            degraded_after,
+            silence_disconnect,
+        }
+    }
+
+    pub(crate) fn on_connect(&mut self, now: Instant) {
+        self.session = Some(SessionTimestamps {
+            connected_at: now,
+            last_frame: None,
+        });
+    }
+
+    pub(crate) fn on_frame(&mut self, now: Instant) {
+        match &mut self.session {
+            Some(s) => s.last_frame = Some(now),
+            None => {
+                self.session = Some(SessionTimestamps {
+                    connected_at: now,
+                    last_frame: Some(now),
+                });
+            }
+        }
+        self.degraded = false;
+    }
+
+    pub(crate) fn on_disconnect(&mut self) {
+        self.session = None;
+        self.degraded = true;
+    }
+
+    pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
+        let Some(s) = self.session else {
+            return true;
+        };
+        match s.last_frame {
+            Some(t) => now.saturating_duration_since(t) >= self.degraded_after,
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
+        let Some(s) = self.session else {
+            return false;
+        };
+        let anchor = s.last_frame.unwrap_or(s.connected_at);
+        now.saturating_duration_since(anchor) >= self.silence_disconnect
+    }
+}
+
+/// One outbound WS RPC request (order placement / cancel / leverage).
+pub(crate) struct WsPostReq {
+    pub(crate) id: String,
+    pub(crate) payload: String,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+}
+
+/// Outcome of a WS RPC attempt. Only `NotConnected` and `SendFailed`
+/// are safe to transparently fall back to REST (request never hit the wire);
+/// `Timeout` / `Closed` mean the frame may already have reached the venue
+/// and MUST map to `UnknownOutcome` to prevent double orders.
+#[derive(Debug)]
+pub(crate) enum WsPostError {
+    NotConnected,
+    SendFailed,
+    Timeout,
+    Closed(String),
+}
+
+/// Per-adapter hub for sending RPC requests over the active Private WS.
+pub(crate) struct WsPostHub {
+    next_id: AtomicU64,
+    tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<WsPostReq>>>,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value, String>>>>,
+}
+
+impl Default for WsPostHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsPostHub {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            tx: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn next_req_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Attach a freshly connected Private WS loop; returns the receiver it polls.
+    pub(crate) fn attach(&self) -> tokio::sync::mpsc::UnboundedReceiver<WsPostReq> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    /// Detach on disconnect and fail all in-flight waiters with `Closed`.
+    pub(crate) fn detach(&self, reason: &str) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, sender) in map.drain() {
+            let _ = sender.send(Err(reason.to_string()));
+        }
+    }
+
+    /// Register a waiter before sending on the socket (called inside WS loop).
+    pub(crate) fn register_pending(
+        &self,
+        id: String,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, reply);
+    }
+
+    /// Complete a pending waiter if `id` matches; returns true if matched.
+    pub(crate) fn resolve(&self, id: &str, result: Result<Value, String>) -> bool {
+        if let Some(sender) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
+            let _ = sender.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Send an RPC request over the active WS and await its response.
+    pub(crate) async fn request(
+        &self,
+        id: String,
+        payload: String,
+        timeout: Duration,
+    ) -> Result<Value, WsPostError> {
+        let tx = {
+            self.tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or(WsPostError::NotConnected)?
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(WsPostReq {
+            id: id.clone(),
+            payload,
+            reply: reply_tx,
+        })
+        .map_err(|_| WsPostError::SendFailed)?;
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(e))) => Err(WsPostError::Closed(e)),
+            Ok(Err(_)) => Err(WsPostError::Closed("WS 连接已断开".to_string())),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(WsPostError::Timeout)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

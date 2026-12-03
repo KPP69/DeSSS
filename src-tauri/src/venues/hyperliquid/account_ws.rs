@@ -388,6 +388,14 @@ impl HyperliquidAdapter {
                 format!("账户 {} 私有 WS 已重连（第 {attempt} 次）", self.account_id),
             );
         }
+        let mut post_rx = self.ws_post.attach();
+        struct PostDetach<'a>(&'a crate::venues::common::WsPostHub);
+        impl<'a> Drop for PostDetach<'a> {
+            fn drop(&mut self) {
+                self.0.detach("账户 WS 已断开");
+            }
+        }
+        let _post_guard = PostDetach(&self.ws_post);
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
         health_tick.tick().await;
         let mut ping_tick = tokio::time::interval(PING_INTERVAL);
@@ -403,6 +411,15 @@ impl HyperliquidAdapter {
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
                         None => return Err("账户 WS 已关闭".to_string()),
+                    }
+                }
+                Some(req) = post_rx.recv() => {
+                    let id = req.id;
+                    let payload = req.payload;
+                    self.ws_post.register_pending(id.clone(), req.reply);
+                    if let Err(e) = ws.send(Message::Text(payload.into())).await {
+                        self.ws_post.resolve(&id, Err(format!("WS 发送失败：{e}")));
+                        return Err(format!("账户 WS 写入失败：{e}"));
                     }
                 }
                 _ = health_tick.tick() => {
@@ -447,6 +464,23 @@ impl HyperliquidAdapter {
             "openOrders" => self.on_open_orders_frame(&v["data"]),
             "orderUpdates" => self.on_order_updates_frame(&v["data"]),
             "userFills" => self.on_user_fills_frame(&v["data"]),
+            "post" => {
+                self.note_ws_frame();
+                let data = &v["data"];
+                let id = crate::venues::common::id_str(&data["id"]);
+                if !id.is_empty() {
+                    let resp = &data["response"];
+                    if resp["type"].as_str() == Some("error") {
+                        let msg = resp["payload"]
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| resp["payload"].to_string());
+                        self.ws_post.resolve(&id, Err(msg));
+                    } else {
+                        self.ws_post.resolve(&id, Ok(resp["payload"].clone()));
+                    }
+                }
+            }
             "error" => {
                 self.log(
                     "error",

@@ -84,10 +84,22 @@ impl ArcusAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|r| r.as_millis() as u64)
     }
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, self.name(), message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn touch_live_ts(&self) {
+        let mut map = self.live.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.account_id) {
+            entry.ts = now_ms();
+            entry.degraded = false;
+        }
+    }
+
+    pub(crate) fn publish_live(&self) {
+        self.publish_live_with_source("rest");
+    }
+
+    pub(crate) fn publish_live_with_source(&self, source: &str) {
         let snap = self
             .snapshot
             .lock()
@@ -117,8 +129,8 @@ impl ArcusAdapter {
             pnl_usd: Some(snap.pnl_usd),
             currency: "USDG".to_string(),
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: source.to_string(),
+            degraded: self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded,
             error,
             ts: now_ms(),
         };
@@ -161,7 +173,7 @@ impl ArcusAdapter {
             positions,
         })
     }
-    async fn poll_account(&self) {
+    pub(crate) async fn poll_account(&self) {
         // Post-fill grace (spec §3): a poll landing inside the window
         // would return a pre-fill snapshot and overwrite the fresh
         // local estimate — skip the round entirely.
@@ -200,7 +212,17 @@ impl ArcusAdapter {
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
-            self.poll_account().await;
+            let ws_degraded = self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded;
+            let due = self
+                .last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= if ws_degraded { POLL_INTERVAL } else { Duration::from_secs(60) })
+                .unwrap_or(true);
+            if due {
+                self.poll_account().await;
+                *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
         }
     }
 }
@@ -260,6 +282,70 @@ impl ArcusAdapter {
         http_body: &str,
         ts_ns: i64,
     ) -> VenueResult<Value> {
+        let ws_method = match path {
+            "/v1/placeOrder" => Some("placeOrder"),
+            "/v1/cancelOrder" => Some("cancelOrder"),
+            "/v1/batchPlaceOrders" => Some("batchPlaceOrders"),
+            _ => None,
+        };
+        if let Some(method) = ws_method {
+            if let Ok(payload_val) = serde_json::from_str::<Value>(http_body) {
+                let ws_id = self.ws_post.next_req_id();
+                let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+                let ws_frame = serde_json::json!({
+                    "type": "post",
+                    "id": ws_id,
+                    "request": {
+                        "apiKey": self.signer.public_key_hex(),
+                        "timestamp": ts_ns.to_string(),
+                        "signature": signature,
+                        "type": method,
+                        "payload": payload_val,
+                    }
+                });
+                match self
+                    .ws_post
+                    .request(ws_id.to_string(), ws_frame.to_string(), Duration::from_secs(10))
+                    .await
+                {
+                    Ok(v) => {
+                        let code = v["status"].as_u64().unwrap_or(500) as u16;
+                        let st = reqwest::StatusCode::from_u16(code)
+                            .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+                        if code == 429 || code >= 500 {
+                            self.cool_down.note(Some(code as i64), 120);
+                        }
+                        if !st.is_success() {
+                            let err_str = v.get("error").map(|e| e.to_string()).unwrap_or_else(|| v.to_string());
+                            return Err(match map_order_error(st, &err_str) {
+                                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                                other => other,
+                            });
+                        }
+                        let res = v.get("result").cloned().unwrap_or(v);
+                        if matches!(
+                            res["status"].as_str(),
+                            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+                        ) {
+                            return Err(map_order_error(st, &res.to_string()));
+                        }
+                        return Ok(res);
+                    }
+                    Err(crate::venues::common::WsPostError::NotConnected)
+                    | Err(crate::venues::common::WsPostError::SendFailed) => {}
+                    Err(crate::venues::common::WsPostError::Timeout) => {
+                        return Err(VenueError::UnknownOutcome(format!(
+                            "Arcus WS {method} 超时未收到确认，订单状态未知"
+                        )));
+                    }
+                    Err(crate::venues::common::WsPostError::Closed(msg)) => {
+                        return Err(VenueError::UnknownOutcome(format!(
+                            "Arcus WS {method} 途中连接断开，订单状态未知：{msg}"
+                        )));
+                    }
+                }
+            }
+        }
         let (status, body) = self
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
@@ -412,8 +498,13 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -453,7 +544,7 @@ impl ExchangeAdapter for ArcusAdapter {
         // Account sync is REST polling only: no market WS is opened for
         // an account (public market data comes from the on-demand
         // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
     }
 
     fn wake_sync(&self) {
@@ -523,6 +614,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(OrderStore::new()),
             Arc::new(ReconcileState::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
         );
         assert!(a.check_cool().is_ok());
         a.cool_down
