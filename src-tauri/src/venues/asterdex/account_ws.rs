@@ -244,22 +244,34 @@ impl AsterdexAdapter {
             snap.pnl_usd = snap.positions.iter().map(|p| p.unrealized_pnl).sum();
         }
 
-        // Update wallet balance from `a.B` when single primary currency matches.
+        // `a.B` is a delta of changed assets only (e.g. may contain only BNB fee).
+        // Update equity only when the primary USD settlement asset is present.
         if let Some(bal_arr) = a["B"].as_array() {
-            let mut best_wb = 0.0f64;
-            let mut sum_wb = 0.0f64;
+            let is_usd_asset = |asset: &str| {
+                matches!(asset, "USDT" | "USDC" | "USDF" | "BUSD" | "USD")
+            };
+            let mut matched_wb: Option<(String, f64)> = None;
             for b in bal_arr {
+                let Some(asset) = b["a"].as_str() else {
+                    continue;
+                };
+                if !is_usd_asset(asset) {
+                    continue;
+                }
+                if !snap.currency.is_empty() && snap.currency != asset {
+                    continue;
+                }
                 let wb = f64_from(&b["wb"]);
-                sum_wb += wb;
-                if wb > best_wb {
-                    best_wb = wb;
-                    if let Some(asset) = b["a"].as_str() {
-                        snap.currency = asset.to_string();
-                    }
+                if wb >= 0.0 {
+                    matched_wb = Some((asset.to_string(), wb));
+                    break;
                 }
             }
-            if sum_wb > 0.0 {
-                snap.equity_usd = sum_wb + snap.pnl_usd;
+            if let Some((asset, wb)) = matched_wb {
+                if snap.currency.is_empty() {
+                    snap.currency = asset;
+                }
+                snap.equity_usd = wb + snap.pnl_usd;
             }
         }
 

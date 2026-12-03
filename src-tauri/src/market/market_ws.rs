@@ -98,7 +98,7 @@ impl MarketWsHub {
                     hub,
                     cat,
                     bus,
-                    "lighter_rh",
+                    "lighter_robinhood",
                     "wss://api.rh.lighter.xyz/stream?readonly=true",
                 )
                 .await;
@@ -348,22 +348,30 @@ pub(crate) fn apply_lighter_market_stats(
         let mark = f64_from(&item["mark_price"]);
         let index = f64_from(&item["index_price"]);
         let vol = f64_from(&item["daily_quote_token_volume"]);
-        let oi = f64_from(&item["open_interest"]);
-        let funding_raw = item
+        // Live Lighter WS `market_stats/all` carries `open_interest_usd` directly
+        // (and `open_interest` is single-sided USD, NOT base units — never multiply by mark).
+        let oi_usd = item
+            .get("open_interest_usd")
+            .map(f64_from)
+            .filter(|x| *x > 0.0);
+        // Live Lighter WS `current_funding_rate` / `funding_rate` is a 1h percentage
+        // (e.g. "0.0012" == 0.0012%/h == 0.000012 decimal/h, matching REST rate/8).
+        let funding_1h = item
             .get("current_funding_rate")
             .or_else(|| item.get("funding_rate"))
-            .map(f64_from);
-        let chg = item.get("daily_price_change").map(f64_from);
+            .map(|v| f64_from(v) / 100.0);
+        // `daily_price_change` is a percentage (e.g. -5.88 -> -0.0588 fraction).
+        let chg = item.get("daily_price_change").map(|v| f64_from(v) / 100.0);
         updates.push(QuoteUpdate {
             symbol,
             mark_px: (mark > 0.0).then_some(mark),
             index_px: (index > 0.0).then_some(index),
-            funding_rate_raw: funding_raw,
-            funding_1h: funding_raw.map(|r| r / 8.0),
-            funding_apr: funding_raw.map(|r| (r / 8.0) * 24.0 * 365.0 * 100.0),
+            funding_rate_raw: funding_1h.map(|r1h| r1h * 8.0),
+            funding_1h,
+            funding_apr: funding_1h.map(|r1h| r1h * 24.0 * 365.0 * 100.0),
             next_funding_time: None,
             volume_24h_usd: (vol > 0.0).then_some(vol),
-            open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
+            open_interest_usd: oi_usd,
             change_24h: chg,
         });
     }
@@ -445,8 +453,12 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
     let now = now_ms();
     let mut updates = Vec::new();
     for m in items {
-        let symbol = m["symbol"]
+        // Official Arcus `markets` schema uses `marketDisplayName` (e.g. "BTC-USD"),
+        // `oraclePrice`, `volume24hNotional` (USD) vs `volume24h` (base units), and
+        // `nextFundingAt` (Unix seconds).
+        let symbol = m["marketDisplayName"]
             .as_str()
+            .or_else(|| m["symbol"].as_str())
             .or_else(|| m["market"].as_str())
             .or_else(|| m["name"].as_str())
             .unwrap_or("")
@@ -455,10 +467,22 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
             continue;
         }
         let mark = f64_from(m.get("markPrice").unwrap_or(&m["price"]));
-        let index = f64_from(&m["indexPrice"]);
-        let vol = f64_from(m.get("volume24h").unwrap_or(&m["dailyVolume"]));
+        let index = f64_from(m.get("oraclePrice").unwrap_or(&m["indexPrice"]));
+        let vol_usd = m
+            .get("volume24hNotional")
+            .map(f64_from)
+            .filter(|v| *v > 0.0)
+            .or_else(|| {
+                let base_vol = f64_from(m.get("volume24h").unwrap_or(&m["dailyVolume"]));
+                (base_vol > 0.0 && mark > 0.0).then_some(base_vol * mark)
+            });
         let oi = f64_from(&m["openInterest"]);
         let funding = m.get("fundingRate").map(f64_from);
+        let next_funding = m
+            .get("nextFundingAt")
+            .and_then(|n| n.as_i64())
+            .filter(|s| *s > 0)
+            .map(|s| if s < 10_000_000_000 { s * 1000 } else { s });
         updates.push(QuoteUpdate {
             symbol,
             mark_px: (mark > 0.0).then_some(mark),
@@ -466,8 +490,8 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
             funding_rate_raw: funding,
             funding_1h: funding,
             funding_apr: funding.map(|r| r * 24.0 * 365.0 * 100.0),
-            next_funding_time: None,
-            volume_24h_usd: (vol > 0.0).then_some(vol),
+            next_funding_time: next_funding,
+            volume_24h_usd: vol_usd,
             open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
             change_24h: m.get("priceChange24h").map(f64_from),
         });
@@ -538,6 +562,9 @@ pub(crate) fn apply_asterdex_mark_prices(hub: &MarketWsHub, catalog: &MarketCata
     let Some(arr) = data.as_array() else {
         return;
     };
+    // AsterDEX funding intervals are per-symbol (1h / 2h / 4h / 8h from fundingInfo).
+    // Never default unknown intervals to 8h.
+    let intervals = catalog.funding_interval_map("asterdex");
     let now = now_ms();
     let mut updates = Vec::with_capacity(arr.len());
     for item in arr {
@@ -548,14 +575,18 @@ pub(crate) fn apply_asterdex_mark_prices(hub: &MarketWsHub, catalog: &MarketCata
         let mark = f64_from(&item["p"]);
         let index = f64_from(&item["i"]);
         let funding = item.get("r").map(f64_from);
+        let funding_1h = match (funding, intervals.get(&symbol).copied()) {
+            (Some(r), Some(h)) if h > 0.0 => Some(r / h),
+            _ => None,
+        };
         let next_t = item["T"].as_i64();
         updates.push(QuoteUpdate {
             symbol,
             mark_px: (mark > 0.0).then_some(mark),
             index_px: (index > 0.0).then_some(index),
             funding_rate_raw: funding,
-            funding_1h: funding.map(|r| r / 8.0),
-            funding_apr: funding.map(|r| (r / 8.0) * 24.0 * 365.0 * 100.0),
+            funding_1h,
+            funding_apr: funding_1h.map(|r1h| r1h * 24.0 * 365.0 * 100.0),
             next_funding_time: next_t,
             volume_24h_usd: None,
             open_interest_usd: None,
@@ -634,18 +665,25 @@ mod tests {
         row.mark_px = Some(90000.0);
         catalog.store("lighter", vec![row]);
 
+        // Live Lighter WS wire values: current_funding_rate "0.0012" == 0.0012%/h == 0.000012/h == 10.512% APR
         let single = json!({
             "market_id": 1,
             "mark_price": "91234.5",
             "index_price": "91200.0",
-            "current_funding_rate": "0.0008",
-            "daily_quote_token_volume": 5000000.0
+            "current_funding_rate": "0.0012",
+            "open_interest": "95074540.67",
+            "open_interest_usd": "190149081.34",
+            "daily_quote_token_volume": 5000000.0,
+            "daily_price_change": -5.88
         });
         apply_lighter_market_stats(&hub, &catalog, "lighter", &single);
         assert!(hub.is_fresh("lighter"));
         let got = catalog.search("BTC", &["lighter".into()]).into_iter().next().unwrap();
         assert!((got.mark_px.unwrap() - 91234.5).abs() < 1e-6);
-        assert!((got.funding_apr.unwrap() - 87.6).abs() < 1e-6);
+        assert!((got.funding_1h.unwrap() - 0.000012).abs() < 1e-12);
+        assert!((got.funding_apr.unwrap() - 10.512).abs() < 1e-6);
+        assert!((got.open_interest_usd.unwrap() - 190149081.34).abs() < 1e-2);
+        assert!((got.change_24h.unwrap() - (-0.0588)).abs() < 1e-6);
 
         let map = json!({
             "1": { "market_id": 1, "mark_price": "92000.0" }
@@ -716,6 +754,73 @@ mod tests {
         assert!((sol.mark_px.unwrap() - 200.0).abs() < 1e-6);
         // change_24h must be fraction (200/250 - 1 = -0.20, NOT -20.0)
         assert!((sol.change_24h.unwrap() - (-0.2)).abs() < 1e-6);
+    }
+
+
+    #[test]
+    fn arcus_markets_ws_parses_official_schema_fields() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        catalog.store("arcus", vec![crate::core::market::MarketInfo {
+            exchange_id: "arcus".into(),
+            symbol: "BTC-USD".into(),
+            base_symbol: "BTC".into(),
+            settlement_currency: "USDG".into(),
+            ..Default::default()
+        }]);
+        let payload = json!({
+            "1": {
+                "marketDisplayName": "BTC-USD",
+                "markPrice": "51836.8",
+                "oraclePrice": "51828.4",
+                "fundingRate": "0.0000125",
+                "nextFundingAt": 1796324400,
+                "volume24h": "2107.02",
+                "volume24hNotional": "114194105.05",
+                "openInterest": "127.635",
+                "priceChange24h": "-0.1264"
+            }
+        });
+        apply_arcus_markets(&hub, &catalog, &payload);
+        assert!(hub.is_fresh("arcus"));
+        let got = catalog.search("BTC", &["arcus".into()]).into_iter().next().unwrap();
+        assert!((got.mark_px.unwrap() - 51836.8).abs() < 1e-6);
+        assert!((got.index_px.unwrap() - 51828.4).abs() < 1e-6);
+        assert!((got.volume_24h_usd.unwrap() - 114194105.05).abs() < 1e-2);
+        assert_eq!(got.next_funding_time, Some(1796324400000));
+        assert!((got.change_24h.unwrap() - (-0.1264)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn asterdex_mark_price_uses_per_symbol_funding_interval() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mk = |sym: &str, h: Option<f64>| crate::core::market::MarketInfo {
+            exchange_id: "asterdex".into(),
+            symbol: sym.into(),
+            base_symbol: sym.trim_end_matches("USDT").into(),
+            settlement_currency: "USDT".into(),
+            funding_interval_hours: h,
+            ..Default::default()
+        };
+        catalog.store("asterdex", vec![
+            mk("BTCUSDT", Some(8.0)),
+            mk("ETHUSDT", Some(4.0)),
+            mk("NEWUSDT", None),
+        ]);
+        let data = json!([
+            {"s": "BTCUSDT", "p": "50000.0", "i": "50010.0", "r": "0.0008", "T": 1796324400000i64},
+            {"s": "ETHUSDT", "p": "2000.0", "i": "2001.0", "r": "0.0004", "T": 1796324400000i64},
+            {"s": "NEWUSDT", "p": "1.0", "i": "1.0", "r": "0.0004", "T": 1796324400000i64}
+        ]);
+        apply_asterdex_mark_prices(&hub, &catalog, &data);
+        let btc = catalog.search("BTCUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+        let eth = catalog.search("ETHUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+        let unk = catalog.search("NEWUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+        assert!((btc.funding_1h.unwrap() - 0.0001).abs() < 1e-12);
+        assert!((eth.funding_1h.unwrap() - 0.0001).abs() < 1e-12);
+        assert!(unk.funding_1h.is_none());
+        assert!(unk.funding_apr.is_none());
     }
 
     proptest::proptest! {

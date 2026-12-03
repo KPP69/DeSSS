@@ -897,6 +897,19 @@ impl MarketCatalog {
             .collect()
     }
 
+    /// Map native `symbol` -> `funding_interval_hours` (e.g., AsterDEX per-symbol 1h/2h/4h/8h).
+    pub(crate) fn funding_interval_map(&self, exchange_id: &str) -> HashMap<String, f64> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.values()
+            .filter(|r| r.exchange_id == exchange_id)
+            .filter_map(|r| {
+                r.funding_interval_hours
+                    .filter(|h| *h > 0.0)
+                    .map(|h| (r.symbol.clone(), h))
+            })
+            .collect()
+    }
+
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.get(&(exchange_id.to_string(), symbol.to_string()))

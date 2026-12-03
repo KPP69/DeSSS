@@ -299,7 +299,7 @@ impl ArcusAdapter {
             if (oid.is_empty() && cloid.is_empty()) || symbol.is_empty() {
                 continue;
             }
-            let qty = f64_from(o.get("size").unwrap_or(&o["quantity"]));
+            let qty = f64_from(o.get("originalSize").or_else(|| o.get("size")).unwrap_or(&o["quantity"]));
             let filled = f64_from(o.get("filledSize").unwrap_or(&o["filledQuantity"]));
             let remaining = (qty - filled).max(0.0);
             let status = match o["status"].as_str().unwrap_or("").to_ascii_uppercase().as_str() {
