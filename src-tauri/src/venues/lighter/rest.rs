@@ -475,6 +475,12 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        if let Err(msg) = super::sign::resolve_dll_path() {
+            self.log(
+                "warn",
+                format!("账户 {} 预检警告：{msg}（当前仅支持行情与持仓读取，无法调杠杆/下单）", self.account_id),
+            );
+        }
         Ok(())
     }
 
