@@ -1,3 +1,4 @@
+use crate::core::util::{MutexExt, RwLockExt};
 use crate::core::types::{AccountLive, OrderBook, OrderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -62,12 +63,12 @@ impl EventBus {
     pub fn publish(&self, e: AppEvent) {
         if let AppEvent::Book(b) = e {
             let arc_book = Arc::new(b.clone());
-            if let Ok(mut m) = self.latest_books.write() {
+            { let mut m = self.latest_books.write_ok();
                 m.entry(b.adapter_id.clone())
                     .or_default()
                     .insert(b.symbol.clone(), arc_book);
             }
-            if let Ok(n) = self.book_notifiers.read() {
+            { let n = self.book_notifiers.read_ok();
                 if let Some(notify) = n.get(&b.adapter_id).and_then(|s| s.get(&b.symbol)) {
                     notify.notify_waiters();
                 }
@@ -90,7 +91,7 @@ impl EventBus {
 
     /// Per-`(adapter_id, symbol)` wakeup notifier for event-driven strategy actors (`<1ms`).
     pub fn book_notify(&self, adapter_id: &str, symbol: &str) -> Arc<Notify> {
-        if let Ok(r) = self.book_notifiers.read() {
+        { let r = self.book_notifiers.read_ok();
             if let Some(n) = r.get(adapter_id).and_then(|s| s.get(symbol)) {
                 return Arc::clone(n);
             }
@@ -109,7 +110,7 @@ impl EventBus {
 
     /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
     pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
-        let m = self.latest_books.read().ok()?;
+        let m = self.latest_books.read_ok();
         m.get(adapter_id)?.get(symbol).cloned()
     }
 
@@ -124,7 +125,7 @@ impl EventBus {
             message,
             ts: chrono::Utc::now().timestamp_millis(),
         };
-        if let Ok(mut logs) = self.recent_logs.lock() {
+        { let mut logs = self.recent_logs.lock_ok();
             logs.push_back(line.clone());
             while logs.len() > 300 {
                 logs.pop_front();

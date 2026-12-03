@@ -374,10 +374,14 @@ impl OrderStore {
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let guard = self.orders.read().ok()?;
+        let guard = self.orders.read().unwrap_or_else(|e| e.into_inner());
         guard.values().find_map(|o| {
             let age = now - o.updated_at;
-            (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
+            let in_flight = matches!(
+                o.status,
+                OrderStatus::Unresolved | OrderStatus::Submitted | OrderStatus::Pending
+            );
+            (o.origin == origin && in_flight && age < gate_ms)
                 .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
         })
     }

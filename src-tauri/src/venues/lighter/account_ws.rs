@@ -32,6 +32,8 @@ const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const HEALTH_TICK: Duration = Duration::from_secs(1);
+/// Lighter DLL `auth_token` expires after 7h; rotate gracefully at 5h (E5).
+const ROTATE_INTERVAL: Duration = Duration::from_secs(5 * 60 * 60);
 
 impl LighterAdapter {
     /// Main private WS reconnect loop (runs alongside `rest_loop`).
@@ -132,6 +134,8 @@ impl LighterAdapter {
         health_tick.tick().await;
         let mut ping_tick = tokio::time::interval(PING_INTERVAL);
         ping_tick.tick().await;
+        let rotate_deadline = tokio::time::sleep(ROTATE_INTERVAL);
+        tokio::pin!(rotate_deadline);
 
         loop {
             tokio::select! {
@@ -183,6 +187,11 @@ impl LighterAdapter {
                     if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
                         return Err(format!("Ping 发送失败：{e}"));
                     }
+                }
+                _ = &mut rotate_deadline => {
+                    self.log("info", "Lighter 私有 WS 已运行 5 小时，主动轮换连接以刷新 auth_token".to_string());
+                    let _ = ws.close(None).await;
+                    return Ok(());
                 }
                 _ = self.stop.notified() => {
                     let _ = ws.close(None).await;

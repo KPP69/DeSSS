@@ -129,10 +129,10 @@ pub async fn rescue_orphan_with_base(
                     ));
                 }
                 remaining = (remaining - info.filled_quantity).max(0.0);
-                last_order = Some(info);
                 if is_flat(remaining, step_size) {
-                    return Ok(last_order.unwrap());
+                    return Ok(info);
                 }
+                last_order = Some(info);
             }
             Err(e) => {
                 last_err = Some(e);

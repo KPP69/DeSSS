@@ -16,6 +16,7 @@
 //! in the end: the local estimate (see `SyncManager::apply_fill`) is
 //! only a real-time approximation until the next post-grace poll lands.
 
+use crate::core::util::MutexExt;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -40,9 +41,8 @@ impl ReconcileState {
     }
 
     pub fn note_fill_at(&self, account_id: &str, now: Instant) {
-        if let Ok(mut m) = self.last_fill_at.lock() {
-            m.insert(account_id.to_string(), now);
-        }
+        let mut m = self.last_fill_at.lock_ok();
+        m.insert(account_id.to_string(), now);
     }
 
     /// True while the account is inside its post-fill grace window.
@@ -63,8 +63,9 @@ impl ReconcileState {
         let last = self
             .last_fill_at
             .lock()
-            .map(|m| m.get(account_id).copied())
-            .unwrap_or(None);
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .copied();
         let grace = Duration::from_millis(RECONCILE_GRACE_MS as u64);
         match last {
             Some(t) => {

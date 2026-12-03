@@ -78,7 +78,7 @@ fn order_side(s: &str) -> String {
 
 /// Map a V3 order `status` to the canonical status (order §二.10).
 /// A resting order with fills is PartiallyFilled, not Open.
-fn map_order_status(s: &str, filled: f64) -> OrderStatus {
+pub(crate) fn map_order_status(s: &str, filled: f64) -> OrderStatus {
     match (s, filled > 0.0) {
         ("NEW", true) => OrderStatus::PartiallyFilled,
         ("NEW", false) => OrderStatus::Open,
@@ -86,7 +86,7 @@ fn map_order_status(s: &str, filled: f64) -> OrderStatus {
         ("FILLED", _) => OrderStatus::Filled,
         ("CANCELED", _) => OrderStatus::Canceled,
         ("REJECTED", _) => OrderStatus::Rejected,
-        ("EXPIRED", _) => OrderStatus::Expired,
+        ("EXPIRED" | "EXPIRED_IN_MATCH", _) => OrderStatus::Expired,
         _ => OrderStatus::Unresolved,
     }
 }

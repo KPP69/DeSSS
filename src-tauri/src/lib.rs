@@ -19,6 +19,8 @@ mod core_props;
 mod v4_props;
 #[cfg(test)]
 mod v5_props;
+#[cfg(test)]
+mod v6_props;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +60,7 @@ pub fn run() {
     portable::install_panic_hook();
     // Install `ring` as the process-wide rustls CryptoProvider before any
     // HTTP (reqwest) or WS (tokio-rustls) client is built.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let paths = PortablePaths::resolve();

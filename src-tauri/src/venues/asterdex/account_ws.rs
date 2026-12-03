@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::AsterdexAdapter;
 use crate::bus::AppEvent;
-use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
+use crate::core::types::{LivePosition, OrderInfo};
 use crate::core::util::f64_from;
 use crate::net::ws::connect_ws;
 
@@ -290,14 +290,7 @@ impl AsterdexAdapter {
         let qty = f64_from(&o["q"]);
         let filled = f64_from(&o["z"]);
         let remaining = (qty - filled).max(0.0);
-        let status = match o["X"].as_str().unwrap_or("") {
-            "NEW" => OrderStatus::Open,
-            "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
-            "FILLED" => OrderStatus::Filled,
-            "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" => OrderStatus::Canceled,
-            "REJECTED" => OrderStatus::Rejected,
-            _ => OrderStatus::Unresolved,
-        };
+        let status = super::order::map_order_status(o["X"].as_str().unwrap_or(""), filled);
         let side = match o["S"].as_str().unwrap_or("") {
             "SELL" => "sell",
             _ => "buy",

@@ -206,6 +206,7 @@ static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::Crypt
     std::sync::OnceLock::new();
 
 fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
     CRYPTO_PROVIDER
         .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
         .clone()

@@ -567,6 +567,10 @@ impl MarketCatalog {
             }
             if let Some(v) = u.funding_rate_raw {
                 row.funding_rate_raw = Some(v);
+                if u.funding_1h.is_none() {
+                    row.funding_1h = None;
+                    row.funding_apr = None;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_1h {

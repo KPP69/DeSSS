@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{ArcusAdapter, Snapshot};
 use crate::bus::AppEvent;
-use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
+use crate::core::types::{LivePosition, OrderInfo};
 use crate::core::util::f64_from;
 use crate::net::ws::connect_ws;
 
@@ -302,19 +302,11 @@ impl ArcusAdapter {
             let qty = f64_from(o.get("originalSize").or_else(|| o.get("size")).unwrap_or(&o["quantity"]));
             let filled = f64_from(o.get("filledSize").unwrap_or(&o["filledQuantity"]));
             let remaining = (qty - filled).max(0.0);
-            let status = match o["status"].as_str().unwrap_or("").to_ascii_uppercase().as_str() {
-                "FILLED" => OrderStatus::Filled,
-                "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
-                "OPEN" | "PLACED" | "NEW" => {
-                    if filled > 0.0 {
-                        OrderStatus::PartiallyFilled
-                    } else {
-                        OrderStatus::Open
-                    }
-                }
-                "CANCELED" | "CANCELLED" | "EXPIRED" | "MARGIN_CANCELED" => OrderStatus::Canceled,
-                "REJECTED" | "ERROR" => OrderStatus::Rejected,
-                _ => OrderStatus::Unresolved,
+            let raw_st = o["status"].as_str().unwrap_or("").to_ascii_uppercase();
+            let status = match raw_st.as_str() {
+                "PLACED" | "NEW" => super::order::map_order_status("OPEN", filled),
+                "CANCELLED" | "EXPIRED" => super::order::map_order_status("CANCELED", filled),
+                other => super::order::map_order_status(other, filled),
             };
             let side = match o["side"]
                 .as_str()
