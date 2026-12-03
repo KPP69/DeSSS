@@ -73,7 +73,7 @@ impl LighterNetwork {
     pub fn ws_url(&self) -> &'static str {
         match self {
             LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream",
-            LighterNetwork::Robinhood => "wss://robinhood.zklighter.elliot.ai/stream",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream",
         }
     }
 

@@ -83,7 +83,7 @@ impl MarketWsHub {
                     cat,
                     bus,
                     "lighter",
-                    "wss://mainnet.zklighter.elliot.ai/stream",
+                    "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
                 )
                 .await;
             });
@@ -99,7 +99,7 @@ impl MarketWsHub {
                     cat,
                     bus,
                     "lighter_rh",
-                    "wss://robinhood.zklighter.elliot.ai/stream",
+                    "wss://api.rh.lighter.xyz/stream?readonly=true",
                 )
                 .await;
             });
@@ -204,9 +204,15 @@ pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog,
         let Some(items) = pair[1].as_array() else {
             continue;
         };
-        // Match by `coin` when present; otherwise strictly by meta.universe positional order.
-        let ordered_symbols = catalog.ordered_symbols_for(exchange_id);
-        if ordered_symbols.is_empty() {
+        // Match by `coin` when present; otherwise by exact raw `meta.universe` index
+        // stored in `market_id` (100% immune to skipped `isDelisted` slots!).
+        let id_to_sym = catalog.market_id_map(exchange_id);
+        let ordered_symbols = if id_to_sym.is_empty() {
+            catalog.ordered_symbols_for(exchange_id)
+        } else {
+            Vec::new()
+        };
+        if id_to_sym.is_empty() && ordered_symbols.is_empty() {
             continue;
         }
         let mut updates = Vec::with_capacity(items.len());
@@ -214,6 +220,7 @@ pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog,
             let symbol = ctx["coin"]
                 .as_str()
                 .map(|s| s.to_string())
+                .or_else(|| id_to_sym.get(&(idx as u64)).cloned())
                 .or_else(|| ordered_symbols.get(idx).cloned());
             let Some(symbol) = symbol else {
                 continue;
@@ -225,7 +232,7 @@ pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog,
             let oi_base = f64_from(&ctx["openInterest"]);
             let prev_day = f64_from(&ctx["prevDayPx"]);
             let change_24h = if prev_day > 0.0 && mark > 0.0 {
-                Some((mark - prev_day) / prev_day * 100.0)
+                Some(mark / prev_day - 1.0)
             } else {
                 None
             };
@@ -576,7 +583,7 @@ pub(crate) fn apply_asterdex_mini_tickers(hub: &MarketWsHub, catalog: &MarketCat
         let open = f64_from(&item["o"]);
         let quote_vol = f64_from(&item["q"]);
         let chg = if open > 0.0 && close > 0.0 {
-            Some((close - open) / open * 100.0)
+            Some(close / open - 1.0)
         } else {
             None
         };
@@ -673,5 +680,87 @@ mod tests {
         assert!((catalog.search("BTC", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 100000.0).abs() < 1e-6);
         assert!((catalog.search("ETH", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 3000.0).abs() < 1e-6);
         assert!((catalog.search("SOL", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hl_all_dexs_asset_ctxs_survives_delisted_gaps_via_market_id() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        // Simulate meta.universe = [BTC (idx 0), DEAD (idx 1, delisted), ETH (idx 2), DEAD2 (idx 3, delisted), SOL (idx 4)]
+        let mk = |sym: &str, raw_idx: u64| crate::core::market::MarketInfo {
+            exchange_id: "hyperliquid".into(),
+            symbol: sym.into(),
+            base_symbol: sym.into(),
+            settlement_currency: "USDC".into(),
+            market_id: Some(raw_idx),
+            ..Default::default()
+        };
+        catalog.store("hyperliquid", vec![mk("BTC", 0), mk("ETH", 2), mk("SOL", 4)]);
+        let data = json!({
+            "ctxs": [
+                ["", [
+                    {"markPx": "100000.0", "oraclePx": "99990.0", "funding": "0.0001", "dayNtlVlm": "1000000", "openInterest": "10", "prevDayPx": "95000.0"},
+                    {"markPx": "0.0001", "oraclePx": "0.0001", "funding": "0.0", "dayNtlVlm": "0", "openInterest": "0"},
+                    {"markPx": "3000.0", "oraclePx": "2999.0", "funding": "0.0001", "dayNtlVlm": "500000", "openInterest": "100", "prevDayPx": "3000.0"},
+                    {"markPx": "0.0002", "oraclePx": "0.0002", "funding": "0.0", "dayNtlVlm": "0", "openInterest": "0"},
+                    {"markPx": "200.0", "oraclePx": "199.5", "funding": "0.0001", "dayNtlVlm": "200000", "openInterest": "1000", "prevDayPx": "250.0"}
+                ]]
+            ]
+        });
+        apply_hl_all_dexs_ctxs(&hub, &catalog, &data);
+        let btc = catalog.search("BTC", &["hyperliquid".into()]).into_iter().next().unwrap();
+        let eth = catalog.search("ETH", &["hyperliquid".into()]).into_iter().next().unwrap();
+        let sol = catalog.search("SOL", &["hyperliquid".into()]).into_iter().next().unwrap();
+        assert!((btc.mark_px.unwrap() - 100000.0).abs() < 1e-6);
+        assert!((eth.mark_px.unwrap() - 3000.0).abs() < 1e-6);
+        assert!((sol.mark_px.unwrap() - 200.0).abs() < 1e-6);
+        // change_24h must be fraction (200/250 - 1 = -0.20, NOT -20.0)
+        assert!((sol.change_24h.unwrap() - (-0.2)).abs() < 1e-6);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn prop_rank_common_symbols_never_admits_price_mismatch_or_low_liquidity(
+            pa in 0.01f64..100_000.0,
+            pb in 0.01f64..100_000.0,
+            va in 0.0f64..1_000_000.0,
+            vb in 0.0f64..1_000_000.0,
+            max_bps in 10.0f64..2000.0,
+            min_vol in 0.0f64..500_000.0,
+            liq_on in proptest::prelude::any::<bool>(),
+        ) {
+            let catalog = MarketCatalog::new(EventBus::new(16));
+            let row_a = crate::core::market::MarketInfo {
+                exchange_id: "arcus".into(),
+                symbol: "TEST-USD".into(),
+                base_symbol: "TEST".into(),
+                settlement_currency: "USDG".into(),
+                mark_px: Some(pa),
+                volume_24h_usd: Some(va),
+                ..Default::default()
+            };
+            let row_b = crate::core::market::MarketInfo {
+                exchange_id: "lighter".into(),
+                symbol: "TEST".into(),
+                base_symbol: "TEST".into(),
+                settlement_currency: "USDC".into(),
+                mark_px: Some(pb),
+                volume_24h_usd: Some(vb),
+                ..Default::default()
+            };
+            catalog.store("arcus", vec![row_a]);
+            catalog.store("lighter", vec![row_b]);
+            let min_v = if liq_on && min_vol > 0.0 { Some(min_vol) } else { None };
+            let ranked = catalog.rank_common_symbols_filtered("arcus", "lighter", "spread", max_bps, min_v);
+            let dev = MarketCatalog::price_deviation_bps(pa, pb).unwrap_or(f64::INFINITY);
+            let passes_price = dev <= max_bps;
+            let passes_liq = match min_v {
+                Some(mv) => va.min(vb) >= mv,
+                None => true,
+            };
+            proptest::prop_assert_eq!(!ranked.is_empty(), passes_price && passes_liq);
+        }
     }
 }

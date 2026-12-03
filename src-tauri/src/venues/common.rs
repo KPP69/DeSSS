@@ -307,4 +307,68 @@ mod tests {
         assert!(format_f64_decimal(f64::INFINITY).is_err());
         assert!(format_f64_decimal(f64::NEG_INFINITY).is_err());
     }
+
+    #[test]
+    fn ws_session_state_n1_n14_invariants_under_1000_transitions() {
+        let base = Instant::now();
+        let mut st = WsSessionState::new(Duration::from_secs(30), Duration::from_secs(60));
+        assert!(st.is_degraded_at(base));
+        assert!(!st.is_zombie_at(base));
+
+        for cycle in 0u64..1000 {
+            let t0 = base + Duration::from_secs(cycle * 100);
+            st.on_connect(t0);
+            // N1: freshly connected with no frame yet must STILL be degraded, never leaking prior session
+            assert!(st.is_degraded_at(t0));
+            assert!(!st.is_zombie_at(t0 + Duration::from_secs(59)));
+            assert!(st.is_zombie_at(t0 + Duration::from_secs(60)));
+
+            let t1 = t0 + Duration::from_secs(2);
+            st.on_frame(t1);
+            assert!(!st.is_degraded_at(t1 + Duration::from_secs(29)));
+            assert!(st.is_degraded_at(t1 + Duration::from_secs(30)));
+            assert!(st.is_zombie_at(t1 + Duration::from_secs(60)));
+
+            st.on_disconnect();
+            assert!(st.is_degraded_at(t1));
+            assert!(!st.is_zombie_at(t1 + Duration::from_secs(120)));
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_post_hub_high_concurrency_stress_no_leaks_or_hangs() {
+        let hub = std::sync::Arc::new(WsPostHub::new());
+        let mut rx = hub.attach();
+        let hub_srv = hub.clone();
+        // Server task: resolves even IDs, drops odd IDs to trigger timeout/detach cleanup
+        let srv = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(req) = rx.recv().await {
+                count += 1;
+                let id = req.id.clone();
+                hub_srv.register_pending(id.clone(), req.reply);
+                if count % 2 == 0 {
+                    assert!(hub_srv.resolve(&id, Ok(serde_json::json!({"ok": id}))));
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        for i in 0..200u64 {
+            let h = hub.clone();
+            handles.push(tokio::spawn(async move {
+                let id = h.next_req_id().to_string();
+                let res = h
+                    .request(id.clone(), format!(r#"{{"i":{i}}}"#), Duration::from_millis(40))
+                    .await;
+                matches!(res, Ok(_) | Err(WsPostError::Timeout) | Err(WsPostError::Closed(_)))
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap());
+        }
+        hub.detach("stress done");
+        let _ = srv.await;
+        assert!(hub.pending.lock().unwrap().is_empty(), "pending map must have zero leaked entries");
+    }
 }
