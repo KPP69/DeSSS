@@ -84,10 +84,6 @@ pub fn set_strategy_enabled(
             state.bus.log("warn", "strategy", w);
         }
         state.streams.release_all_for(&format!("strategy:{id}"));
-        state.streams.release_pinned(vec![
-            (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
-            (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
-        ]);
     }
     Ok(inst)
 }

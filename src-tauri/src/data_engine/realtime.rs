@@ -325,20 +325,10 @@ impl RealtimeEngine {
         }
     }
 
-    /// Legacy wrapper delegating to `ensure_wanted_for("__legacy__", ...)`.
-    pub fn ensure_wanted(self: &Arc<Self>, key: StreamKey) {
-        self.ensure_wanted_for("__legacy__", vec![key]);
-    }
-
     /// Log one line to the app log (same channel as the stream
     /// lifecycle lines) — for callers that own no bus handle.
     pub fn log(&self, level: &str, source: &str, message: String) {
         self.bus.log(level, source, message);
-    }
-
-    /// Legacy wrapper delegating to `release_pinned_for("__legacy__", ...)`.
-    pub fn release_pinned(&self, keys: Vec<StreamKey>) {
-        self.release_pinned_for("__legacy__", &keys);
     }
 
     /// True when the key has no stream or its last frame is older than
@@ -876,7 +866,7 @@ mod tests {
         let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
         let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
         let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
-        engine.ensure_wanted(leg.clone());
+        engine.ensure_wanted_for("test", vec![leg.clone()]);
         engine.set_wanted(vec![row.clone()]);
         assert!(engine.is_wanted(&leg));
         assert!(engine.is_wanted(&row));
@@ -938,13 +928,13 @@ mod tests {
         let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
         let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
         let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
-        engine.ensure_wanted(leg.clone());
+        engine.ensure_wanted_for("test", vec![leg.clone()]);
         engine.set_wanted(vec![row.clone()]);
-        engine.ensure_wanted(row.clone());
+        engine.ensure_wanted_for("test", vec![row.clone()]);
         assert!(engine.has_task(&leg) && engine.has_task(&row));
         // Release both pins: the leg is pinned-only (aborted), the
         // row is still on ui (kept).
-        engine.release_pinned(vec![leg.clone(), row.clone()]);
+        engine.release_pinned_for("test", &[leg.clone(), row.clone()]);
         assert!(!engine.is_wanted(&leg), "released pin is gone");
         assert!(engine.is_wanted(&row), "ui key survives the release");
         assert!(!engine.has_task(&leg), "pinned-only stream is aborted");
@@ -961,7 +951,7 @@ mod tests {
             "released pin logs 已释放: {msgs:?}"
         );
         // Releasing a key that was never pinned is a no-op.
-        engine.release_pinned(vec![("arcus".to_string(), "BTC-USD".to_string())]);
+        engine.release_pinned_for("test", &[("arcus".to_string(), "BTC-USD".to_string())]);
         assert!(!bus
             .snapshot_logs()
             .into_iter()

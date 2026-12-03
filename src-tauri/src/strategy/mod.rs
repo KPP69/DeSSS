@@ -22,6 +22,8 @@ use crate::store::orders::OrderStore;
 use instant::InstantParams;
 
 pub mod guard;
+pub mod pool;
+pub mod round_tracker;
 pub mod instant;
 pub mod premium;
 pub mod rescue;
@@ -655,28 +657,18 @@ pub fn disable_all_strategies_in_db(
 ) -> Result<usize, String> {
     let mut list = load_strategies(db)?;
     let mut count = 0usize;
-    let mut to_release = Vec::new();
     let mut owners = Vec::new();
     for inst in &mut list {
         if inst.enabled {
             inst.enabled = false;
             count += 1;
             owners.push(format!("strategy:{}", inst.id));
-            if !inst.leg_a.symbol.is_empty() {
-                to_release.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
-            }
-            if !inst.leg_b.symbol.is_empty() {
-                to_release.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
-            }
         }
     }
     if count > 0 {
         store_strategies(db, &list)?;
         for owner in owners {
             streams.release_all_for(&owner);
-        }
-        if !to_release.is_empty() {
-            streams.release_pinned(to_release);
         }
     }
     Ok(count)
@@ -723,16 +715,6 @@ pub fn delete_strategy(
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
     streams.release_all_for(&format!("strategy:{id}"));
-    streams.release_pinned(vec![
-        (
-            removed.leg_a.exchange_id.clone(),
-            removed.leg_a.symbol.clone(),
-        ),
-        (
-            removed.leg_b.exchange_id.clone(),
-            removed.leg_b.symbol.clone(),
-        ),
-    ]);
     streams.log("info", "strategy", format!("策略 {id} 已删除"));
     Ok(removed)
 }
@@ -990,8 +972,8 @@ mod tests {
         store_strategies(&db, &[inst]).expect("store");
         let leg_a: (String, String) = ("hyperliquid".to_string(), "BTC".to_string());
         let leg_b: (String, String) = ("entropy".to_string(), "io:BTC".to_string());
-        streams.ensure_wanted(leg_a.clone());
-        streams.ensure_wanted(leg_b.clone());
+        streams.ensure_wanted_for("strategy:strat-del", vec![leg_a.clone()]);
+        streams.ensure_wanted_for("strategy:strat-del", vec![leg_b.clone()]);
         // The A leg is also on the Data page: its stream must survive.
         streams.set_wanted(vec![leg_a.clone()]);
         let removed = delete_strategy(&db, &streams, "strat-del").expect("delete");
