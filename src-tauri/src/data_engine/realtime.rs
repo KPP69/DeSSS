@@ -218,13 +218,10 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
-            if !reg.tasks.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = reg.tasks.entry(key) {
                 let this = Arc::clone(self);
-                let k = key.clone();
-                reg.tasks.insert(
-                    key,
-                    tauri::async_runtime::spawn(async move { this.run_stream(k).await }),
-                );
+                let k = e.key().clone();
+                e.insert(tauri::async_runtime::spawn(async move { this.run_stream(k).await }));
             }
         }
     }
@@ -241,6 +238,12 @@ impl RealtimeEngine {
             .filter(|(_, owners)| owners.contains(owner))
             .map(|(k, _)| k.clone())
             .collect();
+        // Short-circuit when owner's pinned set is unchanged and all tasks are already running.
+        if old_keys.len() == new_set.len()
+            && old_keys.iter().all(|k| new_set.contains(k) && reg.tasks.contains_key(k))
+        {
+            return;
+        }
         for key in old_keys {
             if new_set.contains(&key) {
                 continue;
@@ -268,13 +271,10 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
-            if !reg.tasks.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = reg.tasks.entry(key) {
                 let this = Arc::clone(self);
-                let k = key.clone();
-                reg.tasks.insert(
-                    key,
-                    tauri::async_runtime::spawn(async move { this.run_stream(k).await }),
-                );
+                let k = e.key().clone();
+                e.insert(tauri::async_runtime::spawn(async move { this.run_stream(k).await }));
             }
         }
     }

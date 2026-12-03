@@ -115,6 +115,7 @@ pub struct AsterdexAdapter {
 impl AsterdexAdapter {
     /// Agent-wallet mode (V3 EIP-712). The secret was already decoded
     /// and checked against `signer` by the sync manager.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_agent(
         id: &str,
         account_id: String,

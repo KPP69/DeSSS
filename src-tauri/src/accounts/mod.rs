@@ -199,6 +199,7 @@ pub fn create_account(
     Ok(AccountView::from(&row))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_account(
     db: &DataEngine,
     vault: &VaultStore,
@@ -229,7 +230,7 @@ pub fn update_account(
 
     let replacing = credentials
         .as_ref()
-        .map(|c| has_new_credentials(c))
+        .map(has_new_credentials)
         .unwrap_or(false);
 
     if replacing {

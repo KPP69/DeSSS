@@ -104,6 +104,98 @@ pub struct RunnerDeps {
     pub shutdown: Arc<ShutdownBarrier>,
     /// Stable Top-5 auto-mode recording candidate pool per strategy id (N34/N35).
     pub auto_pools: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// I6: 15s TTL cache of `(ts_ms, extra_pair, top5)` per strategy so hot-path
+    /// book ticks never re-rank the full market catalog or re-query SQLite.
+    pub auto_pool_cache: Arc<Mutex<HashMap<String, AutoPoolCacheEntry>>>,
+    /// I4: atomic per-account margin reservation pool preventing concurrent
+    /// strategies from double-spending `available_usd`.
+    pub margin_res: Arc<MarginReservations>,
+}
+
+/// Cached Top-5 auto-mode candidate pool entry (I6).
+#[derive(Clone)]
+pub struct AutoPoolCacheEntry {
+    pub ts_ms: i64,
+    pub extra_pair: Option<(String, String)>,
+    pub top5: Vec<crate::market::catalog::CommonSymbolRank>,
+}
+
+/// Atomic per-account margin reservation pool (I4).
+#[derive(Default)]
+pub struct MarginReservations {
+    reserved: Mutex<HashMap<String, f64>>,
+}
+
+/// RAII guard releasing reserved margin automatically when dropped.
+pub struct MarginReservationGuard {
+    pool: Arc<MarginReservations>,
+    items: Vec<(String, f64)>,
+}
+
+impl Drop for MarginReservationGuard {
+    fn drop(&mut self) {
+        let mut m = self.pool.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        for (acc, amt) in &self.items {
+            if let Some(v) = m.get_mut(acc) {
+                *v = (*v - amt).max(0.0);
+                if *v <= 1e-9 {
+                    m.remove(acc);
+                }
+            }
+        }
+    }
+}
+
+impl MarginReservations {
+    pub fn try_reserve_pair(
+        self: &Arc<Self>,
+        acc_a: &str,
+        margin_a: f64,
+        avail_a: f64,
+        acc_b: &str,
+        margin_b: f64,
+        avail_b: f64,
+    ) -> Result<MarginReservationGuard, String> {
+        let mut m = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if acc_a == acc_b {
+            let cur = m.get(acc_a).copied().unwrap_or(0.0);
+            let need = margin_a + margin_b;
+            let eff_avail = (avail_a.min(avail_b) - cur).max(0.0);
+            if need > eff_avail + 1e-9 {
+                return Err(format!(
+                    "账户所需保证金 {need:.2}，扣除并发预留后可用 {eff_avail:.2}"
+                ));
+            }
+            *m.entry(acc_a.to_string()).or_insert(0.0) += need;
+            return Ok(MarginReservationGuard {
+                pool: Arc::clone(self),
+                items: vec![(acc_a.to_string(), need)],
+            });
+        }
+        let cur_a = m.get(acc_a).copied().unwrap_or(0.0);
+        let eff_a = (avail_a - cur_a).max(0.0);
+        if margin_a > eff_a + 1e-9 {
+            return Err(format!(
+                "A 腿所需保证金 {margin_a:.2}，可用 {eff_a:.2}"
+            ));
+        }
+        let cur_b = m.get(acc_b).copied().unwrap_or(0.0);
+        let eff_b = (avail_b - cur_b).max(0.0);
+        if margin_b > eff_b + 1e-9 {
+            return Err(format!(
+                "B 腿所需保证金 {margin_b:.2}，可用 {eff_b:.2}"
+            ));
+        }
+        *m.entry(acc_a.to_string()).or_insert(0.0) += margin_a;
+        *m.entry(acc_b.to_string()).or_insert(0.0) += margin_b;
+        Ok(MarginReservationGuard {
+            pool: Arc::clone(self),
+            items: vec![
+                (acc_a.to_string(), margin_a),
+                (acc_b.to_string(), margin_b),
+            ],
+        })
+    }
 }
 
 impl RunnerDeps {
@@ -119,6 +211,8 @@ impl RunnerDeps {
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
             auto_pools: Default::default(),
+            auto_pool_cache: Default::default(),
+            margin_res: Default::default(),
         }
     }
 }
@@ -187,6 +281,7 @@ pub(crate) fn record_round_open(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_round_close(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -416,7 +511,8 @@ fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
     if inst.record_only {
         return;
     }
-    static LAST_ATTEMPT: std::sync::OnceLock<Mutex<HashMap<(String, String), (u32, i64)>>> =
+    type AttemptMap = HashMap<(String, String), (u32, i64)>;
+    static LAST_ATTEMPT: std::sync::OnceLock<Mutex<AttemptMap>> =
         std::sync::OnceLock::new();
     let table = LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()));
     let legs = [
@@ -828,63 +924,117 @@ async fn top_up_isolated_legs_after_open(
     }
 }
 
-/// Maintain the stable Top-5 auto-mode recording pool, keep all Top-5 WS
-/// streams (plus an optional locked holding pair) subscribed, and sample 1m
-/// premium history for every pair with fresh books.
-fn sync_auto_spread_pool_and_sample<'a>(
+const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
+
+/// Maintain the stable Top-5 auto-mode recording pool (cached for 15s to keep
+/// hot-path book ticks O(1) — I6), keep all Top-5 WS streams (plus an optional
+/// locked holding pair) subscribed, and sample 1m premium history for every
+/// pair with fresh books.
+fn sync_auto_spread_pool_and_sample(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    ranked: &'a [crate::market::catalog::CommonSymbolRank],
+    ranked_opt: Option<&[crate::market::catalog::CommonSymbolRank]>,
     extra_pair: Option<(&str, &str)>,
     now: i64,
-) -> Vec<&'a crate::market::catalog::CommonSymbolRank> {
-    let ranked_by_base: HashMap<&str, _> = ranked
-        .iter()
-        .map(|c| (c.base_symbol.as_str(), c))
-        .collect();
-    let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
-    let progress_map: HashMap<String, usize> = ranked
-        .iter()
-        .map(|cand| {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
-            );
-            (
-                cand.base_symbol.clone(),
-                premium::recent_minute_count(&deps.db, &pk, 24),
-            )
+) -> Vec<crate::market::catalog::CommonSymbolRank> {
+    let extra_owned = extra_pair.map(|(a, b)| (a.to_string(), b.to_string()));
+    let cached_hit = {
+        let cache = deps
+            .auto_pool_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&inst.id).and_then(|e| {
+            if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
+                && e.extra_pair == extra_owned
+                && !e.top5.is_empty()
+            {
+                Some(e.top5.clone())
+            } else {
+                None
+            }
         })
-        .collect();
-    let pool_bases = {
-        let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = pools.entry(inst.id.clone()).or_default();
-        update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
-        pool.clone()
     };
-    let top5: Vec<_> = pool_bases
-        .iter()
-        .filter_map(|b| ranked_by_base.get(b.as_str()).copied())
-        .collect();
-    let owner = format!("strategy:{}", inst.id);
-    let mut wanted_keys = Vec::with_capacity(top5.len() * 2 + 2);
-    for cand in &top5 {
-        wanted_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
-        wanted_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
-    }
-    if let Some((sym_a, sym_b)) = extra_pair {
-        let ka = (inst.leg_a.exchange_id.clone(), sym_a.to_string());
-        let kb = (inst.leg_b.exchange_id.clone(), sym_b.to_string());
-        if !wanted_keys.contains(&ka) {
-            wanted_keys.push(ka);
+    let top5 = if let Some(hit) = cached_hit {
+        hit
+    } else {
+        let owned_ranked;
+        let ranked: &[crate::market::catalog::CommonSymbolRank] = match ranked_opt {
+            Some(r) => r,
+            None => {
+                owned_ranked = deps.exec.catalog.rank_common_symbols(
+                    &inst.leg_a.exchange_id,
+                    &inst.leg_b.exchange_id,
+                    &inst.kind,
+                );
+                &owned_ranked
+            }
+        };
+        if ranked.is_empty() {
+            return Vec::new();
         }
-        if !wanted_keys.contains(&kb) {
-            wanted_keys.push(kb);
+        let ranked_by_base: HashMap<&str, _> = ranked
+            .iter()
+            .map(|c| (c.base_symbol.as_str(), c))
+            .collect();
+        let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
+        let progress_map: HashMap<String, usize> = ranked
+            .iter()
+            .map(|cand| {
+                let pk = format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+                );
+                (
+                    cand.base_symbol.clone(),
+                    premium::recent_minute_count(&deps.db, &pk, 24),
+                )
+            })
+            .collect();
+        let pool_bases = {
+            let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = pools.entry(inst.id.clone()).or_default();
+            update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
+            pool.clone()
+        };
+        let fresh: Vec<crate::market::catalog::CommonSymbolRank> = pool_bases
+            .iter()
+            .filter_map(|b| ranked_by_base.get(b.as_str()).map(|c| (*c).clone()))
+            .collect();
+        let owner = format!("strategy:{}", inst.id);
+        let mut wanted_keys = Vec::with_capacity(fresh.len() * 2 + 2);
+        for cand in &fresh {
+            wanted_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+            wanted_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
         }
-    }
-    if !wanted_keys.is_empty() {
-        deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
-    }
+        if let Some((sym_a, sym_b)) = extra_pair {
+            let ka = (inst.leg_a.exchange_id.clone(), sym_a.to_string());
+            let kb = (inst.leg_b.exchange_id.clone(), sym_b.to_string());
+            if !wanted_keys.contains(&ka) {
+                wanted_keys.push(ka);
+            }
+            if !wanted_keys.contains(&kb) {
+                wanted_keys.push(kb);
+            }
+        }
+        if !wanted_keys.is_empty() {
+            deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+        }
+        {
+            let mut cache = deps
+                .auto_pool_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                inst.id.clone(),
+                AutoPoolCacheEntry {
+                    ts_ms: now,
+                    extra_pair: extra_owned,
+                    top5: fresh.clone(),
+                },
+            );
+        }
+        fresh
+    };
     for cand in &top5 {
         let la = LegRef {
             account_id: inst.leg_a.account_id.clone(),
@@ -969,20 +1119,13 @@ fn resolve_auto_instance(
             locked.params.leverage_a = auto_lev;
             locked.params.leverage_b = auto_lev;
             if locked.kind == "spread" {
-                let ranked_bg = deps.exec.catalog.rank_common_symbols(
-                    &locked.leg_a.exchange_id,
-                    &locked.leg_b.exchange_id,
-                    &locked.kind,
+                let _ = sync_auto_spread_pool_and_sample(
+                    deps,
+                    &locked,
+                    None,
+                    Some((&locked.leg_a.symbol, &locked.leg_b.symbol)),
+                    now,
                 );
-                if !ranked_bg.is_empty() {
-                    let _ = sync_auto_spread_pool_and_sample(
-                        deps,
-                        &locked,
-                        &ranked_bg,
-                        Some((&locked.leg_a.symbol, &locked.leg_b.symbol)),
-                        now,
-                    );
-                }
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
                 if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
@@ -1069,7 +1212,7 @@ fn resolve_auto_instance(
     }
 
     if inst.kind == "spread" {
-        let top5 = sync_auto_spread_pool_and_sample(deps, inst, &ranked, None, now);
+        let top5 = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
         if top5.is_empty() {
             return None;
         }
@@ -1386,7 +1529,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             }
             return;
         }
-        ReadyResult::Ready(ctx) => ctx,
+        ReadyResult::Ready(ctx) => *ctx,
     };
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let snap_a = BookSnapshot::from_order_book(&book_a);
@@ -1443,39 +1586,32 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
     // (17) Margin check applies ONLY to opening/adding orders: closing releases
     // margin (and must still fire when N37 has moved idle USD into isolated margin).
-    if !is_closing {
-        let margin_a = ia.quantity * ia.price / inst.params.leverage_a;
-        let margin_b = ib.quantity * ib.price / inst.params.leverage_b;
+    let _margin_guard = if !is_closing {
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
         }
-        match live_a.available_usd {
-            None => {
-                return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
-            }
-            Some(avail) if margin_a > avail => {
-                return skip(
-                    deps,
-                    inst,
-                    &format!("A 腿所需保证金 {margin_a:.2}，可用 {avail:.2}"),
-                );
-            }
-            _ => {}
+        let margin_a = ia.quantity * ia.price / inst.params.leverage_a;
+        let margin_b = ib.quantity * ib.price / inst.params.leverage_b;
+        let Some(avail_a) = live_a.available_usd else {
+            return skip(deps, inst, "无法获取 A 腿可用保证金，请确认账户已连接");
+        };
+        let Some(avail_b) = live_b.available_usd else {
+            return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
+        };
+        match deps.margin_res.try_reserve_pair(
+            &inst.leg_a.account_id,
+            margin_a,
+            avail_a,
+            &inst.leg_b.account_id,
+            margin_b,
+            avail_b,
+        ) {
+            Ok(guard) => Some(guard),
+            Err(reason) => return skip(deps, inst, &reason),
         }
-        match live_b.available_usd {
-            None => {
-                return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
-            }
-            Some(avail) if margin_b > avail => {
-                return skip(
-                    deps,
-                    inst,
-                    &format!("B 腿所需保证金 {margin_b:.2}，可用 {avail:.2}"),
-                );
-            }
-            _ => {}
-        }
-    }
+    } else {
+        None
+    };
     clear_skip(deps, inst);
     let dir_label = if ia.side == "sell" {
         "卖A买B"
@@ -1747,7 +1883,7 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
             }
             return;
         }
-        ReadyResult::Ready(ctx) => ctx,
+        ReadyResult::Ready(ctx) => *ctx,
     };
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
@@ -3416,5 +3552,24 @@ mod tests {
         assert_eq!(fmt_num(91.36089999999999), "91.3609");
         assert_eq!(fmt_num(0.7259), "0.7259");
         assert_eq!(fmt_num(91.0), "91");
+    }
+
+    #[test]
+    fn margin_reservations_prevent_concurrent_double_spend_and_release_on_drop() {
+        let pool = Arc::new(MarginReservations::default());
+        let g1 = pool
+            .try_reserve_pair("acc-a", 15.0, 20.0, "acc-b", 12.0, 20.0)
+            .expect("first reservation fits");
+        // Second concurrent strategy only sees 5.0 remaining on acc-a -> rejected
+        let err = pool
+            .try_reserve_pair("acc-a", 10.0, 20.0, "acc-b", 5.0, 20.0)
+            .err()
+            .expect("second reservation must fail");
+        assert!(err.contains("A 腿"), "{err}");
+        // Dropping first guard releases margin cleanly
+        drop(g1);
+        let _g2 = pool
+            .try_reserve_pair("acc-a", 10.0, 20.0, "acc-b", 5.0, 20.0)
+            .expect("after drop, reservation succeeds");
     }
 }

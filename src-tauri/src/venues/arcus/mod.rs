@@ -18,9 +18,9 @@
 //!   is true (enabled by user order 2026-11-28); no real-machine
 //!   minimal order has passed yet.
 
-//! Venue home (PR-1.3 commit 2): the adapter moved verbatim from
-//! `adapters/arcus.rs`; the catalog moved from
-//! `adapters/market_catalog.rs`. One registry entry.
+//!   Venue home (PR-1.3 commit 2): the adapter moved verbatim from
+//!   `adapters/arcus.rs`; the catalog moved from
+//!   `adapters/market_catalog.rs`. One registry entry.
 
 pub mod catalog;
 pub mod order;
@@ -93,6 +93,7 @@ pub struct ArcusAdapter {
 }
 
 impl ArcusAdapter {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: &str,
         address: String,

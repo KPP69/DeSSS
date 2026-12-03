@@ -351,9 +351,7 @@ pub fn evaluate(
     let fee_a = p.effective_fee_a() / 10_000.0;
     let fee_b = p.effective_fee_b() / 10_000.0;
     let (accum, worst) = walk_depth(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
-    let Some((worst_px_a, worst_px_b)) = worst else {
-        return None;
-    };
+    let (worst_px_a, worst_px_b) = worst?;
     if accum <= 0.0 {
         return None;
     }

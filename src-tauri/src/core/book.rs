@@ -115,6 +115,12 @@ pub struct BookState {
     sync: SyncState,
 }
 
+impl Default for BookState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BookState {
     pub fn new() -> Self {
         Self {

@@ -319,6 +319,7 @@ impl ArcusAdapter {
     /// The signed canonical payload for a place (op 1). Pure: the
     /// caller supplies the timestamp and goodTilTime, so the exact
     /// bytes are testable.
+    #[allow(clippy::too_many_arguments)]
     fn place_canonical(
         address: &str,
         market_id: u64,
@@ -408,7 +409,7 @@ impl ArcusAdapter {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         if let Some(trigger_px) = req.trigger_px {
-            if !(trigger_px > 0.0) {
+            if !trigger_px.is_finite() || trigger_px <= 0.0 {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
             }
             let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);

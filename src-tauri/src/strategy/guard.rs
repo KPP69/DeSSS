@@ -56,7 +56,7 @@ pub struct ReadyContext {
 
 /// Outcome of the shared readiness check.
 pub enum ReadyResult {
-    Ready(ReadyContext),
+    Ready(Box<ReadyContext>),
     RecordOnly {
         book_a: Arc<OrderBook>,
         book_b: Arc<OrderBook>,
@@ -195,14 +195,14 @@ pub fn check_ready(
         return ReadyResult::Skip(format!("等待未确认订单 {cloid}（已 {age} 秒）"));
     }
 
-    ReadyResult::Ready(ReadyContext {
+    ReadyResult::Ready(Box::new(ReadyContext {
         book_a,
         book_b,
         live_a,
         live_b,
         spec_a,
         spec_b,
-    })
+    }))
 }
 
 #[cfg(test)]

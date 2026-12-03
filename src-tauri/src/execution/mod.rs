@@ -145,7 +145,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     // a trigger needs a positive trigger price and a purpose; a
     // purpose without a trigger price is a caller bug, not an order.
     if let Some(tp) = intent.trigger_px {
-        if !(tp > 0.0) {
+        if !tp.is_finite() || tp <= 0.0 {
             return Err("触发价必须大于 0".to_string());
         }
         match intent.tpsl.as_deref() {

@@ -114,7 +114,7 @@ pub fn evaluate_with_size(
     let market_bid = market.best_bid()?;
     let market_ask = market.best_ask()?;
     let mid = ((maker_bid + maker_ask) / 2.0 + (market_bid + market_ask) / 2.0) / 2.0;
-    if !(mid > 0.0) {
+    if !mid.is_finite() || mid <= 0.0 {
         return None;
     }
     let fees = p.fee_maker_bps + p.fee_taker_bps;

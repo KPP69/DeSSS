@@ -109,6 +109,7 @@ impl DataEngine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_account_meta(
         &self,
         id: &str,

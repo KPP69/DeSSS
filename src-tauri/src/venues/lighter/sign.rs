@@ -205,7 +205,7 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
 /// takes `int`).
 pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
     use rust_decimal::prelude::ToPrimitive;
-    if !(price > 0.0) {
+    if !price.is_finite() || price <= 0.0 {
         return Err("价格必须大于 0".to_string());
     }
     let p = crate::core::precision::to_decimal(price);

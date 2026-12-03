@@ -283,10 +283,10 @@ impl OrderInfo {
         if self.status == OrderStatus::Pending {
             return Err("订单尚未发出，不能记录成交".to_string());
         }
-        if !(fill_qty > 0.0) {
+        if !fill_qty.is_finite() || fill_qty <= 0.0 {
             return Err("成交量必须大于 0".to_string());
         }
-        if !(fill_price > 0.0) {
+        if !fill_price.is_finite() || fill_price <= 0.0 {
             return Err("成交价必须大于 0".to_string());
         }
         let qty = crate::core::precision::to_decimal(fill_qty);

@@ -37,6 +37,12 @@ pub struct SyncManager {
     leverage_cache: RwLock<HashMap<(String, String), u32>>,
 }
 
+impl Default for SyncManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SyncManager {
     pub fn new() -> Self {
         Self {

@@ -54,6 +54,12 @@ pub struct OrderStore {
     bus: Option<EventBus>,
 }
 
+impl Default for OrderStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OrderStore {
     pub fn new() -> Self {
         Self {

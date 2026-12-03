@@ -597,7 +597,7 @@ pub fn residual_position_warn(
     let net = signed(&inst.leg_a.account_id, &inst.leg_a.symbol)
         + signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
     let step = catalog
-        .search(&inst.leg_a.symbol, &[inst.leg_a.exchange_id.clone()])
+        .search(&inst.leg_a.symbol, std::slice::from_ref(&inst.leg_a.exchange_id))
         .into_iter()
         .find(|r| r.symbol == inst.leg_a.symbol)
         .and_then(|r| r.step_size)

@@ -654,7 +654,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .unwrap_or_else(signing::generate_cloid);
         let trigger_px_wire: String;
         let order_type = if let Some(tp) = req.trigger_px {
-            if !(tp > 0.0) {
+            if !tp.is_finite() || tp <= 0.0 {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
             }
             let tpsl = match req.tpsl.as_deref() {

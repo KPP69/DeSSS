@@ -128,6 +128,7 @@ pub struct LighterAdapter {
 }
 
 impl LighterAdapter {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: &str,
         network: LighterNetwork,
