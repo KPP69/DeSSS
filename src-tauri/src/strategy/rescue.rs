@@ -315,7 +315,7 @@ async fn check_holding_orphan_with_delay(
                     } else {
                         mark_of(&live_b2, &leg_b.symbol)
                     };
-                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
+                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
                         inst.id
@@ -366,7 +366,7 @@ async fn check_holding_orphan_with_delay(
                         .average_fill_price
                         .or(ib.price)
                         .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
-                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
+                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
                         inst.id

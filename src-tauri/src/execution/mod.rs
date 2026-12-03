@@ -430,25 +430,44 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     // re-applied. No order-status query: the snapshot
                     // corrects within 5s if this disagrees.
                     let order_key = if !order.order_id.is_empty() {
-                        order.order_id.as_str()
+                        order.order_id.clone()
                     } else {
-                        info.client_order_id.as_str()
+                        info.client_order_id.clone()
                     };
                     apply_cum_fill_deduped(
                         deps,
                         &info.account_id,
-                        order_key,
+                        &order_key,
                         &info.symbol,
                         &info.side,
                         order.quantity,
                         order.price.unwrap_or(0.0),
                     );
+                    let now_ts = crate::core::util::now_ms();
                     info.filled_quantity = order.quantity;
                     info.average_fill_price = order.price;
                     info.remaining_quantity = 0.0;
-                    info.transition(OrderStatus::Filled, crate::core::util::now_ms())
-                        .ok();
+                    info.transition(OrderStatus::Filled, now_ts).ok();
                     deps.orders.insert(info.clone());
+                    if info.filled_quantity > 0.0 {
+                        deps.orders.record_synthetic_fill(
+                            &info.client_order_id,
+                            crate::core::types::TradeInfo {
+                                trade_id: format!("local:{order_key}"),
+                                exchange_id: info.exchange_id.clone(),
+                                order_id: info.order_id.clone(),
+                                client_order_id: info.client_order_id.clone(),
+                                account_id: info.account_id.clone(),
+                                symbol: info.symbol.clone(),
+                                side: info.side.clone(),
+                                price: info.average_fill_price.or(info.price).unwrap_or(0.0),
+                                quantity: info.filled_quantity,
+                                fee: None,
+                                fee_currency: None,
+                                timestamp: now_ts,
+                            },
+                        );
+                    }
                     log(
                         deps,
                         "info",
@@ -489,9 +508,33 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         info.average_fill_price = order.price;
                         info.remaining_quantity = (info.quantity - filled).max(0.0);
                     }
-                    info.transition(OrderStatus::PartiallyFilled, crate::core::util::now_ms())
-                        .ok();
+                    let now_ts = crate::core::util::now_ms();
+                    info.transition(OrderStatus::PartiallyFilled, now_ts).ok();
                     deps.orders.insert(info.clone());
+                    if info.filled_quantity > 0.0 {
+                        let order_key = if !order.order_id.is_empty() {
+                            order.order_id.as_str()
+                        } else {
+                            info.client_order_id.as_str()
+                        };
+                        deps.orders.record_synthetic_fill(
+                            &info.client_order_id,
+                            crate::core::types::TradeInfo {
+                                trade_id: format!("local:{order_key}"),
+                                exchange_id: info.exchange_id.clone(),
+                                order_id: info.order_id.clone(),
+                                client_order_id: info.client_order_id.clone(),
+                                account_id: info.account_id.clone(),
+                                symbol: info.symbol.clone(),
+                                side: info.side.clone(),
+                                price: info.average_fill_price.or(info.price).unwrap_or(0.0),
+                                quantity: info.filled_quantity,
+                                fee: None,
+                                fee_currency: None,
+                                timestamp: now_ts,
+                            },
+                        );
+                    }
                     Ok(info)
                 }
                 other => {
@@ -625,11 +668,39 @@ async fn reconcile_order(
             let merged = deps.orders.apply_query(&queried);
             let delta = (merged.filled_quantity - prev_filled).max(0.0);
             if delta > 0.0 {
+                let mut recorded_real = false;
                 if let Ok(fills) = adapter
                     .query_fills(&info.account_id, &info.client_order_id)
                     .await
                 {
-                    deps.orders.record_fills(&info.client_order_id, fills);
+                    if !fills.is_empty() {
+                        deps.orders.record_fills(&info.client_order_id, fills);
+                        recorded_real = true;
+                    }
+                }
+                if !recorded_real && merged.filled_quantity > 0.0 {
+                    let order_key_f = if !merged.order_id.is_empty() {
+                        merged.order_id.as_str()
+                    } else {
+                        info.client_order_id.as_str()
+                    };
+                    deps.orders.record_synthetic_fill(
+                        &info.client_order_id,
+                        crate::core::types::TradeInfo {
+                            trade_id: format!("local:{order_key_f}"),
+                            exchange_id: info.exchange_id.clone(),
+                            order_id: merged.order_id.clone(),
+                            client_order_id: info.client_order_id.clone(),
+                            account_id: info.account_id.clone(),
+                            symbol: info.symbol.clone(),
+                            side: info.side.clone(),
+                            price: merged.average_fill_price.or(merged.price).unwrap_or(0.0),
+                            quantity: merged.filled_quantity,
+                            fee: None,
+                            fee_currency: None,
+                            timestamp: crate::core::util::now_ms(),
+                        },
+                    );
                 }
                 let order_key = if !merged.order_id.is_empty() {
                     merged.order_id.as_str()

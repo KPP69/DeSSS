@@ -55,10 +55,17 @@ pub(crate) fn merge_spot(
     mark: &dyn Fn(&str) -> Option<f64>,
 ) -> Snapshot {
     let mut snap = perp;
+    // Under Hyperliquid Unified Account, isolated perp / HIP-3 (`io`) margin is
+    // reflected in BOTH `clearinghouseState.accountValue` and
+    // `spotClearinghouseState.USDC.hold` (included in `b.total`). Subtract the
+    // overlap `b.hold.min(perp_equity)` once so unified equity is never
+    // double-counted, while pure-spot accounts (`perp_equity == 0`) keep their
+    // full spot USDC including open spot order holds.
+    let perp_equity = snap.equity_usd.max(0.0);
     let mut spot_pnl = 0.0;
     for b in spot {
         if b.coin == "USDC" {
-            snap.equity_usd += b.total;
+            snap.equity_usd += (b.total - b.hold.min(perp_equity)).max(0.0);
             snap.available_usd += (b.total - b.hold).max(0.0);
             continue;
         }
@@ -234,7 +241,8 @@ impl HyperliquidAdapter {
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
-        if let Ok(map) = self.live.read() {
+        if !self.reconcile.in_grace(&self.account_id) {
+          if let Ok(map) = self.live.read() {
             if let Some(old) = map.get(&self.account_id) {
                 let mut syms: Vec<&str> =
                     snap.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -259,6 +267,7 @@ impl HyperliquidAdapter {
                     }
                 }
             }
+          }
         }
         let live = AccountLive {
             account_id: self.account_id.clone(),
@@ -580,6 +589,27 @@ mod tests {
         assert_eq!(merged.positions[0].symbol, "BTC (spot)");
         assert!((merged.positions[0].entry_price - 60000.0).abs() < 1e-6);
         assert!((merged.positions[0].mark_price - 65000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_merge_does_not_double_count_unified_perp_margin() {
+        // Real unified-account case: io isolated margin ($18.07) is reported in
+        // BOTH io clearinghouseState.accountValue and spot USDC.hold ($18.10).
+        let perp = Snapshot {
+            equity_usd: 18.07,
+            available_usd: 0.0,
+            pnl_usd: -0.03,
+            positions: vec![],
+        };
+        let spot = vec![SpotBalance {
+            coin: "USDC".to_string(),
+            total: 19.58,
+            hold: 18.10,
+            entry_ntl: 0.0,
+        }];
+        let merged = merge_spot(perp, &spot, &|_| None);
+        assert!((merged.equity_usd - 19.58).abs() < 1e-6);
+        assert!((merged.available_usd - 1.48).abs() < 1e-6);
     }
 
     #[test]

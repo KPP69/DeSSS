@@ -123,6 +123,21 @@ impl RunnerDeps {
     }
 }
 
+/// Format a floating-point price or quantity cleanly for logs without IEEE-754
+/// tail noise like `91.36089999999999`.
+fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    let s = format!("{v:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn record_round_open(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -144,6 +159,17 @@ pub(crate) fn record_round_open(
         .clone()
         .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
     let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = rounds.get_mut(&inst.id) {
+        if existing.side_a == side_a && existing.symbol == symbol && existing.qty > 0.0 {
+            let new_qty = existing.qty + qty;
+            existing.entry_px_a = (existing.entry_px_a * existing.qty + px_a * qty) / new_qty;
+            existing.entry_px_b = (existing.entry_px_b * existing.qty + px_b * qty) / new_qty;
+            existing.qty = new_qty;
+            existing.notional_usd += notional_usd;
+            existing.entry_fee_usd += entry_fee_usd;
+            return;
+        }
+    }
     rounds.insert(
         inst.id.clone(),
         OpenRound {
@@ -164,17 +190,108 @@ pub(crate) fn record_round_open(
 pub(crate) fn record_round_close(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
+    closed_qty: Option<f64>,
     exit_px_a: f64,
     exit_px_b: f64,
     close_reason: &str,
     now: i64,
 ) {
-    let open = {
+    let fee_a = inst.params.effective_fee_a() / 10_000.0;
+    let fee_b = inst.params.effective_fee_b() / 10_000.0;
+    let closed_slice: Option<OpenRound> = {
         let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
-        rounds.remove(&inst.id)
+        if let Some(open) = rounds.get_mut(&inst.id) {
+            let close_q = match closed_qty {
+                Some(q) if q > 0.0 => q.min(open.qty),
+                _ => open.qty,
+            };
+            let ratio = if open.qty > 1e-12 {
+                (close_q / open.qty).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let slice = OpenRound {
+                opened_at: open.opened_at,
+                symbol: open.symbol.clone(),
+                exchange_a: open.exchange_a.clone(),
+                exchange_b: open.exchange_b.clone(),
+                entry_px_a: open.entry_px_a,
+                entry_px_b: open.entry_px_b,
+                qty: close_q,
+                side_a: open.side_a.clone(),
+                notional_usd: open.notional_usd * ratio,
+                entry_fee_usd: open.entry_fee_usd * ratio,
+            };
+            let rem = open.qty - close_q;
+            if rem > 1e-9 {
+                open.qty = rem;
+                open.notional_usd = (open.notional_usd - slice.notional_usd).max(0.0);
+                open.entry_fee_usd = (open.entry_fee_usd - slice.entry_fee_usd).max(0.0);
+            } else {
+                rounds.remove(&inst.id);
+            }
+            Some(slice)
+        } else {
+            None
+        }
     };
-    let Some(open) = open else {
-        return;
+    // Fallback when `open_rounds` is absent (e.g. after app restart while holding
+    // a position): reconstruct entry from the live exchange positions so closed
+    // rounds are never silently dropped from `strategy_records`.
+    let open = match closed_slice {
+        Some(s) => s,
+        None => {
+            let live_a = live_of(&deps.exec, &inst.leg_a.account_id);
+            let live_b = live_of(&deps.exec, &inst.leg_b.account_id);
+            let pos_a = live_a
+                .as_ref()
+                .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_a.symbol));
+            let pos_b = live_b
+                .as_ref()
+                .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_b.symbol));
+            let qty = closed_qty.filter(|&q| q > 0.0).unwrap_or_else(|| {
+                match (pos_a, pos_b) {
+                    (Some(a), Some(b)) => a.qty.min(b.qty),
+                    (Some(a), None) => a.qty,
+                    (None, Some(b)) => b.qty,
+                    (None, None) => 0.0,
+                }
+            });
+            if qty <= 0.0 {
+                return;
+            }
+            let entry_px_a = pos_a
+                .map(|p| p.entry_price)
+                .filter(|&p| p > 0.0)
+                .unwrap_or(exit_px_a);
+            let entry_px_b = pos_b
+                .map(|p| p.entry_price)
+                .filter(|&p| p > 0.0)
+                .unwrap_or(exit_px_b);
+            if entry_px_a <= 0.0 || entry_px_b <= 0.0 {
+                return;
+            }
+            let side_a = pos_a
+                .map(|p| if p.side == "long" { "buy" } else { "sell" })
+                .or_else(|| pos_b.map(|p| if p.side == "long" { "sell" } else { "buy" }))
+                .unwrap_or("buy");
+            let symbol = inst
+                .active_symbol
+                .clone()
+                .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
+            OpenRound {
+                opened_at: now,
+                symbol,
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a,
+                entry_px_b,
+                qty,
+                side_a: side_a.to_string(),
+                notional_usd: qty * (entry_px_a + entry_px_b) * 0.5,
+                entry_fee_usd: qty * entry_px_a * fee_a + qty * entry_px_b * fee_b,
+            }
+        }
     };
     let px_a = if exit_px_a > 0.0 {
         exit_px_a
@@ -196,8 +313,6 @@ pub(crate) fn record_round_close(
     } else {
         (px_b - open.entry_px_b) * open.qty
     };
-    let fee_a = inst.params.effective_fee_a() / 10_000.0;
-    let fee_b = inst.params.effective_fee_b() / 10_000.0;
     let exit_fee_usd = open.qty * px_a * fee_a + open.qty * px_b * fee_b;
     let fee_usd = open.entry_fee_usd + exit_fee_usd;
     let net_pnl_usd = pnl_a + pnl_b - fee_usd;
@@ -699,6 +814,85 @@ async fn top_up_isolated_legs_after_open(
     }
 }
 
+/// Maintain the stable Top-5 auto-mode recording pool, keep all Top-5 WS
+/// streams (plus an optional locked holding pair) subscribed, and sample 1m
+/// premium history for every pair with fresh books.
+fn sync_auto_spread_pool_and_sample<'a>(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    ranked: &'a [crate::market::catalog::CommonSymbolRank],
+    extra_pair: Option<(&str, &str)>,
+    now: i64,
+) -> Vec<&'a crate::market::catalog::CommonSymbolRank> {
+    let ranked_by_base: HashMap<&str, _> = ranked
+        .iter()
+        .map(|c| (c.base_symbol.as_str(), c))
+        .collect();
+    let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
+    let progress_map: HashMap<String, usize> = ranked
+        .iter()
+        .map(|cand| {
+            let pk = format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+            );
+            (
+                cand.base_symbol.clone(),
+                premium::recent_minute_count(&deps.db, &pk, 24),
+            )
+        })
+        .collect();
+    let pool_bases = {
+        let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = pools.entry(inst.id.clone()).or_default();
+        update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
+        pool.clone()
+    };
+    let top5: Vec<_> = pool_bases
+        .iter()
+        .filter_map(|b| ranked_by_base.get(b.as_str()).copied())
+        .collect();
+    let owner = format!("strategy:{}", inst.id);
+    let mut wanted_keys = Vec::with_capacity(top5.len() * 2 + 2);
+    for cand in &top5 {
+        wanted_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+        wanted_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
+    }
+    if let Some((sym_a, sym_b)) = extra_pair {
+        let ka = (inst.leg_a.exchange_id.clone(), sym_a.to_string());
+        let kb = (inst.leg_b.exchange_id.clone(), sym_b.to_string());
+        if !wanted_keys.contains(&ka) {
+            wanted_keys.push(ka);
+        }
+        if !wanted_keys.contains(&kb) {
+            wanted_keys.push(kb);
+        }
+    }
+    if !wanted_keys.is_empty() {
+        deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+    }
+    for cand in &top5 {
+        let la = LegRef {
+            account_id: inst.leg_a.account_id.clone(),
+            exchange_id: inst.leg_a.exchange_id.clone(),
+            symbol: cand.symbol_a.clone(),
+        };
+        let lb = LegRef {
+            account_id: inst.leg_b.account_id.clone(),
+            exchange_id: inst.leg_b.exchange_id.clone(),
+            symbol: cand.symbol_b.clone(),
+        };
+        let pk = premium::pair_key(&la, &lb);
+        if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
+            if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
+                let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+            }
+        }
+    }
+    top5
+}
+
 fn resolve_auto_instance(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -761,6 +955,20 @@ fn resolve_auto_instance(
             locked.params.leverage_a = auto_lev;
             locked.params.leverage_b = auto_lev;
             if locked.kind == "spread" {
+                let ranked_bg = deps.exec.catalog.rank_common_symbols(
+                    &locked.leg_a.exchange_id,
+                    &locked.leg_b.exchange_id,
+                    &locked.kind,
+                );
+                if !ranked_bg.is_empty() {
+                    let _ = sync_auto_spread_pool_and_sample(
+                        deps,
+                        &locked,
+                        &ranked_bg,
+                        Some((&locked.leg_a.symbol, &locked.leg_b.symbol)),
+                        now,
+                    );
+                }
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
                 if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
@@ -847,50 +1055,16 @@ fn resolve_auto_instance(
     }
 
     if inst.kind == "spread" {
-        // N34/N35: maintain a stable Top-5 recording pool with hysteresis so
-        // symbols already making progress are never evicted by transient rank
-        // jitter, and release WS streams cleanly via `replace_wanted_for`.
-        let ranked_by_base: HashMap<&str, _> = ranked
-            .iter()
-            .map(|c| (c.base_symbol.as_str(), c))
-            .collect();
-        let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
-        let progress_map: HashMap<String, usize> = ranked
-            .iter()
-            .map(|cand| {
-                let pk = format!(
-                    "{}|{}|{}|{}",
-                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
-                );
-                (
-                    cand.base_symbol.clone(),
-                    premium::recent_minute_count(&deps.db, &pk, 24),
-                )
-            })
-            .collect();
-        let pool_bases = {
-            let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
-            let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
-            pool.clone()
-        };
-        let top5: Vec<_> = pool_bases
-            .iter()
-            .filter_map(|b| ranked_by_base.get(b.as_str()).copied())
-            .collect();
+        let top5 = sync_auto_spread_pool_and_sample(deps, inst, &ranked, None, now);
         if top5.is_empty() {
             return None;
         }
-        let owner = format!("strategy:{}", inst.id);
-        let mut top5_keys = Vec::with_capacity(top5.len() * 2);
-        for cand in &top5 {
-            top5_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
-            top5_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
-        }
-        deps.exec.streams.replace_wanted_for(&owner, top5_keys);
-
-        let mut chosen: Option<StrategyInstance> = None;
-        for cand in &top5 {
+        // Evaluate ALL ready (>= 30m) Top-5 candidates using live spread vs
+        // rolling midline so auto mode actively rotates across the pool instead
+        // of staying pinned to the first ready symbol. Keep all Top-5 WS
+        // streams subscribed so every candidate stays warm and recorded.
+        let mut best: Option<(bool, f64, f64, usize, StrategyInstance)> = None;
+        for (idx, cand) in top5.iter().enumerate() {
             let la = LegRef {
                 account_id: inst.leg_a.account_id.clone(),
                 exchange_id: inst.leg_a.exchange_id.clone(),
@@ -902,27 +1076,55 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
-                if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
-                    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+            let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) else {
+                continue;
+            };
+            let (trigger_excess, mid_dev) = match (
+                find_book(&deps.exec, &la),
+                find_book(&deps.exec, &lb),
+            ) {
+                (Some(ba), Some(bb))
+                    if now - ba.ts <= guard::BOOK_STALE_MS
+                        && now - bb.ts <= guard::BOOK_STALE_MS =>
+                {
+                    let sa = BookSnapshot::from_order_book(&ba);
+                    let sb = BookSnapshot::from_order_book(&bb);
+                    let (ps, pb) = spread::premiums(&sa, &sb);
+                    let sell_edge = ps
+                        .map(|p| p - (mid + inst.params.upper_bps))
+                        .unwrap_or(f64::NEG_INFINITY);
+                    let buy_edge = pb
+                        .map(|p| (mid - inst.params.lower_bps) - p)
+                        .unwrap_or(f64::NEG_INFINITY);
+                    let dev = match (ps, pb) {
+                        (Some(s), Some(b)) => (((s + b) * 0.5) - mid).abs(),
+                        (Some(s), None) => (s - mid).abs(),
+                        (None, Some(b)) => (b - mid).abs(),
+                        (None, None) => 0.0,
+                    };
+                    (sell_edge.max(buy_edge), dev)
                 }
-            }
-            if chosen.is_none() {
-                if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
-                    chosen = Some(apply_candidate(inst, cand, Some(mid)));
+                _ => (f64::NEG_INFINITY, 0.0),
+            };
+            let triggered = trigger_excess > 0.0;
+            let score = if triggered { trigger_excess } else { mid_dev };
+            let candidate_inst = apply_candidate(inst, cand, Some(mid));
+            let is_better = match &best {
+                None => true,
+                Some((b_trig, b_score, b_dev, b_idx, _)) => {
+                    (triggered, !*b_trig) == (true, true)
+                        || (triggered == *b_trig
+                            && (score > *b_score + 1e-6
+                                || ((score - *b_score).abs() <= 1e-6
+                                    && (mid_dev > *b_dev + 1e-6
+                                        || ((mid_dev - *b_dev).abs() <= 1e-6 && idx < *b_idx)))))
                 }
+            };
+            if is_better {
+                best = Some((triggered, score, mid_dev, idx, candidate_inst));
             }
         }
-        if let Some(sel) = chosen {
-            // Once selected, narrow the strategy's WS pin to just the chosen pair.
-            deps.exec.streams.replace_wanted_for(
-                &owner,
-                vec![
-                    (sel.leg_a.exchange_id.clone(), sel.leg_a.symbol.clone()),
-                    (sel.leg_b.exchange_id.clone(), sel.leg_b.symbol.clone()),
-                ],
-            );
+        if let Some((_, _, _, _, sel)) = best {
             set_status_note(
                 deps,
                 &inst.id,
@@ -1326,7 +1528,10 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         "info",
         format!(
             "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps，{origin}",
-            inst.id, ia.quantity, ia.price, ib.price
+            inst.id,
+            fmt_num(ia.quantity),
+            fmt_num(ia.price),
+            fmt_num(ib.price),
         ),
     );
     // (d) first-order check first: never balance (or trust) an order
@@ -1417,10 +1622,10 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             .unwrap_or(ib.price);
         let closing = !is_flat(net, spec_a.step_size)
             && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
-        if is_flat(net, spec_a.step_size) {
+        if closing {
+            record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now);
+        } else {
             record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
-        } else if closing {
-            record_round_close(deps, inst, px_a, px_b, "signal_close", now);
         }
         if !closing {
             let new_abs_qty = if is_flat(net, spec_a.step_size) {
@@ -1660,17 +1865,18 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
                 let side_a = if is_long { "buy" } else { "sell" };
                 let closing = !is_flat(pos_a, spec_a.step_size)
                     && ((pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long));
-                if is_flat(pos_a, spec_a.step_size) {
-                    record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
-                } else if closing {
+                if closing {
                     record_round_close(
                         deps,
                         inst,
+                        Some(filled_f),
                         maker_price,
                         hedge_price,
                         "instant_close",
                         now,
                     );
+                } else {
+                    record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
                 }
                 if !closing {
                     let side_b = if is_long { "sell" } else { "buy" };
@@ -3091,5 +3297,70 @@ mod tests {
         assert_eq!(recs[0].strategy_id, h.inst_id);
         assert_eq!(recs[0].close_reason, "manual_strategy_close");
         assert!(recs[0].notional_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn record_round_close_handles_partial_close_and_restart_fallback() {
+        let now = now_ms();
+        let h = harness(now).await;
+        let mut inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.params.fee_bps_a = 0.0;
+        inst.params.fee_bps_b = 0.0;
+        inst.params.fee_a_bps = Some(0.0);
+        inst.params.fee_b_bps = Some(0.0);
+
+        // Open 0.5, add 0.5 -> weighted avg entry 101 / 101, qty 1.0
+        record_round_open(&h.deps, &inst, "sell", 0.5, 100.0, 100.0, now);
+        record_round_open(&h.deps, &inst, "sell", 0.5, 102.0, 102.0, now + 1000);
+        // Partial close 0.6 -> writes record AND keeps 0.4 remaining
+        record_round_close(
+            &h.deps,
+            &inst,
+            Some(0.6),
+            100.0,
+            101.0,
+            "signal_close",
+            now + 2000,
+        );
+        assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 1);
+        assert!(h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+        // Final close 0.4 -> writes 2nd record and clears open_rounds
+        record_round_close(
+            &h.deps,
+            &inst,
+            Some(0.4),
+            100.0,
+            101.0,
+            "signal_close",
+            now + 3000,
+        );
+        assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 2);
+        assert!(!h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+
+        // Restart fallback: open_rounds is empty, live positions carry entry prices
+        set_position(&h.deps, "acc-a", &inst.leg_a.symbol, "short", 0.72);
+        set_position(&h.deps, "acc-b", &inst.leg_b.symbol, "long", 0.72);
+        record_round_close(
+            &h.deps,
+            &inst,
+            Some(0.72),
+            91.60,
+            91.50,
+            "signal_close",
+            now + 4000,
+        );
+        assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn fmt_num_trims_ieee_noise() {
+        assert_eq!(fmt_num(91.36089999999999), "91.3609");
+        assert_eq!(fmt_num(0.7259), "0.7259");
+        assert_eq!(fmt_num(91.0), "91");
     }
 }

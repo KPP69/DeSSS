@@ -408,12 +408,33 @@ impl OrderStore {
     /// userFills channel sends a snapshot on subscribe and then
     /// live fills, so the same fill can arrive twice — a second
     /// copy must never duplicate the record (Phase 3.3).
+    /// Record a synthetic fill from a synchronous `place_order` / `query_order`
+    /// response (for venues without a private userFills WS stream, or before WS
+    /// arrives). Prefixed with `local:`; automatically replaced if/when real
+    /// exchange fills arrive via `append_fills` or `record_fills`.
+    pub fn record_synthetic_fill(&self, cloid: &str, fill: TradeInfo) {
+        if fill.quantity <= 0.0 {
+            return;
+        }
+        if let Ok(mut m) = self.fills.write() {
+            let entry = m.entry(cloid.to_string()).or_default();
+            if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
+                return;
+            }
+            entry.clear();
+            entry.push(fill);
+        }
+    }
+
     pub fn append_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
         if fills.is_empty() {
             return;
         }
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
+            if fills.iter().any(|f| !f.trade_id.starts_with("local:")) {
+                entry.retain(|e| !e.trade_id.starts_with("local:"));
+            }
             for f in fills {
                 if !entry.iter().any(|e| e.trade_id == f.trade_id) {
                     entry.push(f);
@@ -753,5 +774,45 @@ mod tests {
             capped.insert(sample_order(&cloid, OrderStatus::Filled, 1_000 + i as i64));
         }
         assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
+    }
+
+    #[test]
+    fn synthetic_fill_records_and_upgrades_cleanly_on_real_ws_fill() {
+        let store = OrderStore::new();
+        let synth = TradeInfo {
+            trade_id: "local:oid-1".to_string(),
+            exchange_id: "arcus".to_string(),
+            order_id: "oid-1".to_string(),
+            client_order_id: "cloid-1".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "SNDK-USD".to_string(),
+            side: "buy".to_string(),
+            price: 92.19,
+            quantity: 0.7259,
+            fee: None,
+            fee_currency: None,
+            timestamp: 1000,
+        };
+        store.record_synthetic_fill("cloid-1", synth.clone());
+        assert_eq!(store.list_fills().len(), 1);
+        assert_eq!(store.list_fills()[0].trade_id, "local:oid-1");
+
+        // Real exchange fill replaces the synthetic placeholder without duplicating.
+        let real = TradeInfo {
+            trade_id: "998877".to_string(),
+            fee: Some(0.02),
+            fee_currency: Some("USDC".to_string()),
+            ..synth.clone()
+        };
+        store.append_fills("cloid-1", vec![real]);
+        let fills = store.list_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, "998877");
+
+        // Late synthetic fill cannot overwrite real exchange fills.
+        store.record_synthetic_fill("cloid-1", synth);
+        let fills = store.list_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, "998877");
     }
 }
