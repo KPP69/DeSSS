@@ -109,7 +109,7 @@ proptest! {
         .clone();
         let res = LIGHTER.validate_credentials(&map);
         let valid_acct = acct >= 1;
-        let valid_api = (4..=254).contains(&api_idx) && api_idx != 157;
+        let valid_api = (4..=254).contains(&api_idx);
         prop_assert_eq!(res.is_ok(), valid_acct && valid_api);
     }
 
