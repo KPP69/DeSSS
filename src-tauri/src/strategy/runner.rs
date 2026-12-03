@@ -195,6 +195,8 @@ pub(crate) fn record_round_close(
     exit_px_b: f64,
     close_reason: &str,
     now: i64,
+    pre_live_a: Option<&crate::core::types::AccountLive>,
+    pre_live_b: Option<&crate::core::types::AccountLive>,
 ) {
     let fee_a = inst.params.effective_fee_a() / 10_000.0;
     let fee_b = inst.params.effective_fee_b() / 10_000.0;
@@ -241,13 +243,25 @@ pub(crate) fn record_round_close(
     let open = match closed_slice {
         Some(s) => s,
         None => {
-            let live_a = live_of(&deps.exec, &inst.leg_a.account_id);
-            let live_b = live_of(&deps.exec, &inst.leg_b.account_id);
-            let pos_a = live_a
-                .as_ref()
+            let live_a_owned;
+            let live_b_owned;
+            let live_a_ref = match pre_live_a {
+                Some(l) => Some(l),
+                None => {
+                    live_a_owned = live_of(&deps.exec, &inst.leg_a.account_id);
+                    live_a_owned.as_ref()
+                }
+            };
+            let live_b_ref = match pre_live_b {
+                Some(l) => Some(l),
+                None => {
+                    live_b_owned = live_of(&deps.exec, &inst.leg_b.account_id);
+                    live_b_owned.as_ref()
+                }
+            };
+            let pos_a = live_a_ref
                 .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_a.symbol));
-            let pos_b = live_b
-                .as_ref()
+            let pos_b = live_b_ref
                 .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_b.symbol));
             let qty = closed_qty.filter(|&q| q > 0.0).unwrap_or_else(|| {
                 match (pos_a, pos_b) {
@@ -1063,8 +1077,31 @@ fn resolve_auto_instance(
         // rolling midline so auto mode actively rotates across the pool instead
         // of staying pinned to the first ready symbol. Keep all Top-5 WS
         // streams subscribed so every candidate stays warm and recorded.
+        // I4: exclude `(account_id, symbol)` pairs already claimed by other
+        // enabled strategies so concurrent strategies sharing an account never
+        // collide on the same symbol.
+        let claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                s.id != inst.id
+                    && s.enabled
+                    && (s.mode != "auto" || s.active_symbol.is_some())
+            })
+            .flat_map(|s| {
+                [
+                    (s.leg_a.account_id, s.leg_a.symbol),
+                    (s.leg_b.account_id, s.leg_b.symbol),
+                ]
+            })
+            .collect();
         let mut best: Option<(bool, f64, f64, usize, StrategyInstance)> = None;
         for (idx, cand) in top5.iter().enumerate() {
+            if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
+                || claimed.contains(&(inst.leg_b.account_id.clone(), cand.symbol_b.clone()))
+            {
+                continue;
+            }
             let la = LegRef {
                 account_id: inst.leg_a.account_id.clone(),
                 exchange_id: inst.leg_a.exchange_id.clone(),
@@ -1623,7 +1660,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         let closing = !is_flat(net, spec_a.step_size)
             && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
         if closing {
-            record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now);
+            record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now, Some(&live_a), Some(&live_b));
         } else {
             record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
         }
@@ -1874,6 +1911,8 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
                         hedge_price,
                         "instant_close",
                         now,
+                        Some(&live_a),
+                        Some(&live_b),
                     );
                 } else {
                     record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
@@ -3326,6 +3365,8 @@ mod tests {
             101.0,
             "signal_close",
             now + 2000,
+            None,
+            None,
         );
         assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 1);
         assert!(h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
@@ -3338,23 +3379,36 @@ mod tests {
             101.0,
             "signal_close",
             now + 3000,
+            None,
+            None,
         );
         assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 2);
         assert!(!h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
 
-        // Restart fallback: open_rounds is empty, live positions carry entry prices
-        set_position(&h.deps, "acc-a", &inst.leg_a.symbol, "short", 0.72);
-        set_position(&h.deps, "acc-b", &inst.leg_b.symbol, "long", 0.72);
+        // I1 restart full-close fallback: capture pre-order live snapshots, then
+        // flatten live positions to 0 (simulating `place_order` completing before
+        // `record_round_close`), and verify gross PnL uses pre-order entry prices.
+        set_position_pnl(&h.deps, "acc-a", &inst.leg_a.symbol, "short", 1.0, 100.0, 0.0);
+        set_position_pnl(&h.deps, "acc-b", &inst.leg_b.symbol, "long", 1.0, 99.0, 0.0);
+        let pre_a = live_of(&h.deps.exec, "acc-a").unwrap();
+        let pre_b = live_of(&h.deps.exec, "acc-b").unwrap();
+        set_position(&h.deps, "acc-a", &inst.leg_a.symbol, "short", 0.0);
+        set_position(&h.deps, "acc-b", &inst.leg_b.symbol, "long", 0.0);
         record_round_close(
             &h.deps,
             &inst,
-            Some(0.72),
-            91.60,
-            91.50,
+            Some(1.0),
+            98.0,
+            99.0,
             "signal_close",
             now + 4000,
+            Some(&pre_a),
+            Some(&pre_b),
         );
-        assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 3);
+        let recs = h.deps.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 3);
+        // Short A @ 100 -> 98 (+2.0), Long B @ 99 -> 99 (0.0) => net +2.0 (not 0.0!)
+        assert!((recs[0].net_pnl_usd - 2.0).abs() < 1e-6);
     }
 
     #[test]

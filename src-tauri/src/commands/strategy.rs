@@ -128,7 +128,15 @@ pub async fn close_strategy_positions(
         catalog: state.catalog.clone(),
         bus: state.bus.clone(),
     };
-    crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id).await
+    let res =
+        crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id)
+            .await;
+    if res.is_ok() {
+        if let Ok(mut rounds) = state.open_rounds.lock() {
+            rounds.remove(&strategy_id);
+        }
+    }
+    res
 }
 
 /// Mean-reversion calibration: analyze one pair's recorded premium

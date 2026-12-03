@@ -65,6 +65,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) struct Snapshot {
     equity_usd: f64,
     available_usd: f64,
+    margin_used_usd: f64,
     pnl_usd: f64,
     positions: Vec<LivePosition>,
 }

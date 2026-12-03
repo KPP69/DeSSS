@@ -43,6 +43,10 @@ pub struct AppState {
     pub strategy_stats: crate::strategy::StrategyStatsMap,
     /// Graceful shutdown barrier for the strategy runner (C17).
     pub runner_shutdown: Arc<crate::core::types::ShutdownBarrier>,
+    /// Shared active trade rounds so manual `close_strategy_positions` clears
+    /// the strategy's open-round state atomically (I2).
+    pub open_rounds:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runner::OpenRound>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -80,6 +84,7 @@ pub fn run() {
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let runner_shutdown = crate::core::types::ShutdownBarrier::new();
+    let open_rounds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -91,6 +96,7 @@ pub fn run() {
         orders,
         strategy_stats,
         runner_shutdown,
+        open_rounds,
     });
     let s2 = state.clone();
     let sync_state = state.clone();
@@ -223,6 +229,7 @@ pub fn run() {
                         state.strategy_stats.clone(),
                     );
                     deps.shutdown = state.runner_shutdown.clone();
+                    deps.open_rounds = state.open_rounds.clone();
                     crate::strategy::runner::run(deps).await;
                 });
             }

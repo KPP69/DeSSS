@@ -26,7 +26,12 @@ pub struct StrategyRecord {
 }
 
 enum OrderWriteCmd {
-    Save(crate::core::types::OrderInfo),
+    Save(Box<crate::core::types::OrderInfo>),
+    SaveFills {
+        cloid: String,
+        replace_local: bool,
+        fills: Vec<crate::core::types::TradeInfo>,
+    },
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
@@ -64,8 +69,10 @@ fn spawn_order_history_writer(
                         Err(_) => break,
                     }
                 }
-                let has_saves = batch.iter().any(|c| matches!(c, OrderWriteCmd::Save(_)));
-                if has_saves {
+                let has_writes = batch
+                    .iter()
+                    .any(|c| matches!(c, OrderWriteCmd::Save(_) | OrderWriteCmd::SaveFills { .. }));
+                if has_writes {
                     let _ = conn.execute_batch("BEGIN IMMEDIATE");
                     if let Ok(mut stmt) = conn.prepare_cached(
                         "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
@@ -79,7 +86,7 @@ fn spawn_order_history_writer(
                     ) {
                         for cmd in &batch {
                             if let OrderWriteCmd::Save(o) = cmd {
-                                if let Ok(payload) = serde_json::to_string(o) {
+                                if let Ok(payload) = serde_json::to_string(o.as_ref()) {
                                     if let Err(e) = stmt.execute(params![
                                         o.client_order_id,
                                         o.account_id,
@@ -92,6 +99,49 @@ fn spawn_order_history_writer(
                                             "[order_history] async save failed for {}: {e}",
                                             o.client_order_id
                                         );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut del_local = conn
+                        .prepare_cached(
+                            "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
+                        )
+                        .ok();
+                    let mut ins_fill = conn
+                        .prepare_cached(
+                            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(trade_id) DO UPDATE SET
+                               client_order_id = excluded.client_order_id,
+                               exchange_id = excluded.exchange_id,
+                               timestamp = excluded.timestamp,
+                               payload_json = excluded.payload_json",
+                        )
+                        .ok();
+                    for cmd in &batch {
+                        if let OrderWriteCmd::SaveFills {
+                            cloid,
+                            replace_local,
+                            fills,
+                        } = cmd
+                        {
+                            if *replace_local {
+                                if let Some(stmt) = del_local.as_mut() {
+                                    let _ = stmt.execute(params![cloid]);
+                                }
+                            }
+                            if let Some(stmt) = ins_fill.as_mut() {
+                                for f in fills {
+                                    if let Ok(payload) = serde_json::to_string(f) {
+                                        let _ = stmt.execute(params![
+                                            f.trade_id,
+                                            cloid,
+                                            f.exchange_id,
+                                            f.timestamp,
+                                            payload
+                                        ]);
                                     }
                                 }
                             }
@@ -183,7 +233,15 @@ impl DataEngine {
                return_pct REAL NOT NULL,
                close_reason TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_strategy_records_closed ON strategy_records(closed_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_strategy_records_closed ON strategy_records(closed_at DESC);
+             CREATE TABLE IF NOT EXISTS trade_fills(
+               trade_id TEXT PRIMARY KEY,
+               client_order_id TEXT NOT NULL,
+               exchange_id TEXT NOT NULL,
+               timestamp INTEGER NOT NULL,
+               payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
         )?;
         // Idempotent migrations for existing databases created before account fees existed.
         let _ = conn.execute(
@@ -257,8 +315,44 @@ impl DataEngine {
     /// non-blocking background writer thread (never stalls order hot paths).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
         if let Ok(tx) = self.order_writer.lock() {
-            let _ = tx.send(OrderWriteCmd::Save(o.clone()));
+            let _ = tx.send(OrderWriteCmd::Save(Box::new(o.clone())));
         }
+    }
+
+    /// Persist trade fills asynchronously via the shared background writer.
+    pub fn save_trade_fills(
+        &self,
+        cloid: &str,
+        replace_local: bool,
+        fills: &[crate::core::types::TradeInfo],
+    ) {
+        if fills.is_empty() {
+            return;
+        }
+        if let Ok(tx) = self.order_writer.lock() {
+            let _ = tx.send(OrderWriteCmd::SaveFills {
+                cloid: cloid.to_string(),
+                replace_local,
+                fills: fills.to_vec(),
+            });
+        }
+    }
+
+    /// Hydrate recent trade fills from SQLite (newest first).
+    pub fn load_trade_fills(&self, limit: usize) -> Vec<crate::core::types::TradeInfo> {
+        self.flush_order_history();
+        let conn = self.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM trade_fills ORDER BY timestamp DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok())
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect()
     }
 
     /// Wait until all queued `save_order_history` writes have landed in SQLite.
@@ -300,6 +394,10 @@ impl DataEngine {
     pub fn prune_order_history(&self, keep_days: i64) {
         let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
         let conn = self.lock();
+        let _ = conn.execute(
+            "DELETE FROM trade_fills WHERE timestamp < ?1",
+            params![cutoff],
+        );
         if let Err(e) = conn.execute(
             "DELETE FROM order_history WHERE updated_at < ?1",
             params![cutoff],

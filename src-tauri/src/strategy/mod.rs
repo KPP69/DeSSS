@@ -455,6 +455,44 @@ fn validate_legs(
 
 /// Create or replace one instance, after validation. The midline
 /// warning (midline 0 with non-zero fees) does not reject the save.
+/// Reject enabling a manual strategy whose `(account_id, symbol)` on either leg
+/// collides with another already-enabled strategy's active legs (I4).
+pub fn check_strategy_symbol_conflict(
+    existing: &[StrategyInstance],
+    target: &StrategyInstance,
+) -> Result<(), String> {
+    if !target.enabled || target.mode != "manual" {
+        return Ok(());
+    }
+    let target_legs = [
+        (&target.leg_a.account_id, &target.leg_a.symbol),
+        (&target.leg_b.account_id, &target.leg_b.symbol),
+    ];
+    for other in existing {
+        if other.id == target.id || !other.enabled {
+            continue;
+        }
+        if other.mode == "auto" && other.active_symbol.is_none() {
+            continue;
+        }
+        let other_legs = [
+            (&other.leg_a.account_id, &other.leg_a.symbol),
+            (&other.leg_b.account_id, &other.leg_b.symbol),
+        ];
+        for (acc, sym) in &target_legs {
+            if sym.is_empty() {
+                continue;
+            }
+            if other_legs.iter().any(|(oa, os)| oa == acc && os == sym) {
+                return Err(format!(
+                    "标的冲突：同一账户已存在启用中的策略占用 {sym}，请先停用冲突策略或更换标的"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn save_strategy(
     db: &DataEngine,
     sync: &SyncManager,
@@ -520,6 +558,7 @@ pub fn save_strategy(
         record_only: input.record_only,
         created_at,
     };
+    check_strategy_symbol_conflict(&list, &instance)?;
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
@@ -651,6 +690,13 @@ pub fn set_strategy_enabled(
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
     let mut list = load_strategies(db)?;
+    let Some(mut candidate) = list.iter().find(|s| s.id == id).cloned() else {
+        return Err(format!("策略不存在：{id}"));
+    };
+    candidate.enabled = enabled;
+    if enabled {
+        check_strategy_symbol_conflict(&list, &candidate)?;
+    }
     let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
         return Err(format!("策略不存在：{id}"));
     };

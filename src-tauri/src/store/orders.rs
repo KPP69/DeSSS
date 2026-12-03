@@ -87,9 +87,21 @@ impl OrderStore {
             }
             initial.insert(o.client_order_id.clone(), o);
         }
+        let mut initial_fills: HashMap<String, Vec<TradeInfo>> = HashMap::new();
+        for f in db.load_trade_fills(1000) {
+            let key = if f.client_order_id.is_empty() {
+                f.order_id.clone()
+            } else {
+                f.client_order_id.clone()
+            };
+            let entry = initial_fills.entry(key).or_default();
+            if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                entry.push(f);
+            }
+        }
         Self {
             orders: RwLock::new(initial),
-            fills: RwLock::new(HashMap::new()),
+            fills: RwLock::new(initial_fills),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
             applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
@@ -399,15 +411,15 @@ impl OrderStore {
         if fills.is_empty() {
             return;
         }
+        let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        if let Some(db) = &self.db {
+            db.save_trade_fills(cloid, replace_local, &fills);
+        }
         if let Ok(mut m) = self.fills.write() {
             m.insert(cloid.to_string(), fills);
         }
     }
 
-    /// Append fills for one order, keyed by trade id: the WS
-    /// userFills channel sends a snapshot on subscribe and then
-    /// live fills, so the same fill can arrive twice — a second
-    /// copy must never duplicate the record (Phase 3.3).
     /// Record a synthetic fill from a synchronous `place_order` / `query_order`
     /// response (for venues without a private userFills WS stream, or before WS
     /// arrives). Prefixed with `local:`; automatically replaced if/when real
@@ -416,29 +428,48 @@ impl OrderStore {
         if fill.quantity <= 0.0 {
             return;
         }
+        let mut stored = false;
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
             }
             entry.clear();
-            entry.push(fill);
+            entry.push(fill.clone());
+            stored = true;
+        }
+        if stored {
+            if let Some(db) = &self.db {
+                db.save_trade_fills(cloid, true, &[fill]);
+            }
         }
     }
 
+    /// Append fills for one order, keyed by trade id: the WS
+    /// userFills channel sends a snapshot on subscribe and then
+    /// live fills, so the same fill can arrive twice — a second
+    /// copy must never duplicate the record (Phase 3.3).
     pub fn append_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
         if fills.is_empty() {
             return;
         }
+        let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        let mut added = Vec::new();
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
-            if fills.iter().any(|f| !f.trade_id.starts_with("local:")) {
+            if has_real {
                 entry.retain(|e| !e.trade_id.starts_with("local:"));
             }
             for f in fills {
                 if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                    added.push(f.clone());
                     entry.push(f);
                 }
+            }
+        }
+        if !added.is_empty() {
+            if let Some(db) = &self.db {
+                db.save_trade_fills(cloid, has_real, &added);
             }
         }
     }
