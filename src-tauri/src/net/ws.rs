@@ -205,6 +205,7 @@ async fn connect_via_proxy(
 static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
     std::sync::OnceLock::new();
 
+#[allow(deprecated)]
 fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     CRYPTO_PROVIDER
         .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
