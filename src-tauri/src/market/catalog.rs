@@ -162,6 +162,10 @@ pub struct MarketCatalog {
     /// Preserves the exact positional universe order returned by each venue's
     /// catalog loader (required by positional WS streams like Hyperliquid `allDexsAssetCtxs`).
     universe_order: RwLock<HashMap<String, Vec<String>>>,
+    /// O(1) precomputed `market_id -> symbol` index per exchange for Public WS 2 hot path.
+    market_id_index: RwLock<HashMap<String, Arc<HashMap<u64, String>>>>,
+    /// O(1) precomputed `symbol -> funding_interval_hours` index per exchange for Public WS 2 hot path.
+    funding_interval_index: RwLock<HashMap<String, Arc<HashMap<String, f64>>>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -200,6 +204,8 @@ impl MarketCatalog {
             db: None,
             data: RwLock::new(HashMap::new()),
             universe_order: RwLock::new(HashMap::new()),
+            market_id_index: RwLock::new(HashMap::new()),
+            funding_interval_index: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
             quote_error_at: Mutex::new(HashMap::new()),
@@ -224,9 +230,36 @@ impl MarketCatalog {
         match db.load_instruments() {
             Ok(instruments) => {
                 let mut data = catalog.data.write().unwrap_or_else(|e| e.into_inner());
+                let mut mid_by_ex: HashMap<String, HashMap<u64, String>> = HashMap::new();
+                let mut fi_by_ex: HashMap<String, HashMap<String, f64>> = HashMap::new();
                 for ins in &instruments {
                     let row = MarketInfo::assemble(ins, &Quote::default());
+                    if let Some(mid) = row.market_id {
+                        mid_by_ex
+                            .entry(row.exchange_id.clone())
+                            .or_default()
+                            .insert(mid, row.symbol.clone());
+                    }
+                    if let Some(h) = row.funding_interval_hours.filter(|h| *h > 0.0) {
+                        fi_by_ex
+                            .entry(row.exchange_id.clone())
+                            .or_default()
+                            .insert(row.symbol.clone(), h);
+                    }
                     data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
+                }
+                drop(data);
+                {
+                    let mut mid_idx = catalog.market_id_index.write().unwrap_or_else(|e| e.into_inner());
+                    for (ex, map) in mid_by_ex {
+                        mid_idx.insert(ex, Arc::new(map));
+                    }
+                }
+                {
+                    let mut fi_idx = catalog.funding_interval_index.write().unwrap_or_else(|e| e.into_inner());
+                    for (ex, map) in fi_by_ex {
+                        fi_idx.insert(ex, Arc::new(map));
+                    }
                 }
                 tracing::info!(
                     "catalog loaded {} instruments from sqlite, network=0",
@@ -324,6 +357,24 @@ impl MarketCatalog {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), order);
+        let mut mid_map = HashMap::new();
+        let mut fi_map = HashMap::new();
+        for r in &rows {
+            if let Some(mid) = r.market_id {
+                mid_map.insert(mid, r.symbol.clone());
+            }
+            if let Some(h) = r.funding_interval_hours.filter(|h| *h > 0.0) {
+                fi_map.insert(r.symbol.clone(), h);
+            }
+        }
+        self.market_id_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exchange_id.to_string(), Arc::new(mid_map));
+        self.funding_interval_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exchange_id.to_string(), Arc::new(fi_map));
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
             data.values()
@@ -552,8 +603,10 @@ impl MarketCatalog {
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = 0;
+        let mut key = (exchange_id.to_string(), String::new());
         for u in updates {
-            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
+            key.1 = u.symbol;
+            let Some(row) = data.get_mut(&key) else {
                 continue;
             };
             let mut moved = false;
@@ -890,28 +943,24 @@ impl MarketCatalog {
             .unwrap_or_default()
     }
 
-    /// Map numeric `market_id` -> native `symbol` for Lighter / Lighter RH WS streams.
-    pub(crate) fn market_id_map(&self, exchange_id: &str) -> HashMap<u64, String> {
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values()
-            .filter(|r| r.exchange_id == exchange_id)
-            .filter_map(|r| {
-                r.market_id.map(|mid| (mid, r.symbol.clone()))
-            })
-            .collect()
+    /// O(1) zero-allocation lookup of numeric `market_id` -> native `symbol`.
+    pub(crate) fn market_id_map(&self, exchange_id: &str) -> Arc<HashMap<u64, String>> {
+        self.market_id_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exchange_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HashMap::new()))
     }
 
-    /// Map native `symbol` -> `funding_interval_hours` (e.g., AsterDEX per-symbol 1h/2h/4h/8h).
-    pub(crate) fn funding_interval_map(&self, exchange_id: &str) -> HashMap<String, f64> {
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values()
-            .filter(|r| r.exchange_id == exchange_id)
-            .filter_map(|r| {
-                r.funding_interval_hours
-                    .filter(|h| *h > 0.0)
-                    .map(|h| (r.symbol.clone(), h))
-            })
-            .collect()
+    /// O(1) zero-allocation lookup of native `symbol` -> `funding_interval_hours`.
+    pub(crate) fn funding_interval_map(&self, exchange_id: &str) -> Arc<HashMap<String, f64>> {
+        self.funding_interval_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exchange_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HashMap::new()))
     }
 
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {

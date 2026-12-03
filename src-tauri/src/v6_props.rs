@@ -405,4 +405,171 @@ fn apply_quotes_direct_e8_clears_stale_funding_1h_on_none() {
     let got = catalog.search("TESTUSDT", &["asterdex".into()]).into_iter().next().unwrap();
     assert!(got.funding_1h.is_none());
     assert!(got.funding_apr.is_none());
+
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // -------------------------------------------------------------------------
+    // Property 11 (Stage 4): OrderStore O(active) secondary index parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_order_store_active_index_parity(
+        ops in prop::collection::vec(
+            (0usize..2, 0usize..16, 0usize..10, 0usize..3, any::<bool>()),
+            1..60,
+        )
+    ) {
+        let statuses = [
+            OrderStatus::Pending,
+            OrderStatus::Submitted,
+            OrderStatus::Open,
+            OrderStatus::PartiallyFilled,
+            OrderStatus::Unresolved,
+            OrderStatus::Filled,
+            OrderStatus::Canceled,
+            OrderStatus::Rejected,
+            OrderStatus::Expired,
+            OrderStatus::Failed,
+        ];
+        let store = OrderStore::new();
+        let now = 1_700_000_050_000i64;
+        for (step, (op, cid, sidx, oidx, has_trig)) in ops.into_iter().enumerate() {
+            let info = OrderInfo {
+                order_id: format!("oid-{cid}"),
+                client_order_id: format!("cid-{cid}"),
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                status: statuses[sidx],
+                price: Some(90_000.0),
+                quantity: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
+                average_fill_price: None,
+                error: None,
+                trigger_px: has_trig.then_some(88_000.0),
+                tpsl: None,
+                origin: format!("strategy:{oidx}"),
+                created_at: 1_700_000_000_000 + step as i64,
+                updated_at: now - 5_000,
+            };
+            if op == 0 {
+                store.insert(info);
+            } else {
+                store.apply_query(&info);
+            }
+        }
+
+        let all = store.list();
+        let mut ref_open: Vec<String> = all
+            .iter()
+            .filter(|o| !o.status.is_terminal())
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        let mut got_open: Vec<String> = store
+            .list_open()
+            .into_iter()
+            .map(|o| o.client_order_id)
+            .collect();
+        ref_open.sort();
+        got_open.sort();
+        prop_assert_eq!(got_open, ref_open);
+
+        for oidx in 0..3 {
+            let origin = format!("strategy:{oidx}");
+            let ref_has_active = all.iter().any(|o| {
+                o.origin == origin
+                    && o.trigger_px.is_none()
+                    && matches!(
+                        o.status,
+                        OrderStatus::Pending
+                            | OrderStatus::Submitted
+                            | OrderStatus::Open
+                            | OrderStatus::PartiallyFilled
+                    )
+            });
+            prop_assert_eq!(store.has_active_for_origin(&origin), ref_has_active);
+
+            let ref_fresh = all.iter().any(|o| {
+                o.origin == origin
+                    && matches!(
+                        o.status,
+                        OrderStatus::Unresolved
+                            | OrderStatus::Submitted
+                            | OrderStatus::Pending
+                    )
+                    && (now - o.updated_at) < 30_000
+            });
+            prop_assert_eq!(
+                store.fresh_unresolved_for_origin(&origin, now, 30_000).is_some(),
+                ref_fresh
+            );
+        }
+
+        let ref_dup = all.iter().any(|o| {
+            o.status == OrderStatus::Unresolved
+                && o.account_id == "acc-1"
+                && o.symbol == "BTC"
+                && o.side == "buy"
+                && (o.quantity - 1.0).abs() < 1e-12
+                && o.price.map(|p| (p - 90_000.0).abs() < 1e-12).unwrap_or(false)
+        });
+        prop_assert_eq!(
+            store
+                .has_unresolved_duplicate("acc-1", "BTC", "buy", 1.0, 90_000.0)
+                .is_some(),
+            ref_dup
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Property 12 (Stage 4): MarketCatalog O(1) index cache consistency
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_catalog_o1_index_parity(
+        round1 in prop::collection::vec(
+            (0u64..64, prop::option::of(prop::sample::select(vec![1.0f64, 2.0, 4.0, 8.0]))),
+            1..20,
+        ),
+        round2 in prop::collection::vec(
+            (0u64..64, prop::option::of(prop::sample::select(vec![1.0f64, 2.0, 4.0, 8.0]))),
+            1..20,
+        ),
+    ) {
+        let cat = MarketCatalog::new(EventBus::new(16));
+        for rows_spec in [round1, round2] {
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = Vec::new();
+            let mut expected_mid = std::collections::HashMap::new();
+            let mut expected_fi = std::collections::HashMap::new();
+            for (mid, fi) in rows_spec {
+                if !seen.insert(mid) {
+                    continue;
+                }
+                let sym = format!("SYM{mid}USDT");
+                expected_mid.insert(mid, sym.clone());
+                if let Some(h) = fi {
+                    expected_fi.insert(sym.clone(), h);
+                }
+                rows.push(MarketInfo {
+                    exchange_id: "asterdex".into(),
+                    symbol: sym,
+                    base_symbol: format!("SYM{mid}"),
+                    settlement_currency: "USDT".into(),
+                    market_id: Some(mid),
+                    funding_interval_hours: fi,
+                    ..Default::default()
+                });
+            }
+            cat.store("asterdex", rows);
+            let got_mid = cat.market_id_map("asterdex");
+            let got_fi = cat.funding_interval_map("asterdex");
+            prop_assert_eq!(&*got_mid, &expected_mid);
+            prop_assert_eq!(&*got_fi, &expected_fi);
+        }
+    }
 }

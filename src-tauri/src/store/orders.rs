@@ -48,6 +48,10 @@ pub struct OrderStore {
     order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// B6: secondary index `order_id -> client_order_id` for O(1) `get_by_oid`.
     oid_to_cloid: RwLock<HashMap<String, String>>,
+    /// v6 Stage 4: secondary index of non-terminal `client_order_id`s so hot-path
+    /// strategy ticks scan O(active) (~0..4) instead of O(500+) terminal orders.
+    /// Lock ordering invariant: ALWAYS acquire `orders` before `active_cloids`.
+    active_cloids: RwLock<HashSet<String>>,
     /// B6: count of terminal orders in `self.orders` so eviction only scans
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
@@ -73,6 +77,7 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(HashMap::new()),
+            active_cloids: RwLock::new(HashSet::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
             db: None,
             bus: None,
@@ -84,10 +89,13 @@ impl OrderStore {
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
         let mut oid_idx = HashMap::new();
+        let mut active_idx = HashSet::new();
         let mut term_count = 0usize;
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
             if o.status.is_terminal() {
                 term_count += 1;
+            } else {
+                active_idx.insert(o.client_order_id.clone());
             }
             if !o.order_id.is_empty() {
                 oid_idx.insert(o.order_id.clone(), o.client_order_id.clone());
@@ -116,6 +124,7 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(oid_idx),
+            active_cloids: RwLock::new(active_idx),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             db: Some(db),
             bus: Some(bus),
@@ -291,6 +300,11 @@ impl OrderStore {
                 if info.status.is_terminal() {
                     self.terminal_count
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.active_cloids.write_ok().remove(&info.client_order_id);
+                } else {
+                    self.active_cloids
+                        .write_ok()
+                        .insert(info.client_order_id.clone());
                 }
                 m.insert(info.client_order_id.clone(), info.clone());
                 updated = true;
@@ -327,34 +341,35 @@ impl OrderStore {
     /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection
     /// orders (`trigger_px.is_some()`) and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
-        self.orders
-            .read()
-            .map(|m| {
-                m.values().any(|o| {
-                    o.origin == origin
-                        && o.trigger_px.is_none()
-                        && matches!(
-                            o.status,
-                            OrderStatus::Pending
-                                | OrderStatus::Submitted
-                                | OrderStatus::Open
-                                | OrderStatus::PartiallyFilled
-                        )
-                })
+        let orders = self.orders.read_ok();
+        let active = self.active_cloids.read_ok();
+        active.iter().any(|cloid| {
+            orders.get(cloid).is_some_and(|o| {
+                o.origin == origin
+                    && o.trigger_px.is_none()
+                    && matches!(
+                        o.status,
+                        OrderStatus::Pending
+                            | OrderStatus::Submitted
+                            | OrderStatus::Open
+                            | OrderStatus::PartiallyFilled
+                    )
             })
-            .unwrap_or(false)
+        })
     }
 
-    /// Zero-clone hot-path check for the first fresh `Unresolved` order of
-    /// `origin` younger than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
+    /// O(active) zero-clone hot-path check for the first fresh in-flight order
+    /// (`Unresolved | Submitted | Pending`) of `origin` younger than `gate_ms`.
     pub fn fresh_unresolved_for_origin(
         &self,
         origin: &str,
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let guard = self.orders.read().unwrap_or_else(|e| e.into_inner());
-        guard.values().find_map(|o| {
+        let orders = self.orders.read_ok();
+        let active = self.active_cloids.read_ok();
+        active.iter().find_map(|cloid| {
+            let o = orders.get(cloid)?;
             let age = now - o.updated_at;
             let in_flight = matches!(
                 o.status,
@@ -375,10 +390,16 @@ impl OrderStore {
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
     /// Unresolved), newest first.
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        self.list()
-            .into_iter()
+        let orders = self.orders.read_ok();
+        let active = self.active_cloids.read_ok();
+        let mut out: Vec<OrderInfo> = active
+            .iter()
+            .filter_map(|cloid| orders.get(cloid))
             .filter(|o| !o.status.is_terminal())
-            .collect()
+            .cloned()
+            .collect();
+        out.sort_by_key(|o| -o.created_at);
+        out
     }
 
     /// All recorded fills, newest first.
@@ -557,9 +578,11 @@ impl OrderStore {
         qty: f64,
         price: f64,
     ) -> Option<String> {
-        self.orders
-            .read_ok()
-            .values()
+        let orders = self.orders.read_ok();
+        let active = self.active_cloids.read_ok();
+        active
+            .iter()
+            .filter_map(|cloid| orders.get(cloid))
             .find(|o| {
                 o.status == OrderStatus::Unresolved
                     && o.account_id == account_id
@@ -634,6 +657,11 @@ impl OrderStore {
                     if merged.status.is_terminal() {
                         self.terminal_count
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        self.active_cloids.write_ok().remove(&merged.client_order_id);
+                    } else {
+                        self.active_cloids
+                            .write_ok()
+                            .insert(merged.client_order_id.clone());
                     }
                     *stored = merged.clone();
                     (merged, true)
@@ -642,6 +670,11 @@ impl OrderStore {
                 if queried.status.is_terminal() {
                     self.terminal_count
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.active_cloids.write_ok().remove(&queried.client_order_id);
+                } else {
+                    self.active_cloids
+                        .write_ok()
+                        .insert(queried.client_order_id.clone());
                 }
                 m.insert(queried.client_order_id.clone(), queried.clone());
                 (queried.clone(), true)
