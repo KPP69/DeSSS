@@ -309,13 +309,13 @@ mod tests {
     }
 
     #[test]
-    fn ws_session_state_n1_n14_invariants_under_1000_transitions() {
+    fn ws_session_state_n1_n14_invariants_under_10000_transitions() {
         let base = Instant::now();
         let mut st = WsSessionState::new(Duration::from_secs(30), Duration::from_secs(60));
         assert!(st.is_degraded_at(base));
         assert!(!st.is_zombie_at(base));
 
-        for cycle in 0u64..1000 {
+        for cycle in 0u64..10_000 {
             let t0 = base + Duration::from_secs(cycle * 100);
             st.on_connect(t0);
             // N1: freshly connected with no frame yet must STILL be degraded, never leaking prior session
@@ -370,5 +370,69 @@ mod tests {
         hub.detach("stress done");
         let _ = srv.await;
         assert!(hub.pending.lock().unwrap().is_empty(), "pending map must have zero leaked entries");
+    }
+
+    #[tokio::test]
+    async fn ws_post_hub_10000_request_storm_no_leaks_or_double_orders() {
+        let hub = std::sync::Arc::new(WsPostHub::new());
+        let mut total_ok = 0usize;
+        let mut total_not_connected = 0usize;
+        let mut total_closed = 0usize;
+
+        // 100 reconnect epochs x 100 requests = 10,000 total RPC requests
+        for epoch in 0..100usize {
+            if epoch % 5 == 0 {
+                // Disconnected phase: every request MUST return NotConnected (safe to fallback REST)
+                for _ in 0..100 {
+                    let id = hub.next_req_id().to_string();
+                    match hub.request(id, "{}".into(), Duration::from_millis(20)).await {
+                        Err(WsPostError::NotConnected) => total_not_connected += 1,
+                        other => panic!("expected NotConnected while detached, got {other:?}"),
+                    }
+                }
+                continue;
+            }
+            let mut rx = hub.attach();
+            let hub_srv = hub.clone();
+            let detach_mid = epoch % 4 == 0;
+            let srv = tokio::spawn(async move {
+                let mut seen = 0usize;
+                while let Some(req) = rx.recv().await {
+                    seen += 1;
+                    hub_srv.register_pending(req.id.clone(), req.reply);
+                    if detach_mid && seen > 50 {
+                        hub_srv.detach("mid-flight disconnect");
+                        break;
+                    }
+                    hub_srv.resolve(&req.id, Ok(serde_json::json!({"ok": true})));
+                    if seen == 100 {
+                        break;
+                    }
+                }
+            });
+            let mut handles = Vec::with_capacity(100);
+            for _ in 0..100 {
+                let h = hub.clone();
+                handles.push(tokio::spawn(async move {
+                    let id = h.next_req_id().to_string();
+                    h.request(id, "{}".into(), Duration::from_millis(200)).await
+                }));
+            }
+            for h in handles {
+                match h.await.unwrap() {
+                    Ok(_) => total_ok += 1,
+                    Err(WsPostError::NotConnected) | Err(WsPostError::SendFailed) => total_not_connected += 1,
+                    Err(WsPostError::Closed(_)) => total_closed += 1,
+                    Err(WsPostError::Timeout) => panic!("unexpected timeout in fast storm"),
+                }
+            }
+            let _ = srv.await;
+            hub.detach("epoch end");
+            assert_eq!(hub.pending.lock().unwrap().len(), 0);
+        }
+        assert_eq!(total_ok + total_not_connected + total_closed, 10_000);
+        assert!(total_ok > 5_000);
+        assert!(total_not_connected >= 2_000);
+        assert!(total_closed > 0);
     }
 }

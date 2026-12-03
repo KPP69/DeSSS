@@ -823,8 +823,178 @@ mod tests {
         assert!(unk.funding_apr.is_none());
     }
 
+
+    #[test]
+    fn stress_10000_public_ws_parsers_all_venues() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(64));
+        // Seed all 6 venues with realistic metadata (including HL delisted gaps & AsterDEX mixed intervals)
+        let mk = |ex: &str, sym: &str, base: &str, mid: Option<u64>, h: Option<f64>| crate::core::market::MarketInfo {
+            exchange_id: ex.into(),
+            symbol: sym.into(),
+            base_symbol: base.into(),
+            settlement_currency: "USDC".into(),
+            market_id: mid,
+            funding_interval_hours: h,
+            ..Default::default()
+        };
+        catalog.store("hyperliquid", vec![mk("hyperliquid", "BTC", "BTC", Some(0), Some(1.0)), mk("hyperliquid", "ETH", "ETH", Some(2), Some(1.0))]);
+        catalog.store("entropy", vec![mk("entropy", "io:NVDA", "NVDA", Some(1), Some(1.0))]);
+        catalog.store("lighter", vec![mk("lighter", "ETH", "ETH", Some(0), Some(1.0)), mk("lighter", "BTC", "BTC", Some(1), Some(1.0))]);
+        catalog.store("lighter_robinhood", vec![mk("lighter_robinhood", "NVDA", "NVDA", Some(7), Some(1.0))]);
+        catalog.store("arcus", vec![mk("arcus", "BTC-USD", "BTC", None, Some(1.0))]);
+        catalog.store("asterdex", vec![
+            mk("asterdex", "BTCUSDT", "BTC", None, Some(8.0)),
+            mk("asterdex", "ETHUSDT", "ETH", None, Some(4.0)),
+            mk("asterdex", "UNKUSDT", "UNK", None, None),
+        ]);
+
+        // Deterministic xorshift64 PRNG for 10,000 reproducible adversarial iterations
+        let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for i in 0..10_000usize {
+            let r = next_u64();
+            let px = 1.0 + ((r % 100_000) as f64) * 0.5;
+            let prev = 1.0 + (((r >> 17) % 100_000) as f64) * 0.5;
+            let fr_bps = (((r >> 33) % 200) as i64 - 100) as f64; // -100..+99
+
+            match i % 5 {
+                0 => {
+                    // Hyperliquid + Entropy with delisted gaps (idx 1 on HL, idx 0 on io)
+                    let data = json!({
+                        "ctxs": [
+                            ["", [
+                                {"markPx": format!("{px}"), "oraclePx": format!("{px}"), "funding": format!("{}", fr_bps * 1e-6), "dayNtlVlm": "1000000", "openInterest": "10", "prevDayPx": format!("{prev}")},
+                                {"markPx": "0.0001", "oraclePx": "0.0001", "funding": "999", "dayNtlVlm": "0", "openInterest": "0"},
+                                {"markPx": format!("{}", px * 0.1), "oraclePx": format!("{}", px * 0.1), "funding": "0.0001", "dayNtlVlm": "500000", "openInterest": "50", "prevDayPx": format!("{}", prev * 0.1)}
+                            ]],
+                            ["io", [
+                                {"markPx": "0.0001"},
+                                {"markPx": format!("{px}"), "oraclePx": format!("{px}"), "funding": "0.00005", "dayNtlVlm": "200000", "openInterest": "5", "prevDayPx": format!("{prev}")}
+                            ]],
+                            ["unknown_dex", [{"markPx": "123"}]]
+                        ]
+                    });
+                    apply_hl_all_dexs_ctxs(&hub, &catalog, &data);
+                    let btc = catalog.search("BTC", &["hyperliquid".into()]).into_iter().next().unwrap();
+                    assert!((btc.mark_px.unwrap() - px).abs() < 1e-6);
+                    assert!((btc.change_24h.unwrap() - (px / prev - 1.0)).abs() < 1e-9);
+                }
+                1 => {
+                    // Lighter mainnet (single object or map) + Lighter RH
+                    let oi_usd = 10_000_000.0 + (r % 5_000_000) as f64;
+                    let pct_chg = ((r % 4000) as f64 - 2000.0) / 100.0; // -20%..+20%
+                    let fr_pct = fr_bps * 0.0001; // e.g. 0.0012%
+                    let stats = if i % 2 == 0 {
+                        json!({
+                            "market_id": 1,
+                            "mark_price": format!("{px}"),
+                            "index_price": format!("{px}"),
+                            "current_funding_rate": format!("{fr_pct}"),
+                            "open_interest": format!("{}", oi_usd / 2.0),
+                            "open_interest_usd": format!("{oi_usd}"),
+                            "daily_quote_token_volume": 5_000_000.0,
+                            "daily_price_change": pct_chg
+                        })
+                    } else {
+                        json!({
+                            "1": {
+                                "market_id": 1,
+                                "mark_price": format!("{px}"),
+                                "index_price": format!("{px}"),
+                                "current_funding_rate": format!("{fr_pct}"),
+                                "open_interest_usd": format!("{oi_usd}"),
+                                "daily_quote_token_volume": 5_000_000.0,
+                                "daily_price_change": pct_chg
+                            }
+                        })
+                    };
+                    apply_lighter_market_stats(&hub, &catalog, "lighter", &stats);
+                    let btc = catalog.search("BTC", &["lighter".into()]).into_iter().next().unwrap();
+                    assert!((btc.funding_1h.unwrap() - fr_pct / 100.0).abs() < 1e-12);
+                    assert!((btc.open_interest_usd.unwrap() - oi_usd).abs() < 1.0);
+                    assert!((btc.change_24h.unwrap() - pct_chg / 100.0).abs() < 1e-9);
+
+                    let rh = json!({"7": {"market_id": 7, "mark_price": format!("{px}"), "open_interest_usd": "500000"}});
+                    apply_lighter_market_stats(&hub, &catalog, "lighter_robinhood", &rh);
+                    assert!(hub.is_fresh("lighter_robinhood"));
+                }
+                2 => {
+                    // Arcus markets: alternate volume24hNotional present vs base volume24h fallback
+                    let base_vol = 100.0 + (r % 5000) as f64;
+                    let notional = base_vol * px;
+                    let item = if i % 2 == 0 {
+                        json!({
+                            "marketDisplayName": "BTC-USD",
+                            "markPrice": format!("{px}"),
+                            "oraclePrice": format!("{px}"),
+                            "fundingRate": "0.0000125",
+                            "nextFundingAt": 1796324400,
+                            "volume24h": format!("{base_vol}"),
+                            "volume24hNotional": format!("{notional}"),
+                            "openInterest": "100.0",
+                            "priceChange24h": "-0.05"
+                        })
+                    } else {
+                        json!({
+                            "marketDisplayName": "BTC-USD",
+                            "markPrice": format!("{px}"),
+                            "oraclePrice": format!("{px}"),
+                            "fundingRate": "0.0000125",
+                            "nextFundingAt": 1796324400000i64,
+                            "volume24h": format!("{base_vol}"),
+                            "openInterest": "100.0",
+                            "priceChange24h": "-0.05"
+                        })
+                    };
+                    apply_arcus_markets(&hub, &catalog, &json!({"1": item}));
+                    let btc = catalog.search("BTC", &["arcus".into()]).into_iter().next().unwrap();
+                    assert!((btc.volume_24h_usd.unwrap() - notional).abs() < 1e-2);
+                    assert_eq!(btc.next_funding_time, Some(1796324400000));
+                }
+                3 => {
+                    // AsterDEX markPrice + miniTicker: per-symbol interval & unknown interval guard
+                    let r_val = fr_bps * 1e-5;
+                    let mp = json!([
+                        {"s": "BTCUSDT", "p": format!("{px}"), "i": format!("{px}"), "r": format!("{r_val}"), "T": 1796324400000i64},
+                        {"s": "ETHUSDT", "p": format!("{px}"), "i": format!("{px}"), "r": format!("{r_val}"), "T": 1796324400000i64},
+                        {"s": "UNKUSDT", "p": format!("{px}"), "i": format!("{px}"), "r": format!("{r_val}"), "T": 1796324400000i64}
+                    ]);
+                    apply_asterdex_mark_prices(&hub, &catalog, &mp);
+                    let btc = catalog.search("BTCUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+                    let eth = catalog.search("ETHUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+                    let unk = catalog.search("UNKUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+                    assert!((btc.funding_1h.unwrap() - r_val / 8.0).abs() < 1e-12);
+                    assert!((eth.funding_1h.unwrap() - r_val / 4.0).abs() < 1e-12);
+                    assert!(unk.funding_1h.is_none());
+                    assert!(unk.funding_apr.is_none());
+
+                    let mt = json!([{"s": "BTCUSDT", "c": format!("{px}"), "o": format!("{prev}"), "q": "999999"}]);
+                    apply_asterdex_mini_tickers(&hub, &catalog, &mt);
+                    let btc2 = catalog.search("BTCUSDT", &["asterdex".into()]).into_iter().next().unwrap();
+                    assert!((btc2.change_24h.unwrap() - (px / prev - 1.0)).abs() < 1e-9);
+                }
+                _ => {
+                    // Adversarial malformed / empty / garbage frames must never panic
+                    let garbage = json!({"ctxs": [["", [{"markPx": "NaN", "prevDayPx": "0", "funding": "inf"}]]]});
+                    apply_hl_all_dexs_ctxs(&hub, &catalog, &garbage);
+                    apply_lighter_market_stats(&hub, &catalog, "lighter", &json!(null));
+                    apply_arcus_markets(&hub, &catalog, &json!([{"marketDisplayName": "", "markPrice": "bad"}]));
+                    apply_asterdex_mark_prices(&hub, &catalog, &json!({"not": "an_array"}));
+                    apply_asterdex_mini_tickers(&hub, &catalog, &json!([{"s": "BTCUSDT", "c": "0", "o": "0"}]));
+                }
+            }
+        }
+    }
+
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
 
         #[test]
         fn prop_rank_common_symbols_never_admits_price_mismatch_or_low_liquidity(

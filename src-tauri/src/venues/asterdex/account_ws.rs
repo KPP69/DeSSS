@@ -355,3 +355,123 @@ impl AsterdexAdapter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+    use crate::bus::EventBus;
+    use crate::store::orders::OrderStore;
+    use crate::market::reconcile::ReconcileState;
+    use crate::market::sync::SyncManager;
+
+    #[test]
+    fn stress_10000_asterdex_account_ws_delta_and_order_frames() {
+        let bus = EventBus::new(64);
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let sync = Arc::new(SyncManager::new());
+        let adapter = AsterdexAdapter::new_agent(
+            "asterdex",
+            "acc-stress".into(),
+            "0x0000000000000000000000000000000000000001".into(),
+            "0x0000000000000000000000000000000000000002".into(),
+            [1u8; 32],
+            bus,
+            live,
+            orders,
+            reconcile,
+            sync,
+        );
+        {
+            let mut snap = adapter.snapshot.lock().unwrap();
+            snap.currency = "USDT".into();
+            snap.equity_usd = 10_000.0;
+        }
+
+        let mut last_e = 1_000i64;
+        for i in 0..10_000i64 {
+            match i % 5 {
+                0 => {
+                    // Non-USD fee delta (BNB only) MUST NOT overwrite USDT equity_usd
+                    let frame = serde_json::json!({
+                        "e": "ACCOUNT_UPDATE",
+                        "E": 2_000 + i,
+                        "a": {
+                            "B": [{"a": "BNB", "wb": "0.15"}],
+                            "P": []
+                        }
+                    });
+                    assert!(!adapter.on_ws_text(&frame.to_string(), &mut last_e));
+                    let snap = adapter.snapshot.lock().unwrap().clone();
+                    assert_eq!(snap.currency, "USDT");
+                    assert!(snap.equity_usd >= 9_000.0, "BNB fee delta corrupted equity: {}", snap.equity_usd);
+                }
+                1 => {
+                    // Out-of-order ACCOUNT_UPDATE (E < last_e) MUST be ignored
+                    let prev_eq = adapter.snapshot.lock().unwrap().equity_usd;
+                    let frame = serde_json::json!({
+                        "e": "ACCOUNT_UPDATE",
+                        "E": last_e - 10,
+                        "a": {
+                            "B": [{"a": "USDT", "wb": "1.0"}],
+                            "P": []
+                        }
+                    });
+                    assert!(!adapter.on_ws_text(&frame.to_string(), &mut last_e));
+                    assert!((adapter.snapshot.lock().unwrap().equity_usd - prev_eq).abs() < 1e-9);
+                }
+                2 => {
+                    // Valid USDT + position update (long/short flip & close)
+                    let pa = match i % 3 {
+                        0 => "0.5",
+                        1 => "-0.25",
+                        _ => "0",
+                    };
+                    let frame = serde_json::json!({
+                        "e": "ACCOUNT_UPDATE",
+                        "E": 2_000 + i,
+                        "a": {
+                            "B": [{"a": "USDT", "wb": "10000.0"}],
+                            "P": [{"s": "BTCUSDT", "pa": pa, "ep": "50000.0", "up": "12.5"}]
+                        }
+                    });
+                    assert!(!adapter.on_ws_text(&frame.to_string(), &mut last_e));
+                    let snap = adapter.snapshot.lock().unwrap().clone();
+                    assert!(snap.equity_usd.is_finite() && snap.equity_usd >= 9_900.0);
+                }
+                3 => {
+                    // ORDER_TRADE_UPDATE including duplicate TRADE fill (N4 dedup)
+                    let frame = serde_json::json!({
+                        "e": "ORDER_TRADE_UPDATE",
+                        "E": 2_000 + i,
+                        "o": {
+                            "s": "BTCUSDT",
+                            "c": format!("cloid-{i}"),
+                            "S": if i % 2 == 0 { "BUY" } else { "SELL" },
+                            "f": "IOC",
+                            "q": "0.1",
+                            "p": "50000",
+                            "ap": "50001",
+                            "x": "TRADE",
+                            "X": "FILLED",
+                            "i": 1000 + (i % 50),
+                            "l": "0.1",
+                            "L": "50001",
+                            "z": "0.1",
+                            "T": 1796324400000i64
+                        }
+                    });
+                    assert!(!adapter.on_ws_text(&frame.to_string(), &mut last_e));
+                }
+                _ => {
+                    // listenKeyExpired must return true; malformed JSON must return false without panic
+                    assert!(adapter.on_ws_text(r#"{"e":"listenKeyExpired","E":9999999}"#, &mut last_e));
+                    assert!(!adapter.on_ws_text("{malformed", &mut last_e));
+                }
+            }
+        }
+    }
+}
