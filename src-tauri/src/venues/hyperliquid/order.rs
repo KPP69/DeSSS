@@ -482,11 +482,14 @@ impl HyperliquidAdapter {
             let dexs = self
                 .post_info(serde_json::json!({"type": "perpDexs"}))
                 .await?;
+            // Preserve exact positional index in `perpDexs[1..]` (SDK: `110000 + i * 10000`)
+            // even if a future slot after `[0]` is null.
             let names: Vec<String> = dexs
                 .as_array()
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|d| d["name"].as_str().map(|s| s.to_string()))
+                        .skip(1)
+                        .map(|d| d["name"].as_str().unwrap_or("").to_string())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -621,7 +624,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
         let mut body = serde_json::json!({
-            "type": "openOrders",
+            "type": "frontendOpenOrders",
             "user": self.address,
         });
         let dex = self.dex_name();
@@ -643,7 +646,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
-        let is_taker = (req.trigger_px.is_some() && trigger_is_market) || req.order_type == "ioc";
+        let is_taker = (req.trigger_px.is_some() && trigger_is_market)
+            || matches!(req.order_type.as_str(), "ioc" | "market");
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
             .map_err(VenueError::rejected)?;
         let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
@@ -676,10 +680,10 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let tif = match req.order_type.as_str() {
                 "limit" => "Gtc",
                 "post_only" => "Alo",
-                "ioc" => "Ioc",
+                "ioc" | "market" => "Ioc",
                 other => {
                     return Err(VenueError::rejected(format!(
-                        "不支持的订单类型：{other}（仅支持 limit / post_only / ioc）"
+                        "不支持的订单类型：{other}（仅支持 limit / post_only / ioc / market）"
                     )))
                 }
             };

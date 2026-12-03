@@ -649,7 +649,7 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_update_leverage(precision.market_id as i32, fraction, 0, nonce)
+                .sign_update_leverage(precision.market_id as i64, fraction, 0, nonce)
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),

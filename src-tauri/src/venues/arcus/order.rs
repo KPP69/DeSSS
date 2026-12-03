@@ -346,8 +346,8 @@ impl ArcusAdapter {
             ("t", json!(tif)),
             ("v", json!(1)),
         ];
-        if cloid.starts_with("0x") {
-            pairs.push(("c", json!(cloid)));
+        if cloid.starts_with("0x") || cloid.starts_with("0X") {
+            pairs.push(("c", json!(cloid.to_ascii_lowercase())));
         }
         sign::canonical_json(&pairs)
     }
@@ -368,8 +368,8 @@ impl ArcusAdapter {
         good_til_us: i64,
     ) -> String {
         let mut order_map = serde_json::Map::new();
-        if cloid.starts_with("0x") {
-            order_map.insert("c".to_string(), json!(cloid));
+        if cloid.starts_with("0x") || cloid.starts_with("0X") {
+            order_map.insert("c".to_string(), json!(cloid.to_ascii_lowercase()));
         }
         order_map.insert("g".to_string(), json!(good_til_us * 1000));
         order_map.insert("m".to_string(), json!(market_id));
@@ -472,8 +472,8 @@ impl ArcusAdapter {
                     "goodTilTime": good_til.to_string(),
                     "reduceOnly": true,
                 });
-                if cloid.starts_with("0x") {
-                    order_obj["clientId"] = json!(cloid);
+                if cloid.starts_with("0x") || cloid.starts_with("0X") {
+                    order_obj["clientId"] = json!(cloid.to_ascii_lowercase());
                 }
                 let body = json!({
                     "address": self.address,
@@ -559,8 +559,8 @@ impl ArcusAdapter {
                 "timestamp": ts,
                 "reduceOnly": req.reduce_only,
             });
-            if cloid.starts_with("0x") {
-                body["clientId"] = json!(cloid);
+            if cloid.starts_with("0x") || cloid.starts_with("0X") {
+                body["clientId"] = json!(cloid.to_ascii_lowercase());
             }
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
