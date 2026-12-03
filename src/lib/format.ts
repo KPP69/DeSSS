@@ -107,6 +107,24 @@ export function fmtClock(ms: number | null | undefined): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+/** Smart local timestamp: `HH:MM:SS` when same calendar day, `MM-DD HH:MM:SS` otherwise. */
+export function fmtTimeSmart(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  const now = new Date();
+  const clock = fmtClock(ms);
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return clock;
+  }
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  return `${mo}-${da} ${clock}`;
+}
+
 /** Full local date-time (`YYYY/MM/DD HH:MM:SS`, 24h); null -> `—`. */
 export function fmtTime(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";

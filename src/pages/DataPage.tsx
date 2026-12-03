@@ -7,6 +7,7 @@ import {
   MultiSelectDropdown,
   RefreshButton,
   SplitPair,
+  SymbolLabel,
   TableSkeleton,
   Tooltip,
   tdClsCompactLeft,
@@ -232,8 +233,12 @@ function marketRowNodes({
         >
           <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
           <td className={tdClsCompactLeft}>
-            <Tooltip content={displaySymbol(m.symbol)}>
-              <span className="block truncate num">{displaySymbol(m.symbol)}</span>
+            <Tooltip content={m.symbol}>
+              <SymbolLabel
+                symbol={m.symbol}
+                exchangeId={m.exchangeId}
+                settlementCurrency={m.settlementCurrency}
+              />
             </Tooltip>
           </td>
           <MarketBookCells
@@ -375,7 +380,7 @@ export default function DataPage() {
 
   const headers: React.ReactNode[] = [
     "交易所",
-    "品种",
+    "标的",
     <Button
       key="price-sort"
       variant="ghost"
@@ -433,7 +438,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} colAligns={["left", "left", "right", "left", "left", "right"]}>
             {marketRowNodes({
               rows: orderedResults,
               expandedKey,

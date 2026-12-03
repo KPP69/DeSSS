@@ -15,6 +15,7 @@ export { default as Switch } from "./Switch";
 export { default as SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export { default as RefreshButton } from "./RefreshButton";
 export { default as SplitPair } from "./SplitPair";
+export { default as SymbolLabel } from "./SymbolLabel";
 export { default as Icon, type IconName, type IconProps, type IconSize } from "./Icon";
 export { Skeleton, TableSkeleton, type SkeletonProps, type TableSkeletonProps } from "./Skeleton";
 export { useFloatingPosition, type FloatingPlacement, type FloatingPositionOptions, type FloatingPositionResult } from "./useFloatingPosition";

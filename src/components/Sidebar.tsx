@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { Button, Icon, type IconName } from "./ui";
 import { useAppStore, type PageKey } from "../store/useAppStore";
+import { useThemeStore } from "../store/useThemeStore";
 
 const items: { key: PageKey; label: string; icon: IconName }[] = [
   { key: "account", label: "账户", icon: "wallet" },
@@ -15,10 +16,14 @@ export default function Sidebar() {
   const setPage = useAppStore((s) => s.setPage);
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
+  const theme = useThemeStore((s) => s.theme);
+  const setTheme = useThemeStore((s) => s.setTheme);
 
   useEffect(() => {
     void loadAppInfo();
   }, [loadAppInfo]);
+
+  const nextTheme = theme === "dark" ? "warm" : "dark";
 
   return (
     <aside className="w-48 shrink-0 h-full bg-ds-panel border-r border-ds-line flex flex-col">
@@ -53,11 +58,22 @@ export default function Sidebar() {
           );
         })}
       </nav>
-      <div className="mt-auto px-4 pb-3 text-xs text-ds-text-3 space-y-0.5">
-        <div>
-          {appInfo ? `${appInfo.name} v${appInfo.version}` : "DeSSS"}
+      <div className="mt-auto px-3 pb-3 pt-2.5 border-t border-ds-line/70 flex items-center justify-between gap-2 text-xs text-ds-text-3">
+        <div className="min-w-0 truncate">
+          <div className="truncate">
+            {appInfo ? `${appInfo.name} v${appInfo.version}` : "DeSSS"}
+          </div>
+          {appInfo?.portable && <div className="text-[11px]">Portable</div>}
         </div>
-        {appInfo?.portable && <div>Portable</div>}
+        <button
+          type="button"
+          onClick={() => setTheme(nextTheme)}
+          title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
+          aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
+          className="shrink-0 px-2 py-1 rounded-ds-xs border border-ds-line bg-ds-panel-2 text-[11px] text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover transition-colors ds-focus-ring"
+        >
+          {theme === "dark" ? "深色 ⇄" : "暖纸 ⇄"}
+        </button>
       </div>
     </aside>
   );

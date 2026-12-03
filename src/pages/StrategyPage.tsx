@@ -68,17 +68,15 @@ export default function StrategyPage() {
             新建策略
           </Button>
           <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
+          <Button
+            variant="danger"
+            disabled={!hasEnabled || s.disablingAll}
+            loading={s.disablingAll}
+            onClick={() => setConfirmDisableAll(true)}
+          >
+            全部停止
+          </Button>
         </>
-      ),
-      right: (
-        <Button
-          variant="danger"
-          disabled={!hasEnabled || s.disablingAll}
-          loading={s.disablingAll}
-          onClick={() => setConfirmDisableAll(true)}
-        >
-          全部停止
-        </Button>
       ),
     });
     return () => unregister("strategy");

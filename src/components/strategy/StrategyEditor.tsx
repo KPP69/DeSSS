@@ -273,7 +273,7 @@ export default function StrategyEditor({
                     symbolsLoading
                       ? "正在加载共同标的…"
                       : symbolSelectOptions.length === 0
-                        ? "两所无共同品种"
+                        ? "两所无共同标的"
                         : "请选择共同标的（按价差排序）"
                   }
                 />

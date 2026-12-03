@@ -112,7 +112,7 @@ export function useStrategies() {
       if (!sym) {
         errors.symbol = "请选择交易标的。";
       } else if (ranked !== null && !ranked.some((r) => r.baseSymbol === sym)) {
-        errors.symbol = "所选标的不在两所共同品种中。";
+        errors.symbol = "所选标的不在两所共同标的中。";
       }
     }
 

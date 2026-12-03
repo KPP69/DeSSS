@@ -102,7 +102,7 @@ export default function SystemPage() {
       <div className={CARD}>
         <div className="text-base font-semibold text-ds-text-1 mb-1">数据目录</div>
         <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          品种目录落库保存，搜索不走网络；后台每 12 小时刷新一次。
+          标的目录落库保存，搜索不走网络；后台每 12 小时刷新一次。
         </div>
         {catalog.loading && !catalog.data ? (
           <div className="space-y-2 py-1">
@@ -124,7 +124,7 @@ export default function SystemPage() {
                 <div key={v.exchangeId} className="flex justify-between gap-2">
                   <span>{venueName(v.exchangeId)}</span>
                   <span>
-                    <span className="num">{v.rows}</span> 个品种 ·{" "}
+                    <span className="num">{v.rows}</span> 个标的 ·{" "}
                     {v.error ? (
                       "刷新失败"
                     ) : v.updatedAt == null ? (

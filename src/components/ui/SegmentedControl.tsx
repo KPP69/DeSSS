@@ -1,15 +1,13 @@
 import React, { useRef } from "react";
 
-export type SegmentedOption = { value: string; label: string };
+export type SegmentedOption = { value: string; label: string; count?: number };
 
 /**
  * Segmented control (F5.1a): 2+ options in one pill group, the one
  * place a view / segment switch lives (DataPage view toggle,
  * TradingPage 持仓/记录）. Roving tabindex — Tab lands on the
  * selected option; ←/→ moves focus (wrapping); Enter / Space
- * selects the focused option. The selected pill takes the accent
- * fill; focus uses the shared focus ring. Labels are 正文 (13px);
- * the group radius is rounded-ds-sm (6px).
+ * selects the focused option.
  */
 export default function SegmentedControl({
   options,
@@ -63,13 +61,22 @@ export default function SegmentedControl({
                 onChange(o.value);
               }
             }}
-            className={`h-full px-3 rounded-ds-xs text-[13px] inline-flex items-center whitespace-nowrap transition-[transform,color,background-color] duration-ds-press ease-ds-out enabled:active:scale-[0.98] ds-focus-ring disabled:cursor-not-allowed disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled ${
+            className={`h-full px-3 rounded-ds-xs text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap transition-[transform,color,background-color] duration-ds-press ease-ds-out enabled:active:scale-[0.98] ds-focus-ring disabled:cursor-not-allowed disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled ${
               selected
-                ? "bg-ds-accent text-ds-accent-contrast"
+                ? "bg-ds-panel-2 text-ds-text-1 font-medium"
                 : "text-ds-text-2 hover:text-ds-text-1"
             }`}
           >
-            {o.label}
+            <span>{o.label}</span>
+            {o.count != null && (
+              <span
+                className={`num text-[11px] ${
+                  selected ? "text-ds-accent" : "text-ds-text-3"
+                }`}
+              >
+                {o.count}
+              </span>
+            )}
           </button>
         );
       })}

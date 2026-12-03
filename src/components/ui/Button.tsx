@@ -11,12 +11,13 @@ type Size = "sm" | "md";
 // Loading keeps the label in the layout (invisible) and centers a
 // spinner over it, so the width never jumps.
 const base =
-  "relative inline-flex items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:cursor-not-allowed ds-focus-ring";
+  "relative inline-flex items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line/50 disabled:cursor-not-allowed ds-focus-ring";
 
 const variants: Record<Variant, string> = {
   primary: "bg-ds-accent text-ds-accent-contrast hover:bg-ds-accent-hover active:bg-ds-accent/80",
   secondary: "border border-ds-line text-ds-text-1 bg-ds-panel hover:bg-ds-hover-strong active:bg-ds-active",
-  danger: "bg-ds-down text-ds-down-contrast hover:bg-ds-down-hover active:bg-ds-down/80",
+  danger:
+    "border border-ds-down/35 bg-ds-down/15 text-ds-down hover:bg-ds-down/25 hover:border-ds-down/55 active:bg-ds-down/30",
   ghost: "text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover active:bg-ds-active",
 };
 

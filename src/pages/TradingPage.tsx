@@ -16,13 +16,6 @@ import { useShellActions } from "../store/useShellActions";
 
 type Segment = "positions" | "open" | "records" | "fills";
 
-const SEGMENTS: { value: Segment; label: string }[] = [
-  { value: "positions", label: "持仓" },
-  { value: "open", label: "委托" },
-  { value: "records", label: "策略记录" },
-  { value: "fills", label: "成交" },
-];
-
 export default function TradingPage() {
   const data = useTradingData();
   const [segment, setSegment] = useState<Segment>("positions");
@@ -32,21 +25,33 @@ export default function TradingPage() {
 
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
+  const segmentOptions = useMemo(
+    () => [
+      { value: "positions", label: "持仓", count: data.positions.length },
+      { value: "open", label: "委托", count: data.openOrders.length },
+      { value: "records", label: "策略记录", count: data.strategyRecords.length },
+      { value: "fills", label: "成交", count: data.fills.length },
+    ],
+    [data.positions.length, data.openOrders.length, data.strategyRecords.length, data.fills.length],
+  );
+
   useLayoutEffect(() => {
     register("trading", {
       left: (
-        <SegmentedControl
-          ariaLabel="交易视图"
-          options={SEGMENTS}
-          value={segment}
-          onChange={(v) => setSegment(v as Segment)}
-        />
+        <>
+          <SegmentedControl
+            ariaLabel="交易视图"
+            options={segmentOptions}
+            value={segment}
+            onChange={(v) => setSegment(v as Segment)}
+          />
+          <RefreshButton loading={data.manualRefreshing} onClick={data.refreshManual} />
+        </>
       ),
-      right: <RefreshButton loading={data.manualRefreshing} onClick={data.refreshManual} />,
     });
     return () => unregister("trading");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, segment, data.manualRefreshing, data.refreshManual]);
+  }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
 
   const stats = useMemo(() => {
     const start = new Date();

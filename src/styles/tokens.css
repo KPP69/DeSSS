@@ -1,21 +1,21 @@
 /**
  * DeSSS design tokens — two themes, one variable scheme.
  *
- * Dark (default): calm low-glare slate ink (#0F1216 bg, #161A20 panel,
- * #1D222B elevated, #28303D borders) with muted eye-friendly up/down
- * (#3FB68B / #E06C6C) and >= 4.5:1 muted text contrast for long sessions.
+ * Dark (default): Hyperliquid-inspired deep obsidian teal (#0B1214 bg,
+ * #0F1A1D panel, #152429 elevated, #1E3137 borders) with signature
+ * mint-teal accent (#50D2C1) and balanced emerald/coral up/down.
  *
- * Warm: soft paper (#F5F0E6 bg, #FAF6EE panel) with stronger warm-sand
- * borders and >= 4.5:1 muted text contrast.
+ * Warm: low-glare aged Xuan-paper (#E4DCCB bg, #ECE5D6 panel,
+ * #DFD6C3 elevated) with warm parchment borders and sepia ink text.
  */
 
 :root {
-  --preview-warm-bg: 245 240 230;
-  --preview-warm-panel: 250 246 238;
-  --preview-warm-accent: 154 106 47;
-  --preview-dark-bg: 15 18 22;
-  --preview-dark-panel: 22 26 32;
-  --preview-dark-accent: 110 155 240;
+  --preview-warm-bg: 228 220 203;
+  --preview-warm-panel: 236 229 214;
+  --preview-warm-accent: 140 90 38;
+  --preview-dark-bg: 11 18 20;
+  --preview-dark-panel: 15 26 29;
+  --preview-dark-accent: 80 210 193;
 
   /* ---- Sharp Fintech Radius Scale ---- */
   --ds-radius-xs: 4px;
@@ -38,79 +38,79 @@
   --ds-z-tooltip: 70;
 }
 
-/* ---- Default / Dark theme ---- */
+/* ---- Default / Dark theme (Hyperliquid style) ---- */
 :root,
 :root[data-theme="dark"] {
-  --ds-bg: 15 18 22;
-  --ds-bg-2: 19 23 29;
-  --ds-panel: 22 26 32;
-  --ds-panel-2: 29 34 43;
-  --ds-line: 40 48 61;
-  --ds-line-strong: 54 65 82;
-  --ds-control-line: 82 95 114;
-  --ds-text-1: 230 235 242;
-  --ds-text-2: 168 179 194;
-  --ds-text-3: 138 151 168;
-  --ds-accent: 110 155 240;
-  --ds-accent-hover: 138 176 245;
-  --ds-accent-soft: 110 155 240;
-  --ds-accent-contrast: 15 18 22;
-  --ds-up: 63 182 139;
-  --ds-up-soft: 63 182 139;
-  --ds-down: 224 108 108;
-  --ds-down-hover: 235 130 130;
-  --ds-down-soft: 224 108 108;
-  --ds-down-contrast: 38 12 12;
-  --ds-warn: 229 179 82;
-  --ds-warn-soft: 229 179 82;
-  --ds-info: 94 186 208;
-  --ds-info-soft: 94 186 208;
+  --ds-bg: 11 18 20;
+  --ds-bg-2: 13 22 25;
+  --ds-panel: 15 26 29;
+  --ds-panel-2: 21 36 41;
+  --ds-line: 30 49 55;
+  --ds-line-strong: 43 70 79;
+  --ds-control-line: 60 92 102;
+  --ds-text-1: 234 244 242;
+  --ds-text-2: 148 176 172;
+  --ds-text-3: 101 128 125;
+  --ds-accent: 80 210 193;
+  --ds-accent-hover: 122 232 218;
+  --ds-accent-soft: 80 210 193;
+  --ds-accent-contrast: 10 22 21;
+  --ds-up: 32 178 134;
+  --ds-up-soft: 32 178 134;
+  --ds-down: 234 94 108;
+  --ds-down-hover: 242 120 132;
+  --ds-down-soft: 234 94 108;
+  --ds-down-contrast: 42 12 16;
+  --ds-warn: 227 179 83;
+  --ds-warn-soft: 227 179 83;
+  --ds-info: 86 188 212;
+  --ds-info-soft: 86 188 212;
   --ds-overlay: 0 0 0;
-  --ds-focus-ring: 110 155 240;
-  --ds-hover: 28 34 44;
-  --ds-hover-strong: 36 43 56;
-  --ds-active: 44 53 68;
-  --ds-text-disabled: 86 98 115;
-  --ds-bg-disabled: 24 29 37;
+  --ds-focus-ring: 80 210 193;
+  --ds-hover: 20 34 39;
+  --ds-hover-strong: 27 45 52;
+  --ds-active: 34 56 64;
+  --ds-text-disabled: 78 102 100;
+  --ds-bg-disabled: 18 30 34;
   --ds-shadow-card: none;
-  --ds-shadow-popover: 0 8px 24px -4px rgb(0 0 0 / 0.45), 0 2px 6px -1px rgb(0 0 0 / 0.30);
-  --ds-shadow-modal: 0 20px 48px -12px rgb(0 0 0 / 0.65), 0 4px 12px -2px rgb(0 0 0 / 0.35);
+  --ds-shadow-popover: 0 8px 24px -4px rgb(0 0 0 / 0.50), 0 2px 6px -1px rgb(0 0 0 / 0.34);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(0 0 0 / 0.70), 0 4px 12px -2px rgb(0 0 0 / 0.40);
 }
 
-/* ---- Warm paper theme ---- */
+/* ---- Aged Xuan-paper warm theme ---- */
 :root[data-theme="warm"] {
-  --ds-bg: 245 240 230;
-  --ds-bg-2: 236 229 214;
-  --ds-panel: 250 246 238;
-  --ds-panel-2: 241 235 222;
-  --ds-line: 214 202 180;
-  --ds-line-strong: 188 173 148;
-  --ds-control-line: 145 128 102;
-  --ds-text-1: 42 35 29;
-  --ds-text-2: 86 73 59;
-  --ds-text-3: 104 90 71;
-  --ds-accent: 148 100 42;
-  --ds-accent-hover: 122 82 34;
-  --ds-accent-soft: 148 100 42;
-  --ds-accent-contrast: 255 255 255;
-  --ds-up: 42 122 80;
-  --ds-up-soft: 42 122 80;
-  --ds-down: 176 58 48;
-  --ds-down-hover: 150 48 40;
-  --ds-down-soft: 176 58 48;
-  --ds-down-contrast: 255 255 255;
-  --ds-warn: 148 108 18;
-  --ds-warn-soft: 148 108 18;
-  --ds-info: 36 104 100;
-  --ds-info-soft: 36 104 100;
-  --ds-overlay: 42 35 29;
-  --ds-focus-ring: 148 100 42;
-  --ds-hover: 238 231 216;
-  --ds-hover-strong: 230 221 202;
-  --ds-active: 221 210 186;
-  --ds-text-disabled: 162 148 124;
-  --ds-bg-disabled: 236 229 214;
-  --ds-shadow-card: 0 1px 2px rgb(42 35 29 / 0.05);
-  --ds-shadow-popover: 0 8px 24px -4px rgb(42 35 29 / 0.14), 0 2px 6px -1px rgb(42 35 29 / 0.08);
-  --ds-shadow-modal: 0 20px 48px -12px rgb(42 35 29 / 0.22), 0 4px 12px -2px rgb(42 35 29 / 0.10);
+  --ds-bg: 228 220 203;
+  --ds-bg-2: 219 210 191;
+  --ds-panel: 236 229 214;
+  --ds-panel-2: 223 214 195;
+  --ds-line: 199 188 164;
+  --ds-line-strong: 176 162 134;
+  --ds-control-line: 142 126 98;
+  --ds-text-1: 44 36 27;
+  --ds-text-2: 90 77 61;
+  --ds-text-3: 123 108 87;
+  --ds-accent: 140 90 38;
+  --ds-accent-hover: 116 74 30;
+  --ds-accent-soft: 140 90 38;
+  --ds-accent-contrast: 248 244 236;
+  --ds-up: 38 110 73;
+  --ds-up-soft: 38 110 73;
+  --ds-down: 168 62 54;
+  --ds-down-hover: 142 50 43;
+  --ds-down-soft: 168 62 54;
+  --ds-down-contrast: 248 244 236;
+  --ds-warn: 148 102 21;
+  --ds-warn-soft: 148 102 21;
+  --ds-info: 36 102 98;
+  --ds-info-soft: 36 102 98;
+  --ds-overlay: 44 36 27;
+  --ds-focus-ring: 140 90 38;
+  --ds-hover: 227 218 199;
+  --ds-hover-strong: 218 208 187;
+  --ds-active: 208 197 174;
+  --ds-text-disabled: 152 138 114;
+  --ds-bg-disabled: 220 211 193;
+  --ds-shadow-card: 0 1px 2px rgb(44 36 27 / 0.06);
+  --ds-shadow-popover: 0 8px 24px -4px rgb(44 36 27 / 0.16), 0 2px 6px -1px rgb(44 36 27 / 0.09);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(44 36 27 / 0.24), 0 4px 12px -2px rgb(44 36 27 / 0.12);
 }

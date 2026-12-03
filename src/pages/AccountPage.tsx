@@ -39,8 +39,9 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
   disconnected: "neutral",
 };
 
-const HEADERS = ["名称", "交易所", "标识", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS = ["10%", "13%", "15%", "14%", "13%", "13%", "22%"];
+const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
+const COL_WIDTHS = ["16%", "17%", "17%", "14%", "14%", "22%"];
+const COL_ALIGNS = ["left", "left", "left", "right", "right", "right"] as const;
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -213,8 +214,9 @@ export default function AccountPage() {
         </div>
         <DataTable
           headers={HEADERS}
-          minWidth={760}
+          minWidth={720}
           colWidths={COL_WIDTHS}
+          colAligns={[...COL_ALIGNS]}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
@@ -248,9 +250,6 @@ export default function AccountPage() {
                     M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
                   </span>
                 </td>
-                <td className={`${tdClsCompactLeft} num`}>
-                  <span className="block truncate">{a.maskedIdentifier}</span>
-                </td>
                 <td className={tdClsCompact}>
                   <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
                     {lv ? (
@@ -278,8 +277,8 @@ export default function AccountPage() {
                     <span className="text-ds-text-3">—</span>
                   )}
                 </td>
-                <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
-                  <div className="flex items-center justify-start gap-1">
+                <td className="text-right px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-end gap-1">
                     {connecting ? (
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中

@@ -4,7 +4,7 @@ import { useThemeStore, type ThemeName } from "../store/useThemeStore";
 
 const OPTIONS: { value: ThemeName; label: string }[] = [
   { value: "dark", label: "深色（默认）" },
-  { value: "warm", label: "暖色" },
+  { value: "warm", label: "暖纸" },
 ];
 
 function Swatch({ theme }: { theme: ThemeName }) {
