@@ -37,33 +37,31 @@ jobs:
             throw "Lighter signer DLL SHA256 mismatch: expected $expectedSha, got $actualSha"
           }
           Write-Host "Bundled verified lighter-signer-windows-amd64.dll v1.0.12 (SHA256=$actualSha)"
-          # Smoke-test LoadLibraryW + GetProcAddress on real 64-bit Windows
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class DllProbe {
-              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-              public static extern IntPtr LoadLibraryW(string lpFileName);
-              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
-              public static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
-              [DllImport("kernel32.dll", SetLastError = true)]
-              public static extern bool FreeLibrary(IntPtr hModule);
-          }
-          "@
-          $fullDll = (Resolve-Path $dllPath).Path
-          $h = [DllProbe]::LoadLibraryW($fullDll)
-          if ($h -eq [IntPtr]::Zero) {
-              $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-              throw "LoadLibraryW failed for $fullDll with Win32 error $err"
-          }
-          foreach ($sym in @("Free","CreateClient","SignCreateOrder","SignCancelOrder","SignUpdateLeverage","CreateAuthToken")) {
-              $proc = [DllProbe]::GetProcAddress($h, $sym)
-              if ($proc -eq [IntPtr]::Zero) {
-                  throw "Missing exported symbol $sym in $fullDll"
-              }
-          }
-          [void][DllProbe]::FreeLibrary($h)
-          Write-Host "Windows LoadLibraryW + 6 FFI exports verified OK!" 
+          # Smoke-test LoadLibraryW + 6 FFI exports + CreateClient + SignUpdateLeverage on real 64-bit Windows
+          python -c @"
+import ctypes, os, sys
+dll_path = os.path.abspath("portable/DeSSS/lighter-signer-windows-amd64.dll")
+lib = ctypes.CDLL(dll_path)
+for sym in ("Free", "CreateClient", "SignCreateOrder", "SignCancelOrder", "SignUpdateLeverage", "CreateAuthToken"):
+    assert hasattr(lib, sym), f"Missing symbol {sym}"
+class SignedTxResponse(ctypes.Structure):
+    _fields_ = [("txType", ctypes.c_uint8), ("txInfo", ctypes.c_void_p), ("txHash", ctypes.c_void_p), ("messageToSign", ctypes.c_void_p), ("err", ctypes.c_void_p)]
+lib.Free.argtypes = [ctypes.c_void_p]
+lib.CreateClient.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+lib.CreateClient.restype = ctypes.c_void_p
+lib.SignUpdateLeverage.argtypes = [ctypes.c_longlong, ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.c_longlong, ctypes.c_int, ctypes.c_longlong]
+lib.SignUpdateLeverage.restype = SignedTxResponse
+err_ptr = lib.CreateClient(b"", b"0x" + b"11"*40, 466324, 4, 1)
+assert not err_ptr, f"CreateClient failed: {ctypes.string_at(err_ptr).decode()}"
+res = lib.SignUpdateLeverage(35, 667, 0, 1, 1, 4, 1)
+assert not res.err, f"SignUpdateLeverage failed: {ctypes.string_at(res.err).decode()}"
+tx_info = ctypes.string_at(res.txInfo).decode()
+assert '"InitialMarginFraction":667' in tx_info, tx_info
+for ptr in (res.txInfo, res.txHash, res.messageToSign, res.err):
+    if ptr:
+        lib.Free(ptr)
+print("Windows DLL LoadLibrary + 6 exports + CreateClient + SignUpdateLeverage(7-arg) verified OK!")
+"@
       - uses: actions/upload-artifact@v4
         with:
           name: DeSSS-windows-portable
