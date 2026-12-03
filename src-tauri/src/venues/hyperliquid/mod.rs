@@ -63,11 +63,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
-    equity_usd: f64,
-    available_usd: f64,
-    margin_used_usd: f64,
-    pnl_usd: f64,
-    positions: Vec<LivePosition>,
+    pub(crate) equity_usd: f64,
+    pub(crate) available_usd: f64,
+    pub(crate) margin_used_usd: f64,
+    pub(crate) pnl_usd: f64,
+    pub(crate) positions: Vec<LivePosition>,
 }
 
 pub struct HyperliquidAdapter {

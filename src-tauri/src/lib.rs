@@ -17,6 +17,8 @@ pub mod venues;
 mod core_props;
 #[cfg(test)]
 mod v4_props;
+#[cfg(test)]
+mod v5_props;
 
 use std::sync::Arc;
 use std::time::Duration;

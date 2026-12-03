@@ -17,10 +17,10 @@ use crate::venues::ExchangeAdapter;
 /// One spot balance row from `spotClearinghouseState`.
 #[derive(Clone, Debug)]
 pub(crate) struct SpotBalance {
-    coin: String,
-    total: f64,
-    hold: f64,
-    entry_ntl: f64,
+    pub(crate) coin: String,
+    pub(crate) total: f64,
+    pub(crate) hold: f64,
+    pub(crate) entry_ntl: f64,
 }
 
 fn parse_spot_balances(v: &Value) -> Vec<SpotBalance> {
