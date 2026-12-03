@@ -15,7 +15,7 @@ use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{
     AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
 };
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{RwLockExt, {f64_from, now_ms}};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -92,7 +92,7 @@ impl LighterAdapter {
         self.bus.log(level, self.name(), message);
     }
     pub(crate) fn touch_live_ts(&self) {
-        let mut map = self.live.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.live.write_ok();
         if let Some(entry) = map.get_mut(&self.account_id) {
             entry.ts = now_ms();
             entry.degraded = false;
@@ -143,9 +143,7 @@ impl LighterAdapter {
             error,
             ts: now_ms(),
         };
-        if let Ok(mut map) = self.live.write() {
-            map.insert(self.account_id.clone(), live.clone());
-        }
+        self.live.write_ok().insert(self.account_id.clone(), live.clone());
         self.bus.publish(AppEvent::AccountLive(live));
     }
     /// REST state changed: record it and republish.

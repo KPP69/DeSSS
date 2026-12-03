@@ -125,17 +125,25 @@ impl MarketWsHub {
     }
 }
 
-async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
-    let url = "wss://api.hyperliquid.xyz/ws";
+/// Shared reconnect/ping/silence loop for all Public WS 2 market-data streams.
+async fn run_public_ws_loop<F>(
+    url: &'static str,
+    subscribe_msg: Option<String>,
+    text_ping: Option<&'static str>,
+    bus: EventBus,
+    on_text: F,
+) where
+    F: Fn(&Value) -> Option<&'static str>,
+{
     let mut backoff = BACKOFF_START;
     loop {
         let started = Instant::now();
         if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
-            let sub = json!({
-                "method": "subscribe",
-                "subscription": { "type": "allDexsAssetCtxs" }
-            });
-            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
+            let sub_ok = match &subscribe_msg {
+                Some(msg) => ws.send(Message::Text(msg.clone().into())).await.is_ok(),
+                None => true,
+            };
+            if sub_ok {
                 let mut ping_tick = tokio::time::interval(PING_INTERVAL);
                 ping_tick.tick().await;
                 let mut last_rx = Instant::now();
@@ -146,8 +154,8 @@ async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>
                                 Some(Ok(Message::Text(text))) => {
                                     last_rx = Instant::now();
                                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                                        if v["channel"].as_str() == Some("allDexsAssetCtxs") {
-                                            apply_hl_all_dexs_ctxs(&hub, &catalog, &v["data"]);
+                                        if let Some(reply) = on_text(&v) {
+                                            let _ = ws.send(Message::Text(reply.into())).await;
                                         }
                                     }
                                 }
@@ -167,7 +175,11 @@ async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>
                                 let _ = ws.close(None).await;
                                 break;
                             }
-                            if ws.send(Message::Text(r#"{"method":"ping"}"#.to_string().into())).await.is_err() {
+                            let frame = match text_ping {
+                                Some(p) => Message::Text(p.into()),
+                                None => Message::Ping(Vec::new().into()),
+                            };
+                            if ws.send(frame).await.is_err() {
                                 break;
                             }
                         }
@@ -181,6 +193,27 @@ async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+}
+
+async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
+    let sub = json!({
+        "method": "subscribe",
+        "subscription": { "type": "allDexsAssetCtxs" }
+    })
+    .to_string();
+    run_public_ws_loop(
+        "wss://api.hyperliquid.xyz/ws",
+        Some(sub),
+        Some(r#"{"method":"ping"}"#),
+        bus,
+        move |v| {
+            if v["channel"].as_str() == Some("allDexsAssetCtxs") {
+                apply_hl_all_dexs_ctxs(&hub, &catalog, &v["data"]);
+            }
+            None
+        },
+    )
+    .await;
 }
 
 pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
@@ -263,63 +296,22 @@ async fn run_lighter_market_ws(
     exchange_id: &'static str,
     url: &'static str,
 ) {
-    let mut backoff = BACKOFF_START;
-    loop {
-        let started = Instant::now();
-        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
-            let sub = json!({
-                "type": "subscribe",
-                "channel": "market_stats/all",
-                "partial": true
-            });
-            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
-                let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-                ping_tick.tick().await;
-                let mut last_rx = Instant::now();
-                loop {
-                    tokio::select! {
-                        msg = ws.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(text))) => {
-                                    last_rx = Instant::now();
-                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                                        if v["type"].as_str() == Some("ping") {
-                                            let _ = ws.send(Message::Text(r#"{"type":"pong"}"#.to_string().into())).await;
-                                        } else if v.get("market_stats").is_some() {
-                                            apply_lighter_market_stats(&hub, &catalog, exchange_id, &v["market_stats"]);
-                                        }
-                                    }
-                                }
-                                Some(Ok(Message::Ping(p))) => {
-                                    last_rx = Instant::now();
-                                    let _ = ws.send(Message::Pong(p)).await;
-                                }
-                                Some(Ok(Message::Pong(_))) => {
-                                    last_rx = Instant::now();
-                                }
-                                Some(Ok(_)) => {}
-                                _ => break,
-                            }
-                        }
-                        _ = ping_tick.tick() => {
-                            if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+    let sub = json!({
+        "type": "subscribe",
+        "channel": "market_stats/all",
+        "partial": true
+    })
+    .to_string();
+    run_public_ws_loop(url, Some(sub), None, bus, move |v| {
+        if v["type"].as_str() == Some("ping") {
+            return Some(r#"{"type":"pong"}"#);
         }
-        if started.elapsed() >= Duration::from_secs(60) {
-            backoff = BACKOFF_START;
+        if v.get("market_stats").is_some() {
+            apply_lighter_market_stats(&hub, &catalog, exchange_id, &v["market_stats"]);
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
-    }
+        None
+    })
+    .await;
 }
 
 pub(crate) fn apply_lighter_market_stats(
@@ -382,62 +374,25 @@ pub(crate) fn apply_lighter_market_stats(
 }
 
 async fn run_arcus_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
-    let url = "wss://api.arcus.xyz/v1/ws";
-    let mut backoff = BACKOFF_START;
-    loop {
-        let started = Instant::now();
-        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
-            let sub = json!({
-                "type": "subscribe",
-                "channel": "markets"
-            });
-            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
-                let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-                ping_tick.tick().await;
-                let mut last_rx = Instant::now();
-                loop {
-                    tokio::select! {
-                        msg = ws.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(text))) => {
-                                    last_rx = Instant::now();
-                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                                        if v["channel"].as_str() == Some("markets") {
-                                            let payload = v.get("contents").or_else(|| v.get("data")).unwrap_or(&v);
-                                            apply_arcus_markets(&hub, &catalog, payload);
-                                        }
-                                    }
-                                }
-                                Some(Ok(Message::Ping(p))) => {
-                                    last_rx = Instant::now();
-                                    let _ = ws.send(Message::Pong(p)).await;
-                                }
-                                Some(Ok(Message::Pong(_))) => {
-                                    last_rx = Instant::now();
-                                }
-                                Some(Ok(_)) => {}
-                                _ => break,
-                            }
-                        }
-                        _ = ping_tick.tick() => {
-                            if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
+    let sub = json!({
+        "type": "subscribe",
+        "channel": "markets"
+    })
+    .to_string();
+    run_public_ws_loop(
+        "wss://api.arcus.xyz/v1/ws",
+        Some(sub),
+        None,
+        bus,
+        move |v| {
+            if v["channel"].as_str() == Some("markets") {
+                let payload = v.get("contents").or_else(|| v.get("data")).unwrap_or(v);
+                apply_arcus_markets(&hub, &catalog, payload);
             }
-        }
-        if started.elapsed() >= Duration::from_secs(60) {
-            backoff = BACKOFF_START;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
-    }
+            None
+        },
+    )
+    .await;
 }
 
 pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
@@ -503,59 +458,23 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
 }
 
 async fn run_asterdex_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
-    let url = "wss://fstream.asterdex.com/stream?streams=!markPrice@arr/!miniTicker@arr";
-    let mut backoff = BACKOFF_START;
-    loop {
-        let started = Instant::now();
-        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
-            let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-            ping_tick.tick().await;
-            let mut last_rx = Instant::now();
-            loop {
-                tokio::select! {
-                    msg = ws.next() => {
-                        match msg {
-                            Some(Ok(Message::Text(text))) => {
-                                last_rx = Instant::now();
-                                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                                    let stream = v["stream"].as_str().unwrap_or("");
-                                    let data = v.get("data").unwrap_or(&v);
-                                    if stream.contains("markPrice") {
-                                        apply_asterdex_mark_prices(&hub, &catalog, data);
-                                    } else if stream.contains("miniTicker") {
-                                        apply_asterdex_mini_tickers(&hub, &catalog, data);
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Ping(p))) => {
-                                last_rx = Instant::now();
-                                let _ = ws.send(Message::Pong(p)).await;
-                            }
-                            Some(Ok(Message::Pong(_))) => {
-                                last_rx = Instant::now();
-                            }
-                            Some(Ok(_)) => {}
-                            _ => break,
-                        }
-                    }
-                    _ = ping_tick.tick() => {
-                        if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                            let _ = ws.close(None).await;
-                            break;
-                        }
-                        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+    run_public_ws_loop(
+        "wss://fstream.asterdex.com/stream?streams=!markPrice@arr/!miniTicker@arr",
+        None,
+        None,
+        bus,
+        move |v| {
+            let stream = v["stream"].as_str().unwrap_or("");
+            let data = v.get("data").unwrap_or(v);
+            if stream.contains("markPrice") {
+                apply_asterdex_mark_prices(&hub, &catalog, data);
+            } else if stream.contains("miniTicker") {
+                apply_asterdex_mini_tickers(&hub, &catalog, data);
             }
-        }
-        if started.elapsed() >= Duration::from_secs(60) {
-            backoff = BACKOFF_START;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
-    }
+            None
+        },
+    )
+    .await;
 }
 
 pub(crate) fn apply_asterdex_mark_prices(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {

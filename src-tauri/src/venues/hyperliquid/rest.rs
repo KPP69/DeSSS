@@ -11,7 +11,7 @@ use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
 use crate::core::types::{AccountLive, LivePosition};
-use crate::core::util::{f64_from, live_status, now_ms};
+use crate::core::util::{RwLockExt, {f64_from, live_status, now_ms}};
 use crate::venues::ExchangeAdapter;
 
 /// One spot balance row from `spotClearinghouseState`.
@@ -245,7 +245,8 @@ impl HyperliquidAdapter {
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
         if !self.reconcile.in_grace(&self.account_id) {
-          if let Ok(map) = self.live.read() {
+          let map = self.live.read_ok();
+          {
             if let Some(old) = map.get(&self.account_id) {
                 let mut syms: Vec<&str> =
                     snap.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -292,9 +293,7 @@ impl HyperliquidAdapter {
             error,
             ts: now_ms(),
         };
-        if let Ok(mut map) = self.live.write() {
-            map.insert(self.account_id.clone(), live.clone());
-        }
+        self.live.write_ok().insert(self.account_id.clone(), live.clone());
         self.bus.publish(AppEvent::AccountLive(live));
     }
 

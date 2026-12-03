@@ -212,6 +212,15 @@ impl WsPostHub {
         rx
     }
 
+    /// Attach a Private WS loop and return an RAII guard that detaches with
+    /// `reason` on every exit path (normal close, timeout, panic, or drop).
+    pub(crate) fn attach_guard(
+        &self,
+        reason: &'static str,
+    ) -> (tokio::sync::mpsc::UnboundedReceiver<WsPostReq>, WsPostGuard<'_>) {
+        (self.attach(), WsPostGuard { hub: self, reason })
+    }
+
     /// Detach on disconnect and fail all in-flight waiters with `Closed`.
     pub(crate) fn detach(&self, reason: &str) {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -281,6 +290,20 @@ impl WsPostHub {
                 Err(WsPostError::Timeout)
             }
         }
+    }
+}
+
+
+/// RAII detach guard for [`WsPostHub`]: guarantees in-flight RPC waiters fail
+/// promptly with `Closed` whenever a Private WS loop exits.
+pub(crate) struct WsPostGuard<'a> {
+    hub: &'a WsPostHub,
+    reason: &'static str,
+}
+
+impl Drop for WsPostGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.detach(self.reason);
     }
 }
 

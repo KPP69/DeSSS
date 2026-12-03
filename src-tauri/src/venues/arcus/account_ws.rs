@@ -105,14 +105,7 @@ impl ArcusAdapter {
             );
         }
 
-        let mut post_rx = self.ws_post.attach();
-        struct PostDetach<'a>(&'a crate::venues::common::WsPostHub);
-        impl<'a> Drop for PostDetach<'a> {
-            fn drop(&mut self) {
-                self.0.detach("Arcus 私有 WS 已断开");
-            }
-        }
-        let _post_guard = PostDetach(&self.ws_post);
+        let (mut post_rx, _post_guard) = self.ws_post.attach_guard("Arcus 私有 WS 已断开");
 
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
         health_tick.tick().await;
