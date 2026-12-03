@@ -63,7 +63,6 @@ export default function Sidebar() {
           <div className="truncate">
             {appInfo ? `${appInfo.name} v${appInfo.version}` : "DeSSS"}
           </div>
-          {appInfo?.portable && <div className="text-[11px]">Portable</div>}
         </div>
         <button
           type="button"

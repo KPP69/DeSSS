@@ -25,7 +25,7 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const COL_WIDTHS = ["13%", "16%", "14%", "24%", "21%", "12%"];
+const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -108,7 +108,7 @@ const MarketBookCells = React.memo(function MarketBookCells({
       <td className={`${tdClsCompactRight} whitespace-nowrap`}>
         {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
       </td>
-      <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+      <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
         {bidPx != null || askPx != null ? (
           <SplitPair
             left={fmtPrice(bidPx, tickSize)}
@@ -248,7 +248,7 @@ function marketRowNodes({
             fallbackAsk={m.askPx}
             tickSize={m.tickSize}
           />
-          <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+          <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
             {m.funding1h != null || m.fundingApr != null ? (
               <SplitPair
                 left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
@@ -438,7 +438,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} colAligns={["left", "left", "right", "left", "left", "right"]}>
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} colAligns={["left", "left", "right", "right", "right", "right"]}>
             {marketRowNodes({
               rows: orderedResults,
               expandedKey,

@@ -356,11 +356,11 @@ export default function StrategyEditor({
             {renderField(
               "maxConsecutiveFailures",
               "连续失败自动停用",
-              "任意单腿连续失败达此次数即停用策略，0 关闭",
+              "任意单腿连续失败达此次数即停用策略",
               draft.params.maxConsecutiveFailures ?? "",
               (v) => setParam("maxConsecutiveFailures", v),
               "次",
-              "默认 3",
+              "默认3，0关闭",
             )}
             {(() => {
               const feeA = isInstant ? (accountAObj?.makerFeePct ?? 0) : (accountAObj?.takerFeePct ?? 0);
@@ -461,15 +461,6 @@ export default function StrategyEditor({
           ) : (
             <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
               {renderField(
-                "midlineBps",
-                "中线",
-                "价差回归基准线，决定开平仓偏移起点（自动模式按 24h 滚动计算）",
-                draft.params.midlineBps,
-                (v) => setParam("midlineBps", v),
-                "bps",
-                "默认 0",
-              )}
-              {renderField(
                 "upperBps",
                 "上轨",
                 "价差高于中线加此值时触发卖 A 买 B，决定开空/平多门槛",
@@ -488,6 +479,15 @@ export default function StrategyEditor({
                 "默认 4",
               )}
               {renderField(
+                "midlineBps",
+                "中线",
+                "价差回归基准线，决定开平仓偏移起点（自动模式按 24h 滚动计算）",
+                draft.params.midlineBps,
+                (v) => setParam("midlineBps", v),
+                "bps",
+                "默认 0",
+              )}
+              {renderField(
                 "persistSec",
                 "持续秒数",
                 "信号需连续达标满此时长才下单，过滤盘口瞬间毛刺",
@@ -495,33 +495,6 @@ export default function StrategyEditor({
                 (v) => setParam("persistSec", v),
                 "秒",
                 "默认 0.3",
-              )}
-              {renderField(
-                "takeFraction",
-                "吃深度比例",
-                "吃取盘口可成交深度的比例 (0, 1]，决定单次下单量",
-                draft.params.takeFraction,
-                (v) => setParam("takeFraction", v),
-                undefined,
-                "默认 0.5",
-              )}
-              {renderField(
-                "inventoryScaleBps",
-                "库存偏移",
-                "满仓时对加仓方向附加的最大门槛，抑制单边追高",
-                draft.params.inventoryScaleBps ?? "",
-                (v) => setParam("inventoryScaleBps", v),
-                "bps",
-                "默认 10",
-              )}
-              {renderField(
-                "inventoryFloorFrac",
-                "库存底线比例",
-                "仓位利用率超过此比例 [0, 1] 后开始叠加库存偏移",
-                draft.params.inventoryFloorFrac ?? "",
-                (v) => setParam("inventoryFloorFrac", v),
-                undefined,
-                "默认 0.5",
               )}
               {renderField(
                 "legSlippageBps",
@@ -542,6 +515,15 @@ export default function StrategyEditor({
                 "默认 20",
               )}
               {renderField(
+                "takeFraction",
+                "吃深度比例",
+                "吃取盘口可成交深度的比例 (0, 1]，决定单次下单量",
+                draft.params.takeFraction,
+                (v) => setParam("takeFraction", v),
+                undefined,
+                "默认 0.5",
+              )}
+              {renderField(
                 "cooldownSec",
                 "冷却时间",
                 "每轮成交后的最短等待间隔，0 不冷却",
@@ -549,6 +531,24 @@ export default function StrategyEditor({
                 (v) => setParam("cooldownSec", v),
                 "秒",
                 "默认 0",
+              )}
+              {renderField(
+                "inventoryScaleBps",
+                "库存偏移",
+                "满仓时对加仓方向附加的最大门槛，抑制单边追高",
+                draft.params.inventoryScaleBps ?? "",
+                (v) => setParam("inventoryScaleBps", v),
+                "bps",
+                "默认 10",
+              )}
+              {renderField(
+                "inventoryFloorFrac",
+                "库存底线比例",
+                "仓位利用率超过此比例 [0, 1] 后开始叠加库存偏移",
+                draft.params.inventoryFloorFrac ?? "",
+                (v) => setParam("inventoryFloorFrac", v),
+                undefined,
+                "默认 0.5",
               )}
             </div>
           )}

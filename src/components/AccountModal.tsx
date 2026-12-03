@@ -233,24 +233,34 @@ export default function AccountModal({ open, editing, onClose }: Props) {
               />
             </div>
           </div>
-          <p className="text-xs text-ds-text-3 -mt-2">
-            挂单（Maker）与吃单（Taker）手续费百分比，例如 0.025% = 2.5 bps，所有策略自动读取。
+          <p className="text-xs text-ds-text-3 -mt-2 leading-relaxed">
+            挂单（Maker）与吃单（Taker）手续费百分比
+            <br />
+            例如 0.025% = 2.5 bps，所有策略自动读取
           </p>
           {isEdit && (
             <div className="pt-3 border-t border-ds-line text-xs text-ds-text-3 space-y-2">
-              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">
-                <div>
+              <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 items-start">
+                <div className="min-w-0">
                   <dt className="text-ds-text-3">标识</dt>
-                  <dd className="num text-ds-text-2 mt-0.5 truncate">{editing.maskedIdentifier}</dd>
+                  <dd className="num text-ds-text-2 mt-0.5 space-y-0.5 break-all">
+                    {editing.maskedIdentifier.split(" · ").map((part, idx) => (
+                      <div key={idx}>{part}</div>
+                    ))}
+                  </dd>
                 </div>
-                <div>
+                <div className="text-right">
                   <dt className="text-ds-text-3">凭证状态</dt>
-                  <dd className="text-ds-text-2 mt-0.5">
+                  <dd className="text-ds-text-2 mt-0.5 whitespace-nowrap">
                     {editing.credentialConfigured ? "已配置" : "未配置"}
                   </dd>
                 </div>
               </dl>
-              <p>凭证输入框留空表示保留原凭证，填写则需填写完整并整体替换。</p>
+              <p className="leading-relaxed">
+                凭证输入框留空表示保留原凭证
+                <br />
+                填写则需填写完整并整体替换
+              </p>
             </div>
           )}
         </div>
@@ -297,8 +307,10 @@ export default function AccountModal({ open, editing, onClose }: Props) {
               </div>
             ))
           )}
-          <p className="text-xs text-ds-text-3">
-            凭证只会加密保存在本机 ./data/vault.enc，不会上传或写入数据库明文。
+          <p className="text-xs text-ds-text-3 leading-relaxed">
+            凭证只会加密保存在本机 ./data/vault.enc
+            <br />
+            不会上传或写入数据库明文
           </p>
         </div>
       </div>

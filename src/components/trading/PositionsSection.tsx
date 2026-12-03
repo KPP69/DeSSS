@@ -24,7 +24,7 @@ import {
 } from "../../hooks/useTradingData";
 
 const HEADERS = ["策略 / 交易所", "标的", "状态 / 方向", "数量", "价差 / 价格", "盈亏", "操作"];
-const COL_WIDTHS = ["22%", "14%", "14%", "11%", "18%", "10%", "11%"];
+const COL_WIDTHS = ["15%", "13%", "14%", "13%", "20%", "12%", "13%"];
 const COL_ALIGNS = ["left", "left", "left", "right", "right", "right", "right"] as const;
 
 const KIND_LABEL: Record<string, string> = {
