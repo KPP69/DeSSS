@@ -124,6 +124,14 @@ fn is_invalid_nonce_err(err: &VenueError) -> bool {
     matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
 }
 
+/// Parsed status of a Lighter transaction from `GET /api/v1/tx?by=hash`.
+/// Official status codes: 0 = Failed, 1 = Pending, 2 = Executed, 3 = Pending - Final State.
+#[derive(Debug, Clone)]
+pub(crate) struct LighterTxStatus {
+    pub status: i64,
+    pub reason: Option<String>,
+}
+
 /// One market's order precision, from `GET /api/v1/orderBookDetails`.
 /// Cached on the adapter for the session (decimals are static).
 #[derive(Debug, Clone)]
@@ -536,11 +544,13 @@ impl LighterAdapter {
                     nonce,
                 )
                 .map_err(VenueError::rejected)?;
-            // sendTx returns only a tx hash, never the order index;
-            // the tx hash itself is not stored (no field for it) — the
-            // accepted tx is the order.
-            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(_) => self.record_nonce(nonce),
+            // sendTx returns only a tx_hash (queued, not executed). Save it so
+            // we can poll `/api/v1/tx` for execution/rejection status.
+            let tx_hash = match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                Ok(h) => {
+                    self.record_nonce(nonce);
+                    h
+                }
                 Err(e) => {
                     if is_invalid_nonce_err(&e) {
                         self.reset_nonce();
@@ -549,9 +559,91 @@ impl LighterAdapter {
                     }
                     return Err(e);
                 }
+            };
+            self.remember_tx_hash(&cloid, &tx_hash);
+        }
+        let tx_hash = self.lookup_tx_hash(&cloid);
+        let is_immediate = matches!(req.order_type.as_str(), "ioc" | "market");
+        if is_immediate {
+            // Poll sequencer execution via `/api/v1/tx` + `/api/v1/accountOrders`
+            // (Standard tier taker queue ~300ms; poll up to ~2.0s).
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if let Ok(v) = self.account_orders_by_client_index(client_order_index).await {
+                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                        let parsed = self.parse_order_object(&row, &cloid);
+                        if parsed.status.is_terminal() {
+                            return Ok(Order::from(&parsed));
+                        }
+                    }
+                }
+                if let Some(ref hash) = tx_hash {
+                    if let Some(tx_status) = self.query_tx_status(hash).await {
+                        if tx_status.status == 0 {
+                            let reason = tx_status
+                                .reason
+                                .unwrap_or_else(|| "Lighter 撮合队列拒绝该交易".to_string());
+                            return Err(VenueError::rejected(reason));
+                        }
+                        if tx_status.status == 2 || tx_status.status == 3 {
+                            // Executed on sequencer — give accountOrders up to 3 quick reads to index.
+                            for _ in 0..3 {
+                                if let Ok(v) = self
+                                    .account_orders_by_client_index(client_order_index)
+                                    .await
+                                {
+                                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                                        let parsed = self.parse_order_object(&row, &cloid);
+                                        if parsed.status.is_terminal() || parsed.filled_quantity > 0.0 {
+                                            return Ok(Order::from(&parsed));
+                                        }
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
+                        }
+                    }
+                }
+            }
+            // Still not confirmed terminal after 2s: return Unresolved (NOT
+            // Submitted with filled=0) so strategy/rescue waits for reconcile.
+            let now = now_ms();
+            let info = OrderInfo {
+                order_id: String::new(),
+                client_order_id: cloid,
+                exchange_id: self.id.clone(),
+                account_id: self.account_id.clone(),
+                symbol: req.symbol.clone(),
+                side: req.side.clone(),
+                order_type: req.order_type.clone(),
+                status: OrderStatus::Unresolved,
+                price: Some(price),
+                quantity: req.quantity,
+                filled_quantity: 0.0,
+                remaining_quantity: req.quantity,
+                average_fill_price: None,
+                trigger_px: req.trigger_px,
+                tpsl: req.tpsl,
+                error: Some("Lighter 撮合确认超时，等待对账".to_string()),
+                origin: String::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            return Ok(Order::from(&info));
+        }
+        // Passive order (limit / post_only): check fast tx rejection + best-effort oid.
+        if let Some(ref hash) = tx_hash {
+            if let Some(tx_status) = self.query_tx_status(hash).await {
+                if tx_status.status == 0 {
+                    let reason = tx_status
+                        .reason
+                        .unwrap_or_else(|| "Lighter 撮合队列拒绝该交易".to_string());
+                    return Err(VenueError::rejected(reason));
+                }
             }
         }
-        // Best-effort oid resolution (see resolve_order_index).
         let order_id = self
             .resolve_order_index(client_order_index)
             .await
@@ -682,10 +774,56 @@ impl LighterAdapter {
             .collect())
     }
 
+    /// Remember `cloid -> tx_hash` (capped at 512 entries).
+    pub(crate) fn remember_tx_hash(&self, cloid: &str, tx_hash: &str) {
+        if cloid.is_empty() || tx_hash.is_empty() {
+            return;
+        }
+        let mut map = self.tx_hashes.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 512 {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            }
+        }
+        map.insert(cloid.to_string(), tx_hash.to_string());
+    }
+
+    /// Look up the saved `tx_hash` for a `cloid`.
+    pub(crate) fn lookup_tx_hash(&self, cloid: &str) -> Option<String> {
+        self.tx_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cloid)
+            .cloned()
+    }
+
+    /// Query `GET /api/v1/tx?by=hash&value={tx_hash}` (official status mapping:
+    /// 0 = Failed, 1 = Pending, 2 = Executed, 3 = Pending - Final State).
+    pub(crate) async fn query_tx_status(&self, tx_hash: &str) -> Option<LighterTxStatus> {
+        let v = self
+            .get_json_read(&format!("/api/v1/tx?by=hash&value={tx_hash}"))
+            .await
+            .ok()?;
+        let status = v.get("status").and_then(|s| s.as_i64())?;
+        let reason = v
+            .get("event_info")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.is_empty() && *s != "{}")
+            .map(|s| s.to_string())
+            .or_else(|| {
+                v.get("message")
+                    .and_then(|m| m.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+        Some(LighterTxStatus { status, reason })
+    }
+
     /// Query by cloid: `GET /api/v1/accountOrders` with the
-    /// client order index derived from the cloid. An empty result
-    /// is UNKNOWN_OID (the order is not indexed yet — reconcile
-    /// counts a strike, it does not mean the order was never placed).
+    /// client order index derived from the cloid. If not indexed,
+    /// consults `/api/v1/tx` via saved `tx_hash` so sequencer-rejected
+    /// transactions (status == 0) resolve immediately to `Rejected`
+    /// instead of looping on `UNKNOWN_OID`.
     pub(crate) async fn query_order_by_cloid_lighter(&self, cloid: &str) -> VenueResult<OrderInfo> {
         self.check_cool()?;
         let client_order_index = sign::cloid_to_client_order_index(cloid)
@@ -693,11 +831,48 @@ impl LighterAdapter {
         let v = self
             .account_orders_by_client_index(client_order_index)
             .await?;
-        let row = Self::orders_of(&v)
-            .into_iter()
-            .next()
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        Ok(self.parse_order_object(&row, cloid))
+        if let Some(row) = Self::orders_of(&v).into_iter().next() {
+            return Ok(self.parse_order_object(&row, cloid));
+        }
+        if let Some(hash) = self.lookup_tx_hash(cloid) {
+            if let Some(tx_status) = self.query_tx_status(&hash).await {
+                if tx_status.status == 0 {
+                    let now = now_ms();
+                    let existing = self.orders.get(cloid);
+                    let mut rejected = existing.unwrap_or(OrderInfo {
+                        order_id: String::new(),
+                        client_order_id: cloid.to_string(),
+                        exchange_id: self.id.clone(),
+                        account_id: self.account_id.clone(),
+                        symbol: String::new(),
+                        side: String::new(),
+                        order_type: "ioc".to_string(),
+                        status: OrderStatus::Rejected,
+                        price: None,
+                        quantity: 0.0,
+                        filled_quantity: 0.0,
+                        remaining_quantity: 0.0,
+                        average_fill_price: None,
+                        trigger_px: None,
+                        tpsl: None,
+                        error: None,
+                        origin: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                    });
+                    rejected.status = OrderStatus::Rejected;
+                    rejected.remaining_quantity = 0.0;
+                    rejected.error = Some(
+                        tx_status
+                            .reason
+                            .unwrap_or_else(|| "Lighter 撮合队列拒绝该交易".to_string()),
+                    );
+                    rejected.updated_at = now;
+                    return Ok(rejected);
+                }
+            }
+        }
+        Err(VenueError::rejected(UNKNOWN_OID.to_string()))
     }
 
     /// Query by exchange order index: scan the active list, then

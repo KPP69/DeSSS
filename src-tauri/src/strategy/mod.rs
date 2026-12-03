@@ -71,6 +71,18 @@ fn default_hedge_slippage_bps() -> f64 {
     20.0
 }
 
+fn default_max_price_diff_bps() -> f64 {
+    500.0
+}
+
+fn default_liquidity_filter_enabled() -> bool {
+    true
+}
+
+fn default_min_volume_24h_usd() -> f64 {
+    100_000.0
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +136,16 @@ pub struct SpreadParams {
     /// Minimum seconds between filled rounds (0 = no cooldown).
     #[serde(default)]
     pub cooldown_sec: f64,
+    /// Hard upper bound on cross-venue mid-price deviation (bps, default 500 = 5%).
+    /// Pairs exceeding this are treated as mismatched assets or broken feeds.
+    #[serde(default = "default_max_price_diff_bps")]
+    pub max_price_diff_bps: f64,
+    /// Toggle minimum 24h volume liquidity filter in auto symbol selection.
+    #[serde(default = "default_liquidity_filter_enabled")]
+    pub liquidity_filter_enabled: bool,
+    /// Minimum 24h volume (USD) required on both venues when liquidity filter is enabled.
+    #[serde(default = "default_min_volume_24h_usd")]
+    pub min_volume_24h_usd: f64,
 }
 
 impl SpreadParams {
@@ -134,6 +156,25 @@ impl SpreadParams {
 
     pub fn effective_fee_a(&self) -> f64 {
         self.fee_a_bps.unwrap_or(self.fee_bps_a)
+    }
+
+    pub fn effective_max_price_diff_bps(&self) -> f64 {
+        if self.max_price_diff_bps.is_finite() && self.max_price_diff_bps > 0.0 {
+            self.max_price_diff_bps
+        } else {
+            default_max_price_diff_bps()
+        }
+    }
+
+    pub fn effective_min_volume_24h_usd(&self) -> Option<f64> {
+        if self.liquidity_filter_enabled
+            && self.min_volume_24h_usd.is_finite()
+            && self.min_volume_24h_usd > 0.0
+        {
+            Some(self.min_volume_24h_usd)
+        } else {
+            None
+        }
     }
 
     pub fn effective_fee_b(&self) -> f64 {

@@ -241,6 +241,12 @@ export type SpreadParams = {
   legSlippageBps?: number;
   hedgeSlippageBps?: number;
   cooldownSec?: number;
+  /** Max cross-venue price deviation ceiling (bps, default 500 = 5%). */
+  maxPriceDiffBps?: number;
+  /** Toggle minimum 24h volume liquidity filter in auto mode. */
+  liquidityFilterEnabled?: boolean;
+  /** Minimum 24h volume (USD) required on both venues when enabled. */
+  minVolume24hUsd?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -281,9 +287,15 @@ export const DEFAULT_PARAMS: SpreadParams = {
   legSlippageBps: 50,
   hedgeSlippageBps: 20,
   cooldownSec: 0,
+  maxPriceDiffBps: 500,
+  liquidityFilterEnabled: true,
+  minVolume24hUsd: 100000,
 };
 
-export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
+export type NumericSpreadParamKey = Exclude<keyof SpreadParams, "liquidityFilterEnabled">;
+export const PARAM_KEYS = (Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[]).filter(
+  (k): k is NumericSpreadParamKey => k !== "liquidityFilterEnabled",
+);
 
 /** Instant-spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_INSTANT_PARAMS: InstantParams = {
@@ -381,7 +393,8 @@ export type StrategyFormValues = {
   mode: "manual" | "auto";
   legA: LegForm;
   legB: LegForm;
-  params: Record<keyof SpreadParams, string>;
+  params: Record<NumericSpreadParamKey, string>;
+  liquidityFilterEnabled: boolean;
   instantParams: Record<keyof InstantParams, string>;
   enabled: boolean;
   recordOnly: boolean;

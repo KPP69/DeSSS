@@ -474,6 +474,20 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     async fn connect(&self) -> VenueResult<()> {
+        if self.account_index == 0 {
+            return Err(VenueError::rejected(
+                "Lighter account_index 不能为 0（0 为协议保留账户，请填写真实账户编号）".to_string(),
+            ));
+        }
+        if (0..=3).contains(&self.api_key_index) || self.api_key_index == 157 {
+            self.log(
+                "warn",
+                format!(
+                    "账户 {} 警告：api_key_index={} 属于 Lighter 官方保留范围（0–3/157），建议改用 4–254 独占密钥防止 nonce 冲突",
+                    self.account_id, self.api_key_index
+                ),
+            );
+        }
         self.running.store(true, Ordering::SeqCst);
         if let Err(msg) = super::sign::resolve_dll_path() {
             self.log(

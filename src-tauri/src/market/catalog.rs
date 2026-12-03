@@ -878,15 +878,53 @@ impl MarketCatalog {
             .map(|row| row.split().0)
     }
 
+    /// Default maximum allowed cross-venue mid-price deviation (bps) for
+    /// same-symbol matching (500 bps = 5%). Prevents same-ticker collisions
+    /// across different underlying assets (e.g. equity vs crypto).
+    pub const DEFAULT_MAX_PRICE_DIFF_BPS: f64 = 500.0;
+
+    /// Compute symmetric cross-venue price deviation in bps: `|pa - pb| / mid * 10_000`.
+    pub fn price_deviation_bps(pa: f64, pb: f64) -> Option<f64> {
+        if !pa.is_finite() || !pb.is_finite() || pa <= 0.0 || pb <= 0.0 {
+            return None;
+        }
+        let mid = (pa + pb) * 0.5;
+        if mid > 0.0 {
+            Some(((pa - pb).abs() / mid) * 10_000.0)
+        } else {
+            None
+        }
+    }
+
     /// Match active instruments available on both `exchange_a` and `exchange_b`
-    /// by normalized base symbol, compute cross-venue spread in bps, effective
-    /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
-    /// descending by `|spread_bps|` then `volume_24h_usd`.
+    /// by normalized base symbol with the default 500 bps (5%) cross-venue
+    /// price deviation ceiling and no extra volume floor.
     pub fn rank_common_symbols(
         &self,
         exchange_a: &str,
         exchange_b: &str,
+        kind: &str,
+    ) -> Vec<CommonSymbolRank> {
+        self.rank_common_symbols_filtered(
+            exchange_a,
+            exchange_b,
+            kind,
+            Self::DEFAULT_MAX_PRICE_DIFF_BPS,
+            None,
+        )
+    }
+
+    /// Match active instruments available on both `exchange_a` and `exchange_b`
+    /// by normalized base symbol, rejecting pairs whose cross-venue price
+    /// deviation exceeds `max_price_diff_bps` (when > 0) or whose min 24h
+    /// volume is below `min_volume_24h_usd`.
+    pub fn rank_common_symbols_filtered(
+        &self,
+        exchange_a: &str,
+        exchange_b: &str,
         _kind: &str,
+        max_price_diff_bps: f64,
+        min_volume_24h_usd: Option<f64>,
     ) -> Vec<CommonSymbolRank> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
@@ -956,10 +994,18 @@ impl MarketCatalog {
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
+            if max_price_diff_bps > 0.0 && spread_bps.abs() > max_price_diff_bps {
+                continue;
+            }
             let volume_24h_usd = row_a
                 .volume_24h_usd
                 .unwrap_or(0.0)
                 .min(row_b.volume_24h_usd.unwrap_or(0.0));
+            if let Some(min_vol) = min_volume_24h_usd {
+                if min_vol > 0.0 && volume_24h_usd < min_vol {
+                    continue;
+                }
+            }
             out.push(CommonSymbolRank {
                 base_symbol: base,
                 symbol_a: row_a.symbol.clone(),
@@ -1494,5 +1540,62 @@ mod tests {
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));
         assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
+    }
+
+    #[test]
+    fn rank_common_symbols_rejects_mismatched_price_and_respects_liquidity_toggle() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        // QNT mismatch case: Arcus QNT-USD ($49.52) vs Lighter QNT ($140.93)
+        let mut a_qnt = quote_row("QNT-USD", 49.52, 1);
+        a_qnt.exchange_id = "arcus".into();
+        a_qnt.base_symbol = "QNT".into();
+        a_qnt.volume_24h_usd = Some(500_000.0);
+        // Low-liquidity valid pair: DOGE ($0.10 vs $0.1005 = 50 bps) with $10k vol
+        let mut a_doge = quote_row("DOGE-USD", 0.10, 1);
+        a_doge.exchange_id = "arcus".into();
+        a_doge.base_symbol = "DOGE".into();
+        a_doge.volume_24h_usd = Some(10_000.0);
+        // High-liquidity valid pair: ETH ($3000 vs $3006 = 20 bps) with $500k vol
+        let mut a_eth = quote_row("ETH-USD", 3000.0, 1);
+        a_eth.exchange_id = "arcus".into();
+        a_eth.base_symbol = "ETH".into();
+        a_eth.volume_24h_usd = Some(500_000.0);
+        catalog.store("arcus", vec![a_qnt, a_doge, a_eth]);
+
+        let mut l_qnt = quote_row("QNT", 140.93, 1);
+        l_qnt.exchange_id = "lighter".into();
+        l_qnt.base_symbol = "QNT".into();
+        l_qnt.volume_24h_usd = Some(500_000.0);
+        let mut l_doge = quote_row("DOGE", 0.1005, 1);
+        l_doge.exchange_id = "lighter".into();
+        l_doge.base_symbol = "DOGE".into();
+        l_doge.volume_24h_usd = Some(10_000.0);
+        let mut l_eth = quote_row("ETH", 3006.0, 1);
+        l_eth.exchange_id = "lighter".into();
+        l_eth.base_symbol = "ETH".into();
+        l_eth.volume_24h_usd = Some(500_000.0);
+        catalog.store("lighter", vec![l_qnt, l_doge, l_eth]);
+
+        // With 500 bps cap + liquidity filter enabled ($100k): only ETH passes
+        let filtered = catalog.rank_common_symbols_filtered(
+            "arcus",
+            "lighter",
+            "spread",
+            500.0,
+            Some(100_000.0),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].base_symbol, "ETH");
+
+        // With liquidity filter disabled (None): DOGE + ETH pass, QNT still rejected by 500 bps
+        let no_liq = catalog.rank_common_symbols_filtered(
+            "arcus",
+            "lighter",
+            "spread",
+            500.0,
+            None,
+        );
+        assert_eq!(no_liq.len(), 2);
+        assert!(!no_liq.iter().any(|r| r.base_symbol == "QNT"));
     }
 }

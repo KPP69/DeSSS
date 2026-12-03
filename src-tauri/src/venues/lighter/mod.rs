@@ -125,6 +125,10 @@ pub struct LighterAdapter {
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Bounded recent `cloid -> tx_hash` map (max 512 entries) so `place_order`
+    /// and `get_order` can query `/api/v1/tx?by=hash` to detect sequencer-rejected
+    /// transactions (status == 0) instead of looping on `UNKNOWN_OID`.
+    pub(crate) tx_hashes: Mutex<HashMap<String, String>>,
 }
 
 impl LighterAdapter {
@@ -163,6 +167,7 @@ impl LighterAdapter {
             cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            tx_hashes: Mutex::new(HashMap::new()),
         }
     }
 }

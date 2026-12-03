@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { displaySymbol } from "../lib/symbol";
-import { DEFAULT_INSTANT_PARAMS, DEFAULT_PARAMS } from "../lib/types";
+import { DEFAULT_INSTANT_PARAMS, DEFAULT_PARAMS, PARAM_KEYS } from "../lib/types";
 import type {
   InstantParams,
   PremiumAnalysis,
+  NumericSpreadParamKey,
   SpreadParams,
   StrategyView,
 } from "../lib/types";
@@ -19,7 +20,8 @@ export type StrategyDraft = {
   symbol: string;
   /** Single unified leverage input written to both leverageA & leverageB on save. */
   leverage: string;
-  params: Record<keyof SpreadParams, string>;
+  params: Record<NumericSpreadParamKey, string>;
+  liquidityFilterEnabled: boolean;
   instantParams: Record<keyof InstantParams, string>;
   enabled: boolean;
   recordOnly: boolean;
@@ -48,7 +50,8 @@ function makeBlankDraft(exA: string, exB: string): StrategyDraft {
     accB: "",
     symbol: "",
     leverage: "",
-    params: toBlankStrings(DEFAULT_PARAMS),
+    params: Object.fromEntries(PARAM_KEYS.map((k) => [k, ""])) as Record<NumericSpreadParamKey, string>,
+    liquidityFilterEnabled: DEFAULT_PARAMS.liquidityFilterEnabled ?? true,
     instantParams: toBlankStrings(DEFAULT_INSTANT_PARAMS),
     enabled: true,
     recordOnly: false,
@@ -57,9 +60,15 @@ function makeBlankDraft(exA: string, exB: string): StrategyDraft {
 
 function makeEditDraft(
   v: StrategyView,
-  override?: Partial<Record<keyof SpreadParams, string>>,
+  override?: Partial<Record<NumericSpreadParamKey, string>>,
 ): StrategyDraft {
-  const merged = { ...toStrings({ ...DEFAULT_PARAMS, ...v.params }), ...override };
+  const numericMerged = Object.fromEntries(
+    PARAM_KEYS.map((k) => {
+      const val = (v.params as Record<string, unknown>)[k] ?? (DEFAULT_PARAMS as Record<string, unknown>)[k];
+      return [k, val == null ? "" : String(val)];
+    }),
+  ) as Record<NumericSpreadParamKey, string>;
+  const merged = { ...numericMerged, ...override };
   const instantParams = v.instantParams
     ? toStrings({ ...DEFAULT_INSTANT_PARAMS, ...v.instantParams })
     : toBlankStrings(DEFAULT_INSTANT_PARAMS);
@@ -73,6 +82,7 @@ function makeEditDraft(
     symbol: v.legA.symbol ? displaySymbol(v.legA.symbol) : "",
     leverage: v.mode === "auto" ? "" : String(levNum || 1),
     params: merged,
+    liquidityFilterEnabled: v.params.liquidityFilterEnabled ?? true,
     instantParams,
     enabled: v.enabled,
     recordOnly: v.recordOnly,
@@ -89,12 +99,12 @@ type S = {
   selectKind: (kind: string, defaultExA: string, defaultExB: string) => void;
   openEdit: (
     instance: StrategyView,
-    override?: Partial<Record<keyof SpreadParams, string>>,
+    override?: Partial<Record<NumericSpreadParamKey, string>>,
   ) => void;
   openAnalyze: (target: AnalyzeTarget) => void;
   backToList: () => void;
   patchDraft: (partial: Partial<StrategyDraft>) => void;
-  setParam: (key: keyof SpreadParams, value: string) => void;
+  setParam: (key: NumericSpreadParamKey, value: string) => void;
   setInstantParam: (key: keyof InstantParams, value: string) => void;
 };
 

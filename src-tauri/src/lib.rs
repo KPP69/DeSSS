@@ -140,12 +140,14 @@ pub fn run() {
                             bus: state.bus.clone(),
                         };
                         for (account_id, exchange_id) in state.sync.connected_accounts() {
-                            let trading = crate::venues::all()
+                            let caps = crate::venues::all()
                                 .iter()
                                 .find(|v| v.id() == exchange_id.as_str())
-                                .map(|v| v.capabilities().trading)
-                                .unwrap_or(false);
-                            if !trading {
+                                .map(|v| v.capabilities());
+                            let Some(caps) = caps else {
+                                continue;
+                            };
+                            if !caps.trading {
                                 continue;
                             }
                             let degraded = state
@@ -153,11 +155,12 @@ pub fn run() {
                                 .adapter(&account_id)
                                 .map(|a| a.ws_degraded())
                                 .unwrap_or(false);
+                            let needs_fast_poll = !caps.account_ws || degraded;
                             let due = last_sync
                                 .get(&account_id)
                                 .map(|t| t.elapsed() >= Duration::from_secs(60))
                                 .unwrap_or(true);
-                            if !degraded && !due {
+                            if !needs_fast_poll && !due {
                                 continue;
                             }
                             let _ = crate::execution::sync_open_orders(&deps, &account_id).await;

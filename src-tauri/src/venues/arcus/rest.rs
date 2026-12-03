@@ -383,10 +383,14 @@ impl ExchangeAdapter for ArcusAdapter {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
                 let raw_ts = v
-                    .get("serverTime")
+                    .get("timeNs")
+                    .or_else(|| v.get("serverTime"))
                     .or_else(|| v.get("timestamp"))
                     .or_else(|| v.get("time"))
-                    .and_then(|n| n.as_i64())
+                    .and_then(|n| {
+                        n.as_i64()
+                            .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
                     .unwrap_or(0);
                 if raw_ts > 0 {
                     let server_ms = crate::venues::common::to_ms(raw_ts);

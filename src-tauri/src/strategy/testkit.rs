@@ -308,6 +308,9 @@ pub fn params() -> SpreadParams {
         leg_slippage_bps: 2.0,
         hedge_slippage_bps: 20.0,
         cooldown_sec: 0.0,
+        max_price_diff_bps: 500.0,
+        liquidity_filter_enabled: true,
+        min_volume_24h_usd: 100_000.0,
     }
 }
 

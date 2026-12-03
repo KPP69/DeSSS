@@ -858,7 +858,7 @@ async fn reconcile_unresolved(
         .into_iter()
         .filter(|o| {
             o.account_id == account_id
-                && o.status == OrderStatus::Unresolved
+                && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
                 && now - o.updated_at > 30_000
         })
         .collect();
