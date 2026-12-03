@@ -125,10 +125,36 @@ export const api = {
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),
-  createAccount: (label: string, exchangeId: string, credentials: CredentialMap) =>
-    invoke<AccountView>("create_account", { label, exchangeId, credentials }),
-  updateAccount: (id: string, label: string, exchangeId: string, credentials: CredentialMap | null) =>
-    invoke<AccountView>("update_account", { id, label, exchangeId, credentials }),
+  createAccount: (
+    label: string,
+    exchangeId: string,
+    credentials: CredentialMap,
+    makerFeePct?: number,
+    takerFeePct?: number,
+  ) =>
+    invoke<AccountView>("create_account", {
+      label,
+      exchangeId,
+      credentials,
+      makerFeePct,
+      takerFeePct,
+    }),
+  updateAccount: (
+    id: string,
+    label: string,
+    exchangeId: string,
+    credentials: CredentialMap | null,
+    makerFeePct?: number,
+    takerFeePct?: number,
+  ) =>
+    invoke<AccountView>("update_account", {
+      id,
+      label,
+      exchangeId,
+      credentials,
+      makerFeePct,
+      takerFeePct,
+    }),
   deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
   getVaultStatus: () => invoke<string | null>("get_vault_status"),
   connectAccount: (id: string) => invoke<AccountLive>("connect_account", { id }),

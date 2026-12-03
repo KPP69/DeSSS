@@ -51,11 +51,12 @@ pub fn align_up(value: Decimal, step: Decimal) -> Decimal {
 }
 
 /// True when `value` is exactly a whole multiple of `step`.
+/// Uses checked remainder so extreme Decimal combinations never panic (N17).
 pub fn is_aligned(value: Decimal, step: Decimal) -> bool {
     if step <= Decimal::ZERO {
         return true;
     }
-    value % step == Decimal::ZERO
+    value.checked_rem(step) == Some(Decimal::ZERO)
 }
 
 /// Align a limit price for a side: buys round down (never pay more than

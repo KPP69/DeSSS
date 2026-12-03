@@ -11,12 +11,16 @@ type S = {
   editing: AccountView | null;
   label: string;
   exchangeId: string;
+  makerFeePct: string;
+  takerFeePct: string;
   values: Record<string, string>;
   openAdd: () => void;
   openEdit: (a: AccountView) => void;
   close: () => void;
   setLabel: (label: string) => void;
   setExchangeId: (exchangeId: string) => void;
+  setMakerFeePct: (v: string) => void;
+  setTakerFeePct: (v: string) => void;
   setFieldValue: (key: string, value: string) => void;
 };
 
@@ -25,6 +29,8 @@ export const useAccountUiStore = create<S>((set) => ({
   editing: null,
   label: "",
   exchangeId: "",
+  makerFeePct: "0",
+  takerFeePct: "0",
   values: {},
   openAdd: () =>
     set({
@@ -32,6 +38,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: null,
       label: "",
       exchangeId: "",
+      makerFeePct: "0",
+      takerFeePct: "0",
       values: {},
     }),
   openEdit: (a) =>
@@ -40,6 +48,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: a,
       label: a.label,
       exchangeId: a.exchangeId,
+      makerFeePct: String(a.makerFeePct ?? 0),
+      takerFeePct: String(a.takerFeePct ?? 0),
       values: {},
     }),
   close: () =>
@@ -48,10 +58,14 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: null,
       label: "",
       exchangeId: "",
+      makerFeePct: "0",
+      takerFeePct: "0",
       values: {},
     }),
   setLabel: (label) => set({ label }),
   setExchangeId: (exchangeId) => set({ exchangeId, values: {} }),
+  setMakerFeePct: (makerFeePct) => set({ makerFeePct }),
+  setTakerFeePct: (takerFeePct) => set({ takerFeePct }),
   setFieldValue: (key, value) =>
     set((s) => ({ values: { ...s.values, [key]: value } })),
 }));

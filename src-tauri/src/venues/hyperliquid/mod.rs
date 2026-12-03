@@ -63,10 +63,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
-    equity_usd: f64,
-    available_usd: f64,
-    pnl_usd: f64,
-    positions: Vec<LivePosition>,
+    pub(crate) equity_usd: f64,
+    pub(crate) available_usd: f64,
+    pub(crate) margin_used_usd: f64,
+    pub(crate) pnl_usd: f64,
+    pub(crate) positions: Vec<LivePosition>,
 }
 
 pub struct HyperliquidAdapter {
@@ -134,6 +135,9 @@ struct AssetMeta {
     /// `szDecimals` parallel to `universe` (D10 §6: one quantity step
     /// per symbol, for the reconcile-mismatch check).
     sz_decimals: Vec<u8>,
+    /// `onlyIsolated` parallel to `universe` (N36: main-dex isolated-only coins
+    /// and all HIP-3 builder dex markets must send `isCross: false`).
+    only_isolated: Vec<bool>,
     dex_offset: u32,
 }
 
@@ -156,7 +160,7 @@ impl HyperliquidAdapter {
     ) -> Self {
         let agent_address = agent_secret
             .as_ref()
-            .map(crate::venues::asterdex::sign::address_from_secret);
+            .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
         Self {
             id: id.to_string(),
             dex: dex.map(|d| d.to_string()),
@@ -287,7 +291,7 @@ impl Venue for HyperliquidVenue {
         // malformed key fails fast here, like AsterDEX.
         let agent_secret = match creds.get("agent_private_key").and_then(|v| v.as_str()) {
             Some(k) if !k.trim().is_empty() => Some(
-                crate::venues::asterdex::sign::decode_agent_secret(k)
+                crate::core::signing::decode_agent_secret(k)
                     .map_err(|e| format!("Agent 钱包私钥不正确：{e}"))?,
             ),
             _ => None,

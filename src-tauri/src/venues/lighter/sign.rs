@@ -26,16 +26,20 @@ use libloading::{Library, Symbol};
 
 /// Sidecar file name (exe-adjacent; see [`resolve_dll_path`]).
 pub const LIGHTER_DLL_FILE: &str = "lighter-signer-windows-amd64.dll";
-/// Pinned SHA256 of the official v1.0.13 Windows DLL (16,626,801 B).
+/// Pinned SHA256 of the official v1.0.12 Windows DLL.
+/// Note: upstream v1.0.13 (Go 1.26.10) ships a malformed PE32+ header
+/// (`SizeOfHeaders=0x520` unaligned + DWARF sections at RVA `0x99bc0000`)
+/// that Windows LoadLibraryW rejects with Win32 error 193. v1.0.12 has an
+/// identical C ABI and a valid PE32+ image.
 pub const PINNED_DLL_SHA256: &str =
-    "2ae9cd159641dac7f74106871cf6ee353e4c8edb88a17ad9977be4acd7782aef";
+    "3cb44139e35dee7533d925427448fa6d9ea2744fe66203c2167f42da358d0e49";
 
 /// User-visible message when the sidecar file is missing.
 pub const ERR_DLL_MISSING: &str =
     "未找到 Lighter 签名库（lighter-signer-windows-amd64.dll），请将其放在程序同目录后重试";
 /// User-visible message when the sidecar hash does not match.
 pub const ERR_DLL_HASH: &str =
-    "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.13 重新下载";
+    "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.12 重新下载";
 /// User-visible message when the sidecar cannot be loaded.
 pub fn dll_load_failed_msg(code: &str, msg: &str) -> String {
     format!("Lighter 签名库加载失败（Win32 错误码 {code}：{msg}），请确认系统为 64 位 Windows 且文件完整")
@@ -90,7 +94,7 @@ type SignCreateOrderFn = unsafe extern "C" fn(
 ) -> RawSignedTxResponse;
 type SignCancelOrderFn = unsafe extern "C" fn(i64, i64, u8, i64, i32, i64) -> RawSignedTxResponse;
 type SignUpdateLeverageFn =
-    unsafe extern "C" fn(i32, i32, i32, i64, i32, i64) -> RawSignedTxResponse;
+    unsafe extern "C" fn(i64, i32, i32, u8, i64, i32, i64) -> RawSignedTxResponse;
 type CreateAuthTokenFn = unsafe extern "C" fn(i64, i32, i64) -> RawStrOrErr;
 
 /// Copy a library-allocated C string, then free it. Every string the
@@ -205,7 +209,7 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
 /// takes `int`).
 pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
     use rust_decimal::prelude::ToPrimitive;
-    if !(price > 0.0) {
+    if !price.is_finite() || price <= 0.0 {
         return Err("价格必须大于 0".to_string());
     }
     let p = crate::core::precision::to_decimal(price);
@@ -509,10 +513,11 @@ impl LighterSigner {
         })
     }
 
-    /// Sign one update-leverage tx (`margin_mode`: 0 = cross, 1 = isolated).
+    /// Sign one update-leverage tx (`margin_mode`: 0 = cross, 1 = isolated,
+    /// `skipNonce = 1` for explicit offline nonce).
     pub fn sign_update_leverage(
         &self,
-        market_index: i32,
+        market_index: i64,
         fraction: i32,
         margin_mode: i32,
         nonce: i64,
@@ -524,6 +529,7 @@ impl LighterSigner {
                 market_index,
                 fraction,
                 margin_mode,
+                1, // skipNonce: explicit nonce, offline
                 nonce,
                 self.api_key_index,
                 self.account_index,
@@ -605,7 +611,7 @@ mod tests {
     fn pinned_hash_is_the_recorded_official_dll() {
         assert_eq!(
             PINNED_DLL_SHA256,
-            "2ae9cd159641dac7f74106871cf6ee353e4c8edb88a17ad9977be4acd7782aef"
+            "3cb44139e35dee7533d925427448fa6d9ea2744fe66203c2167f42da358d0e49"
         );
         assert_eq!(LIGHTER_DLL_FILE, "lighter-signer-windows-amd64.dll");
     }
@@ -618,7 +624,7 @@ mod tests {
         );
         assert_eq!(
             ERR_DLL_HASH,
-            "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.13 重新下载"
+            "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.12 重新下载"
         );
         assert_eq!(
             dll_load_failed_msg("193", "%1 is not a valid Win32 application. (os error 193)"),

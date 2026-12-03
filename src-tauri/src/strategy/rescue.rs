@@ -49,18 +49,6 @@ pub fn aggressive_rescue_price(
     }
 }
 
-/// Flatten `excess` on `leg` (opposite of `original_side`) using the
-/// default 4-step escalating-slippage reduce-only IOC ladder (`20 → 50 → 100 → 150` bps).
-pub async fn rescue_orphan(
-    exec: &ExecDeps,
-    leg: &LegRef,
-    original_side: &str,
-    excess: f64,
-    fallback_px: f64,
-    origin: &str,
-) -> Result<OrderInfo, String> {
-    rescue_orphan_with_base(exec, leg, original_side, excess, fallback_px, origin, 20.0).await
-}
 
 /// Flatten `excess` on `leg` using a 4-step escalating-slippage IOC
 /// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps).
@@ -125,6 +113,14 @@ pub async fn rescue_orphan_with_base(
         .await
         {
             Ok(info) => {
+                if info.status == crate::core::types::OrderStatus::Unresolved {
+                    // N12: never fire the next slippage step while an earlier
+                    // rescue order has an unknown outcome (risk of double-fill / reverse open).
+                    return Err(format!(
+                        "孤腿补平第 {} bps 档返回 Unresolved（cloid {}），停止加档等待对账",
+                        slip_bps, info.client_order_id
+                    ));
+                }
                 remaining = (remaining - info.filled_quantity).max(0.0);
                 last_order = Some(info);
                 if is_flat(remaining, step_size) {
@@ -319,7 +315,7 @@ async fn check_holding_orphan_with_delay(
                     } else {
                         mark_of(&live_b2, &leg_b.symbol)
                     };
-                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
+                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
                         inst.id
@@ -370,7 +366,7 @@ async fn check_holding_orphan_with_delay(
                         .average_fill_price
                         .or(ib.price)
                         .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
-                    record_round_close(deps, inst, exit_a, exit_b, "orphan_flatten", now2);
+                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     let msg = format!(
                         "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
                         inst.id
@@ -551,7 +547,7 @@ mod tests {
             .write()
             .unwrap()
             .insert("acc-a".to_string(), make_live("acc-a", "hyperliquid", None, now));
-        let err = rescue_orphan(&deps.exec, &inst.leg_a, "buy", 0.05, 90000.0, "strategy:test")
+        let err = rescue_orphan_with_base(&deps.exec, &inst.leg_a, "buy", 0.05, 90000.0, "strategy:test", RESCUE_SLIPPAGE_LADDER_BPS[0])
             .await
             .unwrap_err();
         assert!(err.contains("4 档滑点"), "{err}");

@@ -22,6 +22,8 @@ use crate::store::orders::OrderStore;
 use instant::InstantParams;
 
 pub mod guard;
+pub mod pool;
+pub mod round_tracker;
 pub mod instant;
 pub mod premium;
 pub mod rescue;
@@ -51,9 +53,7 @@ fn default_mode() -> String {
     "manual".to_string()
 }
 
-fn default_profit_close_pct() -> f64 {
-    100.0
-}
+
 
 fn default_inventory_scale_bps() -> f64 {
     10.0
@@ -91,12 +91,7 @@ pub struct SpreadParams {
     pub fee_a_bps: Option<f64>,
     #[serde(default)]
     pub fee_b_bps: Option<f64>,
-    /// Take-profit / stop-loss distance from the fill price, in bps.
-    /// 0 = disabled (no protection order for that side).
-    #[serde(default)]
-    pub tp_bps: f64,
-    #[serde(default)]
-    pub sl_bps: f64,
+
     /// Margin allocated per leg, in USD (one pair). Shared by both
     /// strategy kinds; the per-order notional is margin * leverage.
     #[serde(default)]
@@ -110,15 +105,7 @@ pub struct SpreadParams {
     /// How many pairs may be open at once (>= 1).
     #[serde(default)]
     pub pairs: f64,
-    /// Profit target in percent (0 = disabled). When the pair's
-    /// unrealized PnL / occupied margin reaches this, the runner
-    /// closes `profit_close_pct` of the position (software-side only;
-    /// it does not survive a program restart).
-    #[serde(default)]
-    pub profit_target_pct: f64,
-    /// Percent of the position to close when the profit target hits.
-    #[serde(default = "default_profit_close_pct")]
-    pub profit_close_pct: f64,
+
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
     pub max_consecutive_failures: u32,
@@ -296,10 +283,7 @@ pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String>
                     p.pairs = 1.0;
                     changed = true;
                 }
-                if p.profit_close_pct == 0.0 {
-                    p.profit_close_pct = 100.0;
-                    changed = true;
-                }
+
             }
             if changed {
                 let _ = store_strategies(db, &list);
@@ -324,14 +308,12 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.max_notional_usd, "max_notional_usd"),
         (p.fee_bps_a, "fee_bps_a"),
         (p.fee_bps_b, "fee_bps_b"),
-        (p.tp_bps, "tp_bps"),
-        (p.sl_bps, "sl_bps"),
+
         (p.margin_per_leg_usd, "margin_per_leg_usd"),
         (p.leverage_a, "leverage_a"),
         (p.leverage_b, "leverage_b"),
         (p.pairs, "pairs"),
-        (p.profit_target_pct, "profit_target_pct"),
-        (p.profit_close_pct, "profit_close_pct"),
+
         (p.inventory_scale_bps, "inventory_scale_bps"),
         (p.inventory_floor_frac, "inventory_floor_frac"),
         (p.leg_slippage_bps, "leg_slippage_bps"),
@@ -366,29 +348,15 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if p.fee_bps_a < 0.0 || p.fee_bps_b < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
-    if p.tp_bps < 0.0 || p.sl_bps < 0.0 {
-        return Err("止盈/止损 bps 不能小于 0（0 表示不挂）".to_string());
-    }
     if p.margin_per_leg_usd <= 0.0 {
         return Err("保证金必须大于 0".to_string());
     }
-    if mode == "auto" {
-        if (p.leverage_a != 0.0 && p.leverage_a < 1.0)
-            || (p.leverage_b != 0.0 && p.leverage_b < 1.0)
-        {
-            return Err("自动模式下杠杆可填 0（自动最大）或 >= 1".to_string());
-        }
-    } else if p.leverage_a < 1.0 || p.leverage_b < 1.0 {
+    // N31: Auto mode always normalizes leverage to 0 (min of both venues' max leverage).
+    if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
         return Err("杠杆必须大于等于 1".to_string());
     }
     if p.pairs < 1.0 {
         return Err("配对必须大于等于 1".to_string());
-    }
-    if p.profit_target_pct < 0.0 {
-        return Err("收益目标不能小于 0（0 表示不启用）".to_string());
-    }
-    if !(p.profit_close_pct > 0.0 && p.profit_close_pct <= 100.0) {
-        return Err("平仓比例必须在 (0, 100] 之间".to_string());
     }
     if p.inventory_scale_bps < 0.0 {
         return Err("inventory_scale_bps 不能小于 0".to_string());
@@ -489,6 +457,44 @@ fn validate_legs(
 
 /// Create or replace one instance, after validation. The midline
 /// warning (midline 0 with non-zero fees) does not reject the save.
+/// Reject enabling a manual strategy whose `(account_id, symbol)` on either leg
+/// collides with another already-enabled strategy's active legs (I4).
+pub fn check_strategy_symbol_conflict(
+    existing: &[StrategyInstance],
+    target: &StrategyInstance,
+) -> Result<(), String> {
+    if !target.enabled || target.mode != "manual" {
+        return Ok(());
+    }
+    let target_legs = [
+        (&target.leg_a.account_id, &target.leg_a.symbol),
+        (&target.leg_b.account_id, &target.leg_b.symbol),
+    ];
+    for other in existing {
+        if other.id == target.id || !other.enabled {
+            continue;
+        }
+        if other.mode == "auto" && other.active_symbol.is_none() {
+            continue;
+        }
+        let other_legs = [
+            (&other.leg_a.account_id, &other.leg_a.symbol),
+            (&other.leg_b.account_id, &other.leg_b.symbol),
+        ];
+        for (acc, sym) in &target_legs {
+            if sym.is_empty() {
+                continue;
+            }
+            if other_legs.iter().any(|(oa, os)| oa == acc && os == sym) {
+                return Err(format!(
+                    "标的冲突：同一账户已存在启用中的策略占用 {sym}，请先停用冲突策略或更换标的"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn save_strategy(
     db: &DataEngine,
     sync: &SyncManager,
@@ -502,13 +508,18 @@ pub fn save_strategy(
     if mode != "manual" && mode != "auto" {
         return Err(format!("未知策略模式：{mode}（仅支持 manual 或 auto）"));
     }
+    let mut params = input.params;
+    if mode == "auto" {
+        params.leverage_a = 0.0;
+        params.leverage_b = 0.0;
+    }
     match input.kind.as_str() {
-        "spread" => validate_params(&input.params, &mode)?,
+        "spread" => validate_params(&params, &mode)?,
         "spread_instant" => {
             // The shared left-column fields (margin / leverage /
             // pairs / profit) live in `params` for both kinds; the
             // spread-only fields sit at their defaults for instant.
-            validate_params(&input.params, &mode)?;
+            validate_params(&params, &mode)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -530,8 +541,8 @@ pub fn save_strategy(
         }
         _ => (uuid::Uuid::new_v4().to_string(), now, None),
     };
-    let fees = input.params.effective_fee_a() + input.params.effective_fee_b();
-    let warning = if mode == "manual" && input.params.midline_bps == 0.0 && fees > 0.0 {
+    let fees = params.effective_fee_a() + params.effective_fee_b();
+    let warning = if mode == "manual" && params.midline_bps == 0.0 && fees > 0.0 {
         Some("midline 未标定，建议先录数据校准".to_string())
     } else {
         None
@@ -543,12 +554,13 @@ pub fn save_strategy(
         active_symbol: prev_active,
         leg_a: input.leg_a,
         leg_b: input.leg_b,
-        params: input.params,
+        params,
         instant_params: input.instant_params,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
     };
+    check_strategy_symbol_conflict(&list, &instance)?;
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
@@ -587,7 +599,7 @@ pub fn residual_position_warn(
     let net = signed(&inst.leg_a.account_id, &inst.leg_a.symbol)
         + signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
     let step = catalog
-        .search(&inst.leg_a.symbol, &[inst.leg_a.exchange_id.clone()])
+        .search(&inst.leg_a.symbol, std::slice::from_ref(&inst.leg_a.exchange_id))
         .into_iter()
         .find(|r| r.symbol == inst.leg_a.symbol)
         .and_then(|r| r.step_size)
@@ -645,28 +657,18 @@ pub fn disable_all_strategies_in_db(
 ) -> Result<usize, String> {
     let mut list = load_strategies(db)?;
     let mut count = 0usize;
-    let mut to_release = Vec::new();
     let mut owners = Vec::new();
     for inst in &mut list {
         if inst.enabled {
             inst.enabled = false;
             count += 1;
             owners.push(format!("strategy:{}", inst.id));
-            if !inst.leg_a.symbol.is_empty() {
-                to_release.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
-            }
-            if !inst.leg_b.symbol.is_empty() {
-                to_release.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
-            }
         }
     }
     if count > 0 {
         store_strategies(db, &list)?;
         for owner in owners {
             streams.release_all_for(&owner);
-        }
-        if !to_release.is_empty() {
-            streams.release_pinned(to_release);
         }
     }
     Ok(count)
@@ -680,6 +682,13 @@ pub fn set_strategy_enabled(
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
     let mut list = load_strategies(db)?;
+    let Some(mut candidate) = list.iter().find(|s| s.id == id).cloned() else {
+        return Err(format!("策略不存在：{id}"));
+    };
+    candidate.enabled = enabled;
+    if enabled {
+        check_strategy_symbol_conflict(&list, &candidate)?;
+    }
     let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
         return Err(format!("策略不存在：{id}"));
     };
@@ -706,16 +715,6 @@ pub fn delete_strategy(
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
     streams.release_all_for(&format!("strategy:{id}"));
-    streams.release_pinned(vec![
-        (
-            removed.leg_a.exchange_id.clone(),
-            removed.leg_a.symbol.clone(),
-        ),
-        (
-            removed.leg_b.exchange_id.clone(),
-            removed.leg_b.symbol.clone(),
-        ),
-    ]);
     streams.log("info", "strategy", format!("策略 {id} 已删除"));
     Ok(removed)
 }
@@ -805,15 +804,14 @@ mod tests {
         // One mutation per illegal parameter (fn pointers so the
         // cases share one type).
         type ParamCase = (fn(&mut SpreadParams), &'static str);
-        let cases: [ParamCase; 14] = [
+        let cases: [ParamCase; 10] = [
             (|p: &mut SpreadParams| p.upper_bps = 0.0, "upper 0"),
             (|p: &mut SpreadParams| p.lower_bps = -1.0, "lower -1"),
             (|p: &mut SpreadParams| p.persist_sec = -1.0, "persist -1"),
             (|p: &mut SpreadParams| p.take_fraction = 0.0, "take 0"),
             (|p: &mut SpreadParams| p.take_fraction = 1.5, "take 1.5"),
             (|p: &mut SpreadParams| p.fee_bps_a = -1.0, "fee -1"),
-            (|p: &mut SpreadParams| p.tp_bps = -1.0, "tp -1"),
-            (|p: &mut SpreadParams| p.sl_bps = -1.0, "sl -1"),
+
             (
                 |p: &mut SpreadParams| p.margin_per_leg_usd = 0.0,
                 "margin 0",
@@ -821,11 +819,7 @@ mod tests {
             (|p: &mut SpreadParams| p.leverage_a = 0.5, "lev A 0.5"),
             (|p: &mut SpreadParams| p.leverage_b = 0.0, "lev B 0"),
             (|p: &mut SpreadParams| p.pairs = 0.0, "pairs 0"),
-            (|p: &mut SpreadParams| p.profit_close_pct = 0.0, "close 0"),
-            (
-                |p: &mut SpreadParams| p.profit_close_pct = 101.0,
-                "close 101",
-            ),
+
         ];
         for (mutate, why) in cases {
             let mut input = testkit::input();
@@ -978,8 +972,8 @@ mod tests {
         store_strategies(&db, &[inst]).expect("store");
         let leg_a: (String, String) = ("hyperliquid".to_string(), "BTC".to_string());
         let leg_b: (String, String) = ("entropy".to_string(), "io:BTC".to_string());
-        streams.ensure_wanted(leg_a.clone());
-        streams.ensure_wanted(leg_b.clone());
+        streams.ensure_wanted_for("strategy:strat-del", vec![leg_a.clone()]);
+        streams.ensure_wanted_for("strategy:strat-del", vec![leg_b.clone()]);
         // The A leg is also on the Data page: its stream must survive.
         streams.set_wanted(vec![leg_a.clone()]);
         let removed = delete_strategy(&db, &streams, "strat-del").expect("delete");
@@ -1035,7 +1029,7 @@ mod tests {
         assert!((p.leverage_a - 1.0).abs() < 1e-12);
         assert!((p.leverage_b - 1.0).abs() < 1e-12);
         assert!((p.pairs - 1.0).abs() < 1e-12);
-        assert!((p.profit_close_pct - 100.0).abs() < 1e-12);
+
         // Migrated once: the stored JSON now carries the new fields.
         let again = load_strategies(&db).expect("load again");
         assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
@@ -1051,9 +1045,21 @@ mod tests {
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
         save_strategy(&db, &sync, testkit::input()).unwrap();
-        save_strategy(&db, &sync, testkit::instant_input()).unwrap();
+        let mut second = testkit::instant_input();
+        second.leg_a.symbol = "ETH".to_string();
+        second.leg_b.symbol = "io:ETH".to_string();
+        save_strategy(&db, &sync, second).unwrap();
         let disabled = disable_all_strategies_in_db(&db, &streams).unwrap();
         assert_eq!(disabled, 2);
         assert!(load_strategies(&db).unwrap().iter().all(|s| !s.enabled));
+    }
+
+    #[tokio::test]
+    async fn rejects_conflicting_enabled_symbol_on_same_account() {
+        let (db, _dir) = testkit::temp_db();
+        let sync = connected_sync(&db);
+        save_strategy(&db, &sync, testkit::input()).unwrap();
+        let err = save_strategy(&db, &sync, testkit::instant_input()).unwrap_err();
+        assert!(err.contains("标的冲突"), "unexpected error: {err}");
     }
 }

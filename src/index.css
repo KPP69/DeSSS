@@ -4,6 +4,14 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="warm"] {
+  color-scheme: light;
+}
+
 html,
 body,
 #root {
@@ -15,10 +23,16 @@ body {
   background: rgb(var(--ds-bg));
   color: rgb(var(--ds-text-1));
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  /* Comfortable long-session typography: base 14px, tables 13px, secondary >= 12px. */
   font-size: 14px;
   line-height: 1.5;
+  caret-color: rgb(var(--ds-accent));
+  text-underline-offset: 3px;
   -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgb(var(--ds-accent) / 0.28);
+  color: rgb(var(--ds-text-1));
 }
 
 .sw-warm-panel { background: rgb(var(--preview-warm-panel)); }
@@ -43,14 +57,50 @@ input[type="number"] {
   appearance: textfield;
 }
 
+/* Unified standard + WebKit scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ds-text-3) / 0.35) transparent;
+}
 *::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgb(var(--ds-text-3) / 0.4);
+  background: rgb(var(--ds-text-3) / 0.32);
   border-radius: 4px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ds-text-3) / 0.55);
 }
 *::-webkit-scrollbar-track {
   background: transparent;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Unified keyboard focus ring utility (keyboard focus-visible only). */
+.ds-focus-ring:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgb(var(--ds-panel)), 0 0 0 4px rgb(var(--ds-focus-ring) / 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="dark"] {
+    --ds-line: 72 84 104;
+    --ds-control-line: 118 134 156;
+  }
 }

@@ -49,23 +49,11 @@ pub(crate) fn eip712_digest(msg: &str) -> [u8; 32] {
     keccak256(&d)
 }
 
-/// Decode an agent private key (64 hex chars, optional 0x prefix).
-pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
-    let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-    let bytes =
-        hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
-    bytes
-        .try_into()
-        .map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())
-}
+pub use crate::core::signing::{decode_agent_secret, try_address_from_secret};
 
-/// Ethereum address of an agent private key (lowercase, no checksum).
+#[cfg(test)]
 pub fn address_from_secret(secret: &[u8; 32]) -> String {
-    let sk = k256::ecdsa::SigningKey::from_bytes((&secret[..]).into())
-        .expect("a validated 32-byte secret is a valid key");
-    let pt = sk.verifying_key().to_encoded_point(false);
-    let hash = keccak256(&pt.as_bytes()[1..]);
-    format!("0x{}", hex::encode(&hash[12..]))
+    try_address_from_secret(secret).expect("test secret must be valid secp256k1 scalar")
 }
 
 /// Sign a V3 parameter string with the agent private key.

@@ -23,6 +23,8 @@ import { useAccountStore } from "../store/useAccountStore";
 import { useVenueStore } from "../store/useVenueStore";
 import { toast } from "../store/useToastStore";
 
+const ALLOW_NEGATIVE_KEYS = new Set(["midlineBps"]);
+
 const parseNumbers = (
   values: Record<string, string>,
   keys: readonly string[],
@@ -41,7 +43,7 @@ const parseNumbers = (
       errors[k] = "必须是数字。";
       continue;
     }
-    if (n < 0) {
+    if (n < 0 && !ALLOW_NEGATIVE_KEYS.has(k)) {
       errors[k] = "不能为负数。";
       continue;
     }
@@ -110,36 +112,52 @@ export function useStrategies() {
       if (!sym) {
         errors.symbol = "请选择交易标的。";
       } else if (ranked !== null && !ranked.some((r) => r.baseSymbol === sym)) {
-        errors.symbol = "所选标的不在两所共同品种中。";
+        errors.symbol = "所选标的不在两所共同标的中。";
       }
     }
 
     const optionalSpreadDefaults: Record<string, number> = {
-      ...(isAuto ? { leverageA: 0, leverageB: 0 } : {}),
+      midlineBps: DEFAULT_PARAMS.midlineBps,
+      upperBps: DEFAULT_PARAMS.upperBps,
+      lowerBps: DEFAULT_PARAMS.lowerBps,
+      persistSec: DEFAULT_PARAMS.persistSec,
+      takeFraction: DEFAULT_PARAMS.takeFraction,
+      maxNotionalUsd: DEFAULT_PARAMS.maxNotionalUsd,
+      marginPerLegUsd: DEFAULT_PARAMS.marginPerLegUsd,
+      leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
+      leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
+      pairs: DEFAULT_PARAMS.pairs,
       maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
-      feeBpsA: 0,
-      feeBpsB: 0,
-      tpBps: 0,
-      slBps: 0,
-      profitTargetPct: 0,
-      inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 0,
-      inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.25,
-      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
-      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 25,
+      feeBpsA: DEFAULT_PARAMS.feeBpsA,
+      feeBpsB: DEFAULT_PARAMS.feeBpsB,
+
+      inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
+      inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
+      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 50,
+      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
       maxPositionBase: 0,
+      enterBps: DEFAULT_INSTANT_PARAMS.enterBps,
+      feeMakerBps: DEFAULT_INSTANT_PARAMS.feeMakerBps,
+      feeTakerBps: DEFAULT_INSTANT_PARAMS.feeTakerBps,
+      fillTimeoutMs: DEFAULT_INSTANT_PARAMS.fillTimeoutMs,
+      slippageBps: DEFAULT_INSTANT_PARAMS.slippageBps,
       longThresholdBps: DEFAULT_INSTANT_PARAMS.longThresholdBps ?? 0,
       shortThresholdBps: DEFAULT_INSTANT_PARAMS.shortThresholdBps ?? 0,
       cooldownSec: DEFAULT_INSTANT_PARAMS.cooldownSec ?? 0,
-      hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 25,
+      hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 20,
     };
     const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalSpreadDefaults) as Record<
       keyof SpreadParams,
       number
     >;
+    if (isAuto) {
+      parsed.leverageA = 0;
+      parsed.leverageB = 0;
+    }
     const parsedInstant = (
       isInstant
         ? parseNumbers(form.instantParams, INSTANT_PARAM_KEYS, errors, optionalInstantDefaults)
@@ -154,12 +172,7 @@ export function useStrategies() {
       if (parsed.leverageB !== undefined && parsed.leverageB < 1) errors.leverageB = "杠杆必须大于等于 1。";
     }
     if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对数必须大于等于 1。";
-    if (
-      parsed.profitClosePct !== undefined &&
-      (parsed.profitClosePct <= 0 || parsed.profitClosePct > 100)
-    ) {
-      errors.profitClosePct = "平仓比例必须在 (0, 100] 之间。";
-    }
+
     if (isInstant) {
       if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {
         errors.enterBps = "进场门槛必须大于 0。";
@@ -255,7 +268,13 @@ export function useStrategies() {
     setAnalyzingId(v.id);
     try {
       const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
-      return await api.analyzePremium(pairKey, 24, v.params.feeBpsA + v.params.feeBpsB);
+      const accA = accounts.find((a) => a.id === v.legA.accountId);
+      const accB = accounts.find((a) => a.id === v.legB.accountId);
+      const feesBps =
+        accA || accB
+          ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
+          : v.params.feeBpsA + v.params.feeBpsB;
+      return await api.analyzePremium(pairKey, 24, feesBps);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;

@@ -13,6 +13,8 @@ function makeAccount(id: string, exchangeId: string): AccountView {
     updatedAt: 1,
     status: "active",
     credentialConfigured: true,
+    makerFeePct: 0,
+    takerFeePct: 0,
   };
 }
 

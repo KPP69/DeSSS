@@ -44,7 +44,7 @@ pub(crate) fn build_trigger_params(
     tpsl: Option<&str>,
     is_market: bool,
 ) -> Result<String, VenueError> {
-    if !(trigger_px > 0.0) {
+    if !trigger_px.is_finite() || trigger_px <= 0.0 {
         return Err(VenueError::rejected("触发价必须大于 0".to_string()));
     }
     let is_tp = tpsl == Some("tp");
@@ -594,7 +594,6 @@ mod tests {
     }
 
     mod prop_tests {
-        use super::*;
         use proptest::prelude::*;
         use rust_decimal::Decimal;
 

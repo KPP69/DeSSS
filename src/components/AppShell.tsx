@@ -2,15 +2,15 @@ import React from "react";
 import Sidebar from "./Sidebar";
 import ConsoleDrawer from "./ConsoleDrawer";
 import Toast from "./Toast";
-import { Button } from "./ui";
+import { Button, Icon } from "./ui";
 import { useAppStore } from "../store/useAppStore";
 import { useConsoleStore } from "../store/useConsoleStore";
 import { useShellActions } from "../store/useShellActions";
 
 /**
  * Fixed three-zone shell shared by all 5 pages:
- * - Title bar (56px): page title left, Console button right
- * - Toolbar (48px): page-registered left/right controls (always aligned)
+ * - Title bar (48px): page title left, Console button right
+ * - Toolbar (44px): page-registered left/right controls (always aligned)
  * - Main: independently scrolling content area
  */
 export default function AppShell({
@@ -34,8 +34,8 @@ export default function AppShell({
     <div className="flex h-screen bg-ds-bg overflow-hidden">
       <Sidebar />
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="shrink-0 h-14 flex items-center justify-between px-5 border-b border-ds-line bg-ds-panel">
-          <h1 className="text-lg font-semibold text-ds-text-1">{title}</h1>
+        <header className="shrink-0 h-12 flex items-center justify-between px-5 border-b border-ds-line bg-ds-panel">
+          <h1 className="text-base font-semibold tracking-[-0.015em] text-ds-text-1">{title}</h1>
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"
@@ -43,9 +43,12 @@ export default function AppShell({
               onClick={() => setConsoleOpen(!consoleOpen)}
               className="relative"
             >
-              控制台
+              <span className="inline-flex items-center gap-1.5">
+                <Icon name="terminal" size={14} />
+                <span>控制台</span>
+              </span>
               {unreadErrors > 0 && (
-                <span className="ml-1.5 min-w-5 h-5 px-1 rounded-full bg-ds-down text-ds-down-contrast text-xs num inline-flex items-center justify-center">
+                <span className="ml-1.5 min-w-[18px] h-[18px] px-1 rounded-ds-pill bg-ds-down text-ds-down-contrast text-[11px] leading-none num inline-flex items-center justify-center">
                   {unreadErrors}
                 </span>
               )}
@@ -53,7 +56,7 @@ export default function AppShell({
           </div>
         </header>
         {hasToolbar && (
-          <div className="shrink-0 h-12 flex items-center justify-between gap-3 px-5 border-b border-ds-line bg-ds-bg">
+          <div className="shrink-0 h-11 flex items-center justify-between gap-3 px-5 border-b border-ds-line bg-ds-bg">
             <div className="flex items-center gap-2 min-w-0">{left}</div>
             <div className="flex items-center gap-2 shrink-0">{right}</div>
           </div>

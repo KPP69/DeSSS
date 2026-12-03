@@ -13,17 +13,24 @@
 /// `BTCUSDT`). `1000BONK`-style prefixes and FX pairs (`USDCAD`) are kept
 /// as-is — they are distinct listings.
 pub fn normalize_base_symbol(symbol: &str) -> String {
-    let mut s = symbol.trim().to_uppercase();
+    let trimmed = symbol.trim();
+    // Strip Lighter's lowercase `rh` prefix before uppercasing so real tickers
+    // like `RHM/USDC` are not truncated to `M` (N27).
+    let mut s = if let Some((head, tail)) = trimmed.split_once('/') {
+        if head.len() > 2 && head.starts_with("rh") {
+            format!("{}/{}", &head[2..], tail).to_uppercase()
+        } else {
+            trimmed.to_uppercase()
+        }
+    } else {
+        trimmed.to_uppercase()
+    };
     if let Some(rest) = s.strip_prefix("IO:") {
         s = rest.to_string();
     }
     // "NVDA/USDG" -> "NVDA"; "rhSPY/USDC" -> "SPY".
     let mut base = if let Some((head, _)) = s.split_once('/') {
-        let mut head = head.to_string();
-        if head.len() > 2 && head.starts_with("RH") {
-            head = head[2..].to_string();
-        }
-        head
+        head.to_string()
     } else {
         s.clone()
     };

@@ -1,0 +1,59 @@
+# DeSSS Rust 后端工程文档
+
+> 对应当前源码实现（Tauri v2 + Rust 2021 + Tokio + bundled SQLite `rusqlite` + `mimalloc` + `ring` TLS）。
+
+---
+
+## 一、核心设计原则与不变量
+
+1. **写路径单发铁律（At-Most-Once）**：
+   - 所有资金写操作（下单、撤单、调杠杆）唯一通过 `net::send_write` 发送（30s 超时，**绝不自动重试**）；超时/5xx/断连统一映射为 `VenueError::UnknownOutcome`，交 `OrderStore` `Unresolved` 对账裁决。
+   - 只读请求走 `net::send_read`；共享 HTTP 客户端启用 `tcp_nodelay(true)`、`tcp_keepalive(60s)`、`http2_keep_alive_interval(10s)`、`pool_idle_timeout(75s)`，且支持代理变更时热重置（`reset_http_client()`）。
+   - TLS 统一采用 `ring` + `webpki-roots`（`reqwest` 与 `tokio-tungstenite` 共享，无重复 `aws-lc-rs` 栈），WS 建连复用 `OnceLock<Arc<rustls::ClientConfig>>`。
+2. **全链路 `Decimal` 精确计算**：
+   - 价格/数量步长对齐统一在 `core/precision.rs` 使用 `rust_decimal::Decimal` + `checked_div` 完成：
+     - `is_flat(qty, step) = qty.abs() < (step * 0.5).max(1e-12)` 为全仓唯一空仓判定真源；
+     - `align_price_for_order_type` 严格区分方向：Taker（`ioc` / `market`）买向上 `ceil`、卖向下 `floor`（绝不抹掉保护滑点）；Maker（`limit` / `post_only`）买向下、卖向上。
+   - `venues::common::format_f64_decimal` 杜绝科学计数法（`1e-7`）与浮点尾差。
+3. **单一写管道与内联安全守卫**：
+   - 全部下单/撤单/孤腿平仓经 `execution::*` 进入 `OrderStore`，绝不绕过；无全局 `risk/` 模块，不可配置的硬安全不变量（`reduce_only` 豁免陈旧盘口、对齐后 `min_notional`、60s `Unresolved` 重复单门控）内联在 `execution/mod.rs`。
+4. **零死锁与低延迟内存架构**：
+   - 全局分配器使用 `mimalloc`；`[profile.release]` 启用 `opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`（保留 `panic = "unwind"` 以写出 `crash.log`）。
+   - 锁序严格无环：`RealtimeEngine`（`ui < pinned < tasks < last_update`）、`OrderStore`（`orders < unresolved_attempts`）。
+
+---
+
+## 二、核心模块与数据结构
+
+| 模块 | 路径 | 职责与关键优化 |
+|---|---|---|
+| **网络层** | `src-tauri/src/net/` | `mod.rs`（HTTP/2 长连接池 + `send_write`/`send_read`）、`ws.rs`（`OnceLock` TLS 缓存）、`proxy.rs`（Windows 注册表 `ProxyServer` 解析 + 热切换）。 |
+| **实时盘口** | `src-tauri/src/data_engine/realtime.rs` & `core/book.rs` | `pinned` 为 Owner 集合 `HashMap<StreamKey, HashSet<String>>`（幂等 pin/unpin，零泄漏）；首帧 `wait_for_first_frame` 走 `Notify`（<1ms）；`BookState` 过滤 `NaN`/非正价量、`f64::total_cmp` 全序、`Side::replace` 预排序快路径与 `Side::apply` `binary_search_by` 增量更新。 |
+| **事件总线** | `src-tauri/src/bus/mod.rs` & `commands/system.rs` | `latest_books` 采用 `RwLock<HashMap<(String, String), Arc<OrderBook>>>`，`get_book()` O(1) 零全表克隆；`spawn_bus_forwarder` 对 `market://book` 做 **33ms（30fps）Latest-Wins 合并**推前端，`order://update` / `account://live` / `app://log` / `catalog://updated` 即时推送。 |
+| **订单存储** | `src-tauri/src/store/orders.rs` | 写锁内强制 `OrderInfo::transition()` 保证终态不可逆；`oid_to_cloid` O(1) 索引、`has_active_for_origin` O(1) 在途检查（排除触发保护单与 `Unresolved`）、`order_notifiers` 按 `cloid` `Notify` 唤醒（使 Maker→Hedge 延迟 <0.1ms）；终态上限 500 条并同步驱逐 `self.fills`；D10 成交去重支持字符串 `(order_id, trade_id)` 与单调累计量 `note_applied_cum_fill`。 |
+| **市场与同步** | `src-tauri/src/market/` | `catalog.rs`（`get_exact` O(1) 查找、`rank_common_symbols`、10s 报价预热）、`sync.rs`（`get_live` O(1) 单账户读取、TOCTOU 互斥连接）、`reconcile.rs`（成交后 5s 宽限期防幽灵对冲）。 |
+| **优雅退出** | `src-tauri/src/core/types.rs` & `lib.rs` | `ShutdownBarrier` + RAII `InflightGuard`：`RunEvent::Exit` 先停新策略轮次、等待在途双腿/抢救协程排空（上限 7s）后再断开适配器与落盘。 |
+| **持久化与保险库** | `src-tauri/src/data_engine/mod.rs` & `vault/mod.rs` | SQLite WAL + `busy_timeout=5000` + `synchronous=NORMAL` + `foreign_keys=ON`；独立后台线程 `desss-order-history` 非阻塞落盘订单历史（`load_order_history` 带 `Flush` 屏障）；启动期 90 天清理异步执行。`VaultStore` 用 AES-256-GCM + 独立 `.tmp` 原子写入 + `Drop` 内存零化 + 损坏绝不覆盖原文件。 |
+
+---
+
+## 三、SQLite 表结构（`./data/desss.db`）
+
+| 表名 | 用途 | 保留策略 |
+|---|---|---|
+| `settings` | 策略配置 JSON、主题、杂项设置 | 永久 |
+| `accounts` | 账户元信息（凭证密文在 `vault.enc`） | 永久 |
+| `instruments` | 6 家交易所合约目录缓存 | 刷新覆写 |
+| `order_history` | 历史订单记录 | 90 天自动清理 |
+| `premium_minutes` | 价差分钟级快照（`INSERT OR REPLACE` 防时钟回拨冲突） | 90 天自动清理 |
+| `strategy_records` | 每轮策略完整平仓回合汇总（净收益/收益率/手续费/耗时/结束方式） | 90 天自动清理 |
+
+---
+
+## 四、测试与 CI 门禁
+
+GitHub Actions `.github/workflows/build.yml` 每次推送自动执行：
+1. `cargo check --all-targets`（编译全部库与测试）；
+2. `cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports`（零死代码与零无用导入门禁）；
+3. `cargo test`（350+ 单元测试 + 21 族 `proptest` 属性测试 + 纯 Rust L2 撮合状态机 `strategy/sim_props.rs`）；
+4. `build-windows`（产出无安装器便携目录 `DeSSS-windows-portable`）。

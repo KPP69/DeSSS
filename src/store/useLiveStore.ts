@@ -28,13 +28,14 @@ export function mergeBookUpdate(
 type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
-  /** Incremented on every `order://update` push so TradingPage refreshes immediately. */
-  ordersVersion: number;
-  lastOrderUpdate: OrderInfo | null;
+  /** Lossless FIFO queue of pushed `order://update` events (N10: prevents React batching from dropping back-to-back updates). */
+  orderUpdateQueue: OrderInfo[];
+  orderUpdateSeq: number;
   setLive: (a: AccountLive) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
+  drainOrderUpdates: () => OrderInfo[];
 };
 
 export const useLiveStore = create<S>((set) => {
@@ -56,8 +57,9 @@ export const useLiveStore = create<S>((set) => {
   return {
     live: {},
     books: {},
-    ordersVersion: 0,
-    lastOrderUpdate: null,
+
+    orderUpdateQueue: [],
+    orderUpdateSeq: 0,
     setLive: (a) => set((s) => ({ live: { ...s.live, [a.accountId]: a } })),
     removeLive: (accountId) =>
       set((s) => {
@@ -71,6 +73,18 @@ export const useLiveStore = create<S>((set) => {
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
     pushOrderUpdate: (o) =>
-      set((s) => ({ ordersVersion: s.ordersVersion + 1, lastOrderUpdate: o })),
+      set((s) => ({
+        orderUpdateQueue: [...s.orderUpdateQueue, o],
+        orderUpdateSeq: s.orderUpdateSeq + 1,
+      })),
+    drainOrderUpdates: () => {
+      let drained: OrderInfo[] = [];
+      set((s) => {
+        if (s.orderUpdateQueue.length === 0) return s;
+        drained = s.orderUpdateQueue;
+        return { orderUpdateQueue: [] };
+      });
+      return drained;
+    },
   };
 });

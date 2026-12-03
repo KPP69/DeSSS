@@ -27,6 +27,8 @@ pub struct AccountView {
     pub updated_at: i64,
     pub status: String,
     pub credential_configured: bool,
+    pub maker_fee_pct: f64,
+    pub taker_fee_pct: f64,
 }
 
 impl From<&AccountRow> for AccountView {
@@ -40,6 +42,8 @@ impl From<&AccountRow> for AccountView {
             updated_at: row.updated_at,
             status: row.status.clone(),
             credential_configured: row.credential_configured,
+            maker_fee_pct: row.maker_fee_pct,
+            taker_fee_pct: row.taker_fee_pct,
         }
     }
 }
@@ -108,6 +112,13 @@ pub fn validate_credentials(
     v.validate_credentials(creds)
 }
 
+fn validate_fee_pct(value: f64, field_label: &str) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 || value > 10.0 {
+        return Err(format!("{field_label} 必须在 0% 到 10% 之间"));
+    }
+    Ok(value)
+}
+
 fn validate_label(label: &str) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() {
@@ -149,8 +160,12 @@ pub fn create_account(
     label: &str,
     exchange_id: &str,
     credentials: Map<String, Value>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
     let label = validate_label(label)?;
+    let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率")?;
+    let taker_fee_pct = validate_fee_pct(taker_fee_pct.unwrap_or(0.0), "Taker 费率")?;
     if crate::venues::all()
         .iter()
         .find(|v| v.id() == exchange_id)
@@ -175,6 +190,8 @@ pub fn create_account(
         updated_at: now,
         status: "configured".to_string(),
         credential_configured: true,
+        maker_fee_pct,
+        taker_fee_pct,
     };
     if let Err(e) = db.insert_account(&row) {
         return Err(with_rollback_error(e, vault.remove(&id).map(|_| ())));
@@ -182,6 +199,7 @@ pub fn create_account(
     Ok(AccountView::from(&row))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_account(
     db: &DataEngine,
     vault: &VaultStore,
@@ -189,6 +207,8 @@ pub fn update_account(
     label: &str,
     exchange_id: &str,
     credentials: Option<Map<String, Value>>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
     let existing = db
         .get_account(id)?
@@ -202,11 +222,15 @@ pub fn update_account(
         );
     }
     let label = validate_label(label)?;
+    let maker_fee_pct =
+        validate_fee_pct(maker_fee_pct.unwrap_or(existing.maker_fee_pct), "Maker 费率")?;
+    let taker_fee_pct =
+        validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率")?;
     let now = now_ms();
 
     let replacing = credentials
         .as_ref()
-        .map(|c| has_new_credentials(c))
+        .map(has_new_credentials)
         .unwrap_or(false);
 
     if replacing {
@@ -216,7 +240,9 @@ pub fn update_account(
         vault
             .set(id, Value::Object(creds))
             .map_err(|e| format!("保存凭证失败：{e}"))?;
-        if let Err(e) = db.update_account_meta(id, &label, &masked, true, now) {
+        if let Err(e) =
+            db.update_account_meta(id, &label, &masked, true, maker_fee_pct, taker_fee_pct, now)
+        {
             // Roll the vault back to the previous credentials.
             let rollback = match old_creds {
                 Some(old) => vault.set(id, old),
@@ -228,6 +254,8 @@ pub fn update_account(
         view.label = label;
         view.masked_identifier = masked;
         view.credential_configured = true;
+        view.maker_fee_pct = maker_fee_pct;
+        view.taker_fee_pct = taker_fee_pct;
         view.updated_at = now;
         Ok(view)
     } else {
@@ -237,10 +265,14 @@ pub fn update_account(
             &label,
             &existing.masked_identifier,
             existing.credential_configured,
+            maker_fee_pct,
+            taker_fee_pct,
             now,
         )?;
         let mut view = AccountView::from(&existing);
         view.label = label;
+        view.maker_fee_pct = maker_fee_pct;
+        view.taker_fee_pct = taker_fee_pct;
         view.updated_at = now;
         Ok(view)
     }
@@ -309,7 +341,7 @@ mod tests {
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
         let view =
-            create_account(&db, &vault, "Main HL", "hyperliquid", hl_creds()).expect("create");
+            create_account(&db, &vault, "Main HL", "hyperliquid", hl_creds(), Some(0.01), Some(0.025)).expect("create");
         assert!(view.credential_configured);
         assert!(view.masked_identifier.contains('…'));
         assert!(!view.masked_identifier.contains("deadbeef"));
@@ -327,8 +359,8 @@ mod tests {
     #[test]
     fn exchange_change_is_rejected_by_the_backend() {
         let (db, vault) = setup("lock");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
-        let err = update_account(&db, &vault, &view.id, "A", "lighter", None)
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
+        let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
             .expect_err("must reject exchange change");
         assert!(err.contains("cannot be changed"));
         // And the stored row is untouched.
@@ -339,13 +371,13 @@ mod tests {
     #[test]
     fn empty_credentials_on_update_keep_the_old_ones() {
         let (db, vault) = setup("keep");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let before = vault.get(&view.id);
         let empty = serde_json::json!({"wallet_address": "", "agent_private_key": ""})
             .as_object()
             .unwrap()
             .clone();
-        update_account(&db, &vault, &view.id, "Renamed", "hyperliquid", Some(empty))
+        update_account(&db, &vault, &view.id, "Renamed", "hyperliquid", Some(empty), Some(0.02), Some(0.05))
             .expect("update");
         assert_eq!(vault.get(&view.id), before);
         let row = db.get_account(&view.id).unwrap().unwrap();
@@ -355,13 +387,13 @@ mod tests {
     #[test]
     fn new_credentials_replace_the_old_ones() {
         let (db, vault) = setup("replace");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let mut new_creds = hl_creds();
         new_creds.insert(
             "agent_private_key".to_string(),
             Value::String("0xnewkey".to_string()),
         );
-        update_account(&db, &vault, &view.id, "A", "hyperliquid", Some(new_creds)).expect("update");
+        update_account(&db, &vault, &view.id, "A", "hyperliquid", Some(new_creds), None, None).expect("update");
         let stored = vault.get(&view.id).unwrap();
         assert_eq!(
             stored["agent_private_key"],
@@ -374,7 +406,7 @@ mod tests {
         let paths = temp_paths("delete");
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         delete_account(&db, &vault, &view.id).expect("delete");
         assert!(db.get_account(&view.id).unwrap().is_none());
         assert!(!vault.has(&view.id));
@@ -444,7 +476,7 @@ mod tests {
         let paths = temp_paths("no-secrets");
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
-        create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         drop(db);
         let raw = std::fs::read(&paths.db_path).unwrap();
         let text = String::from_utf8_lossy(&raw);

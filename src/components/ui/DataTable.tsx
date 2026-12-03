@@ -1,11 +1,18 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import PageState from "../PageState";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
 const ROW_ESTIMATE = 36;
+
+export type ColAlign = "left" | "right" | "center";
+
+const ALIGN_CLS: Record<ColAlign, string> = {
+  left: "text-left",
+  right: "text-right",
+  center: "text-center",
+};
 
 function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
   if (!React.isValidElement(node)) return node;
@@ -35,6 +42,7 @@ export default function DataTable({
   minWidth = 680,
   children,
   colWidths,
+  colAligns,
   onRowClick,
   onRowKeyDown,
 }: {
@@ -44,6 +52,7 @@ export default function DataTable({
   minWidth?: number;
   children?: React.ReactNode;
   colWidths?: (number | string)[];
+  colAligns?: ColAlign[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
@@ -52,6 +61,7 @@ export default function DataTable({
   const count = isRowsPath ? rows.length : childArray!.length;
   const isEmpty = count === 0;
   const virtualized = count > VIRTUAL_THRESHOLD;
+  const interactive = Boolean(onRowClick || onRowKeyDown);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
@@ -75,21 +85,27 @@ export default function DataTable({
       : computeWindow(count, heightAt, scrollTop, viewportH, OVERSCAN)
     : null;
 
+  const alignCls = (idx: number) => ALIGN_CLS[colAligns?.[idx] ?? "left"];
+
   const renderedGroups: React.ReactNode[] = isRowsPath
     ? (win ? rows.slice(win.start, win.end) : rows).map((cells, k) => {
         const absIndex = win ? win.start + k : k;
         return (
           <tr
             key={absIndex}
-            tabIndex={0}
+            tabIndex={interactive ? 0 : undefined}
             onClick={onRowClick ? () => onRowClick(absIndex) : undefined}
             onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(absIndex, e) : undefined}
-            className="h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors"
+            className={`h-9 border-t border-ds-line hover:bg-ds-hover transition-colors ${
+              interactive
+                ? "cursor-pointer active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none"
+                : ""
+            }`}
           >
             {cells.map((cell, j) => (
               <td
                 key={j}
-                className="text-left px-2.5 py-2 text-[13px] text-ds-text-1"
+                className={`${alignCls(j)} px-2.5 py-2 text-[13px] text-ds-text-1`}
               >
                 {cell}
               </td>
@@ -150,7 +166,7 @@ export default function DataTable({
     <div
       ref={virtualized ? scrollRef : undefined}
       onScroll={virtualized ? onScroll : undefined}
-      className={`bg-ds-panel border border-ds-line rounded-[10px] shadow-card overflow-x-auto ${
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto ${
         virtualized ? "max-h-[560px] overflow-y-auto" : ""
       }`}
     >
@@ -163,12 +179,12 @@ export default function DataTable({
           </colgroup>
         )}
         <thead>
-          <tr className="border-b border-ds-line-strong">
+          <tr className="border-b border-ds-line bg-ds-panel-2/60">
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`text-left font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs ${
-                  virtualized ? "sticky top-0 bg-ds-panel z-10" : ""
+                className={`${alignCls(i)} font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
+                  virtualized ? "sticky top-0 bg-ds-panel-2 z-ds-sticky" : ""
                 }`}
               >
                 {h}
@@ -190,8 +206,8 @@ export default function DataTable({
           )}
           {isEmpty && (
             <tr className="border-t border-ds-line">
-              <td colSpan={headers.length} className="px-4 py-4">
-                <PageState empty>{emptyText ?? "暂无数据"}</PageState>
+              <td colSpan={headers.length} className="py-10 px-4 text-center text-[13px] text-ds-text-3">
+                {emptyText ?? "暂无数据"}
               </td>
             </tr>
           )}
@@ -204,5 +220,5 @@ export default function DataTable({
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
 export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactRight = "num text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-right px-2.5 py-2 text-[13px] text-ds-text-1";
 export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

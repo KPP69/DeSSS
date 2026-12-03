@@ -98,14 +98,27 @@ impl Side {
     }
 }
 
+/// Synchronization state of a local order book (N2): deltas arriving before
+/// the initial snapshot or after `clear()` are discarded instead of creating
+/// a fake single-level book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    AwaitingSnapshot,
+    Synced { last_nonce: Option<u64> },
+}
+
 /// Local order book for one market.
 #[derive(Clone, Debug)]
 pub struct BookState {
     bids: Side,
     asks: Side,
-    /// Nonce of the last accepted frame (Lighter continuity). None until
-    /// the first snapshot arrives.
-    last_nonce: Option<u64>,
+    sync: SyncState,
+}
+
+impl Default for BookState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BookState {
@@ -113,14 +126,18 @@ impl BookState {
         Self {
             bids: Side::new(true),
             asks: Side::new(false),
-            last_nonce: None,
+            sync: SyncState::AwaitingSnapshot,
         }
     }
 
     pub fn clear(&mut self) {
         self.bids.levels.clear();
         self.asks.levels.clear();
-        self.last_nonce = None;
+        self.sync = SyncState::AwaitingSnapshot;
+    }
+
+    pub fn is_synced(&self) -> bool {
+        matches!(self.sync, SyncState::Synced { .. })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -131,13 +148,14 @@ impl BookState {
     pub fn apply_snapshot(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
         self.bids.replace(bids);
         self.asks.replace(asks);
-        self.last_nonce = None;
+        self.sync = SyncState::Synced { last_nonce: None };
     }
 
     /// Incremental frame (Lighter order_book). Continuity is checked with
     /// `begin_nonce` only: it must equal the previous frame's `nonce`.
-    /// A mismatch means the stream has a gap and the caller must clear +
-    /// resubscribe for a fresh snapshot.
+    /// While `AwaitingSnapshot`, deltas are silently discarded without mutating
+    /// the book. A mismatch while synced returns `Err(BookGap)` so the caller
+    /// clears and resubscribes for a fresh snapshot.
     pub fn apply_delta(
         &mut self,
         bids: &[(f64, f64)],
@@ -145,7 +163,11 @@ impl BookState {
         begin_nonce: Option<u64>,
         nonce: Option<u64>,
     ) -> Result<(), BookGap> {
-        if let (Some(begin), Some(prev)) = (begin_nonce, self.last_nonce) {
+        let last_nonce = match self.sync {
+            SyncState::AwaitingSnapshot => return Ok(()),
+            SyncState::Synced { last_nonce } => last_nonce,
+        };
+        if let (Some(begin), Some(prev)) = (begin_nonce, last_nonce) {
             if begin != prev {
                 return Err(BookGap {
                     expected: prev,
@@ -156,7 +178,7 @@ impl BookState {
         self.bids.apply(bids);
         self.asks.apply(asks);
         if nonce.is_some() {
-            self.last_nonce = nonce;
+            self.sync = SyncState::Synced { last_nonce: nonce };
         }
         Ok(())
     }
@@ -171,7 +193,7 @@ impl BookState {
     ) {
         self.bids.replace(bids);
         self.asks.replace(asks);
-        self.last_nonce = nonce;
+        self.sync = SyncState::Synced { last_nonce: nonce };
     }
 
     pub fn to_book(&self, adapter_id: &str, symbol: &str, depth: usize, ts: i64) -> OrderBook {

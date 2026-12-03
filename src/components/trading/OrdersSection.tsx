@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, EmptyState, Tooltip } from "../ui";
+import { Badge, Button, ConfirmDialog, DataTable, EmptyState, SymbolLabel, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
-import { fmtClock, fmtPrice, fmtQty } from "../../lib/format";
+import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
 import { originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
 
@@ -26,9 +26,7 @@ export function AccountCell({
 }
 
 export default function OrdersSection({
-  mode,
   openOrders,
-  records,
   tradeAccounts,
   loading,
   error,
@@ -39,9 +37,7 @@ export default function OrdersSection({
   onCancel,
   cancelResult,
 }: {
-  mode: "open" | "records";
   openOrders: OrderInfo[];
-  records: OrderInfo[];
   tradeAccounts: AccountView[];
   loading: boolean;
   error: string | null;
@@ -55,12 +51,12 @@ export default function OrdersSection({
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
 
   if (loading) {
-    return <PageState loading loadingText={mode === "open" ? "加载委托挂单…" : "加载订单记录…"} />;
+    return <PageState loading loadingText="加载委托挂单…" />;
   }
   if (error) {
     return (
       <PageState
-        error={`${mode === "open" ? "委托" : "订单记录"}加载失败：${error}`}
+        error={`委托加载失败：${error}`}
         onRetry={onRetry}
       />
     );
@@ -68,19 +64,19 @@ export default function OrdersSection({
 
   return (
     <div>
-      {mode === "open" && (
-        <>
+      <>
           {tradeAccounts.length === 0 ? (
             <EmptyState>还没有可交易账户 — 先在账户中心添加并连接。</EmptyState>
           ) : openOrders.length === 0 ? (
             <EmptyState>当前无活动委托挂单。</EmptyState>
           ) : (
             <DataTable
-              headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "状态", "来源", "操作"]}
-              minWidth={840}
-              colWidths={["10%", "18%", "10%", "7%", "10%", "11%", "10%", "12%", "12%"]}
+              headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
+              minWidth={860}
+              colWidths={["12%", "17%", "11%", "7%", "10%", "11%", "10%", "12%", "10%"]}
+              colAligns={["left", "left", "left", "left", "right", "right", "left", "left", "right"]}
               rows={openOrders.map((o) => [
-                <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
+                <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
                 <AccountCell
                   key="a"
                   accountId={o.accountId}
@@ -88,12 +84,12 @@ export default function OrdersSection({
                   labelOf={labelOf}
                   venueName={venueName}
                 />,
-                <span key="s" className="block truncate num">{displaySymbol(o.symbol)}</span>,
+                <SymbolLabel key="s" symbol={o.symbol} exchangeId={o.exchangeId} />,
                 <span key="d" className="whitespace-nowrap">
                   <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
                 </span>,
                 <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
-                <span key="p" className="num whitespace-nowrap">{fmtPrice(o.price)}</span>,
+                <span key="p" className="num whitespace-nowrap pr-2">{fmtPrice(o.price)}</span>,
                 <span key="st" className="whitespace-nowrap">
                   <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
                 </span>,
@@ -125,48 +121,7 @@ export default function OrdersSection({
               {cancelResult.error && <span className="text-ds-warn">{cancelResult.error}</span>}
             </div>
           )}
-        </>
-      )}
-
-      {mode === "records" && (
-        records.length === 0 ? (
-          <EmptyState>暂无订单记录 — 下单、撤单的结果（成功 / 失败 / 未确认）会记录在这里。</EmptyState>
-        ) : (
-          <DataTable
-            headers={["时间", "账户 · 交易所", "交易对", "方向", "数量 / 已成交", "价格", "状态", "来源", "说明"]}
-            minWidth={840}
-            colWidths={["9%", "18%", "9%", "7%", "14%", "10%", "10%", "10%", "13%"]}
-            rows={records.map((o) => [
-              <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
-              <AccountCell
-                key="a"
-                accountId={o.accountId}
-                exchangeId={o.exchangeId}
-                labelOf={labelOf}
-                venueName={venueName}
-              />,
-              <span key="s" className="block truncate num">{displaySymbol(o.symbol)}</span>,
-              <span key="d" className="whitespace-nowrap">
-                <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
-              </span>,
-              <span key="q" className="num whitespace-nowrap">
-                <span className="block">{fmtQty(o.quantity)}</span>
-                <span className="block text-xs text-ds-text-2">
-                  {o.filledQuantity > 0
-                    ? `已成交 ${fmtQty(o.filledQuantity)}${o.averageFillPrice != null ? ` @ ${fmtPrice(o.averageFillPrice)}` : ""}`
-                    : "—"}
-                </span>
-              </span>,
-              <span key="p" className="num whitespace-nowrap">{fmtPrice(o.price)}</span>,
-              <span key="st" className="whitespace-nowrap">
-                <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
-              </span>,
-              <span key="o" className="block truncate">{originLabel(o.origin)}</span>,
-              <span key="e" className="block truncate text-ds-text-2">{o.error ?? ""}</span>,
-            ])}
-          />
-        )
-      )}
+      </>
 
       <ConfirmDialog
         open={pendingCancel != null}

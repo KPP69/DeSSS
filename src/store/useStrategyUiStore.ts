@@ -36,25 +36,10 @@ const toStrings = <T extends Record<string, number | undefined>>(p: T): Record<k
     Object.entries(p).map(([k, v]) => [k, v == null ? "" : String(v)]),
   ) as Record<keyof T, string>;
 
-const ADVANCED_SPREAD_KEYS: (keyof SpreadParams)[] = [
-  "inventoryScaleBps",
-  "inventoryFloorFrac",
-  "legSlippageBps",
-  "hedgeSlippageBps",
-  "cooldownSec",
-];
-const ADVANCED_INSTANT_KEYS: (keyof InstantParams)[] = [
-  "longThresholdBps",
-  "shortThresholdBps",
-  "cooldownSec",
-  "hedgeSlippageBps",
-];
+const toBlankStrings = <T extends Record<string, number | undefined>>(p: T): Record<keyof T, string> =>
+  Object.fromEntries(Object.keys(p).map((k) => [k, ""])) as Record<keyof T, string>;
 
 function makeBlankDraft(exA: string, exB: string): StrategyDraft {
-  const params = toStrings(DEFAULT_PARAMS);
-  for (const k of ADVANCED_SPREAD_KEYS) params[k] = "";
-  const instantParams = toStrings(DEFAULT_INSTANT_PARAMS);
-  for (const k of ADVANCED_INSTANT_KEYS) instantParams[k] = "";
   return {
     mode: "manual",
     exA,
@@ -62,9 +47,9 @@ function makeBlankDraft(exA: string, exB: string): StrategyDraft {
     exB,
     accB: "",
     symbol: "",
-    leverage: String(DEFAULT_PARAMS.leverageA),
-    params,
-    instantParams,
+    leverage: "",
+    params: toBlankStrings(DEFAULT_PARAMS),
+    instantParams: toBlankStrings(DEFAULT_INSTANT_PARAMS),
     enabled: true,
     recordOnly: false,
   };
@@ -75,15 +60,9 @@ function makeEditDraft(
   override?: Partial<Record<keyof SpreadParams, string>>,
 ): StrategyDraft {
   const merged = { ...toStrings({ ...DEFAULT_PARAMS, ...v.params }), ...override };
-  for (const k of ADVANCED_SPREAD_KEYS) {
-    if (v.params[k] == null) merged[k] = "";
-  }
   const instantParams = v.instantParams
     ? toStrings({ ...DEFAULT_INSTANT_PARAMS, ...v.instantParams })
-    : toStrings(DEFAULT_INSTANT_PARAMS);
-  for (const k of ADVANCED_INSTANT_KEYS) {
-    if (!v.instantParams || v.instantParams[k] == null) instantParams[k] = "";
-  }
+    : toBlankStrings(DEFAULT_INSTANT_PARAMS);
   const levNum = v.params.leverageA || v.params.leverageB || 0;
   return {
     mode: v.mode ?? "manual",
@@ -92,7 +71,7 @@ function makeEditDraft(
     exB: v.legB.exchangeId,
     accB: v.legB.accountId,
     symbol: v.legA.symbol ? displaySymbol(v.legA.symbol) : "",
-    leverage: v.mode === "auto" && levNum === 0 ? "" : String(levNum || 1),
+    leverage: v.mode === "auto" ? "" : String(levNum || 1),
     params: merged,
     instantParams,
     enabled: v.enabled,

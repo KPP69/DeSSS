@@ -84,10 +84,6 @@ pub fn set_strategy_enabled(
             state.bus.log("warn", "strategy", w);
         }
         state.streams.release_all_for(&format!("strategy:{id}"));
-        state.streams.release_pinned(vec![
-            (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
-            (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
-        ]);
     }
     Ok(inst)
 }
@@ -128,7 +124,15 @@ pub async fn close_strategy_positions(
         catalog: state.catalog.clone(),
         bus: state.bus.clone(),
     };
-    crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id).await
+    let res =
+        crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id)
+            .await;
+    if res.is_ok() {
+        if let Ok(mut rounds) = state.open_rounds.lock() {
+            rounds.remove(&strategy_id);
+        }
+    }
+    res
 }
 
 /// Mean-reversion calibration: analyze one pair's recorded premium

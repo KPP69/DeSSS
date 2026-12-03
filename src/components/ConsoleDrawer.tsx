@@ -39,7 +39,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="fixed inset-x-0 bottom-0 z-40 flex flex-col bg-ds-panel border-t border-ds-line shadow-lg"
+      className="fixed inset-x-0 bottom-0 z-ds-drawer flex flex-col bg-ds-panel border-t border-ds-line shadow-ds-popover"
       style={{ height: 300 }}
     >
       <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-ds-line">

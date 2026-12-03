@@ -16,7 +16,7 @@ pub fn stream_plan(symbol: &str) -> StreamPlan {
         subscribe: Some(
             serde_json::json!({
                 "method": "subscribe",
-                "subscription": { "type": "l2Book", "coin": symbol }
+                "subscription": { "type": "l2Book", "coin": symbol, "fast": true }
             })
             .to_string(),
         ),
@@ -25,7 +25,9 @@ pub fn stream_plan(symbol: &str) -> StreamPlan {
 
 /// Hyperliquid `l2Book` frame: `data.levels` is `[bids, asks]`, each
 /// level `{"px", "sz", "n"}`. Returns `(bids, asks)` as float pairs.
-pub fn parse_hl_l2book(v: &serde_json::Value) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+pub type HlL2Sides = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+pub fn parse_hl_l2book(v: &serde_json::Value) -> Option<HlL2Sides> {
     let data = v.get("data")?;
     let levels = data.get("levels")?.as_array()?;
     if levels.len() < 2 {

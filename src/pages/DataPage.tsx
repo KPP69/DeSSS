@@ -2,10 +2,13 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import {
   Button,
   DataTable,
+  Icon,
   Input,
   MultiSelectDropdown,
   RefreshButton,
   SplitPair,
+  SymbolLabel,
+  TableSkeleton,
   Tooltip,
   tdClsCompactLeft,
   tdClsCompactRight,
@@ -22,7 +25,7 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const COL_WIDTHS = ["13%", "16%", "14%", "24%", "21%", "12%"];
+const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -105,7 +108,7 @@ const MarketBookCells = React.memo(function MarketBookCells({
       <td className={`${tdClsCompactRight} whitespace-nowrap`}>
         {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
       </td>
-      <td className="px-2.5 py-2 text-[13px] whitespace-nowrap">
+      <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
         {bidPx != null || askPx != null ? (
           <SplitPair
             left={fmtPrice(bidPx, tickSize)}
@@ -230,8 +233,12 @@ function marketRowNodes({
         >
           <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
           <td className={tdClsCompactLeft}>
-            <Tooltip content={displaySymbol(m.symbol)}>
-              <span className="block truncate num">{displaySymbol(m.symbol)}</span>
+            <Tooltip content={m.symbol}>
+              <SymbolLabel
+                symbol={m.symbol}
+                exchangeId={m.exchangeId}
+                settlementCurrency={m.settlementCurrency}
+              />
             </Tooltip>
           </td>
           <MarketBookCells
@@ -241,19 +248,21 @@ function marketRowNodes({
             fallbackAsk={m.askPx}
             tickSize={m.tickSize}
           />
-          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+          <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
             {m.funding1h != null || m.fundingApr != null ? (
-              <>
-                <span className={rateCls}>
-                  {m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
-                </span>
-                {" / "}
-                <span className={aprCls}>
-                  {m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
-                </span>
-              </>
+              <SplitPair
+                left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
+                right={m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
+                leftClassName={rateCls}
+                rightClassName={aprCls}
+              />
             ) : (
-              <span className="text-ds-text-3">—</span>
+              <SplitPair
+                left="—"
+                right="—"
+                leftClassName="text-ds-text-3"
+                rightClassName="text-ds-text-3"
+              />
             )}
           </td>
           <td className={`${tdClsCompactRight} whitespace-nowrap`}>
@@ -310,16 +319,25 @@ export default function DataPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchGen, priceSort]);
 
-  // C31: If initial lock ran on cold start while all rows had missing prices (-1),
-  // automatically re-lock once as soon as real prices arrive on first quote hydration.
+  // C31 + N25: If initial lock ran on cold start while all rows had missing prices (-1),
+  // automatically re-lock once as soon as real prices arrive via REST or first WS book frame.
   useEffect(() => {
     if (!lockedWithoutPricesRef.current || results.length === 0) return;
-    const snapBooks = useLiveStore.getState().books;
-    if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
-      const { keys } = computeLockedOrder(results, snapBooks, priceSort);
-      lockedWithoutPricesRef.current = false;
-      setOrderedKeys(keys);
-    }
+    const tryRelock = (snapBooks: Record<string, import("../lib/types").OrderBook>) => {
+      if (!lockedWithoutPricesRef.current) return false;
+      if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
+        const { keys } = computeLockedOrder(results, snapBooks, priceSort);
+        lockedWithoutPricesRef.current = false;
+        setOrderedKeys(keys);
+        return true;
+      }
+      return false;
+    };
+    if (tryRelock(useLiveStore.getState().books)) return;
+    const unsub = useLiveStore.subscribe((s) => {
+      if (tryRelock(s.books)) unsub();
+    });
+    return unsub;
   }, [results, priceSort]);
 
   const orderedResults = useMemo(
@@ -362,15 +380,16 @@ export default function DataPage() {
 
   const headers: React.ReactNode[] = [
     "交易所",
-    "品种",
+    "标的",
     <Button
       key="price-sort"
       variant="ghost"
       size="sm"
       onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
-      className="!px-1 !py-0 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
+      className="!px-1 !py-0 inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
     >
-      标记价 {priceSort === "desc" ? "↓" : "↑"}
+      <span>标记价</span>
+      <Icon name={priceSort === "desc" ? "arrow-down" : "arrow-up"} size={12} />
     </Button>,
     "买/卖",
     "资金费 / 年化",
@@ -410,7 +429,7 @@ export default function DataPage() {
       {!searched && !searching ? (
         <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>
       ) : searching && results.length === 0 ? (
-        <PageState loading loadingText="搜索中…" />
+        <TableSkeleton rows={6} cols={6} colWidths={COL_WIDTHS} />
       ) : notReady ? (
         <PageState empty>目录未就绪，正在拉取…</PageState>
       ) : searchError ? (
@@ -419,7 +438,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} colAligns={["left", "left", "right", "right", "right", "right"]}>
             {marketRowNodes({
               rows: orderedResults,
               expandedKey,

@@ -1,16 +1,21 @@
 import React, { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
+import { pushEscape } from "../../lib/escapeStack";
 import Button from "./Button";
+import Icon from "./Icon";
 
-/** Module-level stack of open modal IDs so Escape closes only the top-most modal
- * and body scroll is restored only when the last modal closes. */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Module-level LIFO stack of open modal IDs so Escape & Tab focus-trap
+ * apply strictly to the top-most modal and body scroll restores on last close. */
 const openModalStack: number[] = [];
 let nextModalId = 1;
 let savedBodyOverflow: string | null = null;
 
 /**
- * Unified modal: dimmed backdrop, panel-2 container, independently
- * scrolling content (usable at the 960x640 minimum window size).
- * Overlay ds-overlay/50. Esc closes top-most modal, backdrop click closes.
+ * Portal-mounted Modal with LIFO Escape stack, full Tab/Shift+Tab Focus Trap,
+ * `z-ds-modal`, `rounded-ds-md`, and `shadow-ds-modal`.
  */
 export default function Modal({
   open,
@@ -27,7 +32,6 @@ export default function Modal({
   children: React.ReactNode;
   footer?: React.ReactNode;
   size?: "sm" | "md";
-  /** Explicit width overrides `size` (kept for existing callers). */
   widthClass?: string;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -44,16 +48,42 @@ export default function Modal({
     }
     openModalStack.push(id);
     prevFocus.current = document.activeElement;
-    dialogRef.current?.focus();
 
+    const dialog = dialogRef.current;
+    if (dialog) {
+      const firstFocusable = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (firstFocusable ?? dialog).focus();
+    }
+
+    const popEscape = pushEscape(() => onCloseRef.current());
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && openModalStack[openModalStack.length - 1] === id) {
-        e.stopPropagation();
-        onCloseRef.current();
+      if (openModalStack[openModalStack.length - 1] !== id) return;
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          dialogRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !dialogRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => {
+      popEscape();
       window.removeEventListener("keydown", onKey);
       const idx = openModalStack.lastIndexOf(id);
       if (idx >= 0) openModalStack.splice(idx, 1);
@@ -65,32 +95,37 @@ export default function Modal({
     };
   }, [open]);
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
   const width = widthClass ?? (size === "sm" ? "w-[420px]" : "w-[760px]");
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-ds-overlay/50 p-4"
+      className="fixed inset-0 z-ds-modal flex items-center justify-center bg-ds-overlay/55 p-4"
       onClick={onClose}
     >
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className={`bg-ds-panel-2 border border-ds-line rounded-[10px] ${width} max-w-[94vw] max-h-[90vh] flex flex-col shadow-2xl focus:outline-none`}
+        className={`bg-ds-panel-2 border border-ds-line-strong rounded-ds-md ${width} max-w-[94vw] max-h-[90vh] flex flex-col shadow-ds-modal focus:outline-none`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-4 shrink-0">
+        <div className="flex items-center justify-between px-6 py-3.5 border-b border-ds-line/70 shrink-0">
           <h2 className="text-base font-semibold text-ds-text-1">{title}</h2>
           <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭">
-            ×
+            <Icon name="close" size={14} />
           </Button>
         </div>
-        <div className="px-6 pb-4 overflow-y-auto min-h-0">{children}</div>
-        {footer && <div className="px-6 py-4 shrink-0 flex justify-end gap-3">{footer}</div>}
+        <div className="px-6 py-4 overflow-y-auto min-h-0">{children}</div>
+        {footer && (
+          <div className="px-6 py-3.5 border-t border-ds-line/70 shrink-0 flex justify-end gap-2.5">
+            {footer}
+          </div>
+        )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

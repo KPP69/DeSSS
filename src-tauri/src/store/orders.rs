@@ -54,6 +54,12 @@ pub struct OrderStore {
     bus: Option<EventBus>,
 }
 
+impl Default for OrderStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OrderStore {
     pub fn new() -> Self {
         Self {
@@ -87,9 +93,21 @@ impl OrderStore {
             }
             initial.insert(o.client_order_id.clone(), o);
         }
+        let mut initial_fills: HashMap<String, Vec<TradeInfo>> = HashMap::new();
+        for f in db.load_trade_fills(1000) {
+            let key = if f.client_order_id.is_empty() {
+                f.order_id.clone()
+            } else {
+                f.client_order_id.clone()
+            };
+            let entry = initial_fills.entry(key).or_default();
+            if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                entry.push(f);
+            }
+        }
         Self {
             orders: RwLock::new(initial),
-            fills: RwLock::new(HashMap::new()),
+            fills: RwLock::new(initial_fills),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
             applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
@@ -198,15 +216,22 @@ impl OrderStore {
     /// fill the WS already delivered (the frame can beat the HTTP
     /// response, so a time-0 record also matches any earlier copy).
     pub fn note_applied_fill(&self, account_id: &str, oid: u64, sz: f64, time: i64) -> bool {
-        let key = (oid, sz.to_bits(), time);
+        let sz_bits = sz.to_bits();
+        let key = (oid, sz_bits, time);
         let Ok(mut m) = self.applied_fills.lock() else {
             return false;
         };
         let set = m.entry(account_id.to_string()).or_default();
-        let seen = set.contains(&key)
-            || set.contains(&(oid, sz.to_bits(), 0))
-            || (time == 0 && set.iter().any(|(o, s, _)| *o == oid && *s == sz.to_bits()));
-        if seen {
+        if set.contains(&key) {
+            return false;
+        }
+        // N13: consume the time-0 placeholder when the real WS timestamp arrives
+        // so a second equal-size partial fill on the same order is not dropped.
+        if time != 0 && set.remove(&(oid, sz_bits, 0)) {
+            set.insert(key);
+            return false;
+        }
+        if time == 0 && set.iter().any(|(o, s, _)| *o == oid && *s == sz_bits) {
             return false;
         }
         set.insert(key);
@@ -341,6 +366,22 @@ impl OrderStore {
             .unwrap_or(false)
     }
 
+    /// Zero-clone hot-path check for the first fresh `Unresolved` order of
+    /// `origin` younger than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
+    pub fn fresh_unresolved_for_origin(
+        &self,
+        origin: &str,
+        now: i64,
+        gate_ms: i64,
+    ) -> Option<(String, u64)> {
+        let guard = self.orders.read().ok()?;
+        guard.values().find_map(|o| {
+            let age = now - o.updated_at;
+            (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
+                .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
+        })
+    }
+
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
         let mut out: Vec<OrderInfo> = self
@@ -376,8 +417,37 @@ impl OrderStore {
         if fills.is_empty() {
             return;
         }
+        let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        if let Some(db) = &self.db {
+            db.save_trade_fills(cloid, replace_local, &fills);
+        }
         if let Ok(mut m) = self.fills.write() {
             m.insert(cloid.to_string(), fills);
+        }
+    }
+
+    /// Record a synthetic fill from a synchronous `place_order` / `query_order`
+    /// response (for venues without a private userFills WS stream, or before WS
+    /// arrives). Prefixed with `local:`; automatically replaced if/when real
+    /// exchange fills arrive via `append_fills` or `record_fills`.
+    pub fn record_synthetic_fill(&self, cloid: &str, fill: TradeInfo) {
+        if fill.quantity <= 0.0 {
+            return;
+        }
+        let mut stored = false;
+        if let Ok(mut m) = self.fills.write() {
+            let entry = m.entry(cloid.to_string()).or_default();
+            if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
+                return;
+            }
+            entry.clear();
+            entry.push(fill.clone());
+            stored = true;
+        }
+        if stored {
+            if let Some(db) = &self.db {
+                db.save_trade_fills(cloid, true, &[fill]);
+            }
         }
     }
 
@@ -389,12 +459,23 @@ impl OrderStore {
         if fills.is_empty() {
             return;
         }
+        let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        let mut added = Vec::new();
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
+            if has_real {
+                entry.retain(|e| !e.trade_id.starts_with("local:"));
+            }
             for f in fills {
                 if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                    added.push(f.clone());
                     entry.push(f);
                 }
+            }
+        }
+        if !added.is_empty() {
+            if let Some(db) = &self.db {
+                db.save_trade_fills(cloid, has_real, &added);
             }
         }
     }
@@ -427,14 +508,23 @@ impl OrderStore {
         let mut live_oids: HashSet<&str> = HashSet::new();
         for o in exchange {
             live_oids.insert(o.order_id.as_str());
+            let mut unchanged = false;
             let row = if let Some(mut stored) = self.get_by_oid(&o.order_id) {
-                // The exchange says it is open; our record may be stale
-                // (e.g. a cancel that raced). Trust the exchange.
-                stored
-                    .transition(OrderStatus::Open, crate::core::util::now_ms())
-                    .ok();
-                stored.updated_at = crate::core::util::now_ms();
-                stored
+                if stored.status == OrderStatus::Open
+                    && stored.price == o.price
+                    && (stored.quantity - o.quantity).abs() < 1e-12
+                {
+                    unchanged = true;
+                    stored
+                } else {
+                    // The exchange says it is open; our record may be stale
+                    // (e.g. a cancel that raced). Trust the exchange.
+                    stored
+                        .transition(OrderStatus::Open, crate::core::util::now_ms())
+                        .ok();
+                    stored.updated_at = crate::core::util::now_ms();
+                    stored
+                }
             } else {
                 OrderInfo {
                     order_id: o.order_id.clone(),
@@ -464,7 +554,9 @@ impl OrderStore {
                     updated_at: o.ts,
                 }
             };
-            self.insert(row.clone());
+            if !unchanged {
+                self.insert(row.clone());
+            }
             live.push(row);
         }
         let missing: Vec<OrderInfo> = self
@@ -719,5 +811,45 @@ mod tests {
             capped.insert(sample_order(&cloid, OrderStatus::Filled, 1_000 + i as i64));
         }
         assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
+    }
+
+    #[test]
+    fn synthetic_fill_records_and_upgrades_cleanly_on_real_ws_fill() {
+        let store = OrderStore::new();
+        let synth = TradeInfo {
+            trade_id: "local:oid-1".to_string(),
+            exchange_id: "arcus".to_string(),
+            order_id: "oid-1".to_string(),
+            client_order_id: "cloid-1".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "SNDK-USD".to_string(),
+            side: "buy".to_string(),
+            price: 92.19,
+            quantity: 0.7259,
+            fee: None,
+            fee_currency: None,
+            timestamp: 1000,
+        };
+        store.record_synthetic_fill("cloid-1", synth.clone());
+        assert_eq!(store.list_fills().len(), 1);
+        assert_eq!(store.list_fills()[0].trade_id, "local:oid-1");
+
+        // Real exchange fill replaces the synthetic placeholder without duplicating.
+        let real = TradeInfo {
+            trade_id: "998877".to_string(),
+            fee: Some(0.02),
+            fee_currency: Some("USDC".to_string()),
+            ..synth.clone()
+        };
+        store.append_fills("cloid-1", vec![real]);
+        let fills = store.list_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, "998877");
+
+        // Late synthetic fill cannot overwrite real exchange fills.
+        store.record_synthetic_fill("cloid-1", synth);
+        let fills = store.list_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, "998877");
     }
 }

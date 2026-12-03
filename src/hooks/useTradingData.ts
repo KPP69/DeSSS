@@ -141,7 +141,7 @@ export function protectionFor(
 
 /** Close price: sell a long 20 bps under best bid, buy a short
  * 20 bps over best ask so IOC closes fill reliably on volatile books. */
-export function closePrice(position: PositionRow, book: OrderBook | undefined): number | null {
+export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook | undefined): number | null {
   if (!book) return null;
   if (position.side === "long") {
     const bid = book.bids[0]?.[0];
@@ -192,7 +192,7 @@ export function validateProtect(
 
 export function useTradingData() {
   const live = useLiveStore((s) => s.live);
-  const lastOrderUpdate = useLiveStore((s) => s.lastOrderUpdate);
+  const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
   const positions: PositionRow[] = Object.values(live).flatMap((a) =>
     a.positions.map((p) => ({ ...p, accountId: a.accountId, adapterId: a.adapterId, currency: a.currency })),
@@ -238,31 +238,37 @@ export function useTradingData() {
   // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!lastOrderUpdate) return;
-    const o = lastOrderUpdate;
+    const batch = useLiveStore.getState().drainOrderUpdates();
+    if (batch.length === 0) return;
     const keyOf = (x: OrderInfo) => x.orderId || x.clientOrderId;
-    const targetKey = keyOf(o);
-    const isActive =
-      o.status === "pending" ||
-      o.status === "submitted" ||
-      o.status === "open" ||
-      o.status === "partially_filled";
+    const isActiveStatus = (st: string) =>
+      st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
 
     setRecords((prev) => {
-      const idx = prev.findIndex((x) => keyOf(x) === targetKey);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = o;
-        return next;
+      let next = prev;
+      for (const o of batch) {
+        const k = keyOf(o);
+        const idx = next.findIndex((x) => keyOf(x) === k);
+        if (idx >= 0) {
+          if (next === prev) next = [...prev];
+          next[idx] = o;
+        } else {
+          next = [o, ...next];
+        }
       }
-      return [o, ...prev];
+      return next;
     });
     setOpenOrders((prev) => {
-      const filtered = prev.filter((x) => keyOf(x) !== targetKey);
-      return isActive ? [o, ...filtered] : filtered;
+      let next = prev;
+      for (const o of batch) {
+        const k = keyOf(o);
+        const filtered = next.filter((x) => keyOf(x) !== k);
+        next = isActiveStatus(o.status) ? [o, ...filtered] : filtered;
+      }
+      return next;
     });
 
-    if (o.status === "filled" || o.status === "partially_filled") {
+    if (batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
@@ -272,7 +278,7 @@ export function useTradingData() {
         ]).catch(() => {});
       }, 500);
     }
-  }, [lastOrderUpdate]);
+  }, [orderUpdateSeq]);
 
   useEffect(
     () => () => {
@@ -334,7 +340,7 @@ export function useTradingData() {
 
   // Position protection (PR-3.1.1): only exchanges whose backend
   // supports trading get the buttons.
-  const books = useLiveStore((s) => s.books);
+  // Read books on demand via getState() so TradingPage never re-renders at 4Hz.
   const positionKeys = positions
     .filter((p) => tradable.has(p.adapterId))
     .map((p) => `${p.adapterId}:${p.symbol}`)
@@ -399,7 +405,7 @@ export function useTradingData() {
   /** Build the close target from a position, or null (with a toast)
    * when the book isn't fresh enough to price the close. */
   const askClose = (p: PositionRow): CloseTarget | null => {
-    const price = closePrice(p, books[`${p.adapterId}:${p.symbol}`]);
+    const price = closePrice(p, useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`]);
     if (price == null) {
       toast.error("盘口未就绪，无法平仓");
       return null;
@@ -420,7 +426,6 @@ export function useTradingData() {
     records,
     fills,
     strategyRecords,
-    books,
     tradable,
     degraded: Object.values(live).some((a) => a.degraded),
     labelOf,

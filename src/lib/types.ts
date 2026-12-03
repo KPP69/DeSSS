@@ -10,6 +10,8 @@ export type AccountView = {
   updatedAt: number;
   status: string;
   credentialConfigured: boolean;
+  makerFeePct: number;
+  takerFeePct: number;
 };
 
 /** Credential values keyed by the field keys of the backend venue
@@ -223,18 +225,14 @@ export type SpreadParams = {
   maxNotionalUsd: number;
   feeBpsA: number;
   feeBpsB: number;
-  tpBps: number;
-  slBps: number;
+
   /** Margin per leg, USD (one pair). Shared by both kinds. */
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
   /** How many pairs may be open at once (>= 1). */
   pairs: number;
-  /** Profit target % (0 = disabled). */
-  profitTargetPct: number;
-  /** % of the position to close on the profit target (0, 100]. */
-  profitClosePct: number;
+
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
   /** Advanced mean-reversion parameters (optional, backend defaults apply). */
@@ -261,38 +259,36 @@ export type InstantParams = {
   hedgeSlippageBps?: number;
 };
 
-/** Mean-reversion spread defaults (the new-instance form starts here). */
+/** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_PARAMS: SpreadParams = {
   midlineBps: 0,
-  upperBps: 10,
-  lowerBps: 10,
-  persistSec: 0,
-  takeFraction: 1,
+  upperBps: 4,
+  lowerBps: 4,
+  persistSec: 0.3,
+  takeFraction: 0.5,
   maxNotionalUsd: 5000,
   feeBpsA: 0,
   feeBpsB: 0,
-  tpBps: 0,
-  slBps: 0,
+
   marginPerLegUsd: 100,
   leverageA: 1,
   leverageB: 1,
   pairs: 1,
-  profitTargetPct: 0,
-  profitClosePct: 100,
+
   maxConsecutiveFailures: 3,
-  inventoryScaleBps: 0,
-  inventoryFloorFrac: 0.25,
-  legSlippageBps: 15,
-  hedgeSlippageBps: 25,
+  inventoryScaleBps: 10,
+  inventoryFloorFrac: 0.5,
+  legSlippageBps: 50,
+  hedgeSlippageBps: 20,
   cooldownSec: 0,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
 
-/** Instant-spread defaults (spec): enter 10, fees 3/3, timeout 1500ms, slippage 50. */
+/** Instant-spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_INSTANT_PARAMS: InstantParams = {
-  sizeBase: 0.05,
-  maxPositionBase: 0.2,
+  sizeBase: 0,
+  maxPositionBase: 0,
   enterBps: 10,
   feeMakerBps: 3,
   feeTakerBps: 3,
@@ -301,7 +297,7 @@ export const DEFAULT_INSTANT_PARAMS: InstantParams = {
   longThresholdBps: 0,
   shortThresholdBps: 0,
   cooldownSec: 0,
-  hedgeSlippageBps: 25,
+  hedgeSlippageBps: 20,
 };
 
 export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];

@@ -863,6 +863,10 @@ impl MarketCatalog {
             .and_then(|row| row.market_id)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn len(&self) -> usize {
         self.data.read().unwrap_or_else(|e| e.into_inner()).len()
     }

@@ -261,7 +261,7 @@ pub(crate) fn opt_f64(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
-fn opt_str<'a>(v: &'a serde_json::Value) -> Option<&'a str> {
+fn opt_str(v: &serde_json::Value) -> Option<&str> {
     v.as_str()
 }
 

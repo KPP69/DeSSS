@@ -17,8 +17,8 @@
 //! - `SignCancelOrder` takes the client order index **or** the
 //!   exchange order index (lighter-go `L2CancelOrderTxInfo.Index`:
 //!   "Client Order Index or Order Index of the order to cancel").
-//! `supports_trading()` stays false until a real-machine minimal
-//! order passes.
+//!   `supports_trading()` stays false until a real-machine minimal
+//!   order passes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -67,7 +67,7 @@ pub(crate) fn resolve_lighter_trigger(
     price_decimals: u32,
 ) -> Result<(u8, u8, i64, f64), VenueError> {
     use rust_decimal::prelude::ToPrimitive;
-    if !(trigger_px > 0.0) {
+    if !trigger_px.is_finite() || trigger_px <= 0.0 {
         return Err(VenueError::rejected("触发价必须大于 0".to_string()));
     }
     let is_tp = match (tpsl, req_order_type) {
@@ -104,7 +104,8 @@ pub(crate) fn resolve_lighter_trigger(
 
 /// Process-wide monotonic nonce tracker keyed by `(chain_id, account_index, api_key_index)`.
 /// Prevents back-to-back writes from reusing nonce `K` while the sequencer mempool lags.
-static LAST_NONCES: OnceLock<Mutex<HashMap<(u64, u64, i32), i64>>> = OnceLock::new();
+type NonceCache = HashMap<(u64, u64, i32), i64>;
+static LAST_NONCES: OnceLock<Mutex<NonceCache>> = OnceLock::new();
 
 fn last_nonces() -> &'static Mutex<HashMap<(u64, u64, i32), i64>> {
     LAST_NONCES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -648,7 +649,7 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_update_leverage(precision.market_id as i32, fraction, 0, nonce)
+                .sign_update_leverage(precision.market_id as i64, fraction, 0, nonce)
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),

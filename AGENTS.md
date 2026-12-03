@@ -12,21 +12,21 @@ DeSSS/
 ├── scripts/gen_icon.py           # 本地首次构建前生成 src-tauri/icons/icon.{png,ico}
 ├── src/                          # React 18 + TypeScript + Tailwind + Zustand 前端
 │   ├── pages/                    # 5 个业务页：AccountPage / DataPage / TradingPage / StrategyPage / SystemPage
-│   ├── components/ui/            # 唯一允许原生 <button>/<input> 的基础组件库
+│   ├── components/ui/            # 唯一允许原生 <button>/<input> 的基础组件库（含 Icon.tsx / Skeleton.tsx / useFloatingPosition.ts / SplitPair.tsx 等）
 │   ├── components/{strategy,trading}/
-│   ├── hooks/                    # useLiveStream / useMarketSearch / useStrategies / useTradingData / useVenueSchemas
-│   ├── store/                    # Zustand 状态（含 UI 草稿持久化：useAccountUiStore / useDataUiStore / useStrategyUiStore）
+│   ├── hooks/                    # useInvoke / useLiveStream / useMarketSearch / useStrategies / useTradingData / useVenueSchemas
+│   ├── store/                    # Zustand 状态（含 UI 草稿持久化：useAccountUiStore / useDataUiStore / useStrategyUiStore 等）
 │   └── lib/                      # format.ts / tauri.ts / types.ts / symbol.ts / venues.ts / virtualWindow.ts
 └── src-tauri/src/                # Rust (Tauri v2) 后端
-    ├── core/                     # 交易所无关基础层：types / precision / book / error / signing / market / symbol / stream_kind
-    ├── net/                      # HTTP 客户端（send_read / send_write / read_json）、代理（proxy.rs）、WS（ws.rs）
+    ├── core/                     # 交易所无关基础层：types / precision / book / error / signing / market / symbol / stream_kind / util
+    ├── net/                      # HTTP 客户端（send_read / send_write / read_json，ring TLS）、代理（proxy.rs）、WS（ws.rs）
     ├── venues/                   # 交易所适配层：mod.rs / common.rs / {hyperliquid, lighter, asterdex, arcus}/
     ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs
-    ├── data_engine/              # mod.rs（SQLite WAL）/ realtime.rs（公共 WS 聚合）
+    ├── data_engine/              # mod.rs（SQLite WAL + desss-order-history 后台写线程）/ realtime.rs（公共 WS 聚合）
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
     ├── execution/                # mod.rs（唯一写路径）/ maker.rs（Post-Only + IOC 对冲）
-    ├── strategy/                 # mod.rs（StrategySchema）/ guard.rs / rescue.rs / runner.rs / spread.rs / instant.rs / premium.rs
+    ├── strategy/                 # mod.rs（StrategyInstance / SpreadParams）/ guard.rs / rescue.rs / runner.rs / spread.rs / instant.rs / premium.rs
     └── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
 ```
 
@@ -35,12 +35,14 @@ DeSSS/
 # 1. 生成图标（仓库未提交 icon.png / icon.ico，首次本地构建前必须执行）
 python scripts/gen_icon.py
 
-# 2. 前端类型检查与打包
+# 2. 前端类型检查、属性测试与打包
 npm ci
 npm run build
+npm test
 
-# 3. 后端编译检查与全量单元测试
-cargo check --manifest-path src-tauri/Cargo.toml
+# 3. 后端编译检查、死代码/无用导入门禁与全量单元测试
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -A clippy::all -D dead_code -D unused_imports
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `cargo test`）。
@@ -63,10 +65,11 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 6. **内置持仓期孤腿平仓（`strategy::rescue::check_holding_orphan`）**：
    - 仅在双边已连接、非降级、持仓新鲜（`<= 3s`）、无在途/新未确认单，且双边均不在 5s 成交宽限期（`ReconcileState::in_grace`）内触发。
    - **必须执行二次确认（防闪 0 误判）**：先对 0 仓侧调用 `adapter.wake_sync()`，等待 `500ms` 后复查双边持仓；确认仍为单边裸仓后，使用 `rescue_orphan`（最新实时盘口 ±20 bps、`order_type: "ioc"`、`reduce_only: true`）市价平仓并停用该策略实例。
-7. **便携目录 `./data` 存储规范**：
-   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，含 `order_history`（保留 90 天）、`premium_minutes`（保留 90 天）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
-8. **IPC 对齐规则（`commands/mod.rs`）**：
+7. **便携目录 `./data` 存储与非阻塞落盘规范**：
+   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 6 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
+8. **IPC 对齐、运行时性能与静态门禁**：
    - 跨 IPC 的 Rust DTO 必须标注 `#[serde(rename_all = "camelCase")]`；订单状态更新由 `OrderStore` 经 `EventBus` 自动推送 `order://update` 至前端。
+   - 全局分配器使用 `mimalloc`，TLS 统一走 `ring` + `webpki-roots`（禁止混入重复 TLS provider）；所有提交必须通过 CI 的 `cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports` 零死代码门禁。
 
 ---
 
@@ -87,20 +90,24 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
    - 账户新增/编辑采用**居中 `Modal`**，草稿持久化在 `useAccountUiStore`。
 5. **系统页（`SystemPage.tsx`）**：
    - **无顶部工具栏**，直接展示代理配置、日志与关于信息（版本号与 `./data` 路径取自 `getAppInfo()`）。
-6. **成对数值对齐与极简表单规范**：
-   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（`grid-cols-[1fr_auto_1fr]` + `tabular-nums`），确保 `/` 永不左右跳动。
+6. **成对数值对齐、全左对齐表格与极简表单规范**：
+   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中 `/` + `tabular-nums`），确保 `/` 永不左右跳动且贴紧单元格左缘。
    - **禁止**在页面底部或弹窗内堆砌冗长的多行说明段落；默认值与输入提示一律放进输入框 `placeholder`。
-   - 表格表头与单元格默认**左对齐**（数值使用 `tabular-nums`），仅操作列右对齐；禁止拖拽调整列宽。
+   - **全站表格 100% 左对齐（编译期锁死）**：`DataTable` 已彻底删除 `aligns` 参数，禁止重新引入右对齐/居中混排或表头拖拽调列宽。
    - **严禁渲染未打通后端的假开关/伪选项**（如市价/限价切换等），所有 UI 控件必须端到端贯穿至交易所适配器生效。
+7. **前端设计系统与交互原语铁律（已全量落地，详见 [docs/FRONTEND.md](./docs/FRONTEND.md) 第五节）**：
+   - Operate 高密度桌面终端定位、零新增重型 UI/图标依赖、**零卡片套卡片**、**零 Unicode 图标**（统一 `1.5px` SVG `Icon.tsx`）、统一 `z-index` Token 阶梯（`sticky:10 < drawer:30 < modal:40 < popover:50 < toast:60 < tooltip:70`）、Portal 浮层碰撞翻转（`useFloatingPosition.ts`）+ `Modal` Focus Trap、骨架屏占位（`Skeleton`/`TableSkeleton`）、7 态控件矩阵、`StatCard` 左对齐紧凑化、浏览器原生表面主题化与 `prefers-reduced-motion` 全局降级。
+8. **7 份文档同步规则**：
+   - 改动架构、IPC、前端规范、后端模块、策略参数或交易所能力时，必须同步更新对应的文档（`README.md`、`ARCHITECTURE.md`、`AGENTS.md`、`docs/{FRONTEND,BACKEND,STRATEGIES,VENUES}.md`），禁止留存过时文档。
 
 ---
 
 ## 4. 标准扩展配方
 
 ### 4.1 新增交易所（2 步）
-1. 在 `src-tauri/src/venues/<dex>/` 下实现 `Venue` 与 `ExchangeAdapter`（目录解析、认证签名、REST/WS、下单/撤单/`set_leverage`，写路径用 `net::send_write`，精度格式化用 `venues::common::format_f64_decimal`，准确声明 `VenueCapabilities`）。
+1. 在 `src-tauri/src/venues/<dex>/` 下实现 `Venue` 与 `ExchangeAdapter`（目录解析、认证签名、REST/WS、下单/撤单/原生触发单/`set_leverage`，写路径用 `net::send_write`，精度格式化用 `venues::common::format_f64_decimal`，准确声明 `VenueCapabilities`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态切片中注册该 `Venue`（1 行）；前端账户表单、能力标签与品种搜索自动通过 `get_venue_schemas` 生效。
 
 ### 4.2 新增策略（2 步）
-1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试。
-2. 在 `src-tauri/src/strategy/mod.rs` 的 `strategy_schemas()` 中注册 `StrategySchema`（前端策略表单自动按 schema 渲染），并在 `src-tauri/src/strategy/runner.rs` 的 `run_round` 中接入调度分支（复用 `guard::check_ready` 与 `rescue::check_holding_orphan`）。
+1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试 / `proptest`。
+2. 在 `src-tauri/src/strategy/runner.rs` 的 `run_round` 中接入调度分支（复用 `guard::check_ready` 与 `rescue::check_holding_orphan`），并在前端 `StrategyEditor.tsx` 暴露对应参数面板。

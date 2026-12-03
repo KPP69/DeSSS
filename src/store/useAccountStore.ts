@@ -28,12 +28,20 @@ type AccountState = {
    * state with a retry. Null on every successful load. */
   listError: string | null;
   fetchAll: () => Promise<void>;
-  create: (label: string, exchangeId: string, credentials: CredentialMap) => Promise<boolean>;
+  create: (
+    label: string,
+    exchangeId: string,
+    credentials: CredentialMap,
+    makerFeePct?: number,
+    takerFeePct?: number,
+  ) => Promise<boolean>;
   update: (
     id: string,
     label: string,
     exchangeId: string,
-    credentials: CredentialMap | null
+    credentials: CredentialMap | null,
+    makerFeePct?: number,
+    takerFeePct?: number,
   ) => Promise<boolean>;
   remove: (id: string) => Promise<boolean>;
   /** True when the account is live afterwards (F3: the page toasts
@@ -103,9 +111,9 @@ export const useAccountStore = create<AccountState>((set, get) => {
         set({ loading: false, listError: errText(e) });
       }
     },
-    create: async (label, exchangeId, credentials) => {
+    create: async (label, exchangeId, credentials, makerFeePct, takerFeePct) => {
       try {
-        await api.createAccount(label, exchangeId, credentials);
+        await api.createAccount(label, exchangeId, credentials, makerFeePct, takerFeePct);
         await get().fetchAll();
         return true;
       } catch (e) {
@@ -113,9 +121,10 @@ export const useAccountStore = create<AccountState>((set, get) => {
         return false;
       }
     },
-    update: async (id, label, exchangeId, credentials) => {
+    update: async (id, label, exchangeId, credentials, makerFeePct, takerFeePct) => {
       try {
-        await api.updateAccount(id, label, exchangeId, credentials);
+        await api.updateAccount(id, label, exchangeId, credentials, makerFeePct, takerFeePct);
+        connectTried.delete(id);
         await get().fetchAll();
         return true;
       } catch (e) {

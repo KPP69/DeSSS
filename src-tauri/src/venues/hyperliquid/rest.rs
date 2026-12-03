@@ -17,10 +17,10 @@ use crate::venues::ExchangeAdapter;
 /// One spot balance row from `spotClearinghouseState`.
 #[derive(Clone, Debug)]
 pub(crate) struct SpotBalance {
-    coin: String,
-    total: f64,
-    hold: f64,
-    entry_ntl: f64,
+    pub(crate) coin: String,
+    pub(crate) total: f64,
+    pub(crate) hold: f64,
+    pub(crate) entry_ntl: f64,
 }
 
 fn parse_spot_balances(v: &Value) -> Vec<SpotBalance> {
@@ -55,10 +55,17 @@ pub(crate) fn merge_spot(
     mark: &dyn Fn(&str) -> Option<f64>,
 ) -> Snapshot {
     let mut snap = perp;
+    // Under Hyperliquid Unified Account, isolated perp / HIP-3 (`io`) margin is
+    // reflected in BOTH `clearinghouseState.accountValue` and
+    // `spotClearinghouseState.USDC.hold` (included in `b.total`). Subtract the
+    // overlap `b.hold.min(perp_equity)` once so unified equity is never
+    // double-counted, while pure-spot accounts (`perp_equity == 0`) keep their
+    // full spot USDC including open spot order holds.
+    let perp_margin = snap.margin_used_usd.max(0.0);
     let mut spot_pnl = 0.0;
     for b in spot {
         if b.coin == "USDC" {
-            snap.equity_usd += b.total;
+            snap.equity_usd += (b.total - b.hold.min(perp_margin)).max(0.0);
             snap.available_usd += (b.total - b.hold).max(0.0);
             continue;
         }
@@ -89,6 +96,7 @@ pub(crate) fn merge_spot(
 pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
     dst.equity_usd += src.equity_usd;
     dst.available_usd += src.available_usd;
+    dst.margin_used_usd += src.margin_used_usd;
     dst.pnl_usd += src.pnl_usd;
     dst.positions.extend(src.positions);
     dst
@@ -148,6 +156,7 @@ pub(crate) fn apply_flash0_stickiness(
 pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
     let margin = &v["marginSummary"];
     let equity = f64_from(&margin["accountValue"]);
+    let margin_used = f64_from(&margin["totalMarginUsed"]);
     let withdrawable = f64_from(&v["withdrawable"]);
     let mut positions = Vec::new();
     let mut pnl = 0.0;
@@ -180,6 +189,7 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
     Snapshot {
         equity_usd: equity,
         available_usd: withdrawable,
+        margin_used_usd: margin_used,
         pnl_usd: pnl,
         positions,
     }
@@ -234,7 +244,8 @@ impl HyperliquidAdapter {
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
-        if let Ok(map) = self.live.read() {
+        if !self.reconcile.in_grace(&self.account_id) {
+          if let Ok(map) = self.live.read() {
             if let Some(old) = map.get(&self.account_id) {
                 let mut syms: Vec<&str> =
                     snap.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -259,6 +270,7 @@ impl HyperliquidAdapter {
                     }
                 }
             }
+          }
         }
         let live = AccountLive {
             account_id: self.account_id.clone(),
@@ -519,6 +531,7 @@ mod tests {
         let main = Snapshot {
             equity_usd: 1000.0,
             available_usd: 800.0,
+            margin_used_usd: 200.0,
             pnl_usd: 10.0,
             positions: vec![LivePosition {
                 symbol: "BTC".to_string(),
@@ -532,6 +545,7 @@ mod tests {
         let io = Snapshot {
             equity_usd: 200.0,
             available_usd: 150.0,
+            margin_used_usd: 50.0,
             pnl_usd: -5.0,
             positions: vec![LivePosition {
                 symbol: "io:NVDA".to_string(),
@@ -554,6 +568,7 @@ mod tests {
         let perp = Snapshot {
             equity_usd: 0.0,
             available_usd: 0.0,
+            margin_used_usd: 0.0,
             pnl_usd: 0.0,
             positions: vec![],
         };
@@ -580,6 +595,48 @@ mod tests {
         assert_eq!(merged.positions[0].symbol, "BTC (spot)");
         assert!((merged.positions[0].entry_price - 60000.0).abs() < 1e-6);
         assert!((merged.positions[0].mark_price - 65000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_merge_does_not_double_count_unified_perp_margin() {
+        // Real unified-account case: io isolated margin ($18.10) with -$0.03 uPnL
+        // (accountValue = $18.07, totalMarginUsed = $18.10) + free spot $1.48.
+        let perp = Snapshot {
+            equity_usd: 18.07,
+            available_usd: 0.0,
+            margin_used_usd: 18.10,
+            pnl_usd: -0.03,
+            positions: vec![],
+        };
+        let spot = vec![SpotBalance {
+            coin: "USDC".to_string(),
+            total: 19.58,
+            hold: 18.10,
+            entry_ntl: 0.0,
+        }];
+        let merged = merge_spot(perp, &spot, &|_| None);
+        assert!((merged.equity_usd - 19.55).abs() < 1e-6);
+        assert!((merged.available_usd - 1.48).abs() < 1e-6);
+
+        // I3 counterexample: $50 spot limit-order hold + $18 io margin with +$100 uPnL
+        // (perp equity = 118, margin_used = 18, spot total = 100, spot hold = 68).
+        // Exact equity = 118 + (100 - 18) = 200; free = 32.
+        let perp2 = Snapshot {
+            equity_usd: 118.0,
+            available_usd: 0.0,
+            margin_used_usd: 18.0,
+            pnl_usd: 100.0,
+            positions: vec![],
+        };
+        let spot2 = vec![SpotBalance {
+            coin: "USDC".to_string(),
+            total: 100.0,
+            hold: 68.0,
+            entry_ntl: 0.0,
+        }];
+        let merged2 = merge_spot(perp2, &spot2, &|_| None);
+        assert!((merged2.equity_usd - 200.0).abs() < 1e-6);
+        assert!((merged2.available_usd - 32.0).abs() < 1e-6);
     }
 
     #[test]

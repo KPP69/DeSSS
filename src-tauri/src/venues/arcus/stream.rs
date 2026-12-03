@@ -23,7 +23,9 @@ pub fn stream_plan(symbol: &str) -> StreamPlan {
 
 /// Arcus `l2Orderbook` frame: `contents.bids/asks` are `[price, size]`
 /// string pairs; every frame is a full snapshot.
-pub(crate) fn parse_arcus_l2(v: &serde_json::Value) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+pub(crate) type L2Sides = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+pub(crate) fn parse_arcus_l2(v: &serde_json::Value) -> Option<L2Sides> {
     let contents = v.get("contents")?;
     let parse_side = |side: &serde_json::Value| -> Option<Vec<(f64, f64)>> {
         side.as_array().map(|rows| {

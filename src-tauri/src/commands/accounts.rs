@@ -197,9 +197,19 @@ pub fn create_account(
     label: String,
     exchange_id: String,
     credentials: serde_json::Map<String, serde_json::Value>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<crate::accounts::AccountView, String> {
     let vault = state.vault.store()?;
-    crate::accounts::create_account(&state.db, vault, &label, &exchange_id, credentials)
+    crate::accounts::create_account(
+        &state.db,
+        vault,
+        &label,
+        &exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )
 }
 
 #[tauri::command]
@@ -209,9 +219,20 @@ pub fn update_account(
     label: String,
     exchange_id: String,
     credentials: Option<serde_json::Map<String, serde_json::Value>>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<crate::accounts::AccountView, String> {
     let vault = state.vault.store()?;
-    crate::accounts::update_account(&state.db, vault, &id, &label, &exchange_id, credentials)
+    crate::accounts::update_account(
+        &state.db,
+        vault,
+        &id,
+        &label,
+        &exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )
 }
 
 #[tauri::command]

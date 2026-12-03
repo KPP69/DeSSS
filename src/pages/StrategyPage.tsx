@@ -68,17 +68,15 @@ export default function StrategyPage() {
             新建策略
           </Button>
           <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
+          <Button
+            variant="danger"
+            disabled={!hasEnabled || s.disablingAll}
+            loading={s.disablingAll}
+            onClick={() => setConfirmDisableAll(true)}
+          >
+            全部停止
+          </Button>
         </>
-      ),
-      right: (
-        <Button
-          variant="danger"
-          disabled={!hasEnabled || s.disablingAll}
-          loading={s.disablingAll}
-          onClick={() => setConfirmDisableAll(true)}
-        >
-          全部停止
-        </Button>
       ),
     });
     return () => unregister("strategy");
@@ -94,8 +92,8 @@ export default function StrategyPage() {
           error={s.listError}
           onRetry={s.refreshList}
           togglingId={s.togglingId}
-          onToggle={(v, next) => void s.toggle(v, next)}
-          onDelete={(v) => void s.remove(v)}
+          onToggle={(v, next) => s.toggle(v, next)}
+          onDelete={(v) => s.remove(v)}
           onEdit={(v) => {
             s.resetSymbols();
             openEdit(v);
@@ -108,8 +106,8 @@ export default function StrategyPage() {
       )}
 
       {view === "pick" && (
-        <div className="rounded-[10px] border border-ds-line bg-ds-panel p-5 shadow-card">
-          <div className="flex items-center justify-between pb-4 mb-4 border-b border-ds-line">
+        <div>
+          <div className="flex items-center justify-between pb-3 mb-4 border-b border-ds-line">
             <div className="text-base font-semibold text-ds-text-1">选择策略类型</div>
             <Button variant="secondary" size="sm" onClick={backToList}>
               返回列表
@@ -140,7 +138,7 @@ export default function StrategyPage() {
                     );
                   }
                 }}
-                className="cursor-pointer rounded-[10px] border border-ds-line bg-ds-panel-2/60 p-4 transition-colors hover:border-ds-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ds-focus-ring/50"
+                className="cursor-pointer rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card transition-colors duration-ds-fast hover:border-ds-accent ds-focus-ring"
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="text-base font-semibold text-ds-text-1">{card.title}</div>

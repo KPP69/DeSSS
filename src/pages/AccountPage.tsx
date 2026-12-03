@@ -8,6 +8,7 @@ import {
   DataTable,
   RefreshButton,
   StatCard,
+  TableSkeleton,
   Tooltip,
   tdClsCompact,
   tdClsCompactLeft,
@@ -38,7 +39,9 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
   disconnected: "neutral",
 };
 
-const HEADERS = ["名称", "交易所", "标识", "状态", "权益", "可用", "操作"];
+const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
+const COL_WIDTHS = ["16%", "17%", "17%", "14%", "14%", "22%"];
+const COL_ALIGNS = ["left", "left", "left", "right", "right", "right"] as const;
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -176,7 +179,7 @@ export default function AccountPage() {
 
   const body =
     loading && accounts.length === 0 ? (
-      <PageState loading loadingText="加载账户…" />
+      <TableSkeleton rows={5} cols={HEADERS.length} colWidths={COL_WIDTHS} />
     ) : listError && accounts.length === 0 ? (
       <PageState error={`账户列表加载失败：${listError}`} onRetry={() => void fetchAll()} />
     ) : accounts.length === 0 ? (
@@ -211,8 +214,9 @@ export default function AccountPage() {
         </div>
         <DataTable
           headers={HEADERS}
-          minWidth={760}
-          colWidths={["10%", "13%", "15%", "14%", "13%", "13%", "22%"]}
+          minWidth={720}
+          colWidths={COL_WIDTHS}
+          colAligns={[...COL_ALIGNS]}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
@@ -240,9 +244,11 @@ export default function AccountPage() {
                     <span className="block text-xs text-ds-warn">未配置凭证</span>
                   )}
                 </td>
-                <td className={`${tdClsCompactLeft} leading-tight`}>{venueName(a.exchangeId)}</td>
-                <td className={`${tdClsCompactLeft} num`}>
-                  <span className="block truncate">{a.maskedIdentifier}</span>
+                <td className={`${tdClsCompactLeft} leading-tight`}>
+                  <span className="block">{venueName(a.exchangeId)}</span>
+                  <span className="block text-[11px] text-ds-text-3 num mt-0.5">
+                    M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
+                  </span>
                 </td>
                 <td className={tdClsCompact}>
                   <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
@@ -271,8 +277,8 @@ export default function AccountPage() {
                     <span className="text-ds-text-3">—</span>
                   )}
                 </td>
-                <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
-                  <div className="flex items-center justify-start gap-1">
+                <td className="text-right px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-end gap-1">
                     {connecting ? (
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中

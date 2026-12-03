@@ -1,8 +1,7 @@
 import React from "react";
-import { Badge, DataTable, EmptyState } from "../ui";
+import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
-import { displaySymbol } from "../../lib/symbol";
-import { fmtClock, fmtPrice, fmtQty } from "../../lib/format";
+import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { OrderInfo, TradeInfo } from "../../lib/types";
 import { originLabel } from "../../hooks/useTradingData";
 import { AccountCell } from "./OrdersSection";
@@ -42,13 +41,14 @@ export default function TradesSection({
     <EmptyState>暂无成交 — 订单成交后，成交明细（含手续费）会显示在这里。</EmptyState>
   ) : (
     <DataTable
-      headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "手续费", "来源"]}
-      minWidth={840}
-      colWidths={["10%", "23%", "10%", "7%", "10%", "12%", "14%", "14%"]}
+      headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "手续费", "来源"]}
+      minWidth={860}
+      colWidths={["12%", "21%", "11%", "7%", "10%", "12%", "14%", "13%"]}
+      colAligns={["left", "left", "left", "left", "right", "right", "right", "left"]}
       rows={sorted.map((f) => {
         const origin = originByOrder.get(f.orderId) ?? originByOrder.get(f.clientOrderId);
         return [
-          <span key="t" className="num whitespace-nowrap">{fmtClock(f.timestamp)}</span>,
+          <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(f.timestamp)}</span>,
           <AccountCell
             key="a"
             accountId={f.accountId}
@@ -56,13 +56,13 @@ export default function TradesSection({
             labelOf={labelOf}
             venueName={venueName}
           />,
-          <span key="s" className="block truncate num">{displaySymbol(f.symbol)}</span>,
+          <SymbolLabel key="s" symbol={f.symbol} exchangeId={f.exchangeId} />,
           <span key="d" className="whitespace-nowrap">
             <Badge tone={f.side === "buy" ? "up" : "down"}>{f.side === "buy" ? "买" : "卖"}</Badge>
           </span>,
           <span key="q" className="num whitespace-nowrap">{fmtQty(f.quantity)}</span>,
           <span key="p" className="num whitespace-nowrap">{fmtPrice(f.price)}</span>,
-          <span key="f" className="num whitespace-nowrap">
+          <span key="f" className="num whitespace-nowrap pr-2">
             {f.fee != null ? `${fmtQty(f.fee)} ${f.feeCurrency ?? ""}` : "—"}
           </span>,
           <span key="o" className="block truncate">{origin != null ? originLabel(origin) : "—"}</span>,

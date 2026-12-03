@@ -18,14 +18,13 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-
-use crate::core::util::now_ms;
+use std::time::{Duration, Instant};
 
 /// Post-fill reconciliation grace, in milliseconds.
 pub const RECONCILE_GRACE_MS: i64 = 5_000;
 
 pub struct ReconcileState {
-    last_fill_at: Mutex<HashMap<String, i64>>,
+    last_fill_at: Mutex<HashMap<String, Instant>>,
 }
 
 impl ReconcileState {
@@ -35,12 +34,12 @@ impl ReconcileState {
         }
     }
 
-    /// Record a fill for an account: starts its grace window.
+    /// Record a fill for an account: starts its monotonic grace window (N26).
     pub fn note_fill(&self, account_id: &str) {
-        self.note_fill_at(account_id, now_ms());
+        self.note_fill_at(account_id, Instant::now());
     }
 
-    pub fn note_fill_at(&self, account_id: &str, now: i64) {
+    pub fn note_fill_at(&self, account_id: &str, now: Instant) {
         if let Ok(mut m) = self.last_fill_at.lock() {
             m.insert(account_id.to_string(), now);
         }
@@ -48,26 +47,30 @@ impl ReconcileState {
 
     /// True while the account is inside its post-fill grace window.
     pub fn in_grace(&self, account_id: &str) -> bool {
-        self.in_grace_at(account_id, now_ms())
+        self.in_grace_at(account_id, Instant::now())
     }
 
-    pub fn in_grace_at(&self, account_id: &str, now: i64) -> bool {
+    pub fn in_grace_at(&self, account_id: &str, now: Instant) -> bool {
         self.grace_remaining_ms_at(account_id, now) > 0
     }
 
     /// Milliseconds until the grace window ends (0 when not in grace).
     pub fn grace_remaining_ms(&self, account_id: &str) -> i64 {
-        self.grace_remaining_ms_at(account_id, now_ms())
+        self.grace_remaining_ms_at(account_id, Instant::now())
     }
 
-    pub fn grace_remaining_ms_at(&self, account_id: &str, now: i64) -> i64 {
+    pub fn grace_remaining_ms_at(&self, account_id: &str, now: Instant) -> i64 {
         let last = self
             .last_fill_at
             .lock()
             .map(|m| m.get(account_id).copied())
             .unwrap_or(None);
+        let grace = Duration::from_millis(RECONCILE_GRACE_MS as u64);
         match last {
-            Some(t) => (t + RECONCILE_GRACE_MS - now).max(0),
+            Some(t) => {
+                let elapsed = now.saturating_duration_since(t);
+                grace.saturating_sub(elapsed).as_millis() as i64
+            }
             None => 0,
         }
     }
@@ -86,18 +89,20 @@ mod tests {
     #[test]
     fn grace_window_opens_and_closes() {
         let s = ReconcileState::new();
-        assert!(!s.in_grace_at("a", 1000));
-        assert_eq!(s.grace_remaining_ms_at("a", 1000), 0);
-        s.note_fill_at("a", 1000);
-        assert!(s.in_grace_at("a", 1000));
-        assert!(s.in_grace_at("a", 5999));
-        assert_eq!(s.grace_remaining_ms_at("a", 3000), 3000);
-        assert!(!s.in_grace_at("a", 6000));
-        assert_eq!(s.grace_remaining_ms_at("a", 6000), 0);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!s.in_grace_at("a", at(1000)));
+        assert_eq!(s.grace_remaining_ms_at("a", at(1000)), 0);
+        s.note_fill_at("a", at(1000));
+        assert!(s.in_grace_at("a", at(1000)));
+        assert!(s.in_grace_at("a", at(5999)));
+        assert_eq!(s.grace_remaining_ms_at("a", at(3000)), 3000);
+        assert!(!s.in_grace_at("a", at(6000)));
+        assert_eq!(s.grace_remaining_ms_at("a", at(6000)), 0);
         // Another fill re-opens the window.
-        s.note_fill_at("a", 7000);
-        assert!(s.in_grace_at("a", 11000));
+        s.note_fill_at("a", at(7000));
+        assert!(s.in_grace_at("a", at(11000)));
         // Other accounts are unaffected.
-        assert!(!s.in_grace_at("b", 8000));
+        assert!(!s.in_grace_at("b", at(8000)));
     }
 }

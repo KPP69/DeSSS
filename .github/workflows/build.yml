@@ -21,13 +21,24 @@ jobs:
       - run: npm run build
       - name: Build portable exe (no installer)
         run: npx tauri build --no-bundle
-      - name: Stage portable folder
+      - name: Stage portable folder (with verified Lighter signer DLL)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path portable/DeSSS
           Copy-Item src-tauri/target/release/desss.exe portable/DeSSS/
           New-Item -ItemType Directory -Force -Path portable/DeSSS/data
           New-Item -ItemType File -Force -Path portable/DeSSS/data/.keep
+          $dllUrl = "https://github.com/elliottech/lighter-go/releases/download/v1.0.12/lighter-signer-windows-amd64.dll"
+          $dllPath = "portable/DeSSS/lighter-signer-windows-amd64.dll"
+          $expectedSha = "3cb44139e35dee7533d925427448fa6d9ea2744fe66203c2167f42da358d0e49"
+          Invoke-WebRequest -Uri $dllUrl -OutFile $dllPath -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actualSha = (Get-FileHash -Path $dllPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Lighter signer DLL SHA256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Write-Host "Bundled verified lighter-signer-windows-amd64.dll v1.0.12 (SHA256=$actualSha)"
+          # Smoke-test LoadLibraryW + 6 FFI exports + CreateClient + SignUpdateLeverage on real 64-bit Windows
+          python scripts/test_lighter_dll.py $dllPath
       - uses: actions/upload-artifact@v4
         with:
           name: DeSSS-windows-portable
@@ -50,7 +61,7 @@ jobs:
       - name: Frontend property tests
         run: npm test
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
-      - name: Clippy dead_code gate
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -A clippy::all -D dead_code -D unused_imports
+      - name: Clippy gate
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
