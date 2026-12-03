@@ -37,6 +37,8 @@ pub struct FakeStrategyAdapter {
     /// account_id -> fraction of the placed quantity that fills
     /// (0 = resting Open, 1 = fully Filled, between = partial).
     pub fill_fraction: Mutex<HashMap<String, f64>>,
+    /// When true, unfilled IOC orders return Canceled instead of resting Open.
+    pub ioc_cancel_on_zero_fill: Mutex<bool>,
     /// Next exchange order id. D10: the execution ledger dedups
     /// fills by oid, so a double that hands every order the same
     /// oid would make a close look like a replay of the entry.
@@ -53,6 +55,7 @@ impl FakeStrategyAdapter {
             fail_accounts: Mutex::new(HashSet::new()),
             wrong_coin_accounts: Mutex::new(HashSet::new()),
             fill_fraction: Mutex::new(HashMap::new()),
+            ioc_cancel_on_zero_fill: Mutex::new(false),
             next_oid: Mutex::new(1001),
         }
     }
@@ -150,7 +153,7 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             OrderStatus::Open
         } else if fraction > 0.0 {
             OrderStatus::Filled
-        } else if req.order_type == "ioc" {
+        } else if req.order_type == "ioc" && *self.ioc_cancel_on_zero_fill.lock().unwrap_or_else(|e| e.into_inner()) {
             OrderStatus::Canceled
         } else {
             OrderStatus::Open

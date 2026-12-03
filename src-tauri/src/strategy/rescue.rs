@@ -547,6 +547,7 @@ mod tests {
     async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
         let now = now_ms();
         let (deps, inst, fake_a, _fake_b) = orphan_harness(now);
+        *fake_a.ioc_cancel_on_zero_fill.lock().unwrap() = true;
         // Connected account, 0 fill fraction so all 4 IOC ladder steps miss.
         deps.exec
             .sync
