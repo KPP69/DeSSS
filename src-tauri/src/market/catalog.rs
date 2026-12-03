@@ -857,6 +857,36 @@ impl MarketCatalog {
     /// WebSocket `order_book` channel is addressed by numeric market id,
     /// not by symbol. None when the row is not cached (yet) or the
     /// exchange has no numeric ids.
+    /// Public WS 2 entry point: merge streaming quote updates into the catalog.
+    pub(crate) fn apply_quotes_pub(
+        &self,
+        exchange_id: &str,
+        updates: Vec<QuoteUpdate>,
+        now_ms: i64,
+    ) -> usize {
+        self.apply_quotes(exchange_id, updates, now_ms)
+    }
+
+    /// Return symbols for an exchange in catalog order (for positional WS streams).
+    pub(crate) fn ordered_symbols_for(&self, exchange_id: &str) -> Vec<String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.values()
+            .filter(|r| r.exchange_id == exchange_id)
+            .map(|r| r.symbol.clone())
+            .collect()
+    }
+
+    /// Map numeric `market_id` -> native `symbol` for Lighter / Lighter RH WS streams.
+    pub(crate) fn market_id_map(&self, exchange_id: &str) -> HashMap<u64, String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.values()
+            .filter(|r| r.exchange_id == exchange_id)
+            .filter_map(|r| {
+                r.market_id.map(|mid| (mid, r.symbol.clone()))
+            })
+            .collect()
+    }
+
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.get(&(exchange_id.to_string(), symbol.to_string()))

@@ -1,0 +1,607 @@
+//! Public WS 2 — Exchange-level Market Data WebSocket Hub (Phase 3).
+//!
+//! Maintains 1 shared public market-data WebSocket per exchange (independent of
+//! how many accounts are connected) feeding `MarketCatalog::apply_quotes`:
+//! - **Hyperliquid / Entropy**: `wss://api.hyperliquid.xyz/ws` → `allDexsAssetCtxs`
+//! - **Lighter / Lighter RH**: `wss://{host}/stream` → `market_stats/all` (`partial: true`)
+//! - **Arcus**: `wss://api.arcus.xyz/v1/ws` → `markets`
+//! - **AsterDEX**: `wss://fstream.asterdex.com/stream?streams=!markPrice@arr/!miniTicker@arr`
+//!
+//! When an exchange's Public WS 2 has delivered a frame within `WS_FRESH_TTL` (30s),
+//! the 10s REST batch-quote poller in `lib.rs` skips that exchange completely,
+//! dropping steady-state REST quote traffic to zero while keeping automatic REST
+//! fallback whenever a socket disconnects.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+use super::catalog::MarketCatalog;
+use crate::core::market::QuoteUpdate;
+use crate::bus::EventBus;
+use crate::core::util::{f64_from, now_ms};
+use crate::net::ws::connect_ws;
+
+/// A venue's Public WS 2 counts as healthy while its last quote frame is newer than this.
+pub const WS_FRESH_TTL: Duration = Duration::from_secs(30);
+const PING_INTERVAL: Duration = Duration::from_secs(25);
+const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Tracks live Public WS 2 freshness per exchange id.
+#[derive(Clone, Default)]
+pub struct MarketWsHub {
+    last_frame: Arc<RwLock<HashMap<String, Instant>>>,
+}
+
+impl MarketWsHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn note_frame(&self, exchange_id: &str) {
+        self.last_frame
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exchange_id.to_string(), Instant::now());
+    }
+
+    /// True when `exchange_id` has an active Public WS 2 delivering fresh quotes.
+    pub fn is_fresh(&self, exchange_id: &str) -> bool {
+        self.last_frame
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exchange_id)
+            .map(|t| t.elapsed() < WS_FRESH_TTL)
+            .unwrap_or(false)
+    }
+
+    /// Spawn all exchange-level Public WS 2 tasks (one per exchange family).
+    pub fn spawn_all(&self, catalog: Arc<MarketCatalog>, bus: EventBus) {
+        // 1. Hyperliquid + Entropy (shared single socket via `allDexsAssetCtxs`)
+        {
+            let hub = self.clone();
+            let cat = catalog.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                run_hyperliquid_market_ws(hub, cat, bus).await;
+            });
+        }
+        // 2. Lighter Mainnet
+        {
+            let hub = self.clone();
+            let cat = catalog.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                run_lighter_market_ws(
+                    hub,
+                    cat,
+                    bus,
+                    "lighter",
+                    "wss://mainnet.zklighter.elliot.ai/stream",
+                )
+                .await;
+            });
+        }
+        // 3. Lighter Robinhood
+        {
+            let hub = self.clone();
+            let cat = catalog.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                run_lighter_market_ws(
+                    hub,
+                    cat,
+                    bus,
+                    "lighter_rh",
+                    "wss://robinhood.zklighter.elliot.ai/stream",
+                )
+                .await;
+            });
+        }
+        // 4. Arcus
+        {
+            let hub = self.clone();
+            let cat = catalog.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                run_arcus_market_ws(hub, cat, bus).await;
+            });
+        }
+        // 5. AsterDEX
+        {
+            let hub = self.clone();
+            let cat = catalog.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                run_asterdex_market_ws(hub, cat, bus).await;
+            });
+        }
+    }
+}
+
+async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
+    let url = "wss://api.hyperliquid.xyz/ws";
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = Instant::now();
+        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
+            let sub = json!({
+                "method": "subscribe",
+                "subscription": { "type": "allDexsAssetCtxs" }
+            });
+            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
+                let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+                ping_tick.tick().await;
+                let mut last_rx = Instant::now();
+                loop {
+                    tokio::select! {
+                        msg = ws.next() => {
+                            match msg {
+                                Some(Ok(Message::Text(text))) => {
+                                    last_rx = Instant::now();
+                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                        if v["channel"].as_str() == Some("allDexsAssetCtxs") {
+                                            apply_hl_all_dexs_ctxs(&hub, &catalog, &v["data"]);
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    last_rx = Instant::now();
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx = Instant::now();
+                                }
+                                Some(Ok(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        _ = ping_tick.tick() => {
+                            if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                            if ws.send(Message::Text(r#"{"method":"ping"}"#.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = BACKOFF_START;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
+    let Some(ctxs_arr) = data["ctxs"].as_array() else {
+        return;
+    };
+    let now = now_ms();
+    for entry in ctxs_arr {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() < 2 {
+            continue;
+        }
+        let dex = pair[0].as_str().unwrap_or("");
+        let exchange_id = match dex {
+            "" => "hyperliquid",
+            "io" => "entropy",
+            _ => continue,
+        };
+        let Some(items) = pair[1].as_array() else {
+            continue;
+        };
+        // Match by `coin` when present; otherwise by universe index order in catalog.
+        let ordered_symbols = catalog.ordered_symbols_for(exchange_id);
+        let mut updates = Vec::with_capacity(items.len());
+        for (idx, ctx) in items.iter().enumerate() {
+            let symbol = ctx["coin"]
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| ordered_symbols.get(idx).cloned());
+            let Some(symbol) = symbol else {
+                continue;
+            };
+            let mark = f64_from(&ctx["markPx"]);
+            let oracle = f64_from(&ctx["oraclePx"]);
+            let funding = f64_from(&ctx["funding"]);
+            let vol = f64_from(&ctx["dayNtlVlm"]);
+            let oi_base = f64_from(&ctx["openInterest"]);
+            let prev_day = f64_from(&ctx["prevDayPx"]);
+            let change_24h = if prev_day > 0.0 && mark > 0.0 {
+                Some((mark - prev_day) / prev_day * 100.0)
+            } else {
+                None
+            };
+            updates.push(QuoteUpdate {
+                symbol,
+                mark_px: (mark > 0.0).then_some(mark),
+                index_px: (oracle > 0.0).then_some(oracle),
+                funding_rate_raw: Some(funding),
+                funding_1h: Some(funding),
+                funding_apr: Some(funding * 24.0 * 365.0),
+                next_funding_time: None,
+                volume_24h_usd: (vol >= 0.0).then_some(vol),
+                open_interest_usd: (oi_base >= 0.0 && mark > 0.0).then_some(oi_base * mark),
+                change_24h,
+            });
+        }
+        if !updates.is_empty() {
+            catalog.apply_quotes_pub(exchange_id, updates, now);
+            hub.note_frame(exchange_id);
+        }
+    }
+}
+
+async fn run_lighter_market_ws(
+    hub: MarketWsHub,
+    catalog: Arc<MarketCatalog>,
+    bus: EventBus,
+    exchange_id: &'static str,
+    url: &'static str,
+) {
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = Instant::now();
+        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
+            let sub = json!({
+                "type": "subscribe",
+                "channel": "market_stats/all",
+                "partial": true
+            });
+            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
+                let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+                ping_tick.tick().await;
+                let mut last_rx = Instant::now();
+                loop {
+                    tokio::select! {
+                        msg = ws.next() => {
+                            match msg {
+                                Some(Ok(Message::Text(text))) => {
+                                    last_rx = Instant::now();
+                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                        if v["type"].as_str() == Some("ping") {
+                                            let _ = ws.send(Message::Text(r#"{"type":"pong"}"#.to_string().into())).await;
+                                        } else if v.get("market_stats").is_some() {
+                                            apply_lighter_market_stats(&hub, &catalog, exchange_id, &v["market_stats"]);
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    last_rx = Instant::now();
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx = Instant::now();
+                                }
+                                Some(Ok(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        _ = ping_tick.tick() => {
+                            if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = BACKOFF_START;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+pub(crate) fn apply_lighter_market_stats(
+    hub: &MarketWsHub,
+    catalog: &MarketCatalog,
+    exchange_id: &str,
+    stats: &Value,
+) {
+    let Some(map) = stats.as_object() else {
+        return;
+    };
+    let id_to_sym = catalog.market_id_map(exchange_id);
+    let now = now_ms();
+    let mut updates = Vec::new();
+    for (k, item) in map {
+        let mid = item["market_id"]
+            .as_u64()
+            .or_else(|| k.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let Some(symbol) = id_to_sym.get(&mid).cloned() else {
+            continue;
+        };
+        let mark = f64_from(&item["mark_price"]);
+        let index = f64_from(&item["index_price"]);
+        let vol = f64_from(&item["daily_quote_token_volume"]);
+        let oi = f64_from(&item["open_interest"]);
+        let funding_raw = item
+            .get("current_funding_rate")
+            .or_else(|| item.get("funding_rate"))
+            .map(f64_from);
+        let chg = item.get("daily_price_change").map(f64_from);
+        updates.push(QuoteUpdate {
+            symbol,
+            mark_px: (mark > 0.0).then_some(mark),
+            index_px: (index > 0.0).then_some(index),
+            funding_rate_raw: funding_raw,
+            funding_1h: funding_raw.map(|r| r / 8.0),
+            funding_apr: funding_raw.map(|r| r * 3.0 * 365.0),
+            next_funding_time: None,
+            volume_24h_usd: (vol > 0.0).then_some(vol),
+            open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
+            change_24h: chg,
+        });
+    }
+    if !updates.is_empty() {
+        catalog.apply_quotes_pub(exchange_id, updates, now);
+        hub.note_frame(exchange_id);
+    }
+}
+
+async fn run_arcus_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
+    let url = "wss://api.arcus.xyz/v1/ws";
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = Instant::now();
+        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
+            let sub = json!({
+                "type": "subscribe",
+                "channel": "markets"
+            });
+            if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
+                let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+                ping_tick.tick().await;
+                let mut last_rx = Instant::now();
+                loop {
+                    tokio::select! {
+                        msg = ws.next() => {
+                            match msg {
+                                Some(Ok(Message::Text(text))) => {
+                                    last_rx = Instant::now();
+                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                        if v["channel"].as_str() == Some("markets") {
+                                            apply_arcus_markets(&hub, &catalog, &v["data"]);
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    last_rx = Instant::now();
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx = Instant::now();
+                                }
+                                Some(Ok(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        _ = ping_tick.tick() => {
+                            if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = BACKOFF_START;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
+    let items: Vec<&Value> = if let Some(arr) = data.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = data["markets"].as_array() {
+        arr.iter().collect()
+    } else if let Some(obj) = data.as_object() {
+        obj.values().collect()
+    } else {
+        return;
+    };
+    let now = now_ms();
+    let mut updates = Vec::new();
+    for m in items {
+        let symbol = m["symbol"]
+            .as_str()
+            .or_else(|| m["market"].as_str())
+            .or_else(|| m["name"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if symbol.is_empty() {
+            continue;
+        }
+        let mark = f64_from(m.get("markPrice").unwrap_or(&m["price"]));
+        let index = f64_from(&m["indexPrice"]);
+        let vol = f64_from(m.get("volume24h").unwrap_or(&m["dailyVolume"]));
+        let oi = f64_from(&m["openInterest"]);
+        let funding = m.get("fundingRate").map(f64_from);
+        updates.push(QuoteUpdate {
+            symbol,
+            mark_px: (mark > 0.0).then_some(mark),
+            index_px: (index > 0.0).then_some(index),
+            funding_rate_raw: funding,
+            funding_1h: funding,
+            funding_apr: funding.map(|r| r * 24.0 * 365.0),
+            next_funding_time: None,
+            volume_24h_usd: (vol > 0.0).then_some(vol),
+            open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
+            change_24h: m.get("priceChange24h").map(f64_from),
+        });
+    }
+    if !updates.is_empty() {
+        catalog.apply_quotes_pub("arcus", updates, now);
+        hub.note_frame("arcus");
+    }
+}
+
+async fn run_asterdex_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
+    let url = "wss://fstream.asterdex.com/stream?streams=!markPrice@arr/!miniTicker@arr";
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = Instant::now();
+        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
+            let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+            ping_tick.tick().await;
+            let mut last_rx = Instant::now();
+            loop {
+                tokio::select! {
+                    msg = ws.next() => {
+                        match msg {
+                            Some(Ok(Message::Text(text))) => {
+                                last_rx = Instant::now();
+                                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                    let stream = v["stream"].as_str().unwrap_or("");
+                                    let data = v.get("data").unwrap_or(&v);
+                                    if stream.contains("markPrice") {
+                                        apply_asterdex_mark_prices(&hub, &catalog, data);
+                                    } else if stream.contains("miniTicker") {
+                                        apply_asterdex_mini_tickers(&hub, &catalog, data);
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                last_rx = Instant::now();
+                                let _ = ws.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Pong(_))) => {
+                                last_rx = Instant::now();
+                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
+                        }
+                    }
+                    _ = ping_tick.tick() => {
+                        if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = BACKOFF_START;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+pub(crate) fn apply_asterdex_mark_prices(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
+    let Some(arr) = data.as_array() else {
+        return;
+    };
+    let now = now_ms();
+    let mut updates = Vec::with_capacity(arr.len());
+    for item in arr {
+        let symbol = item["s"].as_str().unwrap_or("").to_string();
+        if symbol.is_empty() {
+            continue;
+        }
+        let mark = f64_from(&item["p"]);
+        let index = f64_from(&item["i"]);
+        let funding = item.get("r").map(f64_from);
+        let next_t = item["T"].as_i64();
+        updates.push(QuoteUpdate {
+            symbol,
+            mark_px: (mark > 0.0).then_some(mark),
+            index_px: (index > 0.0).then_some(index),
+            funding_rate_raw: funding,
+            funding_1h: funding.map(|r| r / 8.0),
+            funding_apr: funding.map(|r| r * 3.0 * 365.0),
+            next_funding_time: next_t,
+            volume_24h_usd: None,
+            open_interest_usd: None,
+            change_24h: None,
+        });
+    }
+    if !updates.is_empty() {
+        catalog.apply_quotes_pub("asterdex", updates, now);
+        hub.note_frame("asterdex");
+    }
+}
+
+pub(crate) fn apply_asterdex_mini_tickers(hub: &MarketWsHub, catalog: &MarketCatalog, data: &Value) {
+    let Some(arr) = data.as_array() else {
+        return;
+    };
+    let now = now_ms();
+    let mut updates = Vec::with_capacity(arr.len());
+    for item in arr {
+        let symbol = item["s"].as_str().unwrap_or("").to_string();
+        if symbol.is_empty() {
+            continue;
+        }
+        let close = f64_from(&item["c"]);
+        let open = f64_from(&item["o"]);
+        let quote_vol = f64_from(&item["q"]);
+        let chg = if open > 0.0 && close > 0.0 {
+            Some((close - open) / open * 100.0)
+        } else {
+            None
+        };
+        updates.push(QuoteUpdate {
+            symbol,
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            volume_24h_usd: (quote_vol >= 0.0).then_some(quote_vol),
+            open_interest_usd: None,
+            change_24h: chg,
+        });
+    }
+    if !updates.is_empty() {
+        catalog.apply_quotes_pub("asterdex", updates, now);
+        hub.note_frame("asterdex");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn market_ws_hub_tracks_freshness_per_exchange() {
+        let hub = MarketWsHub::new();
+        assert!(!hub.is_fresh("hyperliquid"));
+        hub.note_frame("hyperliquid");
+        assert!(hub.is_fresh("hyperliquid"));
+        assert!(!hub.is_fresh("arcus"));
+    }
+}
