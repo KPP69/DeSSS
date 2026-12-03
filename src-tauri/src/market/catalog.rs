@@ -159,13 +159,6 @@ pub struct MarketCatalog {
     /// persistence); `Some` in the app via [`MarketCatalog::with_db`].
     db: Option<Arc<crate::data_engine::DataEngine>>,
     data: RwLock<HashMap<(String, String), MarketInfo>>,
-    /// Preserves the exact positional universe order returned by each venue's
-    /// catalog loader (required by positional WS streams like Hyperliquid `allDexsAssetCtxs`).
-    universe_order: RwLock<HashMap<String, Vec<String>>>,
-    /// O(1) precomputed `market_id -> symbol` index per exchange for Public WS 2 hot path.
-    market_id_index: RwLock<HashMap<String, Arc<HashMap<u64, String>>>>,
-    /// O(1) precomputed `symbol -> funding_interval_hours` index per exchange for Public WS 2 hot path.
-    funding_interval_index: RwLock<HashMap<String, Arc<HashMap<String, f64>>>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -203,9 +196,6 @@ impl MarketCatalog {
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
-            universe_order: RwLock::new(HashMap::new()),
-            market_id_index: RwLock::new(HashMap::new()),
-            funding_interval_index: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
             quote_error_at: Mutex::new(HashMap::new()),
@@ -230,36 +220,9 @@ impl MarketCatalog {
         match db.load_instruments() {
             Ok(instruments) => {
                 let mut data = catalog.data.write().unwrap_or_else(|e| e.into_inner());
-                let mut mid_by_ex: HashMap<String, HashMap<u64, String>> = HashMap::new();
-                let mut fi_by_ex: HashMap<String, HashMap<String, f64>> = HashMap::new();
                 for ins in &instruments {
                     let row = MarketInfo::assemble(ins, &Quote::default());
-                    if let Some(mid) = row.market_id {
-                        mid_by_ex
-                            .entry(row.exchange_id.clone())
-                            .or_default()
-                            .insert(mid, row.symbol.clone());
-                    }
-                    if let Some(h) = row.funding_interval_hours.filter(|h| *h > 0.0) {
-                        fi_by_ex
-                            .entry(row.exchange_id.clone())
-                            .or_default()
-                            .insert(row.symbol.clone(), h);
-                    }
                     data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
-                }
-                drop(data);
-                {
-                    let mut mid_idx = catalog.market_id_index.write().unwrap_or_else(|e| e.into_inner());
-                    for (ex, map) in mid_by_ex {
-                        mid_idx.insert(ex, Arc::new(map));
-                    }
-                }
-                {
-                    let mut fi_idx = catalog.funding_interval_index.write().unwrap_or_else(|e| e.into_inner());
-                    for (ex, map) in fi_by_ex {
-                        fi_idx.insert(ex, Arc::new(map));
-                    }
                 }
                 tracing::info!(
                     "catalog loaded {} instruments from sqlite, network=0",
@@ -352,29 +315,6 @@ impl MarketCatalog {
     /// persisted. A first load logs the whole list (capped at 10
     /// symbols per side); later cycles log only what changed.
     pub(crate) fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
-        let order: Vec<String> = rows.iter().map(|r| r.symbol.clone()).collect();
-        self.universe_order
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exchange_id.to_string(), order);
-        let mut mid_map = HashMap::new();
-        let mut fi_map = HashMap::new();
-        for r in &rows {
-            if let Some(mid) = r.market_id {
-                mid_map.insert(mid, r.symbol.clone());
-            }
-            if let Some(h) = r.funding_interval_hours.filter(|h| *h > 0.0) {
-                fi_map.insert(r.symbol.clone(), h);
-            }
-        }
-        self.market_id_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exchange_id.to_string(), Arc::new(mid_map));
-        self.funding_interval_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exchange_id.to_string(), Arc::new(fi_map));
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
             data.values()
@@ -603,10 +543,8 @@ impl MarketCatalog {
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = 0;
-        let mut key = (exchange_id.to_string(), String::new());
         for u in updates {
-            key.1 = u.symbol;
-            let Some(row) = data.get_mut(&key) else {
+            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
                 continue;
             };
             let mut moved = false;
@@ -620,10 +558,6 @@ impl MarketCatalog {
             }
             if let Some(v) = u.funding_rate_raw {
                 row.funding_rate_raw = Some(v);
-                if u.funding_1h.is_none() {
-                    row.funding_1h = None;
-                    row.funding_apr = None;
-                }
                 moved = true;
             }
             if let Some(v) = u.funding_1h {
@@ -706,7 +640,7 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), Instant::now());
-        self.log_quote_error(exchange_id, format!("[REST 兜底] {exchange_id} 报价刷新失败：{e}"));
+        self.log_quote_error(exchange_id, format!("{exchange_id} 报价刷新失败：{e}"));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
             ok: false,
@@ -923,46 +857,6 @@ impl MarketCatalog {
     /// WebSocket `order_book` channel is addressed by numeric market id,
     /// not by symbol. None when the row is not cached (yet) or the
     /// exchange has no numeric ids.
-    /// Public WS 2 entry point: merge streaming quote updates into the catalog.
-    pub(crate) fn apply_quotes_pub(
-        &self,
-        exchange_id: &str,
-        updates: Vec<QuoteUpdate>,
-        now_ms: i64,
-    ) -> usize {
-        self.apply_quotes(exchange_id, updates, now_ms)
-    }
-
-    /// Return symbols for an exchange in catalog order (for positional WS streams).
-    pub(crate) fn ordered_symbols_for(&self, exchange_id: &str) -> Vec<String> {
-        self.universe_order
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exchange_id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// O(1) zero-allocation lookup of numeric `market_id` -> native `symbol`.
-    pub(crate) fn market_id_map(&self, exchange_id: &str) -> Arc<HashMap<u64, String>> {
-        self.market_id_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exchange_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(HashMap::new()))
-    }
-
-    /// O(1) zero-allocation lookup of native `symbol` -> `funding_interval_hours`.
-    pub(crate) fn funding_interval_map(&self, exchange_id: &str) -> Arc<HashMap<String, f64>> {
-        self.funding_interval_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exchange_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(HashMap::new()))
-    }
-
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.get(&(exchange_id.to_string(), symbol.to_string()))
@@ -984,53 +878,15 @@ impl MarketCatalog {
             .map(|row| row.split().0)
     }
 
-    /// Default maximum allowed cross-venue mid-price deviation (bps) for
-    /// same-symbol matching (500 bps = 5%). Prevents same-ticker collisions
-    /// across different underlying assets (e.g. equity vs crypto).
-    pub const DEFAULT_MAX_PRICE_DIFF_BPS: f64 = 500.0;
-
-    /// Compute symmetric cross-venue price deviation in bps: `|pa - pb| / mid * 10_000`.
-    pub fn price_deviation_bps(pa: f64, pb: f64) -> Option<f64> {
-        if !pa.is_finite() || !pb.is_finite() || pa <= 0.0 || pb <= 0.0 {
-            return None;
-        }
-        let mid = (pa + pb) * 0.5;
-        if mid > 0.0 {
-            Some(((pa - pb).abs() / mid) * 10_000.0)
-        } else {
-            None
-        }
-    }
-
     /// Match active instruments available on both `exchange_a` and `exchange_b`
-    /// by normalized base symbol with the default 500 bps (5%) cross-venue
-    /// price deviation ceiling and no extra volume floor.
+    /// by normalized base symbol, compute cross-venue spread in bps, effective
+    /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
+    /// descending by `|spread_bps|` then `volume_24h_usd`.
     pub fn rank_common_symbols(
         &self,
         exchange_a: &str,
         exchange_b: &str,
-        kind: &str,
-    ) -> Vec<CommonSymbolRank> {
-        self.rank_common_symbols_filtered(
-            exchange_a,
-            exchange_b,
-            kind,
-            Self::DEFAULT_MAX_PRICE_DIFF_BPS,
-            None,
-        )
-    }
-
-    /// Match active instruments available on both `exchange_a` and `exchange_b`
-    /// by normalized base symbol, rejecting pairs whose cross-venue price
-    /// deviation exceeds `max_price_diff_bps` (when > 0) or whose min 24h
-    /// volume is below `min_volume_24h_usd`.
-    pub fn rank_common_symbols_filtered(
-        &self,
-        exchange_a: &str,
-        exchange_b: &str,
         _kind: &str,
-        max_price_diff_bps: f64,
-        min_volume_24h_usd: Option<f64>,
     ) -> Vec<CommonSymbolRank> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
@@ -1100,18 +956,10 @@ impl MarketCatalog {
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            if max_price_diff_bps > 0.0 && spread_bps.abs() > max_price_diff_bps {
-                continue;
-            }
             let volume_24h_usd = row_a
                 .volume_24h_usd
                 .unwrap_or(0.0)
                 .min(row_b.volume_24h_usd.unwrap_or(0.0));
-            if let Some(min_vol) = min_volume_24h_usd {
-                if min_vol > 0.0 && volume_24h_usd < min_vol {
-                    continue;
-                }
-            }
             out.push(CommonSymbolRank {
                 base_symbol: base,
                 symbol_a: row_a.symbol.clone(),
@@ -1646,62 +1494,5 @@ mod tests {
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));
         assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
-    }
-
-    #[test]
-    fn rank_common_symbols_rejects_mismatched_price_and_respects_liquidity_toggle() {
-        let catalog = MarketCatalog::new(EventBus::new(16));
-        // QNT mismatch case: Arcus QNT-USD ($49.52) vs Lighter QNT ($140.93)
-        let mut a_qnt = quote_row("QNT-USD", 49.52, 1);
-        a_qnt.exchange_id = "arcus".into();
-        a_qnt.base_symbol = "QNT".into();
-        a_qnt.volume_24h_usd = Some(500_000.0);
-        // Low-liquidity valid pair: DOGE ($0.10 vs $0.1005 = 50 bps) with $10k vol
-        let mut a_doge = quote_row("DOGE-USD", 0.10, 1);
-        a_doge.exchange_id = "arcus".into();
-        a_doge.base_symbol = "DOGE".into();
-        a_doge.volume_24h_usd = Some(10_000.0);
-        // High-liquidity valid pair: ETH ($3000 vs $3006 = 20 bps) with $500k vol
-        let mut a_eth = quote_row("ETH-USD", 3000.0, 1);
-        a_eth.exchange_id = "arcus".into();
-        a_eth.base_symbol = "ETH".into();
-        a_eth.volume_24h_usd = Some(500_000.0);
-        catalog.store("arcus", vec![a_qnt, a_doge, a_eth]);
-
-        let mut l_qnt = quote_row("QNT", 140.93, 1);
-        l_qnt.exchange_id = "lighter".into();
-        l_qnt.base_symbol = "QNT".into();
-        l_qnt.volume_24h_usd = Some(500_000.0);
-        let mut l_doge = quote_row("DOGE", 0.1005, 1);
-        l_doge.exchange_id = "lighter".into();
-        l_doge.base_symbol = "DOGE".into();
-        l_doge.volume_24h_usd = Some(10_000.0);
-        let mut l_eth = quote_row("ETH", 3006.0, 1);
-        l_eth.exchange_id = "lighter".into();
-        l_eth.base_symbol = "ETH".into();
-        l_eth.volume_24h_usd = Some(500_000.0);
-        catalog.store("lighter", vec![l_qnt, l_doge, l_eth]);
-
-        // With 500 bps cap + liquidity filter enabled ($100k): only ETH passes
-        let filtered = catalog.rank_common_symbols_filtered(
-            "arcus",
-            "lighter",
-            "spread",
-            500.0,
-            Some(100_000.0),
-        );
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].base_symbol, "ETH");
-
-        // With liquidity filter disabled (None): DOGE + ETH pass, QNT still rejected by 500 bps
-        let no_liq = catalog.rank_common_symbols_filtered(
-            "arcus",
-            "lighter",
-            "spread",
-            500.0,
-            None,
-        );
-        assert_eq!(no_liq.len(), 2);
-        assert!(!no_liq.iter().any(|r| r.base_symbol == "QNT"));
     }
 }

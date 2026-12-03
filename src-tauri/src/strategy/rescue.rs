@@ -113,26 +113,19 @@ pub async fn rescue_orphan_with_base(
         .await
         {
             Ok(info) => {
-                if matches!(
-                    info.status,
-                    crate::core::types::OrderStatus::Unresolved
-                        | crate::core::types::OrderStatus::Submitted
-                        | crate::core::types::OrderStatus::Pending
-                        | crate::core::types::OrderStatus::Open
-                ) {
-                    // N12 + async-venue guard: never fire the next slippage step while
-                    // an earlier rescue order is still in-flight or unresolved (risk of
-                    // double-fill / reverse open on Lighter/Arcus async sequencers).
+                if info.status == crate::core::types::OrderStatus::Unresolved {
+                    // N12: never fire the next slippage step while an earlier
+                    // rescue order has an unknown outcome (risk of double-fill / reverse open).
                     return Err(format!(
-                        "孤腿补平第 {} bps 档返回 {:?}（cloid {}），停止加档等待对账",
-                        slip_bps, info.status, info.client_order_id
+                        "孤腿补平第 {} bps 档返回 Unresolved（cloid {}），停止加档等待对账",
+                        slip_bps, info.client_order_id
                     ));
                 }
                 remaining = (remaining - info.filled_quantity).max(0.0);
-                if is_flat(remaining, step_size) {
-                    return Ok(info);
-                }
                 last_order = Some(info);
+                if is_flat(remaining, step_size) {
+                    return Ok(last_order.unwrap());
+                }
             }
             Err(e) => {
                 last_err = Some(e);
@@ -547,7 +540,6 @@ mod tests {
     async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
         let now = now_ms();
         let (deps, inst, fake_a, _fake_b) = orphan_harness(now);
-        *fake_a.ioc_cancel_on_zero_fill.lock().unwrap() = true;
         // Connected account, 0 fill fraction so all 4 IOC ladder steps miss.
         deps.exec
             .sync

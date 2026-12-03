@@ -47,7 +47,7 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::connect_ws_tagged;
+use crate::net::ws::connect_ws;
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
@@ -363,18 +363,15 @@ impl HyperliquidAdapter {
     /// the open-orders snapshot arrives via the WS subscription
     /// itself. Returns Err on any drop; Ok only on a clean stop.
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws_tagged(WS_URL, Duration::from_secs(10), &self.bus, "私有 WS")
+        let (mut ws, _) = connect_ws(WS_URL, Duration::from_secs(10), &self.bus)
             .await
-            .map_err(|e| format!("连接失败：{e}"))?;
+            .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
         {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
         }
-        // Reconnect snapshot first on reconnects; initial connect already
-        // polls concurrently in `rest_loop`, so subscribe immediately.
-        if attempt > 0 {
-            self.poll_account().await;
-        }
+        // Reconnect snapshot first, then the increments.
+        self.poll_account().await;
         for sub in self.subscriptions() {
             ws.send(Message::Text(sub.into()))
                 .await
@@ -383,15 +380,14 @@ impl HyperliquidAdapter {
         if attempt == 0 {
             self.log(
                 "info",
-                format!("[私有 WS] 账户 {} 已连接（{WS_URL}）", self.account_id),
+                format!("账户 {} 私有 WS 已连接（{WS_URL}）", self.account_id),
             );
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] 账户 {} 已重连（第 {attempt} 次）", self.account_id),
+                format!("账户 {} 私有 WS 已重连（第 {attempt} 次）", self.account_id),
             );
         }
-        let (mut post_rx, _post_guard) = self.ws_post.attach_guard("账户 WS 已断开");
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
         health_tick.tick().await;
         let mut ping_tick = tokio::time::interval(PING_INTERVAL);
@@ -407,15 +403,6 @@ impl HyperliquidAdapter {
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
                         None => return Err("账户 WS 已关闭".to_string()),
-                    }
-                }
-                Some(req) = post_rx.recv() => {
-                    let id = req.id;
-                    let payload = req.payload;
-                    self.ws_post.register_pending(id.clone(), req.reply);
-                    if let Err(e) = ws.send(Message::Text(payload.into())).await {
-                        self.ws_post.resolve(&id, Err(format!("WS 发送失败：{e}")));
-                        return Err(format!("账户 WS 写入失败：{e}"));
                     }
                 }
                 _ = health_tick.tick() => {
@@ -460,23 +447,6 @@ impl HyperliquidAdapter {
             "openOrders" => self.on_open_orders_frame(&v["data"]),
             "orderUpdates" => self.on_order_updates_frame(&v["data"]),
             "userFills" => self.on_user_fills_frame(&v["data"]),
-            "post" => {
-                self.note_ws_frame();
-                let data = &v["data"];
-                let id = crate::venues::common::id_str(&data["id"]);
-                if !id.is_empty() {
-                    let resp = &data["response"];
-                    if resp["type"].as_str() == Some("error") {
-                        let msg = resp["payload"]
-                            .as_str()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| resp["payload"].to_string());
-                        self.ws_post.resolve(&id, Err(msg));
-                    } else {
-                        self.ws_post.resolve(&id, Ok(resp["payload"].clone()));
-                    }
-                }
-            }
             "error" => {
                 self.log(
                     "error",

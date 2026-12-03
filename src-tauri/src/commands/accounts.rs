@@ -70,14 +70,7 @@ async fn connect_account_inner(
     let _connect_guard =
         try_begin_connect(&id).ok_or_else(|| "该账户正在连接中".to_string())?;
     if state.sync.is_running(&id) {
-        let already_connected = state
-            .sync
-            .get_live(&id)
-            .is_some_and(|l| l.status == "connected");
-        if already_connected {
-            return Err("该账户已连接".to_string());
-        }
-        stop_account_sync(&state, &id).await;
+        return Err("该账户已连接".to_string());
     }
     let row = state
         .db

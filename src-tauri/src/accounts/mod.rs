@@ -228,7 +228,13 @@ pub fn update_account(
         validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率")?;
     let now = now_ms();
 
-    if let Some(creds) = credentials.filter(has_new_credentials) {
+    let replacing = credentials
+        .as_ref()
+        .map(has_new_credentials)
+        .unwrap_or(false);
+
+    if replacing {
+        let creds = credentials.unwrap();
         let masked = validate_credentials(&existing.exchange_id, &creds)?;
         let old_creds = vault.get(id);
         vault

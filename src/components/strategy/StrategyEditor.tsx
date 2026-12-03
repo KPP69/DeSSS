@@ -15,7 +15,6 @@ import type {
   CommonSymbolRank,
   InstantParams,
   SaveOutcome,
-  NumericSpreadParamKey,
   SpreadParams,
   StrategyFormValues,
   StrategyView,
@@ -108,7 +107,7 @@ export default function StrategyEditor({
     setFieldErrors({});
     setFormWarning(null);
     const lev = draft.mode === "auto" ? "0" : draft.leverage;
-    const params: Record<NumericSpreadParamKey, string> = {
+    const params: Record<keyof SpreadParams, string> = {
       ...draft.params,
       leverageA: lev,
       leverageB: lev,
@@ -123,7 +122,6 @@ export default function StrategyEditor({
         legA: { exchangeId: draft.exA, accountId: draft.accA, symbol: draft.symbol },
         legB: { exchangeId: draft.exB, accountId: draft.accB, symbol: draft.symbol },
         params,
-        liquidityFilterEnabled: draft.liquidityFilterEnabled,
         instantParams: draft.instantParams,
         enabled: draft.enabled,
         recordOnly: draft.recordOnly,
@@ -556,38 +554,6 @@ export default function StrategyEditor({
           )}
 
           <div className="border-t border-ds-line pt-4 space-y-3">
-            <div className="grid grid-cols-2 gap-x-3 gap-y-3">
-              {renderField(
-                "maxPriceDiffBps",
-                "最大跨所价差保护",
-                "同名标的跨所价差超过此上限视为错配或异常，拒绝选币与下单",
-                draft.params.maxPriceDiffBps ?? "",
-                (v) => setParam("maxPriceDiffBps", v),
-                "bps",
-                "默认 500 (5%)",
-              )}
-              {draft.liquidityFilterEnabled &&
-                renderField(
-                  "minVolume24hUsd",
-                  "最小 24h 成交量",
-                  "自动选币时要求两所 24h 成交量均不低于此阈值",
-                  draft.params.minVolume24hUsd ?? "",
-                  (v) => setParam("minVolume24hUsd", v),
-                  "USD",
-                  "默认 100000",
-                )}
-            </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-[13px] text-ds-text-1">流动性筛选开关</div>
-                <div className="text-xs text-ds-text-3">开启后自动选币过滤低成交量标的，避免薄盘滑点</div>
-              </div>
-              <Switch
-                checked={draft.liquidityFilterEnabled}
-                onChange={(v) => patchDraft({ liquidityFilterEnabled: v })}
-                label="流动性筛选开关"
-              />
-            </div>
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-[13px] text-ds-text-1">演练开关（只录不下单）</div>

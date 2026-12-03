@@ -40,17 +40,7 @@ pub async fn connect_ws(
     timeout: Duration,
     bus: &EventBus,
 ) -> Result<(WsStream, Response), String> {
-    connect_ws_tagged(url, timeout, bus, "公共 WS").await
-}
-
-pub async fn connect_ws_tagged(
-    url: &str,
-    timeout: Duration,
-    bus: &EventBus,
-    tag: &str,
-) -> Result<(WsStream, Response), String> {
     let proxy = super::proxy::resolve_proxy();
-    let short_url = super::redact_url_query(url);
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -58,17 +48,17 @@ pub async fn connect_ws_tagged(
                 bus.log(
                     "error",
                     "net",
-                    format!("[{tag}] 代理 {p} 连接 {short_url} 失败：{e}，改用直连"),
+                    format!("代理 {p} 连接行情失败：{e}，改用直连"),
                 );
                 match connect_ws_with_proxy(url, None, timeout).await {
                     Ok(v) => {
-                        bus.log("warn", "net", format!("[{tag}] 代理失败后已直连 {short_url}：{e}"));
+                        bus.log("warn", "net", format!("代理失败后已直连行情：{e}"));
                         Ok(v)
                     }
-                    Err(e2) => Err(format!("[{tag}] 连接 {short_url} 失败：代理（{e}）与直连（{e2}）均失败")),
+                    Err(e2) => Err(format!("行情连接失败：代理（{e}）与直连（{e2}）均失败")),
                 }
             } else {
-                bus.log("error", "net", format!("[{tag}] 连接 {short_url} 失败：{e}"));
+                bus.log("error", "net", format!("行情连接失败：{e}"));
                 Err(e)
             }
         }
@@ -216,7 +206,6 @@ static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::Crypt
     std::sync::OnceLock::new();
 
 fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    #[allow(deprecated)]
     CRYPTO_PROVIDER
         .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
         .clone()

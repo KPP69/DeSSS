@@ -222,8 +222,7 @@ export default function AccountPage() {
             const lv = live[a.id];
             const isSyncable = syncable.has(a.exchangeId);
             const rowBusy = busyById[a.id];
-            const connecting = rowBusy === "connect";
-            const isActiveOrConnecting = lv != null && (lv.status === "connected" || lv.status === "connecting");
+            const connecting = lv?.status === "connecting" || rowBusy === "connect";
             const disconnecting = rowBusy === "disconnect";
             return (
               <tr
@@ -284,7 +283,7 @@ export default function AccountPage() {
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中
                       </Button>
-                    ) : isActiveOrConnecting ? (
+                    ) : lv && lv.status === "connected" ? (
                       <Button
                         variant="ghost"
                         size="sm"

@@ -23,7 +23,7 @@ use crate::core::symbol::normalize_base_symbol;
 /// every bulk refresh or quote refresh, and `quote_at` records when
 /// they were last written. Definition fields (specs, leverage, tick
 /// sizes, settlement currency) do not move between refreshes.
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketInfo {
     pub exchange_id: String,

@@ -13,7 +13,6 @@ import type {
   PremiumAnalysis,
   SaveOutcome,
   SaveStrategyInput,
-  NumericSpreadParamKey,
   SpreadParams,
   StrategyFormValues,
   StrategyView,
@@ -137,8 +136,6 @@ export function useStrategies() {
       legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 50,
       hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
-      maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
-      minVolume24hUsd: DEFAULT_PARAMS.minVolume24hUsd ?? 100000,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
@@ -154,7 +151,7 @@ export function useStrategies() {
       hedgeSlippageBps: DEFAULT_INSTANT_PARAMS.hedgeSlippageBps ?? 20,
     };
     const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalSpreadDefaults) as Record<
-      NumericSpreadParamKey,
+      keyof SpreadParams,
       number
     >;
     if (isAuto) {
@@ -175,16 +172,6 @@ export function useStrategies() {
       if (parsed.leverageB !== undefined && parsed.leverageB < 1) errors.leverageB = "杠杆必须大于等于 1。";
     }
     if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对数必须大于等于 1。";
-    if (parsed.maxPriceDiffBps !== undefined && parsed.maxPriceDiffBps <= 0) {
-      errors.maxPriceDiffBps = "最大跨所价差保护必须大于 0。";
-    }
-    if (
-      form.liquidityFilterEnabled &&
-      parsed.minVolume24hUsd !== undefined &&
-      parsed.minVolume24hUsd < 0
-    ) {
-      errors.minVolume24hUsd = "最小 24h 成交量不能为负。";
-    }
 
     if (isInstant) {
       if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {
@@ -219,11 +206,7 @@ export function useStrategies() {
       mode: form.mode,
       legA: { ...form.legA, symbol: symA },
       legB: { ...form.legB, symbol: symB },
-      params: {
-        ...DEFAULT_PARAMS,
-        ...parsed,
-        liquidityFilterEnabled: form.liquidityFilterEnabled,
-      },
+      params: { ...DEFAULT_PARAMS, ...parsed },
       instantParams: isInstant ? parsedInstant : null,
       enabled: form.enabled,
       recordOnly: form.recordOnly,

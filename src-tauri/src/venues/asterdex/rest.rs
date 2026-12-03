@@ -39,7 +39,7 @@ use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{
     AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
 };
-use crate::core::util::{RwLockExt, {f64_from, now_ms}};
+use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -193,45 +193,28 @@ impl AsterdexAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|r| r.as_millis() as u64)
     }
-    pub(crate) fn log(&self, level: &str, message: String) {
+    fn log(&self, level: &str, message: String) {
         self.bus.log(level, self.name(), message);
     }
-    pub(crate) fn touch_live_ts(&self) {
-        let mut map = self.live.write_ok();
-        if let Some(entry) = map.get_mut(&self.account_id) {
-            entry.ts = now_ms();
-            entry.degraded = false;
-        }
-    }
-
-    pub(crate) fn publish_live(&self) {
-        self.publish_live_with_source("rest");
-    }
-
-    pub(crate) fn publish_live_with_source(&self, source: &str) {
+    fn publish_live(&self) {
         let snap = self
             .snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let (status, error) = if source == "ws" {
-            ("connected".to_string(), None)
-        } else {
-            (
-                crate::core::util::live_status(
-                    self.rest_ok.load(Ordering::SeqCst),
-                    self.last_error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some(),
-                )
-                .to_string(),
-                self.last_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-            )
-        };
+        let status = crate::core::util::live_status(
+            self.rest_ok.load(Ordering::SeqCst),
+            self.last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+        )
+        .to_string();
+        let error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
@@ -243,12 +226,14 @@ impl AsterdexAdapter {
             pnl_usd: Some(snap.pnl_usd),
             currency: snap.currency,
             positions: snap.positions,
-            source: source.to_string(),
-            degraded: self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded,
+            source: "rest".to_string(),
+            degraded: false,
             error,
             ts: now_ms(),
         };
-        self.live.write_ok().insert(self.account_id.clone(), live.clone());
+        if let Ok(mut map) = self.live.write() {
+            map.insert(self.account_id.clone(), live.clone());
+        }
         self.bus.publish(AppEvent::AccountLive(live));
     }
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
@@ -309,16 +294,6 @@ impl AsterdexAdapter {
             crate::net::send_write(
                 self.http
                     .post(&base)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(body),
-            )
-            .await
-            .map_err(|e| crate::net::http_error(&e))
-        } else if method == reqwest::Method::PUT {
-            let body = format!("{msg}&signature={signature}");
-            crate::net::send_write(
-                self.http
-                    .put(&base)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(body),
             )
@@ -427,7 +402,7 @@ impl AsterdexAdapter {
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         self.fetch_account_state_v3().await
     }
-    pub(crate) async fn poll_account(&self) {
+    async fn poll_account(&self) {
         // Post-fill grace (spec §3): a poll landing inside the window
         // would return a pre-fill snapshot and overwrite the fresh
         // local estimate — skip the round entirely.
@@ -449,7 +424,7 @@ impl AsterdexAdapter {
                 // account row shows the reason (e.g. the V1 migration
                 // message), not just the console log.
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("[REST] 账户轮询失败：{e}"));
+                self.log("error", format!("账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
         }
@@ -462,51 +437,15 @@ impl AsterdexAdapter {
         while self.running.load(Ordering::SeqCst) {
             // Either the 10s tick or an out-of-cycle wake (position
             // reconciliation) triggers the next poll.
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-            };
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.wake.notified() => {}
+            }
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
-            let ws_degraded = self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded;
-            let due = self
-                .last_poll
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .map(|t| t.elapsed() >= if ws_degraded { POLL_INTERVAL } else { Duration::from_secs(60) })
-                .unwrap_or(true);
-            if woken || due {
-                self.poll_account().await;
-                *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            }
+            self.poll_account().await;
         }
-    }
-
-    pub(crate) async fn create_listen_key_v3(&self) -> Result<String, String> {
-        let v = self
-            .signed_order_v3(reqwest::Method::POST, "/fapi/v3/listenKey", "")
-            .await
-            .map_err(|e| e.to_string())?;
-        v["listenKey"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .ok_or_else(|| "listenKey 响应缺少 listenKey 字段".to_string())
-    }
-
-    pub(crate) async fn keepalive_listen_key_v3(&self) -> Result<(), String> {
-        self.signed_order_v3(reqwest::Method::PUT, "/fapi/v3/listenKey", "")
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    pub(crate) async fn delete_listen_key_v3(&self) -> Result<(), String> {
-        self.signed_order_v3(reqwest::Method::DELETE, "/fapi/v3/listenKey", "")
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -526,13 +465,8 @@ impl ExchangeAdapter for AsterdexAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
-        self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
-    }
-
-    fn ws_degraded(&self) -> bool {
-        self.ws_state.lock().unwrap_or_else(|e| e.into_inner()).degraded
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -566,7 +500,7 @@ impl ExchangeAdapter for AsterdexAdapter {
         // Account sync is REST polling only: no market WS is opened for
         // an account (public market data comes from the on-demand
         // catalog, never from a per-account connection).
-        tokio::join!(self.rest_loop(), self.ws_loop());
+        self.rest_loop().await;
     }
 
     fn wake_sync(&self) {

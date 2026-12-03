@@ -575,12 +575,10 @@ fn sync_auto_spread_pool_and_sample(
         let ranked: &[crate::market::catalog::CommonSymbolRank] = match ranked_opt {
             Some(r) => r,
             None => {
-                owned_ranked = deps.exec.catalog.rank_common_symbols_filtered(
+                owned_ranked = deps.exec.catalog.rank_common_symbols(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
                     &inst.kind,
-                    inst.params.effective_max_price_diff_bps(),
-                    inst.params.effective_min_volume_24h_usd(),
                 );
                 &owned_ranked
             }
@@ -762,12 +760,10 @@ fn resolve_auto_instance(
         invalidate_strategy_cache(&deps.db);
     }
 
-    let ranked = deps.exec.catalog.rank_common_symbols_filtered(
+    let ranked = deps.exec.catalog.rank_common_symbols(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
         &inst.kind,
-        inst.params.effective_max_price_diff_bps(),
-        inst.params.effective_min_volume_24h_usd(),
     );
     if ranked.is_empty() {
         set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
@@ -1148,20 +1144,6 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
-    let max_dev_bps = inst.params.effective_max_price_diff_bps();
-    if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
-        if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
-            if dev_bps > max_dev_bps {
-                return skip(
-                    deps,
-                    inst,
-                    &format!(
-                        "跨所价格偏差过高（{dev_bps:.1} bps > {max_dev_bps:.0} bps，A={ma:.4} / B={mb:.4}），疑似同名不同标的或行情异常"
-                    ),
-                );
-            }
-        }
-    }
     let mut state = {
         let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(&inst.id).unwrap_or_default()
@@ -1358,37 +1340,6 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
         return;
     }
-    // Never counter-flatten when either leg is still non-terminal
-    // (Submitted / Pending / Open / Unresolved): async sequencers like Lighter
-    // or Arcus (HTTP 202) may still fill milliseconds later, so flattening the
-    // other leg immediately would create a naked single-leg position.
-    let is_in_flight = |r: &Result<OrderInfo, String>| {
-        matches!(
-            r.as_ref().map(|o| o.status),
-            Ok(crate::core::types::OrderStatus::Submitted
-                | crate::core::types::OrderStatus::Pending
-                | crate::core::types::OrderStatus::Open
-                | crate::core::types::OrderStatus::Unresolved)
-        )
-    };
-    if is_in_flight(&ra) || is_in_flight(&rb) {
-        log(
-            deps,
-            "warn",
-            format!(
-                "策略 {} 存在在途/未决腿（A={:?}, B={:?}），暂不反手补平，等待对账确认真实仓位",
-                inst.id,
-                ra.as_ref().map(|o| o.status),
-                rb.as_ref().map(|o| o.status),
-            ),
-        );
-        for leg in [&inst.leg_a, &inst.leg_b] {
-            if let Some(a) = deps.exec.sync.adapter(&leg.account_id) {
-                a.wake_sync();
-            }
-        }
-        return;
-    }
     // Balance the fills: the leg that filled more is flattened down
     // to the matched quantity with an aggressive reduce-only IOC off
     // the latest live book.
@@ -1546,20 +1497,6 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     };
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
-    let max_dev_bps = inst.params.effective_max_price_diff_bps();
-    if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
-        if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
-            if dev_bps > max_dev_bps {
-                return skip(
-                    deps,
-                    inst,
-                    &format!(
-                        "跨所价格偏差过高（{dev_bps:.1} bps > {max_dev_bps:.0} bps，A={ma:.4} / B={mb:.4}），疑似同名不同标的或行情异常"
-                    ),
-                );
-            }
-        }
-    }
     let ref_px = snap_a
         .best_bid()
         .or_else(|| snap_a.best_ask())

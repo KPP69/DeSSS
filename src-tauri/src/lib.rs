@@ -19,8 +19,6 @@ mod core_props;
 mod v4_props;
 #[cfg(test)]
 mod v5_props;
-#[cfg(test)]
-mod v6_props;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,7 +58,6 @@ pub fn run() {
     portable::install_panic_hook();
     // Install `ring` as the process-wide rustls CryptoProvider before any
     // HTTP (reqwest) or WS (tokio-rustls) client is built.
-    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let paths = PortablePaths::resolve();
@@ -143,14 +140,12 @@ pub fn run() {
                             bus: state.bus.clone(),
                         };
                         for (account_id, exchange_id) in state.sync.connected_accounts() {
-                            let caps = crate::venues::all()
+                            let trading = crate::venues::all()
                                 .iter()
                                 .find(|v| v.id() == exchange_id.as_str())
-                                .map(|v| v.capabilities());
-                            let Some(caps) = caps else {
-                                continue;
-                            };
-                            if !caps.trading {
+                                .map(|v| v.capabilities().trading)
+                                .unwrap_or(false);
+                            if !trading {
                                 continue;
                             }
                             let degraded = state
@@ -158,12 +153,11 @@ pub fn run() {
                                 .adapter(&account_id)
                                 .map(|a| a.ws_degraded())
                                 .unwrap_or(false);
-                            let needs_fast_poll = !caps.account_ws || degraded;
                             let due = last_sync
                                 .get(&account_id)
                                 .map(|t| t.elapsed() >= Duration::from_secs(60))
                                 .unwrap_or(true);
-                            if !needs_fast_poll && !due {
+                            if !degraded && !due {
                                 continue;
                             }
                             let _ = crate::execution::sync_open_orders(&deps, &account_id).await;
@@ -201,11 +195,8 @@ pub fn run() {
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
-                    // Phase 3: spawn 1 shared Public WS 2 (Market Data WS) per exchange
-                    // feeding MarketCatalog directly; 10s REST batch quotes act purely
-                    // as automatic fallback for any exchange whose WS 2 is disconnected.
-                    let market_ws = crate::market::market_ws::MarketWsHub::new();
-                    market_ws.spawn_all(state.catalog.clone(), state.bus.clone());
+                    // Keep batch quotes warm in memory every 10s so Data-page
+                    // search returns full prices/funding/volumes in <8ms.
                     let quote_catalog = state.catalog.clone();
                     let quote_ids = ids.clone();
                     tauri::async_runtime::spawn(async move {
@@ -213,14 +204,7 @@ pub fn run() {
                         tick.tick().await;
                         loop {
                             tick.tick().await;
-                            let fallback_ids: Vec<String> = quote_ids
-                                .iter()
-                                .filter(|id| !market_ws.is_fresh(id))
-                                .cloned()
-                                .collect();
-                            if !fallback_ids.is_empty() {
-                                quote_catalog.refresh_quotes(&fallback_ids, false).await;
-                            }
+                            quote_catalog.refresh_quotes(&quote_ids, false).await;
                         }
                     });
                     loop {

@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use crate::bus::{AppEvent, EventBus};
 use crate::core::types::{Order, OrderInfo, OrderStatus, TradeInfo};
-use crate::core::util::{MutexExt, RwLockExt};
 use crate::data_engine::DataEngine;
 
 /// Maximum number of terminal orders retained in RAM before evicting oldest.
@@ -48,10 +47,6 @@ pub struct OrderStore {
     order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// B6: secondary index `order_id -> client_order_id` for O(1) `get_by_oid`.
     oid_to_cloid: RwLock<HashMap<String, String>>,
-    /// v6 Stage 4: secondary index of non-terminal `client_order_id`s so hot-path
-    /// strategy ticks scan O(active) (~0..4) instead of O(500+) terminal orders.
-    /// Lock ordering invariant: ALWAYS acquire `orders` before `active_cloids`.
-    active_cloids: RwLock<HashSet<String>>,
     /// B6: count of terminal orders in `self.orders` so eviction only scans
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
@@ -77,7 +72,6 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(HashMap::new()),
-            active_cloids: RwLock::new(HashSet::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
             db: None,
             bus: None,
@@ -89,13 +83,10 @@ impl OrderStore {
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
         let mut oid_idx = HashMap::new();
-        let mut active_idx = HashSet::new();
         let mut term_count = 0usize;
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
             if o.status.is_terminal() {
                 term_count += 1;
-            } else {
-                active_idx.insert(o.client_order_id.clone());
             }
             if !o.order_id.is_empty() {
                 oid_idx.insert(o.order_id.clone(), o.client_order_id.clone());
@@ -124,7 +115,6 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(oid_idx),
-            active_cloids: RwLock::new(active_idx),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             db: Some(db),
             bus: Some(bus),
@@ -134,7 +124,10 @@ impl OrderStore {
     /// B1: return (or create) a `Notify` for `cloid`. Call BEFORE checking
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
-        let mut m = self.order_notifiers.lock_ok();
+        let mut m = self
+            .order_notifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         m.entry(cloid.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
             .clone()
@@ -145,12 +138,11 @@ impl OrderStore {
     /// Must be called without holding `self.orders` lock.
     fn after_order_change(&self, order: &OrderInfo) {
         if !order.order_id.is_empty() {
-            self.oid_to_cloid
-                .write_ok()
-                .insert(order.order_id.clone(), order.client_order_id.clone());
+            if let Ok(mut idx) = self.oid_to_cloid.write() {
+                idx.insert(order.order_id.clone(), order.client_order_id.clone());
+            }
         }
-        {
-            let mut m = self.order_notifiers.lock_ok();
+        if let Ok(mut m) = self.order_notifiers.lock() {
             if order.status.is_terminal() {
                 if let Some(n) = m.remove(&order.client_order_id) {
                     n.notify_waiters();
@@ -175,7 +167,9 @@ impl OrderStore {
 
     fn evict_old_terminal_orders(&self) {
         let evicted: Vec<(String, String)> = {
-            let mut m = self.orders.write_ok();
+            let Ok(mut m) = self.orders.write() else {
+                return;
+            };
             let mut terminal: Vec<(String, i64)> = m
                 .iter()
                 .filter(|(_, o)| o.status.is_terminal())
@@ -202,15 +196,16 @@ impl OrderStore {
             dropped
         };
         if !evicted.is_empty() {
-            let mut f = self.fills.write_ok();
-            for (cloid, _) in &evicted {
-                f.remove(cloid);
+            if let Ok(mut f) = self.fills.write() {
+                for (cloid, _) in &evicted {
+                    f.remove(cloid);
+                }
             }
-            drop(f);
-            let mut idx = self.oid_to_cloid.write_ok();
-            for (_, oid) in &evicted {
-                if !oid.is_empty() {
-                    idx.remove(oid);
+            if let Ok(mut idx) = self.oid_to_cloid.write() {
+                for (_, oid) in &evicted {
+                    if !oid.is_empty() {
+                        idx.remove(oid);
+                    }
                 }
             }
         }
@@ -223,7 +218,9 @@ impl OrderStore {
     pub fn note_applied_fill(&self, account_id: &str, oid: u64, sz: f64, time: i64) -> bool {
         let sz_bits = sz.to_bits();
         let key = (oid, sz_bits, time);
-        let mut m = self.applied_fills.lock_ok();
+        let Ok(mut m) = self.applied_fills.lock() else {
+            return false;
+        };
         let set = m.entry(account_id.to_string()).or_default();
         if set.contains(&key) {
             return false;
@@ -244,7 +241,9 @@ impl OrderStore {
     /// C6: dedup a fill by `(order_id, trade_id)` for `account_id`.
     /// Returns true on first sight, false on duplicate. Cleared on `note_snapshot`.
     pub fn note_applied_fill_id(&self, account_id: &str, order_id: &str, trade_id: &str) -> bool {
-        let mut m = self.applied_fill_ids.lock_ok();
+        let Ok(mut m) = self.applied_fill_ids.lock() else {
+            return false;
+        };
         m.entry(account_id.to_string())
             .or_default()
             .insert((order_id.to_string(), trade_id.to_string()))
@@ -257,7 +256,9 @@ impl OrderStore {
         if !cum_qty.is_finite() || cum_qty <= 0.0 {
             return 0.0;
         }
-        let mut m = self.applied_cum_fills.lock_ok();
+        let Ok(mut m) = self.applied_cum_fills.lock() else {
+            return 0.0;
+        };
         let entry = m
             .entry((account_id.to_string(), order_id.to_string()))
             .or_insert(0.0);
@@ -271,27 +272,32 @@ impl OrderStore {
     /// D10 §4: only apply fills received after the latest snapshot.
     /// A fill received before it is already inside it.
     pub fn fill_fresh(&self, account_id: &str, now: Instant) -> bool {
-        let m = self.last_snapshot_at.lock_ok();
+        let Ok(m) = self.last_snapshot_at.lock() else {
+            return true;
+        };
         m.get(account_id).is_none_or(|&t| now > t)
     }
 
     /// D10 §5: a snapshot replaces the base — forget applied fills
     /// and stamp its local receipt time.
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
-        self.applied_fills.lock_ok().remove(account_id);
-        self.applied_fill_ids.lock_ok().remove(account_id);
-        self.applied_cum_fills
-            .lock_ok()
-            .retain(|(acc, _), _| acc != account_id);
-        self.last_snapshot_at
-            .lock_ok()
-            .insert(account_id.to_string(), now);
+        if let Ok(mut m) = self.applied_fills.lock() {
+            m.remove(account_id);
+        }
+        if let Ok(mut m) = self.applied_fill_ids.lock() {
+            m.remove(account_id);
+        }
+        if let Ok(mut m) = self.applied_cum_fills.lock() {
+            m.retain(|(acc, _), _| acc != account_id);
+        }
+        if let Ok(mut m) = self.last_snapshot_at.lock() {
+            m.insert(account_id.to_string(), now);
+        }
     }
 
     pub fn insert(&self, info: OrderInfo) {
         let mut updated = false;
-        {
-            let mut m = self.orders.write_ok();
+        if let Ok(mut m) = self.orders.write() {
             let was_terminal = m
                 .get(&info.client_order_id)
                 .map(|existing| existing.status.is_terminal())
@@ -300,11 +306,6 @@ impl OrderStore {
                 if info.status.is_terminal() {
                     self.terminal_count
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    self.active_cloids.write_ok().remove(&info.client_order_id);
-                } else {
-                    self.active_cloids
-                        .write_ok()
-                        .insert(info.client_order_id.clone());
                 }
                 m.insert(info.client_order_id.clone(), info.clone());
                 updated = true;
@@ -316,7 +317,7 @@ impl OrderStore {
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
-        self.orders.read_ok().get(cloid).cloned()
+        self.orders.read().ok().and_then(|m| m.get(cloid).cloned())
     }
 
     /// O(1) lookup by exchange `order_id` via `oid_to_cloid` index.
@@ -324,13 +325,19 @@ impl OrderStore {
         if oid.is_empty() {
             return None;
         }
-        if let Some(cloid) = self.oid_to_cloid.read_ok().get(oid).cloned() {
+        if let Some(cloid) = self
+            .oid_to_cloid
+            .read()
+            .ok()
+            .and_then(|idx| idx.get(oid).cloned())
+        {
             if let Some(order) = self.get(&cloid) {
                 return Some(order);
             }
         }
         self.orders
-            .read_ok()
+            .read()
+            .ok()?
             .values()
             .find(|o| !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
@@ -341,48 +348,47 @@ impl OrderStore {
     /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection
     /// orders (`trigger_px.is_some()`) and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
-        let orders = self.orders.read_ok();
-        let active = self.active_cloids.read_ok();
-        active.iter().any(|cloid| {
-            orders.get(cloid).is_some_and(|o| {
-                o.origin == origin
-                    && o.trigger_px.is_none()
-                    && matches!(
-                        o.status,
-                        OrderStatus::Pending
-                            | OrderStatus::Submitted
-                            | OrderStatus::Open
-                            | OrderStatus::PartiallyFilled
-                    )
+        self.orders
+            .read()
+            .map(|m| {
+                m.values().any(|o| {
+                    o.origin == origin
+                        && o.trigger_px.is_none()
+                        && matches!(
+                            o.status,
+                            OrderStatus::Pending
+                                | OrderStatus::Submitted
+                                | OrderStatus::Open
+                                | OrderStatus::PartiallyFilled
+                        )
+                })
             })
-        })
+            .unwrap_or(false)
     }
 
-    /// O(active) zero-clone hot-path check for the first fresh in-flight order
-    /// (`Unresolved | Submitted | Pending`) of `origin` younger than `gate_ms`.
+    /// Zero-clone hot-path check for the first fresh `Unresolved` order of
+    /// `origin` younger than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
     pub fn fresh_unresolved_for_origin(
         &self,
         origin: &str,
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let orders = self.orders.read_ok();
-        let active = self.active_cloids.read_ok();
-        active.iter().find_map(|cloid| {
-            let o = orders.get(cloid)?;
+        let guard = self.orders.read().ok()?;
+        guard.values().find_map(|o| {
             let age = now - o.updated_at;
-            let in_flight = matches!(
-                o.status,
-                OrderStatus::Unresolved | OrderStatus::Submitted | OrderStatus::Pending
-            );
-            (o.origin == origin && in_flight && age < gate_ms)
+            (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
                 .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
         })
     }
 
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = self.orders.read_ok().values().cloned().collect();
+        let mut out: Vec<OrderInfo> = self
+            .orders
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
         out.sort_by_key(|o| -o.created_at);
         out
     }
@@ -390,21 +396,19 @@ impl OrderStore {
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
     /// Unresolved), newest first.
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        let orders = self.orders.read_ok();
-        let active = self.active_cloids.read_ok();
-        let mut out: Vec<OrderInfo> = active
-            .iter()
-            .filter_map(|cloid| orders.get(cloid))
+        self.list()
+            .into_iter()
             .filter(|o| !o.status.is_terminal())
-            .cloned()
-            .collect();
-        out.sort_by_key(|o| -o.created_at);
-        out
+            .collect()
     }
 
     /// All recorded fills, newest first.
     pub fn list_fills(&self) -> Vec<TradeInfo> {
-        let mut out: Vec<TradeInfo> = self.fills.read_ok().values().flatten().cloned().collect();
+        let mut out: Vec<TradeInfo> = self
+            .fills
+            .read()
+            .map(|m| m.values().flatten().cloned().collect())
+            .unwrap_or_default();
         out.sort_by_key(|f| -f.timestamp);
         out
     }
@@ -417,7 +421,9 @@ impl OrderStore {
         if let Some(db) = &self.db {
             db.save_trade_fills(cloid, replace_local, &fills);
         }
-        self.fills.write_ok().insert(cloid.to_string(), fills);
+        if let Ok(mut m) = self.fills.write() {
+            m.insert(cloid.to_string(), fills);
+        }
     }
 
     /// Record a synthetic fill from a synchronous `place_order` / `query_order`
@@ -428,17 +434,20 @@ impl OrderStore {
         if fill.quantity <= 0.0 {
             return;
         }
-        {
-            let mut m = self.fills.write_ok();
+        let mut stored = false;
+        if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
             }
             entry.clear();
             entry.push(fill.clone());
+            stored = true;
         }
-        if let Some(db) = &self.db {
-            db.save_trade_fills(cloid, true, &[fill]);
+        if stored {
+            if let Some(db) = &self.db {
+                db.save_trade_fills(cloid, true, &[fill]);
+            }
         }
     }
 
@@ -452,8 +461,7 @@ impl OrderStore {
         }
         let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let mut added = Vec::new();
-        {
-            let mut m = self.fills.write_ok();
+        if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
             if has_real {
                 entry.retain(|e| !e.trade_id.starts_with("local:"));
@@ -578,11 +586,10 @@ impl OrderStore {
         qty: f64,
         price: f64,
     ) -> Option<String> {
-        let orders = self.orders.read_ok();
-        let active = self.active_cloids.read_ok();
-        active
-            .iter()
-            .filter_map(|cloid| orders.get(cloid))
+        self.orders
+            .read()
+            .ok()?
+            .values()
             .find(|o| {
                 o.status == OrderStatus::Unresolved
                     && o.account_id == account_id
@@ -598,24 +605,29 @@ impl OrderStore {
     /// the running total. Only an explicit `unknownOid` reaches
     /// here — transport / HTTP / parse failures never call it.
     pub fn unknown_oid_strike(&self, cloid: &str, now_ms: i64) -> u32 {
-        let mut m = self.unresolved_attempts.lock_ok();
-        let e = m.entry(cloid.to_string()).or_insert((0, 0));
-        e.0 += 1;
-        e.1 = now_ms;
-        e.0
+        if let Ok(mut m) = self.unresolved_attempts.lock() {
+            let e = m.entry(cloid.to_string()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = now_ms;
+            e.0
+        } else {
+            0
+        }
     }
 
     /// Forget the strike entry when an order leaves Unresolved (F4).
     pub fn clear_unknown_oid(&self, cloid: &str) {
-        self.unresolved_attempts.lock_ok().remove(cloid);
+        if let Ok(mut m) = self.unresolved_attempts.lock() {
+            m.remove(cloid);
+        }
     }
 
     /// Drop strike entries not updated for over 10 minutes (F4):
     /// the table must not grow with runtime.
     pub fn prune_unknown_oid_strikes(&self, now_ms: i64) {
-        self.unresolved_attempts
-            .lock_ok()
-            .retain(|_, (_, ts)| now_ms - *ts <= 600_000);
+        if let Ok(mut m) = self.unresolved_attempts.lock() {
+            m.retain(|_, (_, ts)| now_ms - *ts <= 600_000);
+        }
     }
 
     /// Apply an authoritative query result to the stored record
@@ -623,8 +635,7 @@ impl OrderStore {
     /// the store has no such order (placed outside this app) it is
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
-        let (result, changed) = {
-            let mut m = self.orders.write_ok();
+        let (result, changed) = if let Ok(mut m) = self.orders.write() {
             if let Some(stored) = m.get_mut(&queried.client_order_id) {
                 // C5: terminal state is immutable — never overwrite a terminal record.
                 if stored.status.is_terminal() {
@@ -657,11 +668,6 @@ impl OrderStore {
                     if merged.status.is_terminal() {
                         self.terminal_count
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        self.active_cloids.write_ok().remove(&merged.client_order_id);
-                    } else {
-                        self.active_cloids
-                            .write_ok()
-                            .insert(merged.client_order_id.clone());
                     }
                     *stored = merged.clone();
                     (merged, true)
@@ -670,15 +676,12 @@ impl OrderStore {
                 if queried.status.is_terminal() {
                     self.terminal_count
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    self.active_cloids.write_ok().remove(&queried.client_order_id);
-                } else {
-                    self.active_cloids
-                        .write_ok()
-                        .insert(queried.client_order_id.clone());
                 }
                 m.insert(queried.client_order_id.clone(), queried.clone());
                 (queried.clone(), true)
             }
+        } else {
+            (queried.clone(), false)
         };
         if changed {
             self.after_order_change(&result);

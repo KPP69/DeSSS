@@ -3,8 +3,6 @@
 //! official SDK's vectors). Moved verbatim from
 //! `adapters/hyperliquid.rs` (PR-1.2).
 
-use std::time::Duration;
-
 use serde_json::Value;
 
 use super::{HyperliquidAdapter, HL_EXCHANGE_URL, WRITE_TIMEOUT};
@@ -43,39 +41,6 @@ impl HyperliquidAdapter {
             "vaultAddress": null,
             "expiresAfter": null,
         });
-        // Prefer active Private WS (`method: "post"`) for lower latency; fall back
-        // to REST only if WS is not connected / failed before hitting the wire.
-        let ws_id = self.ws_post.next_req_id();
-        let ws_frame = serde_json::json!({
-            "method": "post",
-            "id": ws_id,
-            "request": {
-                "type": "action",
-                "payload": body,
-            }
-        });
-        match self
-            .ws_post
-            .request(ws_id.to_string(), ws_frame.to_string(), Duration::from_secs(10))
-            .await
-        {
-            Ok(v) => return Ok(v),
-            Err(crate::venues::common::WsPostError::NotConnected)
-            | Err(crate::venues::common::WsPostError::SendFailed) => {}
-            Err(crate::venues::common::WsPostError::Timeout) => {
-                return Err(VenueError::UnknownOutcome(
-                    "WS 下单请求超时未收到确认，订单状态未知".to_string(),
-                ));
-            }
-            Err(crate::venues::common::WsPostError::Closed(msg)) => {
-                if msg.contains("WS 已断开") || msg.contains("WS 连接已断开") {
-                    return Err(VenueError::UnknownOutcome(format!(
-                        "WS 下单途中连接断开，订单状态未知：{msg}"
-                    )));
-                }
-                return Err(VenueError::rejected(msg));
-            }
-        }
         let resp = self
             .http
             .post(HL_EXCHANGE_URL)

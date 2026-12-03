@@ -61,15 +61,6 @@ impl BookSnapshot {
     pub fn best_ask(&self) -> Option<f64> {
         self.asks.first().map(|l| l.0)
     }
-
-    pub fn mid(&self) -> Option<f64> {
-        match (self.best_bid(), self.best_ask()) {
-            (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some(0.5 * (b + a)),
-            (Some(b), None) if b > 0.0 => Some(b),
-            (None, Some(a)) if a > 0.0 => Some(a),
-            _ => None,
-        }
-    }
 }
 
 /// Static contract facts the evaluator needs, from the catalog row.

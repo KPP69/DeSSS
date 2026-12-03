@@ -31,34 +31,6 @@ pub(crate) fn f64_from(v: &serde_json::Value) -> f64 {
     }
 }
 
-
-/// Poison-recovering lock helpers so risk guards and live state never silently
-/// drop updates via `if let Ok(...)` after a panic on another thread (E6).
-pub(crate) trait MutexExt<T> {
-    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T>;
-}
-impl<T> MutexExt<T> for std::sync::Mutex<T> {
-    #[inline]
-    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-pub(crate) trait RwLockExt<T> {
-    fn read_ok(&self) -> std::sync::RwLockReadGuard<'_, T>;
-    fn write_ok(&self) -> std::sync::RwLockWriteGuard<'_, T>;
-}
-impl<T> RwLockExt<T> for std::sync::RwLock<T> {
-    #[inline]
-    fn read_ok(&self) -> std::sync::RwLockReadGuard<'_, T> {
-        self.read().unwrap_or_else(|e| e.into_inner())
-    }
-    #[inline]
-    fn write_ok(&self) -> std::sync::RwLockWriteGuard<'_, T> {
-        self.write().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

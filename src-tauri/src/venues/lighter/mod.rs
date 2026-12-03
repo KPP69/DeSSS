@@ -21,7 +21,6 @@
 //!   user order 2026-11-28); no real-machine minimal order has
 //!   passed yet.
 
-pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -31,7 +30,7 @@ pub mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -67,13 +66,6 @@ impl LighterNetwork {
         match self {
             LighterNetwork::Mainnet => 304,
             LighterNetwork::Robinhood => 466324,
-        }
-    }
-
-    pub fn ws_url(&self) -> &'static str {
-        match self {
-            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream",
-            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream",
         }
     }
 
@@ -133,15 +125,6 @@ pub struct LighterAdapter {
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
-    /// Bounded recent `cloid -> tx_hash` map (max 512 entries) so `place_order`
-    /// and `get_order` can query `/api/v1/tx?by=hash` to detect sequencer-rejected
-    /// transactions (status == 0) instead of looping on `UNKNOWN_OID`.
-    pub(crate) tx_hashes: Mutex<HashMap<String, String>>,
-    pub(crate) sync: Arc<crate::market::sync::SyncManager>,
-    pub(crate) stop: Arc<tokio::sync::Notify>,
-    pub(crate) ws_state: Mutex<crate::venues::common::WsSessionState>,
-    pub(crate) ws_post: crate::venues::common::WsPostHub,
-    pub(crate) last_poll: Mutex<Option<Instant>>,
 }
 
 impl LighterAdapter {
@@ -157,7 +140,6 @@ impl LighterAdapter {
         live: Arc<RwLock<HashMap<String, AccountLive>>>,
         orders: Arc<OrderStore>,
         reconcile: Arc<ReconcileState>,
-        sync: Arc<crate::market::sync::SyncManager>,
     ) -> Self {
         Self {
             id: id.to_string(),
@@ -181,15 +163,6 @@ impl LighterAdapter {
             cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
-            tx_hashes: Mutex::new(HashMap::new()),
-            sync,
-            stop: Arc::new(tokio::sync::Notify::new()),
-            ws_state: Mutex::new(crate::venues::common::WsSessionState::new(
-                account_ws::DEGRADED_AFTER,
-                account_ws::SILENCE_DISCONNECT,
-            )),
-            ws_post: crate::venues::common::WsPostHub::new(),
-            last_poll: Mutex::new(None),
         }
     }
 }
@@ -300,7 +273,7 @@ impl Venue for LighterVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: true,
+            account_ws: false,
             set_leverage: true,
         }
     }
@@ -388,7 +361,6 @@ impl Venue for LighterVenue {
             ctx.live.clone(),
             ctx.orders.clone(),
             ctx.reconcile.clone(),
-            ctx.sync.clone(),
         )))
     }
 

@@ -63,19 +63,19 @@ impl SyncManager {
     }
 
     pub fn set_cached_leverage(&self, account_id: &str, symbol: &str, leverage: u32) {
-        { let mut m = self.leverage_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.leverage_cache.write() {
             m.insert((account_id.to_string(), symbol.to_string()), leverage);
         }
     }
 
     pub fn invalidate_leverage_symbol(&self, account_id: &str, symbol: &str) {
-        { let mut m = self.leverage_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.leverage_cache.write() {
             m.remove(&(account_id.to_string(), symbol.to_string()));
         }
     }
 
     pub fn invalidate_leverage_account(&self, account_id: &str) {
-        { let mut m = self.leverage_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.leverage_cache.write() {
             m.retain(|(acc, _), _| acc != account_id);
         }
     }
@@ -252,7 +252,7 @@ impl SyncManager {
 
     pub fn insert(&self, account_id: String, adapter: Arc<dyn ExchangeAdapter>) {
         self.invalidate_leverage_account(&account_id);
-        { let mut m = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.running.lock() {
             m.insert(account_id, adapter);
         }
     }
@@ -268,7 +268,7 @@ impl SyncManager {
     /// Register the spawned run loop for an account (called right after
     /// the spawn, so a delete landing at any later point can abort it).
     pub fn register_task(&self, account_id: String, handle: tauri::async_runtime::JoinHandle<()>) {
-        { let mut m = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.tasks.lock() {
             m.insert(account_id, handle);
         }
     }
@@ -287,7 +287,7 @@ impl SyncManager {
     }
 
     pub fn remove_live(&self, account_id: &str) {
-        { let mut m = self.live.write().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut m) = self.live.write() {
             m.remove(account_id);
         }
     }

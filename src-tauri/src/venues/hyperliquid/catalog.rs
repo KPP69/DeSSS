@@ -77,7 +77,7 @@ fn parse_hyperliquid(
             exchange_id: exchange_id.to_string(),
             symbol: symbol.to_string(),
             base_symbol: normalize_base_symbol(symbol),
-            market_id: Some(i as u64),
+            market_id: None,
             settlement_currency: "USDC".to_string(),
             max_leverage: num_field(u, "maxLeverage"),
             tick_size: tick,
