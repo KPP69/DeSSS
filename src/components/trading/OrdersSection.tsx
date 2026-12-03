@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, EmptyState, Tooltip } from "../ui";
+import { Badge, Button, ConfirmDialog, DataTable, EmptyState, SymbolLabel, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
-import { fmtClock, fmtPrice, fmtQty } from "../../lib/format";
+import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
 import { originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
 
@@ -71,11 +71,12 @@ export default function OrdersSection({
             <EmptyState>当前无活动委托挂单。</EmptyState>
           ) : (
             <DataTable
-              headers={["时间", "账户 · 交易所", "交易对", "方向", "数量", "价格", "状态", "来源", "操作"]}
-              minWidth={840}
-              colWidths={["10%", "18%", "10%", "7%", "10%", "11%", "10%", "12%", "12%"]}
+              headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
+              minWidth={860}
+              colWidths={["12%", "17%", "11%", "7%", "10%", "11%", "10%", "12%", "10%"]}
+              colAligns={["left", "left", "left", "left", "right", "right", "left", "left", "right"]}
               rows={openOrders.map((o) => [
-                <span key="t" className="num whitespace-nowrap">{fmtClock(o.createdAt)}</span>,
+                <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
                 <AccountCell
                   key="a"
                   accountId={o.accountId}
@@ -83,7 +84,7 @@ export default function OrdersSection({
                   labelOf={labelOf}
                   venueName={venueName}
                 />,
-                <span key="s" className="block truncate num">{displaySymbol(o.symbol)}</span>,
+                <SymbolLabel key="s" symbol={o.symbol} exchangeId={o.exchangeId} />,
                 <span key="d" className="whitespace-nowrap">
                   <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
                 </span>,

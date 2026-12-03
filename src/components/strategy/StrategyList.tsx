@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, Switch, Tooltip } from "../ui";
+import { Badge, Button, ConfirmDialog, DataTable, Switch, SymbolLabel, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtClock } from "../../lib/format";
@@ -14,21 +14,15 @@ const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 function legCell(
   leg: LegRef,
   mode: "manual" | "auto" | undefined,
-  activeSymbol: string | null | undefined,
   names: Record<string, string>,
   accounts: { id: string; label: string }[],
 ) {
   const account = accounts.find((a) => a.id === leg.accountId);
-  const sym =
-    mode === "auto"
-      ? activeSymbol
-        ? `自动(${displaySymbol(activeSymbol)})`
-        : "自动选币"
-      : displaySymbol(leg.symbol);
   return (
     <div className="min-w-0">
-      <div className="truncate">
-        {names[leg.exchangeId] ?? leg.exchangeId} <span className="num">{sym}</span>
+      <div className="flex items-baseline gap-1.5 truncate">
+        <span className="truncate">{names[leg.exchangeId] ?? leg.exchangeId}</span>
+        {mode !== "auto" && <SymbolLabel symbol={leg.symbol} exchangeId={leg.exchangeId} />}
       </div>
       <div className="text-ds-text-2 text-xs truncate">{account?.label ?? leg.accountId}</div>
     </div>
@@ -89,8 +83,9 @@ export default function StrategyList({
     <>
       <DataTable
         headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
-        minWidth={840}
-        colWidths={["6%", "16%", "16%", "18%", "9%", "12%", "7%", "16%"]}
+        minWidth={860}
+        colWidths={["6%", "15%", "15%", "22%", "9%", "11%", "7%", "15%"]}
+        colAligns={["left", "left", "left", "left", "right", "left", "right", "right"]}
         rows={instances.map((v) => [
           <Switch
             key="sw"
@@ -102,18 +97,28 @@ export default function StrategyList({
               else setPendingDisable(v);
             }}
           />,
-          legCell(v.legA, v.mode, v.activeSymbol, names, accounts),
-          legCell(v.legB, v.mode, v.activeSymbol, names, accounts),
+          legCell(v.legA, v.mode, names, accounts),
+          legCell(v.legB, v.mode, names, accounts),
           <div key="sum" className="space-y-0.5">
             <div className="flex items-center justify-start gap-1 flex-wrap">
               <Badge tone="neutral">{kindName(v.kind)}</Badge>
-              {v.mode === "auto" && <Badge tone="info">自动</Badge>}
+              {v.mode === "auto" && (
+                <Badge tone="info">
+                  {v.activeSymbol ? `自动 · ${displaySymbol(v.activeSymbol)}` : "自动选标的"}
+                </Badge>
+              )}
               {v.recordOnly && <Badge tone="warn">试运行</Badge>}
             </div>
             <div className="num text-xs text-ds-text-2 whitespace-nowrap">
-              {v.kind === "spread_instant" && v.instantParams
-                ? `保证金 $${v.params.marginPerLegUsd} · 门槛 ${v.instantParams.enterBps} bps`
-                : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`}
+              {(() => {
+                const lev =
+                  v.params.leverageA === v.params.leverageB
+                    ? `${v.params.leverageA}x`
+                    : `${v.params.leverageA}x/${v.params.leverageB}x`;
+                return v.kind === "spread_instant" && v.instantParams
+                  ? `$${v.params.marginPerLegUsd} · ${lev} · 门槛 ${v.instantParams.enterBps} bps`
+                  : `$${v.params.marginPerLegUsd} · ${lev} · 中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps}`;
+              })()}
             </div>
           </div>,
           <span key="ev" className="num whitespace-nowrap">{fmtClock(v.lastEvalMs)}</span>,
@@ -124,10 +129,10 @@ export default function StrategyList({
               </span>
             </Tooltip>
           ) : (
-            "—"
+            <span className="text-ds-text-3">—</span>
           ),
           <span key="ord" className="num whitespace-nowrap">{v.ordersPlaced}</span>,
-          <span key="ops" className="flex items-center justify-start gap-1 whitespace-nowrap">
+          <span key="ops" className="flex items-center justify-end gap-1 whitespace-nowrap">
             {v.kind !== "spread_instant" && (
               <Button
                 size="sm"
@@ -160,12 +165,13 @@ export default function StrategyList({
             </>
           )
         }
-        onCancel={() => setPendingDisable(null)}
-        onConfirm={async () => {
-          if (!pendingDisable) return;
-          await onToggle(pendingDisable, false);
-          setPendingDisable(null);
+        onConfirm={() => {
+          if (pendingDisable) {
+            void onToggle(pendingDisable, false);
+            setPendingDisable(null);
+          }
         }}
+        onCancel={() => setPendingDisable(null)}
       />
 
       <ConfirmDialog
@@ -175,20 +181,21 @@ export default function StrategyList({
         message={
           pendingDelete && (
             <>
-              即将删除：{kindName(pendingDelete.kind)}（
+              删除策略实例「
               {pendingDelete.mode === "auto"
-                ? "自动选币"
+                ? "自动选标的"
                 : `${displaySymbol(pendingDelete.legA.symbol)} ↔ ${displaySymbol(pendingDelete.legB.symbol)}`}
-              ）。删除后不可恢复；已有仓位与其保护单在交易所不受影响。
+              」？该操作不可撤销。
             </>
           )
         }
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={async () => {
-          if (!pendingDelete) return;
-          await onDelete(pendingDelete);
-          setPendingDelete(null);
+        onConfirm={() => {
+          if (pendingDelete) {
+            onDelete(pendingDelete);
+            setPendingDelete(null);
+          }
         }}
+        onCancel={() => setPendingDelete(null)}
       />
     </>
   );

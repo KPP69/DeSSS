@@ -1,8 +1,7 @@
 import React from "react";
-import { Badge, DataTable, EmptyState } from "../ui";
+import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
-import { fmtClock, fmtPct, fmtUsd } from "../../lib/format";
-import { displaySymbol } from "../../lib/symbol";
+import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
 
 const KIND_LABEL: Record<string, string> = {
@@ -54,20 +53,20 @@ export default function StrategyRecordsSection({
     <EmptyState>暂无策略记录 — 策略完成一轮开平仓后，完整收益明细会记录在这里。</EmptyState>
   ) : (
     <DataTable
-      headers={["完成时间", "策略", "交易对 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
-      minWidth={840}
-      colWidths={["10%", "14%", "22%", "10%", "11%", "10%", "13%", "10%"]}
+      headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
+      minWidth={860}
+      colWidths={["12%", "11%", "22%", "10%", "11%", "10%", "13%", "11%"]}
+      colAligns={["left", "left", "left", "right", "right", "right", "right", "right"]}
       rows={records.map((r) => {
         const pnlCls =
           r.netPnlUsd > 0 ? "text-ds-up" : r.netPnlUsd < 0 ? "text-ds-down" : "text-ds-text-1";
         return [
-          <span key="t" className="num whitespace-nowrap">{fmtClock(r.closedAt)}</span>,
-          <span key="st" className="block truncate">
-            <span className="block">{KIND_LABEL[r.strategyKind] ?? r.strategyKind}</span>
-            <span className="block text-xs text-ds-text-2 num">{r.strategyId.slice(0, 8)}</span>
+          <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(r.closedAt)}</span>,
+          <span key="st" className="block truncate font-medium">
+            {KIND_LABEL[r.strategyKind] ?? r.strategyKind}
           </span>,
           <span key="sym" className="block truncate">
-            <span className="block num">{displaySymbol(r.symbol)}</span>
+            <SymbolLabel symbol={r.symbol} showQuote={false} />
             <span className="block text-xs text-ds-text-2 truncate">
               {venueName(r.exchangeA)} ↔ {venueName(r.exchangeB)}
             </span>
