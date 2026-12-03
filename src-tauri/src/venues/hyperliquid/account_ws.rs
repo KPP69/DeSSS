@@ -370,8 +370,11 @@ impl HyperliquidAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
         }
-        // Reconnect snapshot first, then the increments.
-        self.poll_account().await;
+        // Reconnect snapshot first on reconnects; initial connect already
+        // polls concurrently in `rest_loop`, so subscribe immediately.
+        if attempt > 0 {
+            self.poll_account().await;
+        }
         for sub in self.subscriptions() {
             ws.send(Message::Text(sub.into()))
                 .await

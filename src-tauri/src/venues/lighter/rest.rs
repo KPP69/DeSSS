@@ -310,9 +310,11 @@ impl LighterAdapter {
         match self.fetch_account().await {
             Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                 self.log("error", format!("账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
@@ -322,13 +324,15 @@ impl LighterAdapter {
     /// showing. The market list is resolved once up front so positions that carry only
     /// a market id can be named; a failure there only warns.
     async fn rest_loop(&self) {
-        if let Err(e) = self.fetch_markets().await {
+        // Fetch markets and initial account snapshot concurrently so a slow
+        // orderBooks endpoint never blocks initial account connection.
+        let (markets_res, ()) = tokio::join!(self.fetch_markets(), self.poll_account());
+        if let Err(e) = markets_res {
             self.log(
                 "warn",
                 format!("市场列表读取失败，持仓可能显示 market-id：{e}"),
             );
         }
-        self.poll_account().await;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {

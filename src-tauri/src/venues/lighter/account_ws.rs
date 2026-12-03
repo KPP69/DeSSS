@@ -76,8 +76,12 @@ impl LighterAdapter {
             st.on_connect(Instant::now());
         }
 
-        // Reconnect snapshot via REST first so local state starts aligned.
-        self.poll_account().await;
+        // Reconnect snapshot via REST on reconnects; initial connect already
+        // polls concurrently in `rest_loop`, so subscribe immediately without
+        // stalling the fresh WS socket behind a 20s HTTP timeout.
+        if attempt > 0 {
+            self.poll_account().await;
+        }
 
         // Subscribe to account channels.
         let mut subs = vec![
@@ -90,7 +94,13 @@ impl LighterAdapter {
                 "channel": format!("account_all_trades/{}", self.account_index)
             }),
         ];
-        if let Ok(token) = self.signer.auth_token() {
+        let signer = self.signer.clone();
+        if let Ok(Ok(Ok(token))) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || signer.auth_token()),
+        )
+        .await
+        {
             subs.push(json!({
                 "type": "subscribe",
                 "channel": format!("account_all_orders/{}", self.account_index),

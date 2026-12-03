@@ -37,9 +37,11 @@ pub(crate) fn id_str(v: &Value) -> String {
         .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
 }
 
-/// Normalize a Unix timestamp (seconds, milliseconds, or microseconds) to ms.
+/// Normalize a Unix timestamp (seconds, milliseconds, microseconds, or nanoseconds) to ms.
 pub(crate) fn to_ms(ts: i64) -> i64 {
-    if ts > 100_000_000_000_000 {
+    if ts > 100_000_000_000_000_000 {
+        ts / 1_000_000
+    } else if ts > 100_000_000_000_000 {
         ts / 1000
     } else if ts > 100_000_000_000 {
         ts

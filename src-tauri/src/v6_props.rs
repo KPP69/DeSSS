@@ -572,4 +572,16 @@ proptest! {
             prop_assert_eq!(&*got_fi, &expected_fi);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Property 13: venues::common::to_ms normalizes s / ms / us / ns identically
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_to_ms_normalizes_all_unix_units(sec in 1_600_000_000i64..2_200_000_000i64) {
+        let expected = sec * 1_000;
+        prop_assert_eq!(crate::venues::common::to_ms(sec), expected);
+        prop_assert_eq!(crate::venues::common::to_ms(sec * 1_000), expected);
+        prop_assert_eq!(crate::venues::common::to_ms(sec * 1_000_000), expected);
+        prop_assert_eq!(crate::venues::common::to_ms(sec * 1_000_000_000), expected);
+    }
 }

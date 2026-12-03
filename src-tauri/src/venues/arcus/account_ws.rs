@@ -72,8 +72,11 @@ impl ArcusAdapter {
             st.on_connect(Instant::now());
         }
 
-        // Reconnect snapshot via REST first.
-        self.poll_account().await;
+        // Reconnect snapshot via REST on reconnects; initial connect already
+        // polls concurrently in `rest_loop`, so subscribe immediately.
+        if attempt > 0 {
+            self.poll_account().await;
+        }
 
         let addr = self.address.to_lowercase();
         for ch in ["account", "orders", "userFills"] {

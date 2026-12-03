@@ -287,6 +287,7 @@ fn needs_client_reinit(
 /// The lazily loaded Lighter signer. Created in `Venue::build`
 /// (no DLL touch); the DLL is loaded on the first FFI call and
 /// synchronized process-wide via `GLOBAL_DLL`.
+#[derive(Clone)]
 pub struct LighterSigner {
     chain_id: i32,
     api_key_index: i32,
