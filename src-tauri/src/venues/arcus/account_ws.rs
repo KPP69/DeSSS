@@ -199,7 +199,7 @@ impl ArcusAdapter {
         }
 
         let channel = v["channel"].as_str().unwrap_or("");
-        let data = v.get("data").unwrap_or(&v);
+        let data = v.get("contents").or_else(|| v.get("data")).unwrap_or(&v);
         match channel {
             "account" => self.on_account_frame(data),
             "orders" => self.on_orders_frame(data),

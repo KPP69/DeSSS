@@ -204,8 +204,11 @@ pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog,
         let Some(items) = pair[1].as_array() else {
             continue;
         };
-        // Match by `coin` when present; otherwise by universe index order in catalog.
+        // Match by `coin` when present; otherwise strictly by meta.universe positional order.
         let ordered_symbols = catalog.ordered_symbols_for(exchange_id);
+        if ordered_symbols.is_empty() {
+            continue;
+        }
         let mut updates = Vec::with_capacity(items.len());
         for (idx, ctx) in items.iter().enumerate() {
             let symbol = ctx["coin"]
@@ -232,7 +235,7 @@ pub(crate) fn apply_hl_all_dexs_ctxs(hub: &MarketWsHub, catalog: &MarketCatalog,
                 index_px: (oracle > 0.0).then_some(oracle),
                 funding_rate_raw: Some(funding),
                 funding_1h: Some(funding),
-                funding_apr: Some(funding * 24.0 * 365.0),
+                funding_apr: Some(funding * 24.0 * 365.0 * 100.0),
                 next_funding_time: None,
                 volume_24h_usd: (vol >= 0.0).then_some(vol),
                 open_interest_usd: (oi_base >= 0.0 && mark > 0.0).then_some(oi_base * mark),
@@ -318,17 +321,20 @@ pub(crate) fn apply_lighter_market_stats(
     exchange_id: &str,
     stats: &Value,
 ) {
-    let Some(map) = stats.as_object() else {
-        return;
-    };
     let id_to_sym = catalog.market_id_map(exchange_id);
     let now = now_ms();
+    let entries: Vec<(Option<u64>, &Value)> = if stats.get("market_id").is_some() {
+        vec![(stats["market_id"].as_u64(), stats)]
+    } else if let Some(map) = stats.as_object() {
+        map.iter()
+            .map(|(k, v)| (v["market_id"].as_u64().or_else(|| k.parse::<u64>().ok()), v))
+            .collect()
+    } else {
+        return;
+    };
     let mut updates = Vec::new();
-    for (k, item) in map {
-        let mid = item["market_id"]
-            .as_u64()
-            .or_else(|| k.parse::<u64>().ok())
-            .unwrap_or(u64::MAX);
+    for (mid_opt, item) in entries {
+        let mid = mid_opt.unwrap_or(u64::MAX);
         let Some(symbol) = id_to_sym.get(&mid).cloned() else {
             continue;
         };
@@ -347,7 +353,7 @@ pub(crate) fn apply_lighter_market_stats(
             index_px: (index > 0.0).then_some(index),
             funding_rate_raw: funding_raw,
             funding_1h: funding_raw.map(|r| r / 8.0),
-            funding_apr: funding_raw.map(|r| r * 3.0 * 365.0),
+            funding_apr: funding_raw.map(|r| (r / 8.0) * 24.0 * 365.0 * 100.0),
             next_funding_time: None,
             volume_24h_usd: (vol > 0.0).then_some(vol),
             open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
@@ -382,7 +388,8 @@ async fn run_arcus_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus:
                                     last_rx = Instant::now();
                                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
                                         if v["channel"].as_str() == Some("markets") {
-                                            apply_arcus_markets(&hub, &catalog, &v["data"]);
+                                            let payload = v.get("contents").or_else(|| v.get("data")).unwrap_or(&v);
+                                            apply_arcus_markets(&hub, &catalog, payload);
                                         }
                                     }
                                 }
@@ -451,7 +458,7 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
             index_px: (index > 0.0).then_some(index),
             funding_rate_raw: funding,
             funding_1h: funding,
-            funding_apr: funding.map(|r| r * 24.0 * 365.0),
+            funding_apr: funding.map(|r| r * 24.0 * 365.0 * 100.0),
             next_funding_time: None,
             volume_24h_usd: (vol > 0.0).then_some(vol),
             open_interest_usd: (oi > 0.0 && mark > 0.0).then_some(oi * mark),
@@ -541,7 +548,7 @@ pub(crate) fn apply_asterdex_mark_prices(hub: &MarketWsHub, catalog: &MarketCata
             index_px: (index > 0.0).then_some(index),
             funding_rate_raw: funding,
             funding_1h: funding.map(|r| r / 8.0),
-            funding_apr: funding.map(|r| r * 3.0 * 365.0),
+            funding_apr: funding.map(|r| (r / 8.0) * 24.0 * 365.0 * 100.0),
             next_funding_time: next_t,
             volume_24h_usd: None,
             open_interest_usd: None,
@@ -603,5 +610,68 @@ mod tests {
         hub.note_frame("hyperliquid");
         assert!(hub.is_fresh("hyperliquid"));
         assert!(!hub.is_fresh("arcus"));
+    }
+
+    #[test]
+    fn lighter_market_stats_parses_both_single_object_and_map_with_pct_apr() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mut row = crate::core::market::MarketInfo {
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+            base_symbol: "BTC".into(),
+            settlement_currency: "USDC".into(),
+            market_id: Some(1),
+            ..Default::default()
+        };
+        row.mark_px = Some(90000.0);
+        catalog.store("lighter", vec![row]);
+
+        let single = json!({
+            "market_id": 1,
+            "mark_price": "91234.5",
+            "index_price": "91200.0",
+            "current_funding_rate": "0.0008",
+            "daily_quote_token_volume": 5000000.0
+        });
+        apply_lighter_market_stats(&hub, &catalog, "lighter", &single);
+        assert!(hub.is_fresh("lighter"));
+        let got = catalog.search("BTC", &["lighter".into()]).into_iter().next().unwrap();
+        assert!((got.mark_px.unwrap() - 91234.5).abs() < 1e-6);
+        assert!((got.funding_apr.unwrap() - 87.6).abs() < 1e-6);
+
+        let map = json!({
+            "1": { "market_id": 1, "mark_price": "92000.0" }
+        });
+        apply_lighter_market_stats(&hub, &catalog, "lighter", &map);
+        let got2 = catalog.search("BTC", &["lighter".into()]).into_iter().next().unwrap();
+        assert!((got2.mark_px.unwrap() - 92000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hl_all_dexs_asset_ctxs_preserves_exact_universe_order() {
+        let hub = MarketWsHub::new();
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mk = |sym: &str| crate::core::market::MarketInfo {
+            exchange_id: "hyperliquid".into(),
+            symbol: sym.into(),
+            base_symbol: sym.into(),
+            settlement_currency: "USDC".into(),
+            ..Default::default()
+        };
+        catalog.store("hyperliquid", vec![mk("BTC"), mk("ETH"), mk("SOL")]);
+        let data = json!({
+            "ctxs": [
+                ["", [
+                    {"markPx": "100000.0", "oraclePx": "99990.0", "funding": "0.0001", "dayNtlVlm": "1000000", "openInterest": "10"},
+                    {"markPx": "3000.0", "oraclePx": "2999.0", "funding": "0.0001", "dayNtlVlm": "500000", "openInterest": "100"},
+                    {"markPx": "200.0", "oraclePx": "199.5", "funding": "0.0001", "dayNtlVlm": "200000", "openInterest": "1000"}
+                ]]
+            ]
+        });
+        apply_hl_all_dexs_ctxs(&hub, &catalog, &data);
+        assert!((catalog.search("BTC", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 100000.0).abs() < 1e-6);
+        assert!((catalog.search("ETH", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 3000.0).abs() < 1e-6);
+        assert!((catalog.search("SOL", &["hyperliquid".into()]).into_iter().next().unwrap().mark_px.unwrap() - 200.0).abs() < 1e-6);
     }
 }

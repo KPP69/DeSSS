@@ -159,6 +159,9 @@ pub struct MarketCatalog {
     /// persistence); `Some` in the app via [`MarketCatalog::with_db`].
     db: Option<Arc<crate::data_engine::DataEngine>>,
     data: RwLock<HashMap<(String, String), MarketInfo>>,
+    /// Preserves the exact positional universe order returned by each venue's
+    /// catalog loader (required by positional WS streams like Hyperliquid `allDexsAssetCtxs`).
+    universe_order: RwLock<HashMap<String, Vec<String>>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -196,6 +199,7 @@ impl MarketCatalog {
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
+            universe_order: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
             quote_error_at: Mutex::new(HashMap::new()),
@@ -315,6 +319,11 @@ impl MarketCatalog {
     /// persisted. A first load logs the whole list (capped at 10
     /// symbols per side); later cycles log only what changed.
     pub(crate) fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
+        let order: Vec<String> = rows.iter().map(|r| r.symbol.clone()).collect();
+        self.universe_order
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exchange_id.to_string(), order);
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
             data.values()
@@ -869,11 +878,12 @@ impl MarketCatalog {
 
     /// Return symbols for an exchange in catalog order (for positional WS streams).
     pub(crate) fn ordered_symbols_for(&self, exchange_id: &str) -> Vec<String> {
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values()
-            .filter(|r| r.exchange_id == exchange_id)
-            .map(|r| r.symbol.clone())
-            .collect()
+        self.universe_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exchange_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Map numeric `market_id` -> native `symbol` for Lighter / Lighter RH WS streams.

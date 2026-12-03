@@ -214,19 +214,24 @@ impl AsterdexAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = crate::core::util::live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
-        let error = self
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (status, error) = if source == "ws" {
+            ("connected".to_string(), None)
+        } else {
+            (
+                crate::core::util::live_status(
+                    self.rest_ok.load(Ordering::SeqCst),
+                    self.last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some(),
+                )
+                .to_string(),
+                self.last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )
+        };
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
@@ -306,6 +311,16 @@ impl AsterdexAdapter {
             crate::net::send_write(
                 self.http
                     .post(&base)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body),
+            )
+            .await
+            .map_err(|e| crate::net::http_error(&e))
+        } else if method == reqwest::Method::PUT {
+            let body = format!("{msg}&signature={signature}");
+            crate::net::send_write(
+                self.http
+                    .put(&base)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(body),
             )
@@ -449,10 +464,10 @@ impl AsterdexAdapter {
         while self.running.load(Ordering::SeqCst) {
             // Either the 10s tick or an out-of-cycle wake (position
             // reconciliation) triggers the next poll.
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.wake.notified() => {}
-            }
+            let woken = tokio::select! {
+                _ = tick.tick() => false,
+                _ = self.wake.notified() => true,
+            };
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
@@ -463,7 +478,7 @@ impl AsterdexAdapter {
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed() >= if ws_degraded { POLL_INTERVAL } else { Duration::from_secs(60) })
                 .unwrap_or(true);
-            if due {
+            if woken || due {
                 self.poll_account().await;
                 *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             }
