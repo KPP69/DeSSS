@@ -187,15 +187,27 @@ impl ArcusAdapter {
             return;
         }
         let started = Instant::now();
-        match self.fetch_account_state().await {
+        let res = match tokio::time::timeout(Duration::from_secs(20), self.fetch_account_state()).await {
+            Ok(r) => r,
+            Err(_) => Err("Arcus 账户请求超时（20s）".to_string()),
+        };
+        match res {
             Ok(snap) => {
+                let first_ok = !self.rest_ok.load(Ordering::SeqCst);
+                let elapsed = started.elapsed();
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.set_rest(true, Some(started.elapsed()));
+                self.set_rest(true, Some(elapsed));
+                if first_ok {
+                    self.log(
+                        "info",
+                        format!("[REST] 账户 {} 首轮同步成功（{}ms）", self.account_id, elapsed.as_millis()),
+                    );
+                }
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] 账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
         }

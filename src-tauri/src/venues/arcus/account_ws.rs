@@ -22,7 +22,7 @@ use super::{ArcusAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{LivePosition, OrderInfo};
 use crate::core::util::f64_from;
-use crate::net::ws::connect_ws;
+use crate::net::ws::connect_ws_tagged;
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
 pub const DEGRADED_AFTER: Duration = Duration::from_secs(30);
@@ -51,7 +51,7 @@ impl ArcusAdapter {
                 backoff = BACKOFF_START;
             }
             if let Err(e) = res {
-                self.log("warn", format!("Arcus 私有 WS 断开（{e}），{backoff:?} 后重连"));
+                self.log("warn", format!("[私有 WS] 断开（{e}），{backoff:?} 后重连"));
             }
             attempt = attempt.saturating_add(1);
             tokio::select! {
@@ -63,7 +63,7 @@ impl ArcusAdapter {
     }
 
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws(ARCUS_WS_URL, Duration::from_secs(10), &self.bus)
+        let (mut ws, _) = connect_ws_tagged(ARCUS_WS_URL, Duration::from_secs(10), &self.bus, "私有 WS")
             .await
             .map_err(|e| format!("连接失败：{e}"))?;
 
@@ -91,20 +91,15 @@ impl ArcusAdapter {
                 .map_err(|e| format!("订阅 {ch} 失败：{e}"))?;
         }
 
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_frame(Instant::now());
-        }
-
         if attempt == 0 {
             self.log(
                 "info",
-                format!("账户 {} Arcus 私有 WS 已连接（{ARCUS_WS_URL}）", self.account_id),
+                format!("[私有 WS] 账户 {} 已连接（{ARCUS_WS_URL}）", self.account_id),
             );
         } else {
             self.log(
                 "info",
-                format!("账户 {} Arcus 私有 WS 已重连（第 {attempt} 次）", self.account_id),
+                format!("[私有 WS] 账户 {} 已重连（第 {attempt} 次）", self.account_id),
             );
         }
 
@@ -194,6 +189,11 @@ impl ArcusAdapter {
             }
         }
 
+        if v["type"].as_str() == Some("error") || v.get("error").is_some() {
+            self.log("warn", format!("[私有 WS] 服务端返回错误：{text}"));
+            return;
+        }
+
         let channel = v["channel"].as_str().unwrap_or("");
         let data = v.get("contents").or_else(|| v.get("data")).unwrap_or(&v);
         match channel {
@@ -204,8 +204,9 @@ impl ArcusAdapter {
         }
     }
 
-    fn on_account_frame(&self, data: &Value) {
+    fn on_account_frame(&self, raw: &Value) {
         let now = Instant::now();
+        let data = raw.get("account").unwrap_or(raw);
         // Arcus `account` snapshot carries `equity`, `freeCollateral`, `positions`.
         if data.get("equity").is_none() && data.get("positions").is_none() {
             return;
@@ -225,36 +226,38 @@ impl ArcusAdapter {
             .map(|nd| equity - f64_from(nd))
             .unwrap_or(prev.pnl_usd);
 
+        let parse_pos = |p: &Value| -> Option<LivePosition> {
+            let size = f64_from(&p["size"]);
+            if size.abs() <= 1e-12 {
+                return None;
+            }
+            let side = match p["side"].as_str() {
+                Some("SHORT" | "short" | "SELL" | "sell") => "short",
+                Some("LONG" | "long" | "BUY" | "buy") => "long",
+                _ => if size < 0.0 { "short" } else { "long" },
+            };
+            let symbol = p["marketDisplayName"]
+                .as_str()
+                .or_else(|| p["market"].as_str())
+                .or_else(|| p["symbol"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if symbol.is_empty() {
+                return None;
+            }
+            Some(LivePosition {
+                symbol,
+                side: side.to_string(),
+                qty: size.abs(),
+                entry_price: f64_from(p.get("averageEntryPrice").unwrap_or(&p["entryPrice"])),
+                mark_price: f64_from(p.get("markPx").unwrap_or(&p["markPrice"])),
+                unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+            })
+        };
         let positions = if let Some(arr) = data["positions"].as_array() {
-            arr.iter()
-                .filter_map(|p| {
-                    let size = f64_from(&p["size"]);
-                    if size.abs() <= 1e-12 {
-                        return None;
-                    }
-                    let side = match p["side"].as_str() {
-                        Some("SHORT" | "short" | "SELL" | "sell") => "short",
-                        Some("LONG" | "long" | "BUY" | "buy") => "long",
-                        _ => if size < 0.0 { "short" } else { "long" },
-                    };
-                    let symbol = p["market"]
-                        .as_str()
-                        .or_else(|| p["symbol"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if symbol.is_empty() {
-                        return None;
-                    }
-                    Some(LivePosition {
-                        symbol,
-                        side: side.to_string(),
-                        qty: size.abs(),
-                        entry_price: f64_from(&p["entryPrice"]),
-                        mark_price: f64_from(&p["markPrice"]),
-                        unrealized_pnl: f64_from(&p["unrealizedPnl"]),
-                    })
-                })
-                .collect()
+            arr.iter().filter_map(parse_pos).collect()
+        } else if let Some(obj) = data["positions"].as_object() {
+            obj.values().filter_map(parse_pos).collect()
         } else {
             prev.positions
         };

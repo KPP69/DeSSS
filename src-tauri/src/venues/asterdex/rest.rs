@@ -449,7 +449,7 @@ impl AsterdexAdapter {
                 // account row shows the reason (e.g. the V1 migration
                 // message), not just the console log.
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] 账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
         }

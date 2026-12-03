@@ -25,6 +25,27 @@ export function mergeBookUpdate(
   return next;
 }
 
+/**
+ * Guard against the `connect_account` IPC return race: when `a.run()` emits a
+ * real `connected` / `error` `AccountLive` event before the IPC call resolves
+ * with its initial `"connecting"` placeholder (`availableUsd == null`), never
+ * overwrite the real live state back to `"connecting"`.
+ */
+export function mergeLiveUpdate(
+  prev: AccountLive | undefined,
+  next: AccountLive,
+): AccountLive {
+  if (
+    prev != null &&
+    next.status === "connecting" &&
+    next.availableUsd == null &&
+    (prev.status === "connected" || prev.status === "error" || prev.availableUsd != null)
+  ) {
+    return prev;
+  }
+  return next;
+}
+
 type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
@@ -60,7 +81,10 @@ export const useLiveStore = create<S>((set) => {
 
     orderUpdateQueue: [],
     orderUpdateSeq: 0,
-    setLive: (a) => set((s) => ({ live: { ...s.live, [a.accountId]: a } })),
+    setLive: (a) =>
+      set((s) => ({
+        live: { ...s.live, [a.accountId]: mergeLiveUpdate(s.live[a.accountId], a) },
+      })),
     removeLive: (accountId) =>
       set((s) => {
         const live = { ...s.live };

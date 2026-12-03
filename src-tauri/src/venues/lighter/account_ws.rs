@@ -20,7 +20,7 @@ use super::{LighterAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::LivePosition;
 use crate::core::util::f64_from;
-use crate::net::ws::connect_ws;
+use crate::net::ws::connect_ws_tagged;
 
 /// Silence after which the account counts as degraded (idle accounts receive
 /// WS Pong every 25s, so 45s means a genuinely stalled socket).
@@ -54,7 +54,7 @@ impl LighterAdapter {
                 backoff = BACKOFF_START;
             }
             if let Err(e) = res {
-                self.log("warn", format!("Lighter 私有 WS 断开（{e}），{backoff:?} 后重连"));
+                self.log("warn", format!("[私有 WS] 断开（{e}），{backoff:?} 后重连"));
             }
             attempt = attempt.saturating_add(1);
             tokio::select! {
@@ -67,7 +67,7 @@ impl LighterAdapter {
 
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
         let url = self.network.ws_url();
-        let (mut ws, _) = connect_ws(url, Duration::from_secs(10), &self.bus)
+        let (mut ws, _) = connect_ws_tagged(url, Duration::from_secs(10), &self.bus, "私有 WS")
             .await
             .map_err(|e| format!("连接失败：{e}"))?;
 
@@ -95,17 +95,28 @@ impl LighterAdapter {
             }),
         ];
         let signer = self.signer.clone();
-        if let Ok(Ok(Ok(token))) = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(10),
             tokio::task::spawn_blocking(move || signer.auth_token()),
         )
         .await
         {
-            subs.push(json!({
-                "type": "subscribe",
-                "channel": format!("account_all_orders/{}", self.account_index),
-                "auth": token
-            }));
+            Ok(Ok(Ok(token))) => {
+                subs.push(json!({
+                    "type": "subscribe",
+                    "channel": format!("account_all_orders/{}", self.account_index),
+                    "auth": token
+                }));
+            }
+            Ok(Ok(Err(e))) => {
+                self.log("warn", format!("[私有 WS] 账户 {} 获取订单订阅鉴权失败，暂以 REST 兜底挂单：{e}", self.account_id));
+            }
+            Ok(Err(e)) => {
+                self.log("warn", format!("[私有 WS] 账户 {} 鉴权线程异常：{e}", self.account_id));
+            }
+            Err(_) => {
+                self.log("warn", format!("[私有 WS] 账户 {} 获取订单订阅鉴权超时（10s），暂以 REST 兜底挂单", self.account_id));
+            }
         }
         for sub in subs {
             ws.send(Message::Text(sub.to_string().into()))
@@ -113,21 +124,15 @@ impl LighterAdapter {
                 .map_err(|e| format!("订阅失败：{e}"))?;
         }
 
-        // Mark healthy upon successful subscribe + initial REST snapshot.
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_frame(Instant::now());
-        }
-
         if attempt == 0 {
             self.log(
                 "info",
-                format!("账户 {} Lighter 私有 WS 已连接（{url}）", self.account_id),
+                format!("[私有 WS] 账户 {} 已连接（{url}）", self.account_id),
             );
         } else {
             self.log(
                 "info",
-                format!("账户 {} Lighter 私有 WS 已重连（第 {attempt} 次）", self.account_id),
+                format!("[私有 WS] 账户 {} 已重连（第 {attempt} 次）", self.account_id),
             );
         }
 
@@ -192,7 +197,7 @@ impl LighterAdapter {
                     }
                 }
                 _ = &mut rotate_deadline => {
-                    self.log("info", "Lighter 私有 WS 已运行 5 小时，主动轮换连接以刷新 auth_token".to_string());
+                    self.log("info", "[私有 WS] 已运行 5 小时，主动轮换连接以刷新 auth_token".to_string());
                     let _ = ws.close(None).await;
                     return Ok(());
                 }
@@ -230,6 +235,11 @@ impl LighterAdapter {
             .map(crate::venues::common::id_str)
             .unwrap_or_default();
         if !req_id.is_empty() && self.ws_post.resolve(&req_id, Ok(v.clone())) {
+            return None;
+        }
+
+        if msg_type == "error" || v.get("error").is_some() {
+            self.log("warn", format!("[私有 WS] 服务端返回错误：{text}"));
             return None;
         }
 

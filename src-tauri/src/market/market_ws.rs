@@ -24,7 +24,7 @@ use super::catalog::MarketCatalog;
 use crate::core::market::QuoteUpdate;
 use crate::bus::EventBus;
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::connect_ws;
+use crate::net::ws::connect_ws_tagged;
 
 /// A venue's Public WS 2 counts as healthy while its last quote frame is newer than this.
 pub const WS_FRESH_TTL: Duration = Duration::from_secs(30);
@@ -127,6 +127,7 @@ impl MarketWsHub {
 
 /// Shared reconnect/ping/silence loop for all Public WS 2 market-data streams.
 async fn run_public_ws_loop<F>(
+    label: &'static str,
     url: &'static str,
     subscribe_msg: Option<String>,
     text_ping: Option<&'static str>,
@@ -136,14 +137,20 @@ async fn run_public_ws_loop<F>(
     F: Fn(&Value) -> Option<&'static str>,
 {
     let mut backoff = BACKOFF_START;
+    let mut attempt = 0u32;
     loop {
         let started = Instant::now();
-        if let Ok((mut ws, _)) = connect_ws(url, Duration::from_secs(10), &bus).await {
+        if let Ok((mut ws, _)) = connect_ws_tagged(url, Duration::from_secs(10), &bus, "公共 WS").await {
             let sub_ok = match &subscribe_msg {
                 Some(msg) => ws.send(Message::Text(msg.clone().into())).await.is_ok(),
                 None => true,
             };
             if sub_ok {
+                if attempt == 0 {
+                    bus.log("info", "市场数据", format!("[公共 WS] {label} 行情流已连接"));
+                } else {
+                    bus.log("info", "市场数据", format!("[公共 WS] {label} 行情流已重连（第 {attempt} 次）"));
+                }
                 let mut ping_tick = tokio::time::interval(PING_INTERVAL);
                 ping_tick.tick().await;
                 let mut last_rx = Instant::now();
@@ -190,6 +197,7 @@ async fn run_public_ws_loop<F>(
         if started.elapsed() >= Duration::from_secs(60) {
             backoff = BACKOFF_START;
         }
+        attempt = attempt.saturating_add(1);
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
@@ -202,6 +210,7 @@ async fn run_hyperliquid_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>
     })
     .to_string();
     run_public_ws_loop(
+        "Hyperliquid/Entropy",
         "wss://api.hyperliquid.xyz/ws",
         Some(sub),
         Some(r#"{"method":"ping"}"#),
@@ -302,7 +311,12 @@ async fn run_lighter_market_ws(
         "partial": true
     })
     .to_string();
-    run_public_ws_loop(url, Some(sub), None, bus, move |v| {
+    let label = if exchange_id == "lighter_robinhood" {
+        "Lighter RH"
+    } else {
+        "Lighter"
+    };
+    run_public_ws_loop(label, url, Some(sub), None, bus, move |v| {
         if v["type"].as_str() == Some("ping") {
             return Some(r#"{"type":"pong"}"#);
         }
@@ -380,6 +394,7 @@ async fn run_arcus_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus:
     })
     .to_string();
     run_public_ws_loop(
+        "Arcus",
         "wss://api.arcus.xyz/v1/ws",
         Some(sub),
         None,
@@ -459,6 +474,7 @@ pub(crate) fn apply_arcus_markets(hub: &MarketWsHub, catalog: &MarketCatalog, da
 
 async fn run_asterdex_market_ws(hub: MarketWsHub, catalog: Arc<MarketCatalog>, bus: EventBus) {
     run_public_ws_loop(
+        "AsterDEX",
         "wss://fstream.asterdex.com/stream?streams=!markPrice@arr/!miniTicker@arr",
         None,
         None,

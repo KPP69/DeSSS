@@ -429,7 +429,7 @@ impl HyperliquidAdapter {
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] 账户轮询失败：{e}"));
                 self.set_rest(false, None);
             }
         }

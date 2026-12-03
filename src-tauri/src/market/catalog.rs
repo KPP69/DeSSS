@@ -706,7 +706,7 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), Instant::now());
-        self.log_quote_error(exchange_id, format!("{exchange_id} 报价刷新失败：{e}"));
+        self.log_quote_error(exchange_id, format!("[REST 兜底] {exchange_id} 报价刷新失败：{e}"));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
             ok: false,

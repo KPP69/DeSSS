@@ -17,7 +17,7 @@ use super::AsterdexAdapter;
 use crate::bus::AppEvent;
 use crate::core::types::{LivePosition, OrderInfo};
 use crate::core::util::f64_from;
-use crate::net::ws::connect_ws;
+use crate::net::ws::connect_ws_tagged;
 
 pub const ASTER_WS_BASE: &str = "wss://fstream.asterdex.com/ws";
 pub const DEGRADED_AFTER: Duration = Duration::from_secs(45);
@@ -48,7 +48,7 @@ impl AsterdexAdapter {
                 backoff = BACKOFF_START;
             }
             if let Err(e) = res {
-                self.log("warn", format!("AsterDEX 私有 WS 断开（{e}），{backoff:?} 后重连"));
+                self.log("warn", format!("[私有 WS] 断开（{e}），{backoff:?} 后重连"));
             }
             attempt = attempt.saturating_add(1);
             tokio::select! {
@@ -65,7 +65,7 @@ impl AsterdexAdapter {
             .await
             .map_err(|e| format!("申请 listenKey 失败：{e}"))?;
         let url = format!("{ASTER_WS_BASE}/{listen_key}");
-        let (mut ws, _) = connect_ws(&url, Duration::from_secs(10), &self.bus)
+        let (mut ws, _) = connect_ws_tagged(&url, Duration::from_secs(10), &self.bus, "私有 WS")
             .await
             .map_err(|e| format!("连接失败：{e}"))?;
 
@@ -85,12 +85,12 @@ impl AsterdexAdapter {
         if attempt == 0 {
             self.log(
                 "info",
-                format!("账户 {} AsterDEX 私有 WS 已连接", self.account_id),
+                format!("[私有 WS] 账户 {} 已连接", self.account_id),
             );
         } else {
             self.log(
                 "info",
-                format!("账户 {} AsterDEX 私有 WS 已重连（第 {attempt} 次）", self.account_id),
+                format!("[私有 WS] 账户 {} 已重连（第 {attempt} 次）", self.account_id),
             );
         }
 

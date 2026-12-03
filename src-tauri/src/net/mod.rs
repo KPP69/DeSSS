@@ -53,12 +53,11 @@ fn build_shared_client() -> reqwest::Client {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut b = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)
         .tcp_keepalive(std::time::Duration::from_secs(60))
-        .http2_keep_alive_interval(std::time::Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .pool_idle_timeout(std::time::Duration::from_secs(75))
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
         .user_agent("DeSSS/0.1.0");
     if let Some(url) = proxy::resolve_proxy() {
         match reqwest::Proxy::all(&url) {
@@ -149,13 +148,16 @@ pub async fn send_read(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match build().send().await {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), build().send()).await {
+            Ok(Ok(resp)) => return Ok(resp),
+            Ok(Err(e)) => {
                 if attempt == 1 && is_retryable_http_error(&e) {
                     continue;
                 }
                 return Err(http_error(&e));
+            }
+            Err(_) => {
+                return Err("请求超时（20s）".to_string());
             }
         }
     }

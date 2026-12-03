@@ -47,7 +47,7 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::connect_ws;
+use crate::net::ws::connect_ws_tagged;
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
@@ -363,9 +363,9 @@ impl HyperliquidAdapter {
     /// the open-orders snapshot arrives via the WS subscription
     /// itself. Returns Err on any drop; Ok only on a clean stop.
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws(WS_URL, Duration::from_secs(10), &self.bus)
+        let (mut ws, _) = connect_ws_tagged(WS_URL, Duration::from_secs(10), &self.bus, "私有 WS")
             .await
-            .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
+            .map_err(|e| format!("连接失败：{e}"))?;
         {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
@@ -383,12 +383,12 @@ impl HyperliquidAdapter {
         if attempt == 0 {
             self.log(
                 "info",
-                format!("账户 {} 私有 WS 已连接（{WS_URL}）", self.account_id),
+                format!("[私有 WS] 账户 {} 已连接（{WS_URL}）", self.account_id),
             );
         } else {
             self.log(
                 "info",
-                format!("账户 {} 私有 WS 已重连（第 {attempt} 次）", self.account_id),
+                format!("[私有 WS] 账户 {} 已重连（第 {attempt} 次）", self.account_id),
             );
         }
         let (mut post_rx, _post_guard) = self.ws_post.attach_guard("账户 WS 已断开");
