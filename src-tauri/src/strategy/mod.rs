@@ -1063,9 +1063,21 @@ mod tests {
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
         save_strategy(&db, &sync, testkit::input()).unwrap();
-        save_strategy(&db, &sync, testkit::instant_input()).unwrap();
+        let mut second = testkit::instant_input();
+        second.leg_a.symbol = "ETH".to_string();
+        second.leg_b.symbol = "io:ETH".to_string();
+        save_strategy(&db, &sync, second).unwrap();
         let disabled = disable_all_strategies_in_db(&db, &streams).unwrap();
         assert_eq!(disabled, 2);
         assert!(load_strategies(&db).unwrap().iter().all(|s| !s.enabled));
+    }
+
+    #[tokio::test]
+    async fn rejects_conflicting_enabled_symbol_on_same_account() {
+        let (db, _dir) = testkit::temp_db();
+        let sync = connected_sync(&db);
+        save_strategy(&db, &sync, testkit::input()).unwrap();
+        let err = save_strategy(&db, &sync, testkit::instant_input()).unwrap_err();
+        assert!(err.contains("标的冲突"), "unexpected error: {err}");
     }
 }
