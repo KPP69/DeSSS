@@ -133,11 +133,11 @@ export function useStrategies() {
 
       inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
       inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
-      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 50,
-      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
+      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 8,
+      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 8,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
       maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
-      autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 20,
+      autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 10,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
@@ -174,6 +174,14 @@ export function useStrategies() {
       if (parsed.leverageB !== undefined && parsed.leverageB < 1) errors.leverageB = "杠杆必须大于等于 1。";
     }
     if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对数必须大于等于 1。";
+    if (
+      !isInstant &&
+      isAuto &&
+      parsed.autoPoolSize !== undefined &&
+      (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 1 || parsed.autoPoolSize > 100)
+    ) {
+      errors.autoPoolSize = "自动录制池上限必须为 1–100 的整数。";
+    }
 
     if (isInstant) {
       if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {

@@ -153,20 +153,25 @@ export default function StrategyEditor({
     onChange: (v: string) => void,
     unit?: string,
     placeholder?: string,
+    integerOnly = false,
   ) => (
-    <div key={key} title={hint}>
-      <label className="block text-xs font-medium text-ds-text-1 truncate">
-        {label}
-        {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
-      </label>
-      <p className="text-[11px] leading-tight text-ds-text-3 truncate mt-0.5 mb-1">{hint}</p>
+    <div key={key} className="flex flex-col justify-between">
+      <div>
+        <label className="block text-xs font-medium text-ds-text-1">
+          {label}
+          {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
+        </label>
+        <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
+      </div>
       <Input
-        type="number"
-        inputMode="decimal"
+        type={integerOnly ? "text" : "number"}
+        inputMode={integerOnly ? "numeric" : "decimal"}
         value={value}
         placeholder={placeholder}
         error={fieldErrors[key]}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) =>
+          onChange(integerOnly ? e.target.value.replace(/[^0-9]/g, "") : e.target.value)
+        }
       />
     </div>
   );
@@ -324,25 +329,27 @@ export default function StrategyEditor({
             );
           })()}
 
-          {/* Unified margin, single leverage, pairs, fees, failure auto-disable */}
+          {/* Unified margin, single leverage, auto pool / max price diff */}
           <div className="grid grid-cols-2 gap-x-3 gap-y-2">
             {renderField(
               "marginPerLegUsd",
               "每腿保证金",
-              "单腿单组投入保证金，决定单笔名义上限（保证金 × 杠杆）",
+              "单边每组投入本金，决定单笔大小",
               draft.params.marginPerLegUsd,
               (v) => setParam("marginPerLegUsd", v),
               "USD",
-              "默认 100",
+              "默认 10",
             )}
             {draft.mode === "auto" ? (
-              <div>
-                <label className="block text-xs font-medium text-ds-text-1">
-                  两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
-                </label>
-                <p className="text-[11px] leading-tight text-ds-text-3 truncate mt-0.5 mb-1" title="自动取两所共同允许的最大杠杆，开仓前自动同步">
-                  自动取两所共同允许的最大杠杆，开仓前自动同步
-                </p>
+              <div className="flex flex-col justify-between">
+                <div>
+                  <label className="block text-xs font-medium text-ds-text-1">
+                    两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
+                  </label>
+                  <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
+                    自动同步两所共同最大杠杆
+                  </p>
+                </div>
                 <div className="flex items-center h-8">
                   <Badge tone="info" size="md">自动匹配标的最大杠杆</Badge>
                 </div>
@@ -351,7 +358,7 @@ export default function StrategyEditor({
               renderField(
                 "leverage",
                 "两腿杠杆",
-                "统一同步两腿杠杆倍数，决定单笔可开名义仓位",
+                "两所统一杠杆倍数",
                 draft.leverage,
                 (v) => patchDraft({ leverage: v }),
                 "x",
@@ -363,7 +370,7 @@ export default function StrategyEditor({
                 {renderField(
                   "pairs",
                   "配对",
-                  "最大同时持仓组数，决定策略总持仓上限",
+                  "最多同时持仓的组数上限",
                   draft.params.pairs,
                   (v) => setParam("pairs", v),
                   "对",
@@ -372,28 +379,46 @@ export default function StrategyEditor({
                 {renderField(
                   "maxConsecutiveFailures",
                   "连续失败自动停用",
-                  "任意单腿连续失败达此次数即停用策略",
+                  "单腿连败达此次数停用，0 关闭",
                   draft.params.maxConsecutiveFailures ?? "",
                   (v) => setParam("maxConsecutiveFailures", v),
                   "次",
                   "默认3，0关闭",
+                  true,
                 )}
               </>
             ) : (
               <>
-                {renderField(
-                  "autoPoolSize",
-                  "自动录制池上限",
-                  "自动模式同时录制的共同标的上限（1–100），超出后按迟滞轮换",
-                  draft.params.autoPoolSize ?? "",
-                  (v) => setParam("autoPoolSize", v),
-                  "个",
-                  "默认 20",
+                {draft.mode === "manual" ? (
+                  <div className="flex flex-col justify-between">
+                    <div>
+                      <label className="block text-xs font-medium text-ds-text-1">
+                        自动录制池上限<span className="text-ds-text-3 font-normal ml-1">(个)</span>
+                      </label>
+                      <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
+                        自动模式同时录制的币种上限（1–100）
+                      </p>
+                    </div>
+                    <div className="flex items-center h-8">
+                      <Badge tone="neutral" size="md">仅自动模式生效</Badge>
+                    </div>
+                  </div>
+                ) : (
+                  renderField(
+                    "autoPoolSize",
+                    "自动录制池上限",
+                    "自动模式同时录制的币种上限（1–100）",
+                    draft.params.autoPoolSize ?? "",
+                    (v) => setParam("autoPoolSize", v),
+                    "个",
+                    "默认 10",
+                    true,
+                  )
                 )}
                 {renderField(
                   "maxPriceDiffBps",
                   "最大价差保护",
-                  "双边标的价格偏离超过该阈值时拒绝选币与开仓，防止异常标的大额误开",
+                  "两所价差超此值拒绝开仓，防异常币",
                   draft.params.maxPriceDiffBps ?? "",
                   (v) => setParam("maxPriceDiffBps", v),
                   "bps",
@@ -491,34 +516,50 @@ export default function StrategyEditor({
               {renderField(
                 "upperBps",
                 "上轨",
-                "价差高于中线加此值时触发卖 A 买 B，决定开空/平多门槛",
+                "价差高于中线此值，卖 A 买 B",
                 draft.params.upperBps,
                 (v) => setParam("upperBps", v),
                 "bps",
-                "默认 4",
+                "默认 10",
               )}
               {renderField(
                 "lowerBps",
                 "下轨",
-                "价差低于中线减此值时触发买 A 卖 B，决定开多/平空门槛",
+                "价差低于中线此值，买 A 卖 B",
                 draft.params.lowerBps,
                 (v) => setParam("lowerBps", v),
                 "bps",
-                "默认 4",
+                "默认 10",
               )}
-              {renderField(
-                "midlineBps",
-                "中线",
-                "价差回归基准线，决定开平仓偏移起点（自动模式按 24h 滚动计算）",
-                draft.params.midlineBps,
-                (v) => setParam("midlineBps", v),
-                "bps",
-                "默认 0",
+              {draft.mode === "auto" ? (
+                <div className="flex flex-col justify-between">
+                  <div>
+                    <label className="block text-xs font-medium text-ds-text-1">
+                      中线<span className="text-ds-text-3 font-normal ml-1">(bps)</span>
+                    </label>
+                    <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
+                      按 24h 滚动价差自动计算
+                    </p>
+                  </div>
+                  <div className="flex items-center h-8">
+                    <Badge tone="info" size="md">自动按 24h 价差计算</Badge>
+                  </div>
+                </div>
+              ) : (
+                renderField(
+                  "midlineBps",
+                  "中线",
+                  "价差回归基准线",
+                  draft.params.midlineBps,
+                  (v) => setParam("midlineBps", v),
+                  "bps",
+                  "默认 0",
+                )
               )}
               {renderField(
                 "persistSec",
                 "持续秒数",
-                "信号需连续达标满此时长才下单，过滤盘口瞬间毛刺",
+                "达标持续满此时长再下单，防毛刺",
                 draft.params.persistSec,
                 (v) => setParam("persistSec", v),
                 "秒",
@@ -527,25 +568,25 @@ export default function StrategyEditor({
               {renderField(
                 "legSlippageBps",
                 "开仓滑点",
-                "双腿 IOC 开平仓允许的限价保护滑点上限",
+                "双腿 IOC 下单允许的最大滑点",
                 draft.params.legSlippageBps ?? "",
                 (v) => setParam("legSlippageBps", v),
                 "bps",
-                "默认 50",
+                "默认 8",
               )}
               {renderField(
                 "hedgeSlippageBps",
                 "对冲滑点",
-                "孤腿平仓起始滑点，未成交时自动阶梯加宽至 150 bps",
+                "孤腿追平起始滑点，最高扩至 150",
                 draft.params.hedgeSlippageBps ?? "",
                 (v) => setParam("hedgeSlippageBps", v),
                 "bps",
-                "默认 20",
+                "默认 8",
               )}
               {renderField(
                 "takeFraction",
                 "吃深度比例",
-                "吃取盘口可成交深度的比例 (0, 1]，决定单次下单量",
+                "吃盘口深度的比例 (0, 1]",
                 draft.params.takeFraction,
                 (v) => setParam("takeFraction", v),
                 undefined,
@@ -554,7 +595,7 @@ export default function StrategyEditor({
               {renderField(
                 "inventoryScaleBps",
                 "库存偏移",
-                "满仓时对加仓方向附加的最大门槛，抑制单边追高",
+                "满仓时对加仓方向附加的门槛",
                 draft.params.inventoryScaleBps ?? "",
                 (v) => setParam("inventoryScaleBps", v),
                 "bps",
@@ -563,7 +604,7 @@ export default function StrategyEditor({
               {renderField(
                 "inventoryFloorFrac",
                 "库存底线比例",
-                "仓位利用率超过此比例 [0, 1] 后开始叠加库存偏移",
+                "仓位超此比例 [0, 1] 开始加偏移",
                 draft.params.inventoryFloorFrac ?? "",
                 (v) => setParam("inventoryFloorFrac", v),
                 undefined,
@@ -572,7 +613,7 @@ export default function StrategyEditor({
               {renderField(
                 "cooldownSec",
                 "冷却时间",
-                "每轮成交后的最短等待间隔，0 不冷却",
+                "每轮成交后等待间隔，0 不冷却",
                 draft.params.cooldownSec ?? "",
                 (v) => setParam("cooldownSec", v),
                 "秒",
@@ -581,7 +622,7 @@ export default function StrategyEditor({
               {renderField(
                 "pairs",
                 "配对",
-                "最大同时持仓组数，决定策略总持仓上限",
+                "最多同时持仓的组数上限",
                 draft.params.pairs,
                 (v) => setParam("pairs", v),
                 "对",
@@ -590,11 +631,12 @@ export default function StrategyEditor({
               {renderField(
                 "maxConsecutiveFailures",
                 "连续失败自动停用",
-                "任意单腿连续失败达此次数即停用策略",
+                "单腿连败达此次数停用，0 关闭",
                 draft.params.maxConsecutiveFailures ?? "",
                 (v) => setParam("maxConsecutiveFailures", v),
                 "次",
                 "默认3，0关闭",
+                true,
               )}
             </div>
           )}
