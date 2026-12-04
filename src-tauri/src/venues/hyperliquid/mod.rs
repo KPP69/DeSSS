@@ -101,6 +101,9 @@ pub struct HyperliquidAdapter {
     /// Cached asset-index universe for order placement (meta +
     /// perpDexs offset for HIP-3). Refreshed lazily, 5 min TTL.
     asset_meta: Mutex<Option<AssetMeta>>,
+    /// Secondary main-dex asset-index cache used by HIP-3 adapters (Entropy)
+    /// when canceling/managing main-dex symbols (e.g. `BTC`) alongside `io:*`.
+    main_asset_meta: Mutex<Option<AssetMeta>>,
     /// Order store (Phase 3.3): the account WS applies orderUpdates /
     /// openOrders / userFills frames to it. Shared with the execution
     /// layer — the store is the single record of orders and fills.
@@ -180,6 +183,7 @@ impl HyperliquidAdapter {
             agent_secret,
             agent_address,
             asset_meta: Mutex::new(None),
+            main_asset_meta: Mutex::new(None),
             orders,
             sync,
             ws_legs: Mutex::new(WsLegs::default()),

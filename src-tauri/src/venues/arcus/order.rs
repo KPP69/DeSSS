@@ -620,9 +620,33 @@ impl ArcusAdapter {
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少品种".to_string()));
         }
-        let (signed_key, kind) = match cancel_id(order_id)? {
-            CancelId::Client => ("c", "clientId"),
-            CancelId::Order => ("id", "orderId"),
+        // Website orders on Arcus carry a UUID clientId alongside a 16-char hex
+        // server orderId. When the store already knows the server orderId for a
+        // non-0x clientId, prefer canceling by server orderId (`kind = "orderId"`).
+        let (signed_key, kind, target_id) = if !order_id.starts_with("0x")
+            && !order_id.starts_with("0X")
+            && !is_arcus_order_id(order_id)
+        {
+            if let Some(stored) = self.orders.get(order_id) {
+                if is_arcus_order_id(&stored.order_id) {
+                    ("id", "orderId", stored.order_id)
+                } else {
+                    match cancel_id(order_id)? {
+                        CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                        CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                    }
+                }
+            } else {
+                match cancel_id(order_id)? {
+                    CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                    CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                }
+            }
+        } else {
+            match cancel_id(order_id)? {
+                CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+            }
         };
         let market = self.market_row(symbol).await?;
         {
@@ -631,7 +655,7 @@ impl ArcusAdapter {
             let msg = sign::canonical_json(&[
                 ("ad", json!(self.address.to_lowercase())),
                 ("ai", json!(0)),
-                (signed_key, json!(order_id)),
+                (signed_key, json!(target_id)),
                 ("ct", json!(ts)),
                 ("m", json!(market.market_id)),
                 ("op", json!(2)),
@@ -645,7 +669,7 @@ impl ArcusAdapter {
                 "timestamp": ts,
             });
             // The id field is named by `kind` ("clientId" / "orderId").
-            body[kind] = json!(order_id);
+            body[kind] = json!(target_id);
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
             self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
@@ -844,9 +868,23 @@ fn is_arcus_order_id(order_id: &str) -> bool {
         || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Standard 36-char UUID (`8-4-4-4-12` hex with hyphens), used by Arcus
+/// website as `clientId` (e.g. `732e6442-abaf-458b-b48e-3e7fcfcab00b`).
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn cancel_id(order_id: &str) -> Result<CancelId, VenueError> {
     let s = order_id.trim();
-    if s.starts_with("0x") || s.starts_with("0X") {
+    if s.starts_with("0x") || s.starts_with("0X") || is_uuid(s) {
         Ok(CancelId::Client)
     } else if is_arcus_order_id(s) {
         Ok(CancelId::Order)
@@ -1053,6 +1091,10 @@ mod tests {
     fn cancel_id_selects_client_or_order() {
         assert!(matches!(cancel_id("0xabc").unwrap(), CancelId::Client));
         assert!(matches!(cancel_id("12345").unwrap(), CancelId::Order));
+        assert!(matches!(
+            cancel_id("732e6442-abaf-458b-b48e-3e7fcfcab00b").unwrap(),
+            CancelId::Client
+        ));
         assert!(cancel_id("abc").is_err());
         assert!(cancel_id("").is_err());
     }

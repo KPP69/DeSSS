@@ -419,10 +419,17 @@ impl HyperliquidAdapter {
     /// Resolve a catalog symbol to `(asset_index, sz_decimals, only_isolated)`,
     /// using the cached meta universe (5 min TTL) (N36).
     async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
-        let dex = self.dex_name();
+        let primary_dex = self.dex_name();
+        let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
+        let dex = if use_main_fallback { "" } else { primary_dex };
         let dex_is_isolated = !dex.is_empty();
+        let meta_slot = if use_main_fallback {
+            &self.main_asset_meta
+        } else {
+            &self.asset_meta
+        };
         {
-            let cache = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = cache.as_ref() {
                 if m.fetched_at.elapsed() < ASSET_META_TTL {
                     return m
@@ -508,7 +515,7 @@ impl HyperliquidAdapter {
                 )
             })
             .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
-        *self.asset_meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
+        *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
             sz_decimals,

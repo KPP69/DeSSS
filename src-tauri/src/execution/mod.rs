@@ -606,6 +606,16 @@ async fn query_order_latest(
         adapter.query_order_by_oid(&info.account_id, oid).await
     } else if let Ok(oid) = info.client_order_id.parse::<u64>() {
         adapter.query_order_by_oid(&info.account_id, oid).await
+    } else if !info.client_order_id.is_empty() {
+        // Non-0x string client_order_id (e.g. Arcus website UUID clientId or
+        // 16-char hex orderId): delegate to adapter's cloid lookup.
+        adapter
+            .query_order_by_cloid(&info.account_id, &info.client_order_id)
+            .await
+    } else if !info.order_id.is_empty() {
+        adapter
+            .query_order_by_cloid(&info.account_id, &info.order_id)
+            .await
     } else {
         Err(VenueError::rejected(
             "该订单没有可用的订单号，无法查询最新状态".to_string(),

@@ -216,10 +216,15 @@ impl HyperliquidAdapter {
     /// an asset — no local fill can exist yet then, so nothing to
     /// compare.
     fn step_for(&self, symbol: &str) -> Option<f64> {
-        let m = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
-        let m = m.as_ref()?;
-        let i = m.universe.iter().position(|n| n == symbol)?;
-        Some(10f64.powi(-(m.sz_decimals.get(i).copied().unwrap_or(0) as i32)))
+        for slot in [&self.asset_meta, &self.main_asset_meta] {
+            let m = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = m.as_ref() {
+                if let Some(i) = m.universe.iter().position(|n| n == symbol) {
+                    return Some(10f64.powi(-(m.sz_decimals.get(i).copied().unwrap_or(0) as i32)));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn publish_live(&self, source: &'static str) {
