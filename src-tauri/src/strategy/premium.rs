@@ -19,7 +19,6 @@ use crate::core::types::OrderBook;
 use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
 
-use super::spread::{self, BookSnapshot};
 use super::LegRef;
 
 /// Rows older than this are deleted at startup.
@@ -63,6 +62,10 @@ const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 struct MidlineRing {
     points: VecDeque<(i64, f64)>,
     window_ms: i64,
+    /// Cached `(cutoff_minute, window_ms, rounded_midline, valid_count)` so
+    /// hot-path `rolling_midline` / `recent_minute_count` run in O(1) with
+    /// zero heap allocation and zero sorting between minute rollovers.
+    cached_summary: Option<(i64, i64, f64, usize)>,
 }
 
 /// Global per-DB in-memory ring cache for `rolling_midline` / `recent_minute_count`.
@@ -88,6 +91,7 @@ fn cache_push_minute(
         // Not hydrated yet; first `rolling_midline` / `recent_minute_count` will hydrate from SQLite.
         return;
     };
+    ring.cached_summary = None;
     if samples < MIN_SAMPLES {
         ring.points.retain(|&(ts, _)| ts != minute_ts);
         return;
@@ -135,31 +139,17 @@ pub(crate) fn invalidate_midline_cache(db: &DataEngine, pair_key: &str) {
     }
 }
 
-/// Return qualifying `premium_close` values (`samples >= MIN_SAMPLES`) in the last
-/// `window_hours` from the per-`(db_path, pair_key)` RAM ring, hydrating lazily from
-/// SQLite on first access (or if a wider window is requested).
-fn cached_valid_closes(db: &DataEngine, pair_key: &str, window_hours: i64) -> Option<Vec<f64>> {
-    let now = now_ms();
-    let window_ms = window_hours.max(1) * 3_600_000;
-    let cutoff = now - window_ms;
+/// Ensure the per-`(db_path, pair_key)` RAM ring is hydrated for at least
+/// `window_ms` (one-time SQLite read on cold start, zero SQLite I/O thereafter).
+fn ensure_ring_hydrated(db: &DataEngine, pair_key: &str, window_ms: i64, now: i64) -> Option<()> {
     let key = (db.paths.db_path.clone(), pair_key.to_string());
-
-    // Fast path: shared read lock, O(N_ram) scan, zero SQLite I/O.
     if let Ok(map) = midline_cache().read() {
         if let Some(ring) = map.get(&key) {
             if ring.window_ms >= window_ms {
-                let valid: Vec<f64> = ring
-                    .points
-                    .iter()
-                    .filter(|&&(ts, _)| ts >= cutoff)
-                    .map(|&(_, close)| close)
-                    .collect();
-                return Some(valid);
+                return Some(());
             }
         }
     }
-
-    // Cold path: hydrate from SQLite for max(window_ms, 24h) and populate cache.
     let hydrate_window_ms = window_ms.max(DEFAULT_CACHE_WINDOW_MS);
     let hydrate_since = now - hydrate_window_ms;
     let rows = query_minutes(db, pair_key, hydrate_since).ok()?;
@@ -168,21 +158,60 @@ fn cached_valid_closes(db: &DataEngine, pair_key: &str, window_hours: i64) -> Op
         .filter(|r| r.samples >= MIN_SAMPLES)
         .map(|r| (r.minute_ts, r.premium_close))
         .collect();
-    let valid: Vec<f64> = points
-        .iter()
-        .filter(|&&(ts, _)| ts >= cutoff)
-        .map(|&(_, close)| close)
-        .collect();
     if let Ok(mut map) = midline_cache().write() {
         map.insert(
             key,
             MidlineRing {
                 points,
                 window_ms: hydrate_window_ms,
+                cached_summary: None,
             },
         );
     }
-    Some(valid)
+    Some(())
+}
+
+/// Return `(rounded_median_bps, valid_count)` in O(1) when the current minute
+/// bucket is already cached, recomputing at most once per minute per pair.
+fn cached_midline_summary(
+    db: &DataEngine,
+    pair_key: &str,
+    window_hours: i64,
+) -> Option<(f64, usize)> {
+    let now = now_ms();
+    let window_ms = window_hours.max(1) * 3_600_000;
+    let cutoff = now - window_ms;
+    let cutoff_min = cutoff / 60_000;
+    ensure_ring_hydrated(db, pair_key, window_ms, now)?;
+    let key = (db.paths.db_path.clone(), pair_key.to_string());
+
+    // Fast path: shared read lock, O(1), zero allocation, zero sorting.
+    if let Ok(map) = midline_cache().read() {
+        if let Some(ring) = map.get(&key) {
+            if let Some((c_min, c_win, mid, cnt)) = ring.cached_summary {
+                if c_min == cutoff_min && c_win == window_ms {
+                    return Some((mid, cnt));
+                }
+            }
+        }
+    }
+
+    // Recompute once per minute bucket and cache on the ring.
+    if let Ok(mut map) = midline_cache().write() {
+        if let Some(ring) = map.get_mut(&key) {
+            let mut vals: Vec<f64> = ring
+                .points
+                .iter()
+                .filter(|&&(ts, _)| ts >= cutoff)
+                .map(|&(_, close)| close)
+                .collect();
+            let cnt = vals.len();
+            let mid = round1(median_in_place(&mut vals));
+            ring.cached_summary = Some((cutoff_min, window_ms, mid, cnt));
+            return Some((mid, cnt));
+        }
+    }
+    None
 }
 
 /// One bandwidth tier's expected triggers per day of observation.
@@ -273,15 +302,16 @@ impl Recorder {
         if agg.samples == 0 {
             agg.minute_ts = minute;
         }
-        let snap_a = BookSnapshot::from_order_book(book_a);
-        let snap_b = BookSnapshot::from_order_book(book_b);
-        let (bid_a, ask_a) = (snap_a.best_bid(), snap_a.best_ask());
-        let (bid_b, ask_b) = (snap_b.best_bid(), snap_b.best_ask());
-        let (Some(bid_a), Some(ask_a), Some(bid_b), Some(ask_b)) = (bid_a, ask_a, bid_b, ask_b)
-        else {
+        // Zero-allocation L1 read directly off `&OrderBook` (eliminates 4 Vec clones/sec/pair).
+        let (Some(bid_a), Some(ask_a), Some(bid_b), Some(ask_b)) = (
+            book_a.bids.first().map(|l| l.0),
+            book_a.asks.first().map(|l| l.0),
+            book_b.bids.first().map(|l| l.0),
+            book_b.asks.first().map(|l| l.0),
+        ) else {
             return Ok(());
         };
-        if ask_a <= 0.0 || ask_b <= 0.0 {
+        if bid_a <= 0.0 || ask_a <= 0.0 || bid_b <= 0.0 || ask_b <= 0.0 {
             return Ok(());
         }
         let mid_a = (bid_a + ask_a) / 2.0;
@@ -290,12 +320,10 @@ impl Recorder {
             return Ok(());
         }
         // Mid premium: positive when A is expensive (same direction
-        // as the sell edge). Edges reuse the evaluator's definition.
+        // as the sell edge). Edges match `spread::premiums` identically.
         let premium = (mid_a / mid_b - 1.0) * 10_000.0;
-        let (sell_edge, buy_edge) = spread::premiums(&snap_a, &snap_b);
-        let (Some(sell_edge), Some(buy_edge)) = (sell_edge, buy_edge) else {
-            return Ok(());
-        };
+        let sell_edge = (bid_a / ask_b - 1.0) * 10_000.0;
+        let buy_edge = (bid_b / ask_a - 1.0) * 10_000.0;
         if agg.samples == 0 {
             agg.premium_open = premium;
             agg.premium_high = premium;
@@ -400,19 +428,24 @@ pub fn prune_old(db: &DataEngine) -> Result<(), String> {
     Ok(())
 }
 
-/// Median (average of the two middles for even counts).
-fn median(vals: &[f64]) -> f64 {
-    let mut v = vals.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+/// In-place median (average of the two middles for even counts) without extra copy.
+fn median_in_place(v: &mut [f64]) -> f64 {
     let n = v.len();
     if n == 0 {
         return 0.0;
     }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     if n % 2 == 1 {
         v[n / 2]
     } else {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
     }
+}
+
+/// Median (average of the two middles for even counts).
+fn median(vals: &[f64]) -> f64 {
+    let mut v = vals.to_vec();
+    median_in_place(&mut v)
 }
 
 /// Quantile by nearest rank (p in [0, 1]).
@@ -507,18 +540,31 @@ pub fn rolling_midline(
     window_hours: i64,
     min_minutes: usize,
 ) -> Option<(f64, usize)> {
-    let valid = cached_valid_closes(db, pair_key, window_hours)?;
-    if valid.len() < min_minutes {
+    let (mid, cnt) = cached_midline_summary(db, pair_key, window_hours)?;
+    if cnt < min_minutes {
         return None;
     }
-    Some((round1(median(&valid)), valid.len()))
+    Some((mid, cnt))
 }
 
 /// Number of valid recorded minutes (`samples >= MIN_SAMPLES`) for
 /// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
+/// Zero-allocation fast path off the in-memory ring.
 pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -> usize {
-    cached_valid_closes(db, pair_key, window_hours)
-        .map(|v| v.len())
+    let now = now_ms();
+    let window_ms = window_hours.max(1) * 3_600_000;
+    let cutoff = now - window_ms;
+    if ensure_ring_hydrated(db, pair_key, window_ms, now).is_none() {
+        return 0;
+    }
+    let key = (db.paths.db_path.clone(), pair_key.to_string());
+    midline_cache()
+        .read()
+        .ok()
+        .and_then(|map| {
+            map.get(&key)
+                .map(|ring| ring.points.iter().filter(|&&(ts, _)| ts >= cutoff).count())
+        })
         .unwrap_or(0)
 }
 

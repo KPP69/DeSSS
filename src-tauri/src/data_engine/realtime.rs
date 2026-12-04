@@ -821,10 +821,10 @@ impl RealtimeEngine {
         // - App-level JSON ping every 50s for Lighter (`{"type":"ping"}`) and
         //   Hyperliquid (`{"method":"ping"}`) per official docs (<2 min rule).
         // - Pending Lighter market_id retry every 2s until catalog loads.
-        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
         let mut ws_ping = tokio::time::interval(Duration::from_secs(5));
         ws_ping.tick().await;
-        let mut app_ping = tokio::time::interval(Duration::from_secs(50));
+        let mut app_ping = tokio::time::interval(Duration::from_secs(25));
         app_ping.tick().await;
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
@@ -834,7 +834,7 @@ impl RealtimeEngine {
             tokio::select! {
                 _ = ws_ping.tick() => {
                     if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                        return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
+                        return Err(("公共行情流 20 秒无收包（半开连接），主动重连".to_string(), false));
                     }
                     if write.send(Message::Ping(Default::default())).await.is_err() {
                         return Err(("心跳发送失败".to_string(), false));
