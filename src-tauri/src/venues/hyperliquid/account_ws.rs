@@ -47,24 +47,18 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::connect_ws;
+use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT, WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 
 /// Silence after which an account counts as degraded (Phase 3.3 §8).
 /// Measured with the monotonic clock (`Instant`), never wall-clock.
-pub const DEGRADED_AFTER: Duration = Duration::from_secs(10);
+pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
 
 /// Silence after which a half-open / zombie socket is actively closed and
 /// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
-pub const SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
-
-/// Reconnect backoff: 1s, doubling to 30s (Phase 3.3 §4). A session
-/// that lived ≥60s resets the backoff — a stable socket that drops
-/// once should not wait 30s.
-const BACKOFF_START: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
 /// Application-level ping, mirroring the official SDK (every 50s).
 const PING_INTERVAL: Duration = Duration::from_secs(50);
@@ -312,15 +306,18 @@ impl HyperliquidAdapter {
     /// socket drops, then reconnect with backoff (1s → 30s). Exits
     /// when the adapter stops running (disconnect / delete).
     pub(crate) async fn ws_loop(&self) {
-        let mut backoff = BACKOFF_START;
+        let mut backoff = WsBackoff::new();
         let mut attempt = 0u32;
         while self.running.load(std::sync::atomic::Ordering::SeqCst) {
             let started = Instant::now();
-            match self.ws_once(attempt).await {
+            let outcome = self.ws_once(attempt).await;
+            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            backoff.maybe_reset(started.elapsed());
+            let wait = backoff.next_delay();
+            match outcome {
                 Ok(()) => {
-                    if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
                     // A clean stream end without a stop request: treat
                     // it as a drop and reconnect.
                     self.log(
@@ -328,7 +325,7 @@ impl HyperliquidAdapter {
                         format!(
                             "[私有 WS] {} 意外结束，{}s 后重连",
                             self.account_tag(),
-                            backoff.as_secs()
+                            wait.as_secs()
                         ),
                     );
                 }
@@ -338,24 +335,17 @@ impl HyperliquidAdapter {
                         format!(
                             "[私有 WS] {} 断开：{e}，{}s 后重连",
                             self.account_tag(),
-                            backoff.as_secs()
+                            wait.as_secs()
                         ),
                     );
                 }
             }
-            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
             self.mark_ws_disconnected();
             attempt += 1;
-            if started.elapsed() >= Duration::from_secs(60) {
-                backoff = BACKOFF_START;
-            }
             tokio::select! {
-                _ = tokio::time::sleep(backoff) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = self.stop.notified() => break,
             }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
 
@@ -365,7 +355,7 @@ impl HyperliquidAdapter {
     /// the open-orders snapshot arrives via the WS subscription
     /// itself. Returns Err on any drop; Ok only on a clean stop.
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws(WS_URL, Duration::from_secs(10), &self.bus)
+        let (mut ws, _) = connect_ws_tagged(WS_URL, WS_CONNECT_TIMEOUT, &self.bus, "账户", "私有 WS")
             .await
             .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
         {

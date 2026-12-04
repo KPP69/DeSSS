@@ -12,7 +12,8 @@
 //! (a WebSocket Upgrade is HTTP/1.1 — negotiating `h2` breaks the
 //! tungstenite handshake).
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
@@ -30,15 +31,85 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsIo for T {}
 
 pub type WsStream = WebSocketStream<Box<dyn WsIo>>;
 
+/// Shared WebSocket timing constants across public & private WS loops.
+pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WS_DEGRADED_AFTER: Duration = Duration::from_secs(10);
+pub const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
+pub const WS_HEALTHY_RESET_SECS: u64 = 60;
+
+/// Unified reconnect backoff ladder: `1s → 2s → 4s → 8s → 15s → 30s` with
+/// small positive jitter (`0..=min(10% of base, 500ms)`) to decorrelate
+/// simultaneous reconnects across venues while keeping log seconds exact.
+/// Sessions healthy for `>= WS_HEALTHY_RESET_SECS` (60s) reset to step 0.
+#[derive(Debug, Clone)]
+pub struct WsBackoff {
+    step: usize,
+}
+
+const BACKOFF_LADDER_SECS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+impl Default for WsBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsBackoff {
+    pub fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    /// Reset backoff to `1s` when a session stayed healthy for `>= 60s`.
+    pub fn maybe_reset(&mut self, session_elapsed: Duration) {
+        if session_elapsed >= Duration::from_secs(WS_HEALTHY_RESET_SECS) {
+            self.reset();
+        }
+    }
+
+    /// Current base delay in seconds (without advancing).
+    pub fn current_base_secs(&self) -> u64 {
+        BACKOFF_LADDER_SECS[self.step.min(BACKOFF_LADDER_SECS.len() - 1)]
+    }
+
+    /// Return the next reconnect delay (base + small jitter) and advance the ladder.
+    pub fn next_delay(&mut self) -> Duration {
+        let base_secs = self.current_base_secs();
+        if self.step + 1 < BACKOFF_LADDER_SECS.len() {
+            self.step += 1;
+        }
+        let max_jitter_ms = (base_secs * 100).min(500);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0)
+            ^ JITTER_SEQ
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+                .rotate_left(13);
+        let jitter_ms = if max_jitter_ms > 0 {
+            seed % (max_jitter_ms + 1)
+        } else {
+            0
+        };
+        Duration::from_millis(base_secs * 1000 + jitter_ms)
+    }
+}
+
 /// Dial a WebSocket URL through the configured proxy when one exists.
 /// If the proxied attempt fails, try direct once as a fallback and log
-/// both outcomes — a proxy outage must never silently kill every WS.
-/// Every failure is logged to the EventBus as an error at the point it
-/// happens, so the in-app console always shows the cause.
-pub async fn connect_ws(
+/// the proxy fallback with the caller's `source` and `tag`. Direct dial
+/// failures are returned to the caller so they are logged once with full
+/// venue/account context (no duplicate or mislabeled `[公共 WS]` lines).
+pub async fn connect_ws_tagged(
     url: &str,
     timeout: Duration,
     bus: &EventBus,
+    source: &str,
+    tag: &str,
 ) -> Result<(WsStream, Response), String> {
     let proxy = super::proxy::resolve_proxy();
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {
@@ -46,23 +117,31 @@ pub async fn connect_ws(
         Err(e) => {
             if let Some(p) = &proxy {
                 bus.log(
-                    "error",
-                    "系统",
-                    format!("[公共 WS] 代理 {p} 连接失败：{e}，改用直连"),
+                    "warn",
+                    source,
+                    format!("[{tag}] 代理 {p} 连接失败：{e}，改用直连"),
                 );
                 match connect_ws_with_proxy(url, None, timeout).await {
                     Ok(v) => {
-                        bus.log("warn", "系统", format!("[公共 WS] 代理失败后已改用直连：{e}"));
+                        bus.log("warn", source, format!("[{tag}] 代理失败后已改用直连：{e}"));
                         Ok(v)
                     }
-                    Err(e2) => Err(format!("行情连接失败：代理（{e}）与直连（{e2}）均失败")),
+                    Err(e2) => Err(format!("WS 连接失败：代理（{e}）与直连（{e2}）均失败")),
                 }
             } else {
-                bus.log("error", "系统", format!("[公共 WS] 连接失败：{e}"));
                 Err(e)
             }
         }
     }
+}
+
+/// Convenience wrapper for public WS callers.
+pub async fn connect_ws(
+    url: &str,
+    timeout: Duration,
+    bus: &EventBus,
+) -> Result<(WsStream, Response), String> {
+    connect_ws_tagged(url, timeout, bus, "行情", "公共 WS").await
 }
 
 /// Dial with an explicit proxy (None = direct). Testable without env vars
@@ -449,5 +528,28 @@ mod tests {
         });
 
         (tls_addr, proxy_addr)
+    }
+
+    #[test]
+    fn ws_backoff_follows_ladder_with_jitter_and_resets_after_60s() {
+        let mut b = WsBackoff::new();
+        let expected = [1u64, 2, 4, 8, 15, 30, 30];
+        for exp in expected {
+            assert_eq!(b.current_base_secs(), exp);
+            let d = b.next_delay();
+            let max_jitter = (exp * 100).min(500);
+            assert!(
+                d >= Duration::from_secs(exp)
+                    && d <= Duration::from_millis(exp * 1000 + max_jitter),
+                "unexpected delay {d:?} for base {exp}s"
+            );
+            assert_eq!(d.as_secs(), exp);
+        }
+        // Short session (< 60s) must not reset.
+        b.maybe_reset(Duration::from_secs(59));
+        assert_eq!(b.current_base_secs(), 30);
+        // Healthy session (>= 60s) resets back to 1s.
+        b.maybe_reset(Duration::from_secs(60));
+        assert_eq!(b.current_base_secs(), 1);
     }
 }
