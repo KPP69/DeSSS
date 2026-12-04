@@ -279,6 +279,17 @@ async fn run_strategy_actor(
         };
         run_one_instance(&deps, &inst, now_ms()).await;
 
+        // If `run_one_instance` self-disabled this strategy (e.g. rescue failure),
+        // exit immediately instead of running a ghost tick before the 500ms
+        // supervisor poll updates `cfg_rx` (prevents re-pinning released streams).
+        let still_enabled = cached_strategies(&deps.db)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == inst_id))
+            .is_some_and(|s| s.enabled);
+        if !still_enabled {
+            break;
+        }
+
         let fut_a = async {
             if let Some(ref n) = notify_a {
                 let notified = n.notified();
@@ -310,7 +321,11 @@ async fn run_strategy_actor(
             _ = fallback.tick() => {}
         }
     }
-    let _ = inst_id;
+    // Guarantee zero public-WS stream leaks on any exit path (auto-disable,
+    // manual stop, delete, or app shutdown).
+    deps.exec
+        .streams
+        .release_all_for(&format!("strategy:{inst_id}"));
 }
 
 /// Production Supervisor (v4.0): manages one independent event-driven Actor
@@ -1385,15 +1400,27 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         );
         return;
     }
-    // Balance the fills: the leg that filled more is flattened down
-    // to the matched quantity with an aggressive reduce-only IOC off
-    // the latest live book.
+    // Balance the fills:
+    // - Opening (`!is_closing`): reverse-flatten the leg that filled MORE
+    //   (`reduce_only: true` closes the newly opened excess).
+    // - Closing (`is_closing`): chase-close the leg that filled LESS in its
+    //   original closing direction (`reduce_only: true` closes its remaining
+    //   position; reversing the already-closed leg would try to re-open a
+    //   position and get rejected with `Reduce only order would increase position`).
     let matched = fill_a.min(fill_b);
-    let legs: [(&LegRef, &SpreadIntent, f64, &MarketSpec); 2] = [
-        (&inst.leg_a, ia, fill_a - matched, &spec_a),
-        (&inst.leg_b, ib, fill_b - matched, &spec_b),
-    ];
-    for (leg, intent, excess, spec) in legs {
+    let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
+    let rescue_plan: [(&LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
+        [
+            (&inst.leg_b, flip(&ib.side), fill_a - matched, ib.price, &spec_b),
+            (&inst.leg_a, flip(&ia.side), fill_b - matched, ia.price, &spec_a),
+        ]
+    } else {
+        [
+            (&inst.leg_a, ia.side.as_str(), fill_a - matched, ia.price, &spec_a),
+            (&inst.leg_b, ib.side.as_str(), fill_b - matched, ib.price, &spec_b),
+        ]
+    };
+    for (leg, orig_side, excess, fallback_px, spec) in rescue_plan {
         if excess <= 0.0 {
             continue;
         }
@@ -1408,9 +1435,9 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         match rescue::rescue_orphan_with_base(
             &deps.exec,
             leg,
-            &intent.side,
+            orig_side,
             excess,
-            intent.price,
+            fallback_px,
             &origin,
             inst.params.hedge_slippage_bps,
         )

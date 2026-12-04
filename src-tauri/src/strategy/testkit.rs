@@ -124,6 +124,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
                 ts: 0,
                 trigger_px: r.trigger_px,
                 tpsl: r.tpsl.clone(),
+                filled_quantity: 0.0,
+                average_fill_price: None,
             })
             .collect())
     }
@@ -192,6 +194,16 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             ts: 0,
             trigger_px: req.trigger_px,
             tpsl: req.tpsl.clone(),
+            filled_quantity: if status == OrderStatus::Filled {
+                quantity
+            } else {
+                0.0
+            },
+            average_fill_price: if status == OrderStatus::Filled {
+                req.price
+            } else {
+                None
+            },
         })
     }
     async fn cancel_order(

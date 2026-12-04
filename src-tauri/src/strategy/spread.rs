@@ -376,8 +376,16 @@ pub fn evaluate(
     };
     let cap_a = p.per_order_notional(p.leverage_a) / price_a;
     let cap_b = p.per_order_notional(p.leverage_b) / price_b;
-    let qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
-    let qty = align_qty(qty, spec_a.step_size, spec_b.step_size);
+    let is_closing = !is_flat_pos
+        && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
+    let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
+    if is_closing {
+        // Never overshoot the remaining open position on closing orders:
+        // oversizing forces reduce-only IOC partial fills (`Canceled`) on
+        // venues like Lighter.
+        raw_qty = raw_qty.min(net_qty.abs());
+    }
+    let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {
         return None;
     }
@@ -898,5 +906,33 @@ mod tests {
             .expect("fires");
         assert!((intents[0].price - 91000.0 * 0.995).abs() < 1e-9);
         assert!((intents[1].price - 90000.0 * 1.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closing_order_quantity_is_capped_to_remaining_position() {
+        // Short A (-0.3413), BuyA signal fires with per-order cap >> 0.3413:
+        // closing order must be capped to 0.3413 instead of oversizing to 1.0+.
+        let a = book(&[(96.40, 10.0)], &[(96.45, 10.0)], 1000);
+        let b = book(&[(96.60, 10.0)], &[(96.65, 10.0)], 1000);
+        let mut p = params();
+        p.margin_per_leg_usd = 100.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        p.take_fraction = 1.0;
+        let mut st = SpreadState::default();
+        let intents = evaluate(
+            &a,
+            &b,
+            &spec(0.0001, None),
+            &spec(0.0001, None),
+            &p,
+            &mut st,
+            -0.3413,
+            1000,
+        )
+        .expect("closing buy-A fires");
+        assert_eq!(intents[0].side, "buy");
+        assert!((intents[0].quantity - 0.3413).abs() < 1e-9);
+        assert!((intents[1].quantity - 0.3413).abs() < 1e-9);
     }
 }

@@ -89,6 +89,13 @@ pub struct Order {
     /// or when the exchange did not report it).
     #[serde(default)]
     pub tpsl: Option<String>,
+    /// Actual filled base quantity reported by the venue (including partial-fill
+    /// IOC / reduce-only orders that end in `Canceled` or `Expired`).
+    #[serde(default)]
+    pub filled_quantity: f64,
+    /// Actual average fill price when `filled_quantity > 0.0`.
+    #[serde(default)]
+    pub average_fill_price: Option<f64>,
 }
 
 /// Canonical order status (phase 5A §3, task-book §三.1). Serialized as
@@ -351,6 +358,8 @@ impl From<&OrderInfo> for Order {
             ts: info.created_at,
             trigger_px: info.trigger_px,
             tpsl: info.tpsl.clone(),
+            filled_quantity: info.filled_quantity,
+            average_fill_price: info.average_fill_price,
         }
     }
 }
