@@ -176,6 +176,27 @@ export default function StrategyEditor({
     </div>
   );
 
+  const renderReadonlyBadge = (
+    label: string,
+    unit: string | undefined,
+    hint: string,
+    badge: string,
+    tone: "info" | "neutral",
+  ) => (
+    <div className="flex flex-col justify-between">
+      <div>
+        <label className="block text-xs font-medium text-ds-text-1">
+          {label}
+          {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
+        </label>
+        <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
+      </div>
+      <div className="flex items-center h-8">
+        <Badge tone={tone} size="md">{badge}</Badge>
+      </div>
+    </div>
+  );
+
   return (
     <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card">
       {/* Header: strategy kind + manual/auto toggle + back to list */}
@@ -341,19 +362,7 @@ export default function StrategyEditor({
               "默认 10",
             )}
             {draft.mode === "auto" ? (
-              <div className="flex flex-col justify-between">
-                <div>
-                  <label className="block text-xs font-medium text-ds-text-1">
-                    两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
-                  </label>
-                  <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                    自动同步两所共同最大杠杆
-                  </p>
-                </div>
-                <div className="flex items-center h-8">
-                  <Badge tone="info" size="md">自动匹配标的最大杠杆</Badge>
-                </div>
-              </div>
+              renderReadonlyBadge("两腿杠杆", "x", "自动同步两所共同最大杠杆", "自动匹配标的最大杠杆", "info")
             ) : (
               renderField(
                 "leverage",
@@ -390,19 +399,7 @@ export default function StrategyEditor({
             ) : (
               <>
                 {draft.mode === "manual" ? (
-                  <div className="flex flex-col justify-between">
-                    <div>
-                      <label className="block text-xs font-medium text-ds-text-1">
-                        自动录制池上限<span className="text-ds-text-3 font-normal ml-1">(个)</span>
-                      </label>
-                      <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                        自动模式同时录制的币种上限（1–100）
-                      </p>
-                    </div>
-                    <div className="flex items-center h-8">
-                      <Badge tone="neutral" size="md">仅自动模式生效</Badge>
-                    </div>
-                  </div>
+                  renderReadonlyBadge("自动录制池上限", "个", "自动模式同时录制的币种上限（1–100）", "仅自动模式生效", "neutral")
                 ) : (
                   renderField(
                     "autoPoolSize",
@@ -532,19 +529,7 @@ export default function StrategyEditor({
                 "默认 10",
               )}
               {draft.mode === "auto" ? (
-                <div className="flex flex-col justify-between">
-                  <div>
-                    <label className="block text-xs font-medium text-ds-text-1">
-                      中线<span className="text-ds-text-3 font-normal ml-1">(bps)</span>
-                    </label>
-                    <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                      按 24h 滚动价差自动计算
-                    </p>
-                  </div>
-                  <div className="flex items-center h-8">
-                    <Badge tone="info" size="md">自动按 24h 价差计算</Badge>
-                  </div>
-                </div>
+                renderReadonlyBadge("中线", "bps", "按 24h 滚动价差自动计算", "自动按 24h 价差计算", "info")
               ) : (
                 renderField(
                   "midlineBps",

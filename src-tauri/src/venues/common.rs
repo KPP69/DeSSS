@@ -108,6 +108,15 @@ pub(crate) struct AccountWsState {
     pub(crate) silence_disconnect: Duration,
 }
 
+impl Default for AccountWsState {
+    fn default() -> Self {
+        Self::new(
+            crate::net::ws::WS_DEGRADED_AFTER,
+            crate::net::ws::WS_SILENCE_DISCONNECT,
+        )
+    }
+}
+
 impl AccountWsState {
     pub(crate) fn new(degraded_after: Duration, silence_disconnect: Duration) -> Self {
         Self {
@@ -343,5 +352,64 @@ mod tests {
         assert_eq!(res.unwrap()["ok"], true);
         hub.detach("closed");
         assert!(!hub.is_connected());
+    }
+}
+
+
+/// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
+/// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).
+pub(crate) trait AccountWsLifecycle {
+    fn ws_state_lock(&self) -> &Mutex<AccountWsState>;
+    fn live_map_ref(&self) -> &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>;
+    fn ws_account_id(&self) -> &str;
+    fn ws_account_tag(&self) -> String;
+    fn ws_log(&self, level: &str, msg: String);
+    fn ws_publish_live(&self, source: &'static str);
+
+    fn mark_ws_disconnected(&self) {
+        {
+            let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.on_disconnect();
+        }
+        self.set_ws_degraded("WS 已断开");
+    }
+
+    fn set_ws_degraded(&self, reason: &str) {
+        let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if st.degraded {
+            return;
+        }
+        st.degraded = true;
+        drop(st);
+        self.ws_log(
+            "warn",
+            format!(
+                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
+                self.ws_account_tag()
+            ),
+        );
+        self.ws_publish_live("rest");
+    }
+
+    fn ws_health_tick(&self) {
+        let now = Instant::now();
+        let degraded_now = self
+            .ws_state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_degraded_at(now);
+        if degraded_now {
+            self.set_ws_degraded("WS 10 秒无帧");
+        } else {
+            self.touch_live_ts();
+        }
+    }
+
+    fn touch_live_ts(&self) {
+        if let Ok(mut map) = self.live_map_ref().write() {
+            if let Some(entry) = map.get_mut(self.ws_account_id()) {
+                entry.ts = crate::core::util::now_ms();
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@
 //! - REST polling drops to 60s reconciliation while healthy and falls back to
 //!   10s when degraded/disconnected.
 
+use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -391,51 +392,27 @@ impl ArcusAdapter {
         }
     }
 
-    fn mark_ws_disconnected(&self) {
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_disconnect();
-        }
-        self.set_ws_degraded("WS 已断开");
-    }
+}
 
-    fn set_ws_degraded(&self, reason: &str) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.degraded {
-            return;
-        }
-        st.degraded = true;
-        drop(st);
-        self.log(
-            "warn",
-            format!(
-                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_tag()
-            ),
-        );
-        self.publish_live("rest");
-    }
 
-    fn ws_health_tick(&self) {
-        let now = Instant::now();
-        let degraded_now = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
-        if degraded_now {
-            self.set_ws_degraded("WS 10 秒无帧");
-        } else {
-            self.touch_live_ts();
-        }
+impl crate::venues::common::AccountWsLifecycle for ArcusAdapter {
+    fn ws_state_lock(&self) -> &std::sync::Mutex<crate::venues::common::AccountWsState> {
+        &self.ws_state
     }
-
-    fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live.write() {
-            if let Some(entry) = map.get_mut(&self.account_id) {
-                entry.ts = now_ms();
-            }
-        }
+    fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
+        &self.live
+    }
+    fn ws_account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn ws_account_tag(&self) -> String {
+        self.account_tag()
+    }
+    fn ws_log(&self, level: &str, msg: String) {
+        self.log(level, msg);
+    }
+    fn ws_publish_live(&self, source: &'static str) {
+        self.publish_live(source);
     }
 }
 

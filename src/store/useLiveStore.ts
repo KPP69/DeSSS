@@ -8,6 +8,7 @@ import type { AccountLive, OrderBook, OrderInfo } from "../lib/types";
  * stay calm and readable over long sessions without DOM thrashing.
  */
 const BOOK_FLUSH_MS = 250;
+const LIVE_FLUSH_MS = 100;
 
 /** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
 export function mergeBookUpdate(
@@ -41,6 +42,8 @@ type S = {
 export const useLiveStore = create<S>((set) => {
   let pending = new Map<string, OrderBook>();
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let pendingLive = new Map<string, AccountLive>();
+  let liveTimer: ReturnType<typeof setTimeout> | null = null;
   const flush = () => {
     timer = null;
     if (pending.size === 0) return;
@@ -54,19 +57,37 @@ export const useLiveStore = create<S>((set) => {
       return { books: nextBooks };
     });
   };
+  const flushLive = () => {
+    liveTimer = null;
+    if (pendingLive.size === 0) return;
+    const batch = pendingLive;
+    pendingLive = new Map();
+    set((s) => {
+      const nextLive = { ...s.live };
+      batch.forEach((acc, id) => {
+        nextLive[id] = acc;
+      });
+      return { live: nextLive };
+    });
+  };
   return {
     live: {},
     books: {},
 
     orderUpdateQueue: [],
     orderUpdateSeq: 0,
-    setLive: (a) => set((s) => ({ live: { ...s.live, [a.accountId]: a } })),
-    removeLive: (accountId) =>
+    setLive: (a) => {
+      pendingLive.set(a.accountId, a);
+      if (liveTimer === null) liveTimer = setTimeout(flushLive, LIVE_FLUSH_MS);
+    },
+    removeLive: (accountId) => {
+      pendingLive.delete(accountId);
       set((s) => {
         const live = { ...s.live };
         delete live[accountId];
         return { live };
-      }),
+      });
+    },
     setBook: (b) => {
       const key = `${b.adapterId}:${b.symbol}`;
       pending.set(key, mergeBookUpdate(pending.get(key), b));
