@@ -114,13 +114,8 @@ impl ArcusAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .degraded;
-        let effective_source = if ws_healthy && source == "ws" {
-            "ws"
-        } else if ws_healthy {
-            "ws"
-        } else {
-            "rest"
-        };
+        let _ = source;
+        let effective_source = if ws_healthy { "ws" } else { "rest" };
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
