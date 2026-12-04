@@ -58,6 +58,7 @@ pub fn run() {
     portable::install_panic_hook();
     // Install `ring` as the process-wide rustls CryptoProvider before any
     // HTTP (reqwest) or WS (tokio-rustls) client is built.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let paths = PortablePaths::resolve();
