@@ -243,6 +243,8 @@ export type SpreadParams = {
   cooldownSec?: number;
   /** Maximum cross-venue price deviation in bps (default 500 = 5%). */
   maxPriceDiffBps?: number;
+  /** Maximum common symbols recorded concurrently in Auto mode (default 10, 1–100). */
+  autoPoolSize?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -264,15 +266,15 @@ export type InstantParams = {
 /** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_PARAMS: SpreadParams = {
   midlineBps: 0,
-  upperBps: 4,
-  lowerBps: 4,
+  upperBps: 10,
+  lowerBps: 10,
   persistSec: 0.3,
   takeFraction: 0.5,
   maxNotionalUsd: 5000,
   feeBpsA: 0,
   feeBpsB: 0,
 
-  marginPerLegUsd: 100,
+  marginPerLegUsd: 10,
   leverageA: 1,
   leverageB: 1,
   pairs: 1,
@@ -280,10 +282,11 @@ export const DEFAULT_PARAMS: SpreadParams = {
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 10,
   inventoryFloorFrac: 0.5,
-  legSlippageBps: 50,
-  hedgeSlippageBps: 20,
+  legSlippageBps: 8,
+  hedgeSlippageBps: 8,
   cooldownSec: 0,
   maxPriceDiffBps: 500,
+  autoPoolSize: 10,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

@@ -135,6 +135,14 @@ const SL_SLIPPAGE_BPS: i64 = 300;
 /// order is a result the user must see, not a thrown error);
 /// definite failures (gateway rejection, validation, exchange
 /// rejection) are `Err` with the reason.
+fn write_transport_tag(adapter: &Arc<dyn ExchangeAdapter>) -> &'static str {
+    if adapter.ws_healthy() && adapter.id() != "asterdex" {
+        "[私有 WS]"
+    } else {
+        "[REST]"
+    }
+}
+
 pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderInfo, String> {
     // F6: the side is exactly "buy" or "sell" — anything else is an
     // error, never silently converted to one of them.
@@ -398,6 +406,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         .ok();
     deps.orders.insert(info.clone());
 
+    let transport = write_transport_tag(&adapter);
+    // Capture send instant BEFORE calling the exchange: if a fresh private-WS
+    // account snapshot arrives while `place_order` is in flight, `sent_at`
+    // will be <= `last_snapshot_at` so `fill_fresh` skips the local fill
+    // estimate instead of double-counting on top of the WS snapshot.
+    let sent_at = std::time::Instant::now();
     match adapter.place_order(req).await {
         Ok(order) => {
             info.order_id = order.order_id.clone();
@@ -410,7 +424,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "[REST] {} {} 下单成功：{} {} @ {}（{}，挂单中）",
+                            "{transport} {} {} 下单成功：{} {} @ {}（{}，挂单中）",
                             deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
@@ -437,18 +451,25 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     } else {
                         info.client_order_id.clone()
                     };
+                    let fill_qty = if order.filled_quantity > 0.0 {
+                        order.filled_quantity
+                    } else {
+                        order.quantity
+                    };
+                    let fill_px = order.average_fill_price.or(order.price);
                     apply_cum_fill_deduped(
                         deps,
                         &info.account_id,
                         &order_key,
                         &info.symbol,
                         &info.side,
-                        order.quantity,
-                        order.price.unwrap_or(0.0),
+                        fill_qty,
+                        fill_px.unwrap_or(0.0),
+                        sent_at,
                     );
                     let now_ts = crate::core::util::now_ms();
-                    info.filled_quantity = order.quantity;
-                    info.average_fill_price = order.price;
+                    info.filled_quantity = fill_qty;
+                    info.average_fill_price = fill_px;
                     info.remaining_quantity = 0.0;
                     info.transition(OrderStatus::Filled, now_ts).ok();
                     deps.orders.insert(info.clone());
@@ -475,7 +496,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "[REST] {} {} 下单成交：{} {} @ {}（{}）",
+                            "{transport} {} {} 下单成交：{} {} @ {}（{}）",
                             deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
@@ -492,7 +513,13 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 }
                 OrderStatus::PartiallyFilled => {
                     // N12: record synchronous partial fill quantity & D10 position update.
-                    let filled = order.quantity.min(info.quantity);
+                    let filled = (if order.filled_quantity > 0.0 {
+                        order.filled_quantity
+                    } else {
+                        order.quantity
+                    })
+                    .min(info.quantity);
+                    let fill_px = order.average_fill_price.or(order.price);
                     if filled > 0.0 {
                         apply_cum_fill_deduped(
                             deps,
@@ -505,10 +532,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             &info.symbol,
                             &info.side,
                             filled,
-                            order.price.unwrap_or(0.0),
+                            fill_px.unwrap_or(0.0),
+                            sent_at,
                         );
                         info.filled_quantity = filled;
-                        info.average_fill_price = order.price;
+                        info.average_fill_price = fill_px;
                         info.remaining_quantity = (info.quantity - filled).max(0.0);
                     }
                     let now_ts = crate::core::util::now_ms();
@@ -541,7 +569,82 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     Ok(info)
                 }
                 other => {
-                    info.transition(other, crate::core::util::now_ms()).ok();
+                    // Partial-fill IOC / reduce-only orders (e.g. Lighter `canceled-reduce-only`)
+                    // terminate as `Canceled`/`Expired` with `filled_quantity > 0.0`.
+                    // Always account for the filled portion so strategies never misread
+                    // a closed leg as 0-fill and trigger a false orphan rescue.
+                    let now_ts = crate::core::util::now_ms();
+                    let filled = order.filled_quantity.min(info.quantity);
+                    if filled > 0.0 {
+                        let fill_px = order.average_fill_price.or(order.price);
+                        let order_key = if !order.order_id.is_empty() {
+                            order.order_id.as_str()
+                        } else {
+                            info.client_order_id.as_str()
+                        };
+                        apply_cum_fill_deduped(
+                            deps,
+                            &info.account_id,
+                            order_key,
+                            &info.symbol,
+                            &info.side,
+                            filled,
+                            fill_px.unwrap_or(0.0),
+                            sent_at,
+                        );
+                        info.filled_quantity = filled;
+                        info.average_fill_price = fill_px;
+                        info.remaining_quantity = 0.0;
+                        deps.orders.record_synthetic_fill(
+                            &info.client_order_id,
+                            crate::core::types::TradeInfo {
+                                trade_id: format!("local:{order_key}"),
+                                exchange_id: info.exchange_id.clone(),
+                                order_id: info.order_id.clone(),
+                                client_order_id: info.client_order_id.clone(),
+                                account_id: info.account_id.clone(),
+                                symbol: info.symbol.clone(),
+                                side: info.side.clone(),
+                                price: fill_px.unwrap_or(0.0),
+                                quantity: filled,
+                                fee: None,
+                                fee_currency: None,
+                                timestamp: now_ts,
+                            },
+                        );
+                        log(
+                            deps,
+                            "info",
+                            format!(
+                                "{transport} {} {} 下单部分成交（余量已撤）：{} {} @ {}（{}）",
+                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                                info.symbol,
+                                if info.side == "buy" { "买入" } else { "卖出" },
+                                info.filled_quantity,
+                                info.average_fill_price.unwrap_or(0.0),
+                                crate::core::util::short_id(order_key)
+                            ),
+                        );
+                    } else if matches!(other, OrderStatus::Canceled | OrderStatus::Expired) {
+                        let order_key = if !order.order_id.is_empty() {
+                            order.order_id.as_str()
+                        } else {
+                            info.client_order_id.as_str()
+                        };
+                        log(
+                            deps,
+                            "info",
+                            format!(
+                                "{transport} {} {} 下单未成交已撤：{} {}（{}）",
+                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                                info.symbol,
+                                if info.side == "buy" { "买入" } else { "卖出" },
+                                info.quantity,
+                                crate::core::util::short_id(order_key)
+                            ),
+                        );
+                    }
+                    info.transition(other, now_ts).ok();
                     deps.orders.insert(info.clone());
                     Ok(info)
                 }
@@ -558,7 +661,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "[REST] {} {} 下单结果未知（{msg}），订单 {} 已进入对账",
+                    "{transport} {} {} 下单结果未知（{msg}），订单 {} 已进入对账",
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     crate::core::util::short_id(&info.client_order_id)
@@ -572,6 +675,17 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 .ok();
             info.error = Some(msg.clone());
             deps.orders.insert(info.clone());
+            log(
+                deps,
+                "warn",
+                format!(
+                    "{transport} {} {} 下单被拒（{} {}）：{msg}",
+                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                    info.symbol,
+                    if info.side == "buy" { "买入" } else { "卖出" },
+                    info.quantity
+                ),
+            );
             Err(msg)
         }
         Err(e @ VenueError::Unsupported(_)) => {
@@ -638,6 +752,7 @@ async fn query_order_latest(
 /// path (`place_order`, `reconcile_order`, `reconcile_unresolved_orders`)
 /// passes through `note_applied_cum_fill` + `fill_fresh` before mutating
 /// `SyncManager` positions.
+#[allow(clippy::too_many_arguments)]
 fn apply_cum_fill_deduped(
     deps: &ExecDeps,
     account_id: &str,
@@ -646,6 +761,7 @@ fn apply_cum_fill_deduped(
     side: &str,
     cum_qty: f64,
     fill_price: f64,
+    fill_ts: std::time::Instant,
 ) {
     let delta = deps.orders.note_applied_cum_fill(account_id, order_key, cum_qty);
     if delta > 0.0 {
@@ -654,10 +770,7 @@ fn apply_cum_fill_deduped(
         if let Ok(oid_num) = order_key.parse::<u64>() {
             deps.orders.note_applied_fill(account_id, oid_num, delta, 0);
         }
-        if deps
-            .orders
-            .fill_fresh(account_id, std::time::Instant::now())
-        {
+        if deps.orders.fill_fresh(account_id, fill_ts) {
             if let Some(live) = deps
                 .sync
                 .apply_fill(account_id, symbol, side, delta, fill_price)
@@ -678,6 +791,7 @@ async fn reconcile_order(
         .get(&info.client_order_id)
         .map(|o| o.filled_quantity)
         .unwrap_or(0.0);
+    let query_at = std::time::Instant::now();
     match query_order_latest(adapter, info).await {
         Ok(queried) => {
             let merged = deps.orders.apply_query(&queried);
@@ -732,6 +846,7 @@ async fn reconcile_order(
                     merged
                         .average_fill_price
                         .unwrap_or(merged.price.unwrap_or(0.0)),
+                    query_at,
                 );
                 log(
                     deps,
@@ -842,6 +957,7 @@ pub async fn cancel_order(
         ),
     };
 
+    let transport = write_transport_tag(&adapter);
     let submit = adapter.cancel_order(account_id, &cancel_id, symbol).await;
     match submit {
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
@@ -869,7 +985,7 @@ pub async fn cancel_order(
                             deps,
                             "warn",
                             format!(
-                                "[REST] {} {} 撤单清理（{}）：交易所无记录，已标记为失败并移出委托",
+                                "{transport} {} {} 撤单清理（{}）：交易所无记录，已标记为失败并移出委托",
                                 deps.bus.account_tag_with_exchange(account_id, adapter.id()),
                                 symbol,
                                 crate::core::util::short_id(&updated.client_order_id)
@@ -890,7 +1006,7 @@ pub async fn cancel_order(
                 deps,
                 level,
                 format!(
-                    "[REST] {} {} 撤单结果（{}）→ {}",
+                    "{transport} {} {} 撤单结果（{}）→ {}",
                     deps.bus.account_tag_with_exchange(account_id, adapter.id()),
                     symbol,
                     crate::core::util::short_id(if !updated.order_id.is_empty() {
@@ -907,13 +1023,13 @@ pub async fn cancel_order(
             log(
                 deps,
                 "warn",
-                format!("[REST] {} {} 撤单被拒（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
+                format!("{transport} {} {} 撤单被拒（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
             );
             Err(msg)
         }
         Err(VenueError::Unsupported(_)) => {
             let msg = "该交易所撤单将在下一阶段接入".to_string();
-            log(deps, "warn", format!("[REST] {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
+            log(deps, "warn", format!("{transport} {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
             Err(msg)
         }
         Err(VenueError::NotConnected) => {
@@ -1719,6 +1835,8 @@ mod tests {
             ts: 1000,
             trigger_px: None,
             tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
         }
     }
 

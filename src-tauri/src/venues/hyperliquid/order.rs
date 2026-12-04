@@ -239,6 +239,8 @@ pub(crate) fn parse_open_orders(
                 } else {
                     None
                 },
+                filled_quantity: 0.0,
+                average_fill_price: None,
             })
         })
         .collect())
@@ -783,6 +785,18 @@ impl ExchangeAdapter for HyperliquidAdapter {
             ts: now_ms(),
             trigger_px: req.trigger_px,
             tpsl: req.tpsl,
+            filled_quantity: if status == OrderStatus::Filled
+                || status == OrderStatus::PartiallyFilled
+            {
+                fill_qty
+            } else {
+                0.0
+            },
+            average_fill_price: if fill_qty > 0.0 && fill_px > 0.0 {
+                Some(fill_px)
+            } else {
+                None
+            },
         })
     }
 
