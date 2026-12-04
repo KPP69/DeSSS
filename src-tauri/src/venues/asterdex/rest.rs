@@ -197,28 +197,32 @@ impl AsterdexAdapter {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
 
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, "账户", message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self
             .snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = crate::core::util::live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
+        let ws_healthy = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy();
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
         let error = self
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let degraded = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded;
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
@@ -230,8 +234,8 @@ impl AsterdexAdapter {
             pnl_usd: Some(snap.pnl_usd),
             currency: snap.currency,
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+            degraded,
             error,
             ts: now_ms(),
         };
@@ -245,7 +249,7 @@ impl AsterdexAdapter {
         if let Some(r) = rtt {
             *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
-        self.publish_live();
+        self.publish_live("rest");
     }
     /// One V3 signed USER_DATA GET (Agent-wallet mode): the endpoint
     /// params (if any) followed by `user` / `signer` / `nonce`; the
@@ -280,7 +284,7 @@ impl AsterdexAdapter {
     /// One V3 signed request: the raw (status, body). A 418 records
     /// the 2-minute cool-down but is still returned, so the caller
     /// maps it. Transport failures are `Err(String)`.
-    async fn signed_request(
+    pub(crate) async fn signed_request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -298,6 +302,16 @@ impl AsterdexAdapter {
             crate::net::send_write(
                 self.http
                     .post(&base)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body),
+            )
+            .await
+            .map_err(|e| crate::net::http_error(&e))
+        } else if method == reqwest::Method::PUT {
+            let body = format!("{msg}&signature={signature}");
+            crate::net::send_write(
+                self.http
+                    .put(&base)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(body),
             )
@@ -406,16 +420,14 @@ impl AsterdexAdapter {
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         self.fetch_account_state_v3().await
     }
-    async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
+    pub(crate) async fn poll_account(&self) {
         if self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
             return;
         }
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
@@ -424,31 +436,36 @@ impl AsterdexAdapter {
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                // The failure is also stored on the live state so the
-                // account row shows the reason (e.g. the V1 migration
-                // message), not just the console log.
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                 self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }
     }
-    /// REST 轮询循环：轮询 Agent 钱包（V3）。
+    fn rest_poll_due(&self) -> bool {
+        self.last_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true)
+    }
+    /// REST 轮询循环：私有 WS 健康时 60s 对账一次，降级时 10s 兜底，wake_sync 立即触发。
     async fn rest_loop(&self) {
         self.poll_account().await;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.wake.notified() => {}
-            }
+            let woken = tokio::select! {
+                _ = tick.tick() => false,
+                _ = self.wake.notified() => true,
+                _ = self.stop.notified() => break,
+            };
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
-            self.poll_account().await;
+            if woken || !self.ws_healthy() || self.rest_poll_due() {
+                self.poll_account().await;
+            }
         }
     }
 }
@@ -470,6 +487,7 @@ impl ExchangeAdapter for AsterdexAdapter {
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
+        self.stop.notify_waiters();
         Ok(())
     }
 
@@ -501,10 +519,21 @@ impl ExchangeAdapter for AsterdexAdapter {
     }
 
     async fn run(&self) {
-        // Account sync is REST polling only: no market WS is opened for
-        // an account (public market data comes from the on-demand
-        // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn ws_healthy(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy()
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded
     }
 
     fn wake_sync(&self) {

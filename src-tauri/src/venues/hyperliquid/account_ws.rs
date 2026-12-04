@@ -311,6 +311,7 @@ impl HyperliquidAdapter {
         while self.running.load(std::sync::atomic::Ordering::SeqCst) {
             let started = Instant::now();
             let outcome = self.ws_once(attempt).await;
+            self.ws_rpc.detach("Hyperliquid 私有 WS 已断开");
             if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -369,6 +370,8 @@ impl HyperliquidAdapter {
                 .await
                 .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
         }
+        let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        self.ws_rpc.attach(rpc_tx);
         if attempt == 0 {
             self.log(
                 "info",
@@ -395,6 +398,13 @@ impl HyperliquidAdapter {
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
                         None => return Err("账户 WS 已关闭".to_string()),
+                    }
+                }
+                outbound = rpc_rx.recv() => {
+                    if let Some(frame) = outbound {
+                        ws.send(Message::Text(frame.into()))
+                            .await
+                            .map_err(|e| format!("账户 WS RPC 发送失败：{e}"))?;
                     }
                 }
                 _ = health_tick.tick() => {
@@ -439,6 +449,13 @@ impl HyperliquidAdapter {
             "openOrders" => self.on_open_orders_frame(&v["data"]),
             "orderUpdates" => self.on_order_updates_frame(&v["data"]),
             "userFills" => self.on_user_fills_frame(&v["data"]),
+            "post" => {
+                let data = &v["data"];
+                let rid = crate::venues::common::id_str(&data["id"]);
+                if !rid.is_empty() {
+                    self.ws_rpc.resolve(&rid, data.clone());
+                }
+            }
             "error" => {
                 self.log(
                     "error",

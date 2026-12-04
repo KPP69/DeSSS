@@ -1,7 +1,10 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
 
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -85,6 +88,192 @@ impl CoolDown {
     }
 }
 
+
+/// Per-connection session timestamps for private account WebSockets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AccountWsSession {
+    pub(crate) connected_at: Instant,
+    pub(crate) last_frame: Option<Instant>,
+    pub(crate) first_frame_ms: Option<u128>,
+}
+
+/// Shared private account WebSocket health state machine.
+/// Starts degraded until the first live frame arrives; degrades when
+/// disconnected or silent past `degraded_after`; flags zombie sockets
+/// silent past `silence_disconnect`.
+pub(crate) struct AccountWsState {
+    pub(crate) session: Option<AccountWsSession>,
+    pub(crate) degraded: bool,
+    pub(crate) degraded_after: Duration,
+    pub(crate) silence_disconnect: Duration,
+}
+
+impl AccountWsState {
+    pub(crate) fn new(degraded_after: Duration, silence_disconnect: Duration) -> Self {
+        Self {
+            session: None,
+            degraded: true,
+            degraded_after,
+            silence_disconnect,
+        }
+    }
+
+    pub(crate) fn on_connect(&mut self, now: Instant) {
+        self.session = Some(AccountWsSession {
+            connected_at: now,
+            last_frame: None,
+            first_frame_ms: None,
+        });
+    }
+
+    pub(crate) fn on_frame(&mut self, now: Instant) {
+        match &mut self.session {
+            Some(s) => s.last_frame = Some(now),
+            None => {
+                self.session = Some(AccountWsSession {
+                    connected_at: now,
+                    last_frame: Some(now),
+                    first_frame_ms: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn on_disconnect(&mut self) {
+        self.session = None;
+    }
+
+    pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
+        let Some(s) = self.session else {
+            return true;
+        };
+        match s.last_frame {
+            Some(t) => now.saturating_duration_since(t) >= self.degraded_after,
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
+        let Some(s) = self.session else {
+            return false;
+        };
+        let anchor = s.last_frame.unwrap_or(s.connected_at);
+        now.saturating_duration_since(anchor) >= self.silence_disconnect
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        !self.degraded && self.session.is_some()
+    }
+}
+
+/// Shared outbound RPC hub for sending signed write frames (place/cancel/leverage)
+/// over an active private WebSocket and awaiting correlated responses by `id`
+/// with a bounded timeout (default 3s) before falling back to REST.
+#[derive(Default)]
+pub(crate) struct WsRpcHub {
+    tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+}
+
+impl WsRpcHub {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach a fresh WS outbound channel when a private WS session connects.
+    pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<String>) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// Detach on disconnect and fail all in-flight RPC waiters immediately so
+    /// callers can fall back or reconcile without waiting for timeout.
+    pub(crate) fn detach(&self, reason: &str) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, waiter) in map.drain() {
+            let _ = waiter.send(Err(reason.to_string()));
+        }
+    }
+
+    /// True when an outbound WS channel is currently attached.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|t| !t.is_closed())
+    }
+
+    /// Resolve a pending RPC waiter by stringified request `id`.
+    /// Returns `true` if a waiter matched.
+    pub(crate) fn resolve(&self, id: &str, payload: Value) -> bool {
+        let waiter = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if let Some(w) = waiter {
+            let _ = w.send(Ok(payload));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Send one JSON frame over the attached WS and wait up to `timeout` for
+    /// the matching `id` response. Returns `Err(WsRpcErr::NotConnected)` if no
+    /// WS is attached (safe to fall back to REST before any wire send), or
+    /// `Err(WsRpcErr::Timeout)` / `Err(WsRpcErr::Disconnected(_))` after send.
+    pub(crate) async fn call(
+        &self,
+        id: String,
+        frame: String,
+        timeout: Duration,
+    ) -> Result<Value, WsRpcErr> {
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Err(WsRpcErr::NotConnected);
+        };
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), resp_tx);
+        if tx.send(frame).is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err(WsRpcErr::NotConnected);
+        }
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(reason))) => Err(WsRpcErr::Disconnected(reason)),
+            Ok(Err(_)) => Err(WsRpcErr::Disconnected("WS RPC 通道已关闭".to_string())),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(WsRpcErr::Timeout)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum WsRpcErr {
+    /// WS was not connected — frame was never sent, safe to fall back to REST.
+    NotConnected,
+    /// Frame was sent on the wire, but no response arrived within timeout.
+    Timeout,
+    /// Socket dropped while awaiting response.
+    Disconnected(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +296,52 @@ mod tests {
         assert!(format_f64_decimal(f64::NAN).is_err());
         assert!(format_f64_decimal(f64::INFINITY).is_err());
         assert!(format_f64_decimal(f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn account_ws_state_tracks_degraded_and_zombie_thresholds() {
+        let mut st = AccountWsState::new(Duration::from_secs(10), Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(st.is_degraded_at(t0));
+        assert!(!st.is_zombie_at(t0));
+        st.on_connect(t0);
+        assert!(st.is_degraded_at(t0));
+        st.on_frame(t0 + Duration::from_secs(1));
+        st.degraded = false;
+        assert!(st.is_healthy());
+        assert!(!st.is_degraded_at(t0 + Duration::from_secs(10)));
+        assert!(st.is_degraded_at(t0 + Duration::from_secs(11)));
+        assert!(!st.is_zombie_at(t0 + Duration::from_secs(60)));
+        assert!(st.is_zombie_at(t0 + Duration::from_secs(61)));
+        st.on_disconnect();
+        assert!(!st.is_healthy());
+        assert!(st.is_degraded_at(t0 + Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn ws_rpc_hub_resolves_and_detaches_cleanly() {
+        let hub = WsRpcHub::new();
+        assert!(!hub.is_connected());
+        assert!(matches!(
+            hub.call("1".into(), "{}".into(), Duration::from_millis(50)).await,
+            Err(WsRpcErr::NotConnected)
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.attach(tx);
+        assert!(hub.is_connected());
+        let h_task = tokio::spawn(async move {
+            let sent = rx.recv().await.unwrap();
+            assert_eq!(sent, r#"{"id":1}"#);
+        });
+        let call_fut = hub.call("1".into(), r#"{"id":1}"#.into(), Duration::from_secs(1));
+        let resolve_fut = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(hub.resolve("1", serde_json::json!({"ok": true})));
+        };
+        let (res, _) = tokio::join!(call_fut, resolve_fut);
+        h_task.await.unwrap();
+        assert_eq!(res.unwrap()["ok"], true);
+        hub.detach("closed");
+        assert!(!hub.is_connected());
     }
 }

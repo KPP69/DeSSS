@@ -38,7 +38,7 @@ fn parse_side(side: &Value, size: f64) -> &'static str {
 
 /// Parse one `Position` object (shared by `/v1/account`,
 /// `/v1/positions` and the WS `positions` snapshot).
-fn parse_position(p: &Value) -> Option<LivePosition> {
+pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
     let size = f64_from(&p["size"]);
     if size == 0.0 {
         return None;
@@ -88,28 +88,39 @@ impl ArcusAdapter {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
 
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, "账户", message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn publish_live(&self, source: &str) {
         let snap = self
             .snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = crate::core::util::live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
+        let ws_healthy = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy();
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
         let error = self
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let degraded = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded;
+        let effective_source = if ws_healthy && source == "ws" {
+            "ws"
+        } else if ws_healthy {
+            "ws"
+        } else {
+            "rest"
+        };
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
@@ -121,8 +132,8 @@ impl ArcusAdapter {
             pnl_usd: Some(snap.pnl_usd),
             currency: "USDG".to_string(),
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: effective_source.to_string(),
+            degraded,
             error,
             ts: now_ms(),
         };
@@ -136,7 +147,7 @@ impl ArcusAdapter {
         if let Some(r) = rtt {
             *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
-        self.publish_live();
+        self.publish_live("rest");
     }
     /// One REST read of the account (no auth — address only).
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
@@ -165,16 +176,14 @@ impl ArcusAdapter {
             positions,
         })
     }
-    async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
+    pub(crate) async fn poll_account(&self) {
         if self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
             return;
         }
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
@@ -189,22 +198,31 @@ impl ArcusAdapter {
             }
         }
     }
-    /// REST poll loop.
+    fn rest_poll_due(&self) -> bool {
+        self.last_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true)
+    }
+    /// REST poll loop: 60s reconciliation while private WS is healthy,
+    /// 10s fallback while degraded, immediate on `wake_sync`.
     async fn rest_loop(&self) {
         self.poll_account().await;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.wake.notified() => {}
-            }
+            let woken = tokio::select! {
+                _ = tick.tick() => false,
+                _ = self.wake.notified() => true,
+                _ = self.stop.notified() => break,
+            };
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
-            self.poll_account().await;
+            if woken || !self.ws_healthy() || self.rest_poll_due() {
+                self.poll_account().await;
+            }
         }
     }
 }
@@ -257,6 +275,72 @@ impl ArcusAdapter {
     /// transport / 5xx / unparseable body → UnknownOutcome.
     /// Also inspects HTTP 200 JSON responses for REJECTED / ERROR /
     /// MARGIN_CANCELED statuses.
+    /// Attempt a signed Arcus write over the live private WS (`type: "post"`).
+    /// Returns `Ok(Some(value))` when handled by WS, `Ok(None)` when WS is not
+    /// connected (caller falls back to REST), or `Err(VenueError)` on rejection/timeout.
+    async fn try_ws_post(
+        &self,
+        action_type: &str,
+        payload_json: &str,
+        ts_ns: i64,
+        signature: &str,
+    ) -> VenueResult<Option<Value>> {
+        if !self.ws_rpc.is_connected() {
+            return Ok(None);
+        }
+        let payload: Value = serde_json::from_str(payload_json).map_err(|e| {
+            VenueError::rejected(format!("Arcus WS 请求体构造失败：{e}"))
+        })?;
+        let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = serde_json::json!({
+            "type": "post",
+            "id": req_id,
+            "request": {
+                "type": action_type,
+                "payload": payload,
+                "apiKey": self.signer.public_key_hex(),
+                "timestamp": ts_ns.to_string(),
+                "signature": signature,
+            },
+        })
+        .to_string();
+        match self
+            .ws_rpc
+            .call(req_id.to_string(), frame, Duration::from_secs(3))
+            .await
+        {
+            Ok(v) => {
+                let code = v["status"].as_u64().unwrap_or(200) as u16;
+                if v["type"].as_str() == Some("error") || code >= 400 {
+                    let st = reqwest::StatusCode::from_u16(code)
+                        .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
+                    let raw = v.to_string();
+                    return Err(match map_order_error(st, &raw) {
+                        VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                        other => other,
+                    });
+                }
+                let result = v.get("result").cloned().unwrap_or(v);
+                if matches!(
+                    result["status"].as_str(),
+                    Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+                ) {
+                    return Err(map_order_error(reqwest::StatusCode::OK, &result.to_string()));
+                }
+                Ok(Some(result))
+            }
+            Err(crate::venues::common::WsRpcErr::NotConnected) => Ok(None),
+            Err(crate::venues::common::WsRpcErr::Timeout) => Err(VenueError::UnknownOutcome(
+                format!("Arcus 私有 WS {action_type} 3s 超时，状态未知"),
+            )),
+            Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                Err(VenueError::UnknownOutcome(format!(
+                    "Arcus 私有 WS {action_type} 期间断开（{reason}），状态未知"
+                )))
+            }
+        }
+    }
+
     pub(crate) async fn signed_post(
         &self,
         path: &str,
@@ -264,6 +348,17 @@ impl ArcusAdapter {
         http_body: &str,
         ts_ns: i64,
     ) -> VenueResult<Value> {
+        let ws_action = match path {
+            "/v1/placeOrder" => Some("placeOrder"),
+            "/v1/cancelOrder" => Some("cancelOrder"),
+            _ => None,
+        };
+        if let Some(action) = ws_action {
+            let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+            if let Some(val) = self.try_ws_post(action, http_body, ts_ns, &signature).await? {
+                return Ok(val);
+            }
+        }
         let (status, body) = self
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
@@ -295,6 +390,14 @@ impl ArcusAdapter {
         ts_ns: i64,
     ) -> VenueResult<Value> {
         let signature = self.signer.sign_legacy_action(ts_ns, action, body_json);
+        if path == "/v1/setLeverage" {
+            if let Some(val) = self
+                .try_ws_post("setLeverage", body_json, ts_ns, &signature)
+                .await?
+            {
+                return Ok(val);
+            }
+        }
         let url = format!(
             "{ARCUS_REST_URL}{path}?address={}",
             self.address.to_lowercase()
@@ -413,6 +516,7 @@ impl ExchangeAdapter for ArcusAdapter {
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
+        self.stop.notify_waiters();
         Ok(())
     }
 
@@ -450,10 +554,21 @@ impl ExchangeAdapter for ArcusAdapter {
     }
 
     async fn run(&self) {
-        // Account sync is REST polling only: no market WS is opened for
-        // an account (public market data comes from the on-demand
-        // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn ws_healthy(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy()
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded
     }
 
     fn wake_sync(&self) {

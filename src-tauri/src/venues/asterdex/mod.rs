@@ -36,6 +36,7 @@
 //! `adapters/market_catalog.rs`. One registry entry, agent wallets
 //! only — see the module doc above.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -110,6 +111,12 @@ pub struct AsterdexAdapter {
     /// Signer-scoped write lock shared across all accounts using the same
     /// agent private key so concurrent writes never race on nonce ordering (N30).
     pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Private account WS health state (45s degraded, 90s zombie with 25s Ping).
+    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
+    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
+    /// Shutdown signal for ws_loop + rest_loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
 }
 
 impl AsterdexAdapter {
@@ -151,6 +158,12 @@ impl AsterdexAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: rest::signer_write_lock(&signer),
+            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
+                account_ws::ASTER_DEGRADED_AFTER,
+                account_ws::ASTER_SILENCE_DISCONNECT,
+            )),
+            last_poll: Mutex::new(None),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -199,7 +212,7 @@ impl Venue for AsterdexVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            account_ws: true,
             set_leverage: true,
         }
     }
