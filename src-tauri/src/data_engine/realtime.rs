@@ -35,7 +35,7 @@ use crate::core::types::OrderBook;
 use crate::core::util::now_ms;
 use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
-use crate::net::ws::connect_ws;
+use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 
 /// Milliseconds without a frame after which a streamed book counts as
 /// stale (the Data page then shows the 2s REST values instead).
@@ -648,7 +648,7 @@ impl RealtimeEngine {
             return;
         };
 
-        let mut backoff = Duration::from_secs(2);
+        let mut backoff = WsBackoff::new();
         loop {
             let has_demand = self
                 .registry
@@ -662,9 +662,7 @@ impl RealtimeEngine {
             match self.mux_once(&exchange_id, kind, url, &mut cmd_rx).await {
                 Ok(()) => return,
                 Err((err, fast_reconnect)) => {
-                    if started.elapsed() >= Duration::from_secs(30) {
-                        backoff = Duration::from_secs(2);
-                    }
+                    backoff.maybe_reset(started.elapsed());
                     if let Ok(mut d) = self.dropped_exchanges.lock() {
                         d.insert(exchange_id.clone());
                     }
@@ -679,7 +677,7 @@ impl RealtimeEngine {
                     let wait = if fast_reconnect {
                         Duration::from_secs(1)
                     } else {
-                        backoff
+                        backoff.next_delay()
                     };
                     self.bus.log(
                         "warn",
@@ -704,9 +702,6 @@ impl RealtimeEngine {
                             }
                         }
                     }
-                    if !fast_reconnect {
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                    }
                 }
             }
         }
@@ -721,7 +716,7 @@ impl RealtimeEngine {
         url: &str,
         cmd_rx: &mut mpsc::UnboundedReceiver<MuxCmd>,
     ) -> Result<(), (String, bool)> {
-        let (stream, _resp) = match connect_ws(url, Duration::from_secs(10), &self.bus).await {
+        let (stream, _resp) = match connect_ws_tagged(url, WS_CONNECT_TIMEOUT, &self.bus, "行情", "公共 WS").await {
             Ok(v) => v,
             Err(e) => {
                 self.log_failed(exchange_id, &e);

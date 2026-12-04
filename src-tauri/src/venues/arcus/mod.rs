@@ -22,6 +22,7 @@
 //!   `adapters/arcus.rs`; the catalog moved from
 //!   `adapters/market_catalog.rs`. One registry entry.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -53,7 +54,7 @@ pub const ARCUS_REST_URL: &str = "https://api.arcus.xyz";
 
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     equity_usd: f64,
     available_usd: f64,
     pnl_usd: f64,
@@ -90,6 +91,16 @@ pub struct ArcusAdapter {
     /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
     /// writes never arrive out of order at Arcus.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Private account WS health state (10s degraded, 60s zombie).
+    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
+    /// Outbound WS RPC hub for placeOrder / cancelOrder / setLeverage.
+    pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
+    /// Monotonic RPC request id counter.
+    pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
+    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    pub(crate) last_poll: Mutex<Option<Instant>>,
+    /// Shutdown signal for ws_loop + rest_loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
 }
 
 impl ArcusAdapter {
@@ -123,6 +134,14 @@ impl ArcusAdapter {
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
+                crate::net::ws::WS_DEGRADED_AFTER,
+                crate::net::ws::WS_SILENCE_DISCONNECT,
+            )),
+            ws_rpc: crate::venues::common::WsRpcHub::new(),
+            ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
+            last_poll: Mutex::new(None),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -173,7 +192,7 @@ impl Venue for ArcusVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            account_ws: true,
             set_leverage: true,
         }
     }

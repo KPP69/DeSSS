@@ -124,7 +124,8 @@ pub fn run() {
             }
             // Open-orders sync: reconcile each connected trading venue's
             // open orders with the exchange (see `execution::sync_open_orders`).
-            // Cadence: degraded → every 10s (REST fallback); healthy → every 60s.
+            // Cadence: healthy private WS → every 60s reconciliation;
+            // degraded or no private WS → every 10s REST fallback.
             {
                 let state = sync_state.clone();
                 tauri::async_runtime::spawn(async move {
@@ -149,16 +150,16 @@ pub fn run() {
                             if !trading {
                                 continue;
                             }
-                            let degraded = state
+                            let ws_healthy = state
                                 .sync
                                 .adapter(&account_id)
-                                .map(|a| a.ws_degraded())
+                                .map(|a| a.ws_healthy())
                                 .unwrap_or(false);
                             let due = last_sync
                                 .get(&account_id)
                                 .map(|t| t.elapsed() >= Duration::from_secs(60))
                                 .unwrap_or(true);
-                            if !degraded && !due {
+                            if ws_healthy && !due {
                                 continue;
                             }
                             let _ = crate::execution::sync_open_orders(&deps, &account_id).await;
@@ -183,11 +184,10 @@ pub fn run() {
             .build()?;
             let handle = app.handle().clone();
             commands::spawn_bus_forwarder(handle, s2.clone());
-            // Market catalog background refresh (PR-0.3): one async
-            // refresh at startup, then every 12h. Search never waits
-            // for it — the catalog is SQLite-backed, and the page
-            // re-searches once per `CatalogUpdated` event. Same spawn
-            // rule as the sampler above.
+            // Market catalog & metadata refresh: one async REST pull at
+            // startup, then every 6h (catalog / funding / 24h volume).
+            // Live orderbook & prices flow strictly through on-demand
+            // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
                 let state = catalog_state.clone();
                 tauri::async_runtime::spawn(async move {
@@ -196,20 +196,8 @@ pub fn run() {
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
-                    // Keep batch quotes warm in memory every 10s so Data-page
-                    // search returns full prices/funding/volumes in <8ms.
-                    let quote_catalog = state.catalog.clone();
-                    let quote_ids = ids.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_secs(10));
-                        tick.tick().await;
-                        loop {
-                            tick.tick().await;
-                            quote_catalog.refresh_quotes(&quote_ids, false).await;
-                        }
-                    });
                     loop {
-                        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
                         state.catalog.refresh_exchanges(&ids, false).await;
                     }
                 });

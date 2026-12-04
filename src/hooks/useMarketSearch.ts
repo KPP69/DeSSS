@@ -4,15 +4,6 @@ import type { CatalogStatus, MarketInfo } from "../lib/types";
 import { useDataUiStore } from "../store/useDataUiStore";
 import { useInvoke } from "./useInvoke";
 
-const QUOTE_INTERVAL_MS: Record<string, number> = {
-  hyperliquid: 5_000,
-  entropy: 5_000,
-  lighter: 15_000,
-  lighter_robinhood: 15_000,
-  asterdex: 5_000,
-  arcus: 5_000,
-};
-
 /** Canonical order-invariant signature for deduplicating `setStreamSymbols` IPC calls. */
 export function streamSignature(keys: { exchangeId: string; symbol: string }[]): string {
   return [...new Set(keys.map((k) => `${k.exchangeId}:${k.symbol}`))].sort().join(",");
@@ -135,29 +126,6 @@ export function useMarketSearch() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runSearch]);
-
-  // Per-venue batch quote refresh (5s / 15s); re-reads local SQLite catalog once quotes land.
-  const lastQuoteAt = useRef<Map<string, number>>(new Map());
-  useEffect(() => {
-    if (!submittedQuery.trim()) return;
-    const t = setInterval(() => {
-      const now = Date.now();
-      const due = checked.filter((id) => {
-        const last = lastQuoteAt.current.get(id) ?? 0;
-        return now - last >= (QUOTE_INTERVAL_MS[id] ?? 5_000);
-      });
-      if (due.length === 0) return;
-      for (const id of due) lastQuoteAt.current.set(id, now);
-      void api
-        .refreshQuotes(due, false)
-        .then(() => {
-          const s = useDataUiStore.getState();
-          if (s.submittedQuery.trim()) void runSearch(s.submittedQuery, s.checked, "tick");
-        })
-        .catch(() => {});
-    }, 5000);
-    return () => clearInterval(t);
-  }, [submittedQuery, checked, runSearch]);
 
   // Reconcile WS streams ONLY when the serialized sorted key set actually changes.
   useEffect(() => {

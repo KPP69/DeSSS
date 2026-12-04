@@ -478,10 +478,11 @@ mod tests {
         assert_eq!(v[0]["capabilities"]["setLeverage"], true);
         assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[2]["capabilities"]["triggerOrders"], true);
-        assert_eq!(v[2]["capabilities"]["accountWs"], false);
+        assert_eq!(v[2]["capabilities"]["accountWs"], true);
         assert_eq!(v[2]["capabilities"]["setLeverage"], true);
         assert!(schemas.iter().all(|s| s.capabilities.trading
             && s.capabilities.trigger_orders
+            && s.capabilities.account_ws
             && s.capabilities.set_leverage));
     }
 }

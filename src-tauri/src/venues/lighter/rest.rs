@@ -92,28 +92,32 @@ impl LighterAdapter {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
 
-    fn log(&self, level: &str, message: String) {
+    pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, "账户", message);
     }
-    fn publish_live(&self) {
+    pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self
             .snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = crate::core::util::live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
+        let ws_healthy = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy();
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
         let error = self
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let degraded = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded;
         let live = AccountLive {
             account_id: self.account_id.clone(),
             adapter_id: self.id.clone(),
@@ -125,8 +129,8 @@ impl LighterAdapter {
             pnl_usd: snap.pnl,
             currency: self.network.currency().to_string(),
             positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
+            source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+            degraded,
             error,
             ts: now_ms(),
         };
@@ -141,7 +145,7 @@ impl LighterAdapter {
         if let Some(r) = rtt {
             *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
-        self.publish_live();
+        self.publish_live("rest");
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
         self.symbols
@@ -285,31 +289,37 @@ impl LighterAdapter {
         (equity, available, pnl_known.then_some(pnl_sum), positions)
     }
 
-    async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
+    pub(crate) async fn poll_account(&self) {
         if self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
             return;
         }
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account().await {
             Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                 self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }
     }
-    /// REST poll loop: as long as REST works, equity and positions keep
-    /// showing. The market list is resolved once up front so positions that carry only
-    /// a market id can be named; a failure there only warns.
+    fn rest_poll_due(&self) -> bool {
+        self.last_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true)
+    }
+    /// REST poll loop: 60s reconciliation while private WS is healthy,
+    /// 10s fallback while degraded, immediate on `wake_sync`.
     async fn rest_loop(&self) {
         if let Err(e) = self.fetch_markets().await {
             self.log(
@@ -321,14 +331,16 @@ impl LighterAdapter {
         let mut tick = tokio::time::interval(POLL_INTERVAL);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.wake.notified() => {}
-            }
+            let woken = tokio::select! {
+                _ = tick.tick() => false,
+                _ = self.wake.notified() => true,
+                _ = self.stop.notified() => break,
+            };
             if !self.running.load(Ordering::SeqCst) {
                 break;
+            }
+            if !woken && self.ws_healthy() && !self.rest_poll_due() {
+                continue;
             }
             if self
                 .symbols
@@ -414,6 +426,58 @@ impl LighterAdapter {
     /// A transport failure is `UnknownOutcome` (the tx may have
     /// been accepted). Returns the accepted tx hash.
     pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+        // Primary path: send signed transaction over the live private WS (`jsonapi/sendtx`)
+        // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
+        if self.ws_rpc.is_connected() {
+            let tx_info_val: Value = serde_json::from_str(tx_info)
+                .unwrap_or_else(|_| Value::String(tx_info.to_string()));
+            let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed).to_string();
+            let frame = serde_json::json!({
+                "type": "jsonapi/sendtx",
+                "data": {
+                    "id": req_id,
+                    "tx_type": tx_type,
+                    "tx_info": tx_info_val,
+                },
+            })
+            .to_string();
+            match self
+                .ws_rpc
+                .call(req_id, frame, Duration::from_secs(3))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        let code = err["code"].as_i64();
+                        let msg = err["message"]
+                            .as_str()
+                            .unwrap_or(&err.to_string())
+                            .to_string();
+                        return Err(VenueError::Rejected { code, msg });
+                    }
+                    Self::ensure_code_ok(&v)?;
+                    if let Some(hash) = v.get("tx_hash").and_then(|h| h.as_str()) {
+                        return Ok(hash.to_string());
+                    }
+                    return Err(VenueError::UnknownOutcome(
+                        "Lighter WS sendtx 响应缺少 tx_hash，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::NotConnected) => {
+                    // Socket closed before send; fall through to REST below.
+                }
+                Err(crate::venues::common::WsRpcErr::Timeout) => {
+                    return Err(VenueError::UnknownOutcome(
+                        "Lighter 私有 WS sendtx 3s 超时，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                    return Err(VenueError::UnknownOutcome(format!(
+                        "Lighter 私有 WS sendtx 期间断开（{reason}），订单状态未知"
+                    )));
+                }
+            }
+        }
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
             .http
@@ -491,6 +555,7 @@ impl ExchangeAdapter for LighterAdapter {
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
+        self.stop.notify_waiters();
         Ok(())
     }
 
@@ -528,10 +593,21 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     async fn run(&self) {
-        // Account sync is REST polling only: no market WS is opened for
-        // an account (public market data comes from the on-demand
-        // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn ws_healthy(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy()
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded
     }
 
     fn wake_sync(&self) {

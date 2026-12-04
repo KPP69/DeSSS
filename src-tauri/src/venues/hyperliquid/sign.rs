@@ -41,6 +41,57 @@ impl HyperliquidAdapter {
             "vaultAddress": null,
             "expiresAfter": null,
         });
+        // Primary path: send signed action over the live private WS (`method: "post"`)
+        // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
+        if self.ws_rpc.is_connected() {
+            let req_id = self
+                .ws_rpc_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let frame = serde_json::json!({
+                "method": "post",
+                "id": req_id,
+                "request": {
+                    "type": "action",
+                    "payload": body,
+                },
+            })
+            .to_string();
+            match self
+                .ws_rpc
+                .call(req_id.to_string(), frame, std::time::Duration::from_secs(3))
+                .await
+            {
+                Ok(data) => {
+                    let resp = &data["response"];
+                    if resp["type"].as_str() == Some("error") {
+                        let msg = resp["payload"]
+                            .as_str()
+                            .unwrap_or("Hyperliquid WS 请求被拒")
+                            .to_string();
+                        return Err(VenueError::rejected(msg));
+                    }
+                    if let Some(payload) = resp.get("payload").filter(|p| !p.is_null()) {
+                        return Ok(payload.clone());
+                    }
+                    return Err(VenueError::UnknownOutcome(
+                        "Hyperliquid WS 响应缺少 payload，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::NotConnected) => {
+                    // Socket closed before send; fall through to REST below.
+                }
+                Err(crate::venues::common::WsRpcErr::Timeout) => {
+                    return Err(VenueError::UnknownOutcome(
+                        "私有 WS 下单请求 3s 超时，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                    return Err(VenueError::UnknownOutcome(format!(
+                        "私有 WS 下单期间断开（{reason}），订单状态未知"
+                    )));
+                }
+            }
+        }
         let resp = self
             .http
             .post(HL_EXCHANGE_URL)

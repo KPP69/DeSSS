@@ -709,7 +709,7 @@ impl ArcusAdapter {
 
     /// One order object → the canonical record (openOrders, order,
     /// and 200 place responses share the shape).
-    fn parse_order_object(&self, v: &Value) -> OrderInfo {
+    pub(crate) fn parse_order_object(&self, v: &Value) -> OrderInfo {
         let v = v.get("order").unwrap_or(v);
         let filled = f64_from(&v["filledSize"]);
         let qty = f64_from(&v["originalSize"]);

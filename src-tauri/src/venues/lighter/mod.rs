@@ -21,6 +21,7 @@
 //!   user order 2026-11-28); no real-machine minimal order has
 //!   passed yet.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
@@ -57,6 +58,13 @@ impl LighterNetwork {
         match self {
             LighterNetwork::Mainnet => "https://mainnet.zklighter.elliot.ai",
             LighterNetwork::Robinhood => "https://api.rh.lighter.xyz",
+        }
+    }
+
+    pub fn ws_url(&self) -> &'static str {
+        match self {
+            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream",
         }
     }
 
@@ -128,6 +136,16 @@ pub struct LighterAdapter {
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
+    /// Private account WS health state (45s degraded, 90s zombie with 25s Ping).
+    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
+    /// Outbound WS RPC hub for `jsonapi/sendtx`.
+    pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
+    /// Monotonic RPC request id counter.
+    pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
+    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
+    /// Shutdown signal for ws_loop + rest_loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
 }
 
 impl LighterAdapter {
@@ -167,6 +185,14 @@ impl LighterAdapter {
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),
+            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
+                account_ws::LIGHTER_DEGRADED_AFTER,
+                account_ws::LIGHTER_SILENCE_DISCONNECT,
+            )),
+            ws_rpc: crate::venues::common::WsRpcHub::new(),
+            ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
+            last_poll: Mutex::new(None),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -277,7 +303,7 @@ impl Venue for LighterVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            account_ws: true,
             set_leverage: true,
         }
     }
