@@ -207,8 +207,12 @@ impl HyperliquidAdapter {
     }
 
     /// One console log line for the in-app drawer.
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
     pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+        self.bus.log(level, "账户", message);
     }
 
     /// D10 §6: one quantity step for a symbol, from the cached `meta`
@@ -270,7 +274,7 @@ impl HyperliquidAdapter {
                     if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
                         self.log(
                             "warn",
-                            format!("reconcile mismatch: {s} 本地 {o:+} → 快照 {n:+}"),
+                            format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
                         );
                     }
                 }
@@ -390,7 +394,7 @@ impl HyperliquidAdapter {
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
                 legs.io.get_or_insert_with(Snapshot::default);
                 drop(legs);
-                self.log("warn", format!("Entropy 账户读取失败，只用主站：{e}"));
+                self.log("warn", format!("[REST] {} Entropy 账户读取失败，暂用主盘：{e}", self.account_tag()));
             }
         }
         match spot {
@@ -401,7 +405,7 @@ impl HyperliquidAdapter {
                 snap = merge_spot(snap, &spot, &|_| None);
             }
             Err(e) => {
-                self.log("warn", format!("现货账户读取失败，只用永续仓位：{e}"));
+                self.log("warn", format!("[REST] {} 现货账户读取失败，暂用永续仓位：{e}", self.account_tag()));
             }
         }
         Ok(snap)
@@ -435,7 +439,7 @@ impl HyperliquidAdapter {
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }
@@ -498,7 +502,7 @@ impl HyperliquidAdapter {
                         if let Some(warn_msg) =
                             check_extra_agents_expiry(&v, &agent_addr, now_ms())
                         {
-                            bus.log("warn", &adapter_name, warn_msg);
+                            bus.log("warn", "账户", format!("[REST] {adapter_name} {warn_msg}"));
                         }
                     }
                 }

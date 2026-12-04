@@ -78,7 +78,7 @@ pub async fn ensure_leverage(deps: &ExecDeps, account_id: &str, symbol: &str, le
             log(
                 deps,
                 "warn",
-                format!("设置 {symbol} 杠杆 {leverage}x 失败（{account_id}）：{e}"),
+                format!("[REST] {} 设置 {symbol} 杠杆 {leverage}x 失败：{e}", deps.bus.account_tag(account_id)),
             );
         }
     }
@@ -113,7 +113,7 @@ pub struct PlaceIntent {
 }
 
 fn log(deps: &ExecDeps, level: &str, message: String) {
-    deps.bus.log(level, "order", message);
+    deps.bus.log(level, "委托", message);
 }
 
 fn live_of(deps: &ExecDeps, account_id: &str) -> Option<crate::core::types::AccountLive> {
@@ -177,7 +177,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         log(
             deps,
             "info",
-            format!("{exchange_id} 的品种目录尚未加载，正在按需拉取…"),
+            format!("[REST] {} 品种目录尚未加载，正在按需拉取…", crate::core::util::exchange_label(&exchange_id)),
         );
         deps.catalog.ensure_exchange_loaded(&exchange_id).await;
     }
@@ -256,8 +256,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             deps,
             "info",
             format!(
-                "{} {} 下单价格/数量已按步长对齐：价格 {} → {}，数量 {} → {}",
-                symbol, intent.side, price_dec, aligned_price, qty_dec, aligned_qty
+                "{} {} {} 步长对齐：价格 {} → {}，数量 {} → {}",
+                deps.bus.account_tag_with_exchange(&intent.account_id, &exchange_id),
+                symbol,
+                if intent.side == "buy" { "买" } else { "卖" },
+                price_dec, aligned_price, qty_dec, aligned_qty
             ),
         );
     }
@@ -407,8 +410,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "下单成功：{} {} {} {} @ {}（oid {}，GTC 挂单中）",
-                            info.exchange_id,
+                            "[REST] {} {} 下单成功：{} {} @ {}（{}，挂单中）",
+                            deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
                                 "买入"
@@ -417,7 +420,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             },
                             info.quantity,
                             info.price.unwrap_or(0.0),
-                            info.order_id
+                            crate::core::util::short_id(&info.order_id)
                         ),
                     );
                     Ok(info)
@@ -472,8 +475,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "下单成交：{} {} {} {} @ {}（oid {}）",
-                            info.exchange_id,
+                            "[REST] {} {} 下单成交：{} {} @ {}（{}）",
+                            deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
                                 "买入"
@@ -482,7 +485,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             },
                             info.filled_quantity,
                             info.average_fill_price.unwrap_or(0.0),
-                            info.order_id
+                            crate::core::util::short_id(&info.order_id)
                         ),
                     );
                     Ok(info)
@@ -555,8 +558,10 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "下单结果未知（{msg}），订单 {} 已进入对账",
-                    info.client_order_id
+                    "[REST] {} {} 下单结果未知（{msg}），订单 {} 已进入对账",
+                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                    info.symbol,
+                    crate::core::util::short_id(&info.client_order_id)
                 ),
             );
             Ok(reconcile_order(deps, &adapter, &info).await)
@@ -732,8 +737,10 @@ async fn reconcile_order(
                     deps,
                     "info",
                     format!(
-                        "[REST] 订单 {} 对账：成交 {}（均价 {}），状态 {}",
-                        info.client_order_id,
+                        "[REST] {} {} 订单 {} 对账：成交 {}（均价 {}），状态 {}",
+                        deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                        info.symbol,
+                        crate::core::util::short_id(&info.client_order_id),
                         merged.filled_quantity,
                         merged.average_fill_price.unwrap_or(0.0),
                         merged.status.label_zh()
@@ -747,8 +754,10 @@ async fn reconcile_order(
                 deps,
                 "warn",
                 format!(
-                    "[REST] 订单 {} 在交易所暂无记录，保持{}",
-                    info.client_order_id,
+                    "[REST] {} {} 订单 {} 在交易所暂无记录，保持{}",
+                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                    info.symbol,
+                    crate::core::util::short_id(&info.client_order_id),
                     info.status.label_zh()
                 ),
             );
@@ -761,8 +770,10 @@ async fn reconcile_order(
                 deps,
                 "warn",
                 format!(
-                    "[REST] 订单 {} 对账查询失败（{e}），保持{}",
-                    info.client_order_id,
+                    "[REST] {} {} 订单 {} 对账查询失败（{e}），保持{}",
+                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                    info.symbol,
+                    crate::core::util::short_id(&info.client_order_id),
                     info.status.label_zh()
                 ),
             );
@@ -858,10 +869,10 @@ pub async fn cancel_order(
                             deps,
                             "warn",
                             format!(
-                                "[REST] 撤单清理：{} {}（{}）在交易所无记录，已标记为失败并移出挂单",
-                                adapter.id(),
+                                "[REST] {} {} 撤单清理（{}）：交易所无记录，已标记为失败并移出委托",
+                                deps.bus.account_tag_with_exchange(account_id, adapter.id()),
                                 symbol,
-                                updated.client_order_id
+                                crate::core::util::short_id(&updated.client_order_id)
                             ),
                         );
                         return Ok(updated);
@@ -879,14 +890,14 @@ pub async fn cancel_order(
                 deps,
                 level,
                 format!(
-                    "[REST] 撤单结果：{} {}（{}）→ {}",
-                    adapter.id(),
+                    "[REST] {} {} 撤单结果（{}）→ {}",
+                    deps.bus.account_tag_with_exchange(account_id, adapter.id()),
                     symbol,
-                    if !updated.order_id.is_empty() {
+                    crate::core::util::short_id(if !updated.order_id.is_empty() {
                         updated.order_id.as_str()
                     } else {
                         updated.client_order_id.as_str()
-                    },
+                    }),
                     updated.status.label_zh()
                 ),
             );
@@ -896,18 +907,18 @@ pub async fn cancel_order(
             log(
                 deps,
                 "warn",
-                format!("[REST] 撤单被拒：{} {}（{}）：{msg}", adapter.id(), symbol, cancel_id),
+                format!("[REST] {} {} 撤单被拒（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
             );
             Err(msg)
         }
         Err(VenueError::Unsupported(_)) => {
             let msg = "该交易所撤单将在下一阶段接入".to_string();
-            log(deps, "warn", format!("[REST] 撤单失败：{}：{msg}", adapter.id()));
+            log(deps, "warn", format!("[REST] {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
             Err(msg)
         }
         Err(VenueError::NotConnected) => {
             let msg = "账户未连接，无法撤单".to_string();
-            log(deps, "warn", format!("[REST] 撤单失败：{}：{msg}", adapter.id()));
+            log(deps, "warn", format!("[REST] {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
             Err(msg)
         }
     }
@@ -1022,9 +1033,10 @@ pub async fn sync_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<O
                 deps,
                 "info",
                 format!(
-                    "[REST] 订单 {} 已不在 {} 挂单中，状态更新为 {}",
-                    record.client_order_id,
-                    record.exchange_id,
+                    "[REST] {} {} 订单 {} 已不在挂单中，状态更新为 {}",
+                    deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
+                    record.symbol,
+                    crate::core::util::short_id(&record.client_order_id),
                     updated.status.label_zh()
                 ),
             );

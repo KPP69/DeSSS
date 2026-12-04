@@ -326,8 +326,8 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] 账户 {} 意外结束，{}s 后重连",
-                            self.account_id,
+                            "[私有 WS] {} 意外结束，{}s 后重连",
+                            self.account_tag(),
                             backoff.as_secs()
                         ),
                     );
@@ -336,8 +336,8 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] 账户 {} 断开：{e}，{}s 后重连",
-                            self.account_id,
+                            "[私有 WS] {} 断开：{e}，{}s 后重连",
+                            self.account_tag(),
                             backoff.as_secs()
                         ),
                     );
@@ -382,12 +382,12 @@ impl HyperliquidAdapter {
         if attempt == 0 {
             self.log(
                 "info",
-                format!("账户 {} 私有 WS 已连接（{WS_URL}）", self.account_id),
+                format!("[私有 WS] {} 已连接", self.account_tag()),
             );
         } else {
             self.log(
                 "info",
-                format!("账户 {} 私有 WS 已重连（第 {attempt} 次）", self.account_id),
+                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
@@ -452,7 +452,7 @@ impl HyperliquidAdapter {
             "error" => {
                 self.log(
                     "error",
-                    format!("账户 {} 私有 WS 报错：{}", self.account_id, v["data"]),
+                    format!("[私有 WS] {} 报错：{}", self.account_tag(), v["data"]),
                 );
             }
             _ => {}
@@ -512,8 +512,8 @@ impl HyperliquidAdapter {
                 self.log(
                     "info",
                     format!(
-                        "[私有 WS] 账户 {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_id
+                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
+                        self.account_tag()
                     ),
                 );
             }
@@ -646,7 +646,7 @@ impl HyperliquidAdapter {
             drop(st);
             self.log(
                 "info",
-                format!("[私有 WS] 账户 {} 数据已恢复", self.account_id),
+                format!("[私有 WS] {} 数据已恢复", self.account_tag()),
             );
         }
     }
@@ -674,8 +674,8 @@ impl HyperliquidAdapter {
         self.log(
             "warn",
             format!(
-                "账户 {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_id
+                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
+                self.account_tag()
             ),
         );
         self.publish_live("rest");
@@ -974,7 +974,7 @@ mod tests {
             a.bus
                 .snapshot_logs()
                 .iter()
-                .any(|l| l.message.contains("reconcile mismatch")),
+                .any(|l| l.message.contains("持仓对账偏差")),
             "drift 0.15 -> 0.1 must be logged"
         );
         seed_live(&live, vec![pos("BTC", "long", 0.05)]);

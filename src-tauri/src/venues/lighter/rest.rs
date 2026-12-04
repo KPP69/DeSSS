@@ -88,8 +88,12 @@ impl LighterAdapter {
             .map(|r| r.as_millis() as u64)
     }
     /// One console log line for the in-app drawer.
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
     fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+        self.bus.log(level, "账户", message);
     }
     fn publish_live(&self) {
         let snap = self
@@ -298,7 +302,7 @@ impl LighterAdapter {
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }
@@ -310,7 +314,7 @@ impl LighterAdapter {
         if let Err(e) = self.fetch_markets().await {
             self.log(
                 "warn",
-                format!("市场列表读取失败，持仓可能显示 market-id：{e}"),
+                format!("[REST] {} 市场列表读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
             );
         }
         self.poll_account().await;
@@ -335,7 +339,7 @@ impl LighterAdapter {
                 if let Err(e) = self.fetch_markets().await {
                     self.log(
                         "warn",
-                        format!("市场列表重试读取失败，持仓可能显示 market-id：{e}"),
+                        format!("[REST] {} 市场列表重试读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
                     );
                 }
             }
@@ -478,7 +482,7 @@ impl ExchangeAdapter for LighterAdapter {
         if let Err(msg) = super::sign::resolve_dll_path() {
             self.log(
                 "warn",
-                format!("账户 {} 预检警告：{msg}（当前仅支持行情与持仓读取，无法调杠杆/下单）", self.account_id),
+                format!("[REST] {} 预检警告：{msg}（当前仅支持行情与持仓读取，无法调杠杆/下单）", self.account_tag()),
             );
         }
         Ok(())

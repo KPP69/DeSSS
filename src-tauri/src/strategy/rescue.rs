@@ -323,15 +323,15 @@ async fn check_holding_orphan_with_delay(
                         "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
                         inst.id
                     );
-                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    deps.exec.bus.log("warn", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
                 Err(e) => {
                     let msg = format!(
                         "[孤腿平仓失败] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）平仓失败：{e}，已停用策略请立即人工处理",
-                        inst.id
+                        inst.display_tag()
                     );
-                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    deps.exec.bus.log("error", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
             }
@@ -374,17 +374,17 @@ async fn check_holding_orphan_with_delay(
                         "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
                         inst.id
                     );
-                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    deps.exec.bus.log("warn", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
                 _ => {
                     let msg = format!(
                         "[孤腿平仓失败] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）平仓未完全成功（A={:?}, B={:?}），已停用策略请人工核对",
-                        inst.id,
+                        inst.display_tag(),
                         ra.as_ref().err(),
                         rb.as_ref().err(),
                     );
-                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    deps.exec.bus.log("error", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
             }

@@ -133,7 +133,7 @@ impl Drop for ActiveInstantGuard {
 }
 
 fn log(deps: &RunnerDeps, level: &str, message: String) {
-    deps.exec.bus.log(level, "strategy", message);
+    deps.exec.bus.log(level, "策略", message);
 }
 
 /// Execute one evaluation cycle for a single strategy instance (shared by both
@@ -522,7 +522,7 @@ async fn top_up_isolated_legs_after_open(
                 "warn",
                 format!(
                     "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
-                    inst.id, leg.symbol
+                    inst.display_tag(), leg.symbol
                 ),
             );
         } else {
@@ -531,7 +531,7 @@ async fn top_up_isolated_legs_after_open(
                 "info",
                 format!(
                     "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
-                    inst.id, leg.symbol
+                    inst.display_tag(), leg.symbol
                 ),
             );
         }
@@ -977,7 +977,7 @@ fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     if entry.last_skip.as_deref() != Some(reason) {
         entry.last_skip = Some(reason.to_string());
         drop(stats);
-        log(deps, "info", format!("策略 {} 跳过本轮：{reason}", inst.id));
+        log(deps, "info", format!("策略 {} 跳过本轮：{reason}", inst.display_tag()));
     }
 }
 
@@ -1045,7 +1045,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         log(
             deps,
             "error",
-            format!("策略 {} 停用失败（{}）：{e}", inst.id, reason),
+            format!("策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
         );
         return;
     }
@@ -1058,7 +1058,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.last_error = Some(reason.to_string());
     }
-    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.id));
+    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
 }
 
 
@@ -1287,7 +1287,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             let entry = stats.entry(inst.id.clone()).or_default();
             entry.last_error = Some(err_msg.clone());
         }
-        log(deps, "error", format!("策略 {} {err_msg}", inst.id));
+        log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
         record_strategy_outcome(deps, inst, false, &err_msg);
         return;
     }
@@ -1326,8 +1326,8 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         deps,
         "info",
         format!(
-            "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps，{origin}",
-            inst.id,
+            "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps",
+            inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
@@ -1348,7 +1348,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             log(
                 deps,
                 "error",
-                format!("策略 {} 首单校验失败（{}）：{e}", inst.id, leg.symbol),
+                format!("策略 {} 首单校验失败（{}）：{e}", inst.display_tag(), leg.symbol),
             );
         }
     }
@@ -1380,7 +1380,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             "warn",
             format!(
                 "策略 {} 存在非终态订单（A={st_a} / B={st_b}），暂不反手补平，等待对账确认",
-                inst.id
+                inst.display_tag()
             ),
         );
         return;
@@ -1401,7 +1401,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             log(
                 deps,
                 "info",
-                format!("策略 {} 未匹配余量 {excess} 小于一步长，暂不补平", inst.id),
+                format!("策略 {} 未匹配余量 {excess} 小于一步长，暂不补平", inst.display_tag()),
             );
             continue;
         }
@@ -1945,8 +1945,8 @@ pub async fn close_strategy_positions_core(
         let msg = errors.join("；");
         exec.bus.log(
             "error",
-            "strategy",
-            format!("策略 {strategy_id} 手动平仓部分/全部失败：{msg}"),
+            "策略",
+            format!("策略 {} 手动平仓部分/全部失败：{msg}", crate::core::util::short_id(strategy_id)),
         );
         return Err(msg);
     }
@@ -1954,8 +1954,8 @@ pub async fn close_strategy_positions_core(
     let summary = format!("已平仓 {closed_legs} 条腿");
     exec.bus.log(
         "info",
-        "strategy",
-        format!("策略 {strategy_id} 手动平仓完成：{summary}"),
+        "策略",
+        format!("策略 {} 手动平仓完成：{summary}", crate::core::util::short_id(strategy_id)),
     );
     Ok(summary)
 }

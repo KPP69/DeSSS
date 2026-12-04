@@ -301,7 +301,7 @@ impl MarketCatalog {
         let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(key.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -404,7 +404,7 @@ impl MarketCatalog {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(exchange_id.to_string(), Instant::now());
-                self.log_refresh_error(exchange_id, format!("{exchange_id} 全量行情刷新失败：{e}"));
+                self.log_refresh_error(exchange_id, format!("[REST] {} 全量行情刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
                 false
             }
         }
@@ -617,7 +617,7 @@ impl MarketCatalog {
         let changed = last.get(exchange_id).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(exchange_id.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -640,7 +640,7 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), Instant::now());
-        self.log_quote_error(exchange_id, format!("{exchange_id} 报价刷新失败：{e}"));
+        self.log_quote_error(exchange_id, format!("[REST] {} 报价刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
             ok: false,

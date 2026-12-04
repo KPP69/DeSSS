@@ -401,8 +401,8 @@ impl RealtimeEngine {
             removed_count += 1;
             self.bus.log(
                 "info",
-                "stream",
-                format!("{} {} 实时流已断开", key.0, key.1),
+                "行情",
+                format!("[公共 WS] {} {} 实时流已断开", crate::core::util::exchange_label(&key.0), key.1),
             );
             if let Ok(mut m) = self.last_update.write() {
                 m.remove(&key);
@@ -412,8 +412,8 @@ impl RealtimeEngine {
         if clearing && removed_count > 0 {
             self.bus.log(
                 "info",
-                "stream",
-                format!("stream 清空 {removed_count} 个订阅"),
+                "行情",
+                format!("[公共 WS] 已清空 {removed_count} 个订阅"),
             );
         }
         for key in added {
@@ -545,8 +545,8 @@ impl RealtimeEngine {
             }
             self.bus.log(
                 "info",
-                "stream",
-                format!("stream {} {} 已释放（策略停止）", key.0, key.1),
+                "行情",
+                format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1),
             );
         }
         for (ex, rem) in by_ex_removed {
@@ -683,9 +683,10 @@ impl RealtimeEngine {
                     };
                     self.bus.log(
                         "warn",
-                        "stream",
+                        "行情",
                         format!(
-                            "{exchange_id} 复用实时流断开：{err}，{}s 后重连",
+                            "[公共 WS] {} 复用流断开：{err}，{}s 后重连",
+                            crate::core::util::exchange_label(&exchange_id),
                             wait.as_secs()
                         ),
                     );
@@ -809,16 +810,12 @@ impl RealtimeEngine {
 
         self.bus.log(
             "info",
-            "stream",
+            "行情",
             format!(
-                "{exchange_id} 复用实时流已连接（{} 个标的）",
+                "[公共 WS] {} 复用流已连接（{} 个标的）",
+                crate::core::util::exchange_label(exchange_id),
                 subscribed.len()
             ),
-        );
-        self.bus.log(
-            "info",
-            "stream",
-            format!("stream {exchange_id} mux ok ({})", subscribed.len()),
         );
         if let Ok(mut last) = self.last_failed.lock() {
             last.remove(exchange_id);
@@ -952,8 +949,8 @@ impl RealtimeEngine {
                                 if let Some(err) = v.get("error") {
                                     self.bus.log(
                                         "warn",
-                                        "stream",
-                                        format!("{exchange_id} 实时流错误：{err}"),
+                                        "行情",
+                                        format!("[公共 WS] {} 实时流错误：{err}", crate::core::util::exchange_label(exchange_id)),
                                     );
                                 }
                                 continue;
@@ -1017,8 +1014,8 @@ impl RealtimeEngine {
         last.insert(exchange_id.to_string(), err.to_string());
         self.bus.log(
             "warn",
-            "stream",
-            format!("stream {exchange_id} failed: {err}"),
+            "行情",
+            format!("[公共 WS] {} 复用流连接失败：{err}", crate::core::util::exchange_label(exchange_id)),
         );
     }
 
@@ -1092,8 +1089,8 @@ impl RealtimeEngine {
                     if let Some(err) = v.get("error") {
                         self.bus.log(
                             "warn",
-                            "stream",
-                            format!("{} {} 实时流错误：{err}", key.0, key.1),
+                            "行情",
+                            format!("[公共 WS] {} {} 实时流错误：{err}", crate::core::util::exchange_label(&key.0), key.1),
                         );
                     }
                     return FrameAction::None;
@@ -1123,8 +1120,8 @@ impl RealtimeEngine {
                             Err(gap) => {
                                 self.bus.log(
                                     "warn",
-                                    "stream",
-                                    format!("{} {} 盘口跳号（{gap}），重新订阅", key.0, key.1),
+                                    "行情",
+                                    format!("[公共 WS] {} {} 盘口跳号（{gap}），重新订阅", crate::core::util::exchange_label(&key.0), key.1),
                                 );
                                 FrameAction::Resubscribe
                             }
@@ -1328,17 +1325,17 @@ mod tests {
         assert_eq!(engine.mux_count(), 1, "entropy mux aborted when empty");
         let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
         assert!(
-            msgs.iter().any(|m| m == "entropy ETH 实时流已断开"),
+            msgs.iter().any(|m| m == "[公共 WS] Entropy ETH 实时流已断开"),
             "removed task logs 已断开: {msgs:?}"
         );
         assert!(
-            msgs.iter().any(|m| m == "stream 清空 1 个订阅"),
+            msgs.iter().any(|m| m == "[公共 WS] 已清空 1 个订阅"),
             "explicit clear logs one 清空 line: {msgs:?}"
         );
         assert!(
             !msgs
                 .iter()
-                .any(|m| m.contains("hyperliquid BTC 实时流已断开")),
+                .any(|m| m.contains("Hyperliquid BTC 实时流已断开")),
             "pinned leg must not log 已断开: {msgs:?}"
         );
     }
@@ -1385,14 +1382,14 @@ mod tests {
             .snapshot_logs()
             .into_iter()
             .map(|l| l.message)
-            .filter(|m| m.contains("failed:"))
+            .filter(|m| m.contains("复用流连接失败："))
             .collect();
         assert_eq!(
             failed.len(),
             1,
             "same exchange + same error logs once: {failed:?}"
         );
-        assert!(failed[0].starts_with("stream hyperliquid failed:"));
+        assert!(failed[0].starts_with("[公共 WS] Hyperliquid 复用流连接失败："));
     }
 
     #[tokio::test]
@@ -1414,19 +1411,19 @@ mod tests {
         let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
         assert!(
             msgs.iter()
-                .any(|m| m == "stream hyperliquid BTC 已释放（策略停止）"),
+                .any(|m| m == "[公共 WS] Hyperliquid BTC 已释放（策略停止）"),
             "released pin logs 已释放: {msgs:?}"
         );
         assert!(
             msgs.iter()
-                .any(|m| m == "stream entropy ETH 已释放（策略停止）"),
+                .any(|m| m == "[公共 WS] Entropy ETH 已释放（策略停止）"),
             "released pin logs 已释放: {msgs:?}"
         );
         engine.release_pinned_for("test", &[("arcus".to_string(), "BTC-USD".to_string())]);
         assert!(!bus
             .snapshot_logs()
             .into_iter()
-            .any(|l| l.message.contains("arcus BTC-USD 已释放")));
+            .any(|l| l.message.contains("Arcus BTC-USD 已释放")));
     }
 
     #[tokio::test]

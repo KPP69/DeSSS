@@ -184,6 +184,27 @@ pub struct StrategyInstance {
     pub created_at: i64,
 }
 
+impl StrategyInstance {
+    /// Human-readable tag for console logs, e.g. `Arcus/Lighter QNT(#e4b1d5c1)`.
+    pub fn display_tag(&self) -> String {
+        let ex_a = crate::core::util::exchange_label(&self.leg_a.exchange_id);
+        let ex_b = crate::core::util::exchange_label(&self.leg_b.exchange_id);
+        let sym = self
+            .active_symbol
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                let s = self.leg_a.symbol.trim();
+                if s.is_empty() { None } else { Some(s) }
+            });
+        let label = match sym {
+            Some(s) => format!("{ex_a}/{ex_b} {s}"),
+            None => format!("{ex_a}/{ex_b}"),
+        };
+        crate::core::util::strategy_tag(&self.id, &label)
+    }
+}
+
 /// What the frontend sends to save (create or replace) an instance.
 /// `id: None` creates one; `Some` replaces the instance with that id
 /// (or inserts it when it does not exist yet).
@@ -731,7 +752,7 @@ pub fn delete_strategy(
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
     streams.release_all_for(&format!("strategy:{id}"));
-    streams.log("info", "strategy", format!("策略 {id} 已删除"));
+    streams.log("info", "策略", format!("策略 {} 已删除", crate::core::util::short_id(id)));
     Ok(removed)
 }
 
@@ -999,7 +1020,7 @@ mod tests {
         assert!(streams.is_wanted(&leg_a), "ui leg survives the delete");
         let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
         for key in [&leg_a, &leg_b] {
-            let line = format!("stream {} {} 已释放（策略停止）", key.0, key.1);
+            let line = format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1);
             assert_eq!(
                 msgs.iter().filter(|m| m.as_str() == line.as_str()).count(),
                 1,
@@ -1008,7 +1029,7 @@ mod tests {
         }
         assert_eq!(
             msgs.iter()
-                .filter(|m| m.as_str() == "策略 strat-del 已删除")
+                .filter(|m| m.as_str() == "策略 #strat-del 已删除")
                 .count(),
             1,
             "delete logs one line: {msgs:?}"

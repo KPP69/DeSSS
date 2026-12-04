@@ -84,8 +84,12 @@ impl ArcusAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|r| r.as_millis() as u64)
     }
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
     fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+        self.bus.log(level, "账户", message);
     }
     fn publish_live(&self) {
         let snap = self
@@ -180,7 +184,7 @@ impl ArcusAdapter {
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }

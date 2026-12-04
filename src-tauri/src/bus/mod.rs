@@ -43,6 +43,8 @@ pub struct EventBus {
     latest_books: Arc<RwLock<BookMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
+    account_labels: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl EventBus {
@@ -56,6 +58,7 @@ impl EventBus {
             latest_books: Default::default(),
             book_notifiers: Default::default(),
             recent_logs: Default::default(),
+            account_labels: Default::default(),
         }
     }
 
@@ -111,6 +114,37 @@ impl EventBus {
     pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
         let m = self.latest_books.read().ok()?;
         m.get(adapter_id)?.get(symbol).cloned()
+    }
+
+    /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
+    pub fn register_account_label(&self, account_id: &str, label: String) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.insert(account_id.to_string(), label);
+        }
+    }
+
+    /// Resolve a console-friendly account tag (registered `名称 · 交易所`, or `#前8位`).
+    pub fn account_tag(&self, account_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        crate::core::util::short_id(account_id)
+    }
+
+    /// Resolve a console-friendly account tag with an exchange fallback when not registered.
+    pub fn account_tag_with_exchange(&self, account_id: &str, exchange_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        format!(
+            "{} · {}",
+            crate::core::util::short_id(account_id),
+            crate::core::util::exchange_label(exchange_id)
+        )
     }
 
     /// One runtime log line for the in-app console drawer (level:
