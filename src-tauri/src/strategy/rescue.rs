@@ -113,12 +113,15 @@ pub async fn rescue_orphan_with_base(
         .await
         {
             Ok(info) => {
-                if info.status == crate::core::types::OrderStatus::Unresolved {
-                    // N12: never fire the next slippage step while an earlier
-                    // rescue order has an unknown outcome (risk of double-fill / reverse open).
+                if !info.status.is_terminal() {
+                    // N12 + async-venue guard: never fire the next slippage step while
+                    // an earlier rescue order is still in-flight or unresolved (risk of
+                    // double-fill / reverse open on Lighter/Arcus async sequencers).
                     return Err(format!(
-                        "孤腿补平第 {} bps 档返回 Unresolved（cloid {}），停止加档等待对账",
-                        slip_bps, info.client_order_id
+                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                        slip_bps,
+                        info.status.label_zh(),
+                        info.client_order_id
                     ));
                 }
                 remaining = (remaining - info.filled_quantity).max(0.0);
@@ -320,15 +323,15 @@ async fn check_holding_orphan_with_delay(
                         "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
                         inst.id
                     );
-                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    deps.exec.bus.log("warn", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
                 Err(e) => {
                     let msg = format!(
                         "[孤腿平仓失败] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）平仓失败：{e}，已停用策略请立即人工处理",
-                        inst.id
+                        inst.display_tag()
                     );
-                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    deps.exec.bus.log("error", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
             }
@@ -371,17 +374,17 @@ async fn check_holding_orphan_with_delay(
                         "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
                         inst.id
                     );
-                    deps.exec.bus.log("warn", "strategy", msg.clone());
+                    deps.exec.bus.log("warn", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
                 _ => {
                     let msg = format!(
                         "[孤腿平仓失败] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）平仓未完全成功（A={:?}, B={:?}），已停用策略请人工核对",
-                        inst.id,
+                        inst.display_tag(),
                         ra.as_ref().err(),
                         rb.as_ref().err(),
                     );
-                    deps.exec.bus.log("error", "strategy", msg.clone());
+                    deps.exec.bus.log("error", "策略", msg.clone());
                     disable_instance(deps, inst, &msg);
                 }
             }
@@ -540,7 +543,10 @@ mod tests {
     async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
         let now = now_ms();
         let (deps, inst, fake_a, _fake_b) = orphan_harness(now);
-        // Connected account, 0 fill fraction so all 4 IOC ladder steps miss.
+        // Connected account, 0 fill fraction and IOC misses return Canceled so all 4 IOC ladder steps escalate.
+        fake_a
+            .ioc_miss_canceled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         deps.exec
             .sync
             .live_map()

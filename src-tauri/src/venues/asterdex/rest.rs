@@ -193,8 +193,12 @@ impl AsterdexAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .map(|r| r.as_millis() as u64)
     }
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
     fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+        self.bus.log(level, "账户", message);
     }
     fn publish_live(&self) {
         let snap = self
@@ -386,7 +390,7 @@ impl AsterdexAdapter {
         let mut positions = parse_positions(&v["positions"]);
         match self.signed_get_v3("/fapi/v3/positionRisk", "").await {
             Ok(pv) => positions = parse_positions(&pv),
-            Err(e) => self.log("warn", format!("持仓接口读取失败，沿用账户接口的持仓：{e}")),
+            Err(e) => self.log("warn", format!("[REST] {} 持仓接口读取失败，沿用账户持仓：{e}", self.account_tag())),
         }
         Ok(Snapshot {
             equity_usd: equity,
@@ -424,7 +428,7 @@ impl AsterdexAdapter {
                 // account row shows the reason (e.g. the V1 migration
                 // message), not just the console log.
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }

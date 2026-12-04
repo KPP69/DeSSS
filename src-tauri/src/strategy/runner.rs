@@ -133,7 +133,7 @@ impl Drop for ActiveInstantGuard {
 }
 
 fn log(deps: &RunnerDeps, level: &str, message: String) {
-    deps.exec.bus.log(level, "strategy", message);
+    deps.exec.bus.log(level, "策略", message);
 }
 
 /// Execute one evaluation cycle for a single strategy instance (shared by both
@@ -522,7 +522,7 @@ async fn top_up_isolated_legs_after_open(
                 "warn",
                 format!(
                     "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
-                    inst.id, leg.symbol
+                    inst.display_tag(), leg.symbol
                 ),
             );
         } else {
@@ -531,7 +531,7 @@ async fn top_up_isolated_legs_after_open(
                 "info",
                 format!(
                     "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
-                    inst.id, leg.symbol
+                    inst.display_tag(), leg.symbol
                 ),
             );
         }
@@ -575,10 +575,11 @@ fn sync_auto_spread_pool_and_sample(
         let ranked: &[crate::market::catalog::CommonSymbolRank] = match ranked_opt {
             Some(r) => r,
             None => {
-                owned_ranked = deps.exec.catalog.rank_common_symbols(
+                owned_ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
                     &inst.kind,
+                    inst.params.effective_max_price_diff_bps(),
                 );
                 &owned_ranked
             }
@@ -760,10 +761,11 @@ fn resolve_auto_instance(
         invalidate_strategy_cache(&deps.db);
     }
 
-    let ranked = deps.exec.catalog.rank_common_symbols(
+    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
         &inst.kind,
+        inst.params.effective_max_price_diff_bps(),
     );
     if ranked.is_empty() {
         set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
@@ -975,7 +977,7 @@ fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     if entry.last_skip.as_deref() != Some(reason) {
         entry.last_skip = Some(reason.to_string());
         drop(stats);
-        log(deps, "info", format!("策略 {} 跳过本轮：{reason}", inst.id));
+        log(deps, "info", format!("策略 {} 跳过本轮：{reason}", inst.display_tag()));
     }
 }
 
@@ -1043,7 +1045,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         log(
             deps,
             "error",
-            format!("策略 {} 停用失败（{}）：{e}", inst.id, reason),
+            format!("策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
         );
         return;
     }
@@ -1056,7 +1058,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.last_error = Some(reason.to_string());
     }
-    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.id));
+    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
 }
 
 
@@ -1144,6 +1146,20 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
+    if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
+        if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
+            let max_diff = inst.params.effective_max_price_diff_bps();
+            if dev_bps > max_diff && net.abs() < spec_a.step_size {
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "双边价差异常（{dev_bps:.1} bps > 上限 {max_diff:.0} bps，A={ma} / B={mb}），拒绝开仓"
+                    ),
+                );
+            }
+        }
+    }
     let mut state = {
         let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(&inst.id).unwrap_or_default()
@@ -1271,7 +1287,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             let entry = stats.entry(inst.id.clone()).or_default();
             entry.last_error = Some(err_msg.clone());
         }
-        log(deps, "error", format!("策略 {} {err_msg}", inst.id));
+        log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
         record_strategy_outcome(deps, inst, false, &err_msg);
         return;
     }
@@ -1310,8 +1326,8 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         deps,
         "info",
         format!(
-            "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps，{origin}",
-            inst.id,
+            "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps",
+            inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
@@ -1332,12 +1348,41 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             log(
                 deps,
                 "error",
-                format!("策略 {} 首单校验失败（{}）：{e}", inst.id, leg.symbol),
+                format!("策略 {} 首单校验失败（{}）：{e}", inst.display_tag(), leg.symbol),
             );
         }
     }
     if coin_bad {
         disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+        return;
+    }
+    // Never counter-flatten when either leg is still non-terminal
+    // (Submitted / Pending / Open / Unresolved): async sequencers like Lighter
+    // or Arcus (HTTP 202) may still fill milliseconds later, so flattening the
+    // other leg immediately would create a naked single-leg position.
+    let non_terminal_a = ra
+        .as_ref()
+        .is_ok_and(|info| !info.status.is_terminal());
+    let non_terminal_b = rb
+        .as_ref()
+        .is_ok_and(|info| !info.status.is_terminal());
+    if non_terminal_a || non_terminal_b {
+        let st_a = ra
+            .as_ref()
+            .map(|i| i.status.label_zh())
+            .unwrap_or("错误");
+        let st_b = rb
+            .as_ref()
+            .map(|i| i.status.label_zh())
+            .unwrap_or("错误");
+        log(
+            deps,
+            "warn",
+            format!(
+                "策略 {} 存在非终态订单（A={st_a} / B={st_b}），暂不反手补平，等待对账确认",
+                inst.display_tag()
+            ),
+        );
         return;
     }
     // Balance the fills: the leg that filled more is flattened down
@@ -1356,7 +1401,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             log(
                 deps,
                 "info",
-                format!("策略 {} 未匹配余量 {excess} 小于一步长，暂不补平", inst.id),
+                format!("策略 {} 未匹配余量 {excess} 小于一步长，暂不补平", inst.display_tag()),
             );
             continue;
         }
@@ -1900,8 +1945,8 @@ pub async fn close_strategy_positions_core(
         let msg = errors.join("；");
         exec.bus.log(
             "error",
-            "strategy",
-            format!("策略 {strategy_id} 手动平仓部分/全部失败：{msg}"),
+            "策略",
+            format!("策略 {} 手动平仓部分/全部失败：{msg}", crate::core::util::short_id(strategy_id)),
         );
         return Err(msg);
     }
@@ -1909,8 +1954,8 @@ pub async fn close_strategy_positions_core(
     let summary = format!("已平仓 {closed_legs} 条腿");
     exec.bus.log(
         "info",
-        "strategy",
-        format!("策略 {strategy_id} 手动平仓完成：{summary}"),
+        "策略",
+        format!("策略 {} 手动平仓完成：{summary}", crate::core::util::short_id(strategy_id)),
     );
     Ok(summary)
 }

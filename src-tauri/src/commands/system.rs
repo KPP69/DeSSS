@@ -14,7 +14,7 @@ pub struct AppInfo {
 #[tauri::command]
 pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
     AppInfo {
-        name: "DeSSS".into(),
+        name: "系统".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         data_dir: state.paths.data_dir.display().to_string(),
         db_path: state.paths.db_path.display().to_string(),
@@ -30,7 +30,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         // (A log published before subscribe would be lost.)
         state.bus.log(
             "info",
-            "DeSSS",
+            "系统",
             format!(
                 "控制台已连接 · 代理：{}",
                 crate::net::proxy::resolve_proxy().unwrap_or_else(|| "直连".to_string())

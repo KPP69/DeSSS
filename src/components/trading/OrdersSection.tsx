@@ -35,7 +35,6 @@ export default function OrdersSection({
   venueName,
   cancelingId,
   onCancel,
-  cancelResult,
 }: {
   openOrders: OrderInfo[];
   tradeAccounts: AccountView[];
@@ -46,7 +45,6 @@ export default function OrdersSection({
   venueName: (id: string) => string;
   cancelingId: string | null;
   onCancel: (o: OrderInfo) => void;
-  cancelResult: OrderInfo | null;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
 
@@ -106,20 +104,6 @@ export default function OrdersSection({
                 </span>,
               ])}
             />
-          )}
-          {cancelResult && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px]">
-              <Badge tone={statusTone(cancelResult.status)}>
-                {STATUS_LABEL[cancelResult.status] ?? cancelResult.status}
-              </Badge>
-              <span className="num text-ds-text-1">
-                {displaySymbol(cancelResult.symbol)} {cancelResult.side === "buy" ? "买入" : "卖出"}{" "}
-                {fmtQty(cancelResult.quantity)}
-                {cancelResult.price != null ? ` @ ${fmtPrice(cancelResult.price)}` : ""}
-              </span>
-              {cancelResult.orderId && <span className="num text-ds-text-2">oid {cancelResult.orderId}</span>}
-              {cancelResult.error && <span className="text-ds-warn">{cancelResult.error}</span>}
-            </div>
           )}
       </>
 

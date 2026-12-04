@@ -125,6 +125,9 @@ pub struct LighterAdapter {
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
+    /// `/api/v1/tx` can confirm sequencer execution or rejection.
+    pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
 }
 
 impl LighterAdapter {
@@ -163,6 +166,7 @@ impl LighterAdapter {
             cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            tx_hashes: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 }

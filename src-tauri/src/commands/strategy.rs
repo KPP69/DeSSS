@@ -41,7 +41,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     }
     state.bus.log(
         "warn",
-        "strategy",
+        "策略",
         format!("已全部停止策略（共停用 {count} 个），并撤销在途策略委托"),
     );
     Ok(count)
@@ -81,7 +81,7 @@ pub fn set_strategy_enabled(
     if !enabled {
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
-            state.bus.log("warn", "strategy", w);
+            state.bus.log("warn", "策略", w);
         }
         state.streams.release_all_for(&format!("strategy:{id}"));
     }

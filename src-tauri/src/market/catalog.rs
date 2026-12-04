@@ -301,7 +301,7 @@ impl MarketCatalog {
         let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(key.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -404,7 +404,7 @@ impl MarketCatalog {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(exchange_id.to_string(), Instant::now());
-                self.log_refresh_error(exchange_id, format!("{exchange_id} 全量行情刷新失败：{e}"));
+                self.log_refresh_error(exchange_id, format!("[REST] {} 全量行情刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
                 false
             }
         }
@@ -617,7 +617,7 @@ impl MarketCatalog {
         let changed = last.get(exchange_id).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(exchange_id.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -640,7 +640,7 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), Instant::now());
-        self.log_quote_error(exchange_id, format!("{exchange_id} 报价刷新失败：{e}"));
+        self.log_quote_error(exchange_id, format!("[REST] {} 报价刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
             ok: false,
@@ -882,11 +882,41 @@ impl MarketCatalog {
     /// by normalized base symbol, compute cross-venue spread in bps, effective
     /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
     /// descending by `|spread_bps|` then `volume_24h_usd`.
+    /// Default maximum allowed cross-venue price deviation in bps (500 bps = 5%).
+    pub const DEFAULT_MAX_PRICE_DIFF_BPS: f64 = 500.0;
+
+    /// Absolute cross-venue price deviation in bps: `|pa - pb| / mid * 10_000`.
+    pub fn price_deviation_bps(pa: f64, pb: f64) -> Option<f64> {
+        if !pa.is_finite() || !pb.is_finite() || pa <= 0.0 || pb <= 0.0 {
+            return None;
+        }
+        let mid = 0.5 * (pa + pb);
+        if mid <= 0.0 {
+            return None;
+        }
+        Some(((pa - pb).abs() / mid) * 10_000.0)
+    }
+
     pub fn rank_common_symbols(
         &self,
         exchange_a: &str,
         exchange_b: &str,
+        kind: &str,
+    ) -> Vec<CommonSymbolRank> {
+        self.rank_common_symbols_with_max_diff(
+            exchange_a,
+            exchange_b,
+            kind,
+            Self::DEFAULT_MAX_PRICE_DIFF_BPS,
+        )
+    }
+
+    pub fn rank_common_symbols_with_max_diff(
+        &self,
+        exchange_a: &str,
+        exchange_b: &str,
         _kind: &str,
+        max_price_diff_bps: f64,
     ) -> Vec<CommonSymbolRank> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
@@ -939,6 +969,11 @@ impl MarketCatalog {
             let price_b = best_price(row_b);
             let spread_bps = match (price_a, price_b) {
                 (Some(pa), Some(pb)) => {
+                    if let Some(dev) = Self::price_deviation_bps(pa, pb) {
+                        if max_price_diff_bps > 0.0 && dev > max_price_diff_bps {
+                            continue;
+                        }
+                    }
                     let mid = (pa + pb) * 0.5;
                     if mid > 0.0 {
                         ((pa - pb) / mid) * 10_000.0

@@ -48,15 +48,17 @@ pub async fn connect_account(
     // Exception: the account was deleted while the connect was in flight.
     // That is not an error — the connect is simply cancelled — so it is
     // logged as a warning and never lights the console red dot.
+    let id_for_log = id.clone();
     match connect_account_inner(state.inner().clone(), id).await {
         Ok(live) => Ok(live),
         Err(e) => {
+            let tag = state.bus.account_tag(&id_for_log);
             if e == "找不到该账户" || e == "该账户已被移除" {
                 state
                     .bus
-                    .log("warn", "DeSSS", "已移除账户，连接已取消".to_string());
+                    .log("warn", "账户", format!("{tag} 已移除，连接已取消"));
             } else {
-                state.bus.log("error", "DeSSS", format!("连接失败：{e}"));
+                state.bus.log("error", "账户", format!("{tag} 连接失败：{e}"));
             }
             Err(e)
         }
@@ -89,11 +91,15 @@ async fn connect_account_inner(
         state.orders.clone(),
         state.sync.clone(),
     )?;
-    state.bus.log(
-        "info",
-        "DeSSS",
-        format!("正在连接账户 {}（{}）", row.label, row.exchange_id),
+    let acct_tag = format!(
+        "{} · {}",
+        row.label,
+        crate::core::util::exchange_label(&row.exchange_id)
     );
+    state.bus.register_account_label(&row.id, acct_tag.clone());
+    state
+        .bus
+        .log("info", "账户", format!("正在连接 {acct_tag}"));
     adapter.connect().await.map_err(|e| e.to_string())?;
     state.sync.insert(id.clone(), adapter.clone());
     // The account may have been deleted while the connect was in flight:
@@ -160,9 +166,10 @@ async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
     state.sync.abort_task(id);
     if let Some(adapter) = state.sync.remove(id) {
         if let Err(e) = adapter.disconnect().await {
+            let tag = state.bus.account_tag(id);
             state
                 .bus
-                .log("warn", "DeSSS", format!("断开账户 {id} 时出错：{e}"));
+                .log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
         }
     }
     state.sync.remove_live(id);
@@ -171,7 +178,8 @@ async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
 #[tauri::command]
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     stop_account_sync(state.inner(), &id).await;
-    state.bus.log("info", "DeSSS", format!("已断开账户 {id}"));
+    let tag = state.bus.account_tag(&id);
+    state.bus.log("info", "账户", format!("已断开 {tag}"));
     Ok(())
 }
 
@@ -243,7 +251,8 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     stop_account_sync(state.inner(), &id).await;
     let vault = state.vault.store()?;
     crate::accounts::delete_account(&state.db, vault, &id)?;
-    state.bus.log("info", "DeSSS", format!("已移除账户 {id}"));
+    let tag = state.bus.account_tag(&id);
+    state.bus.log("info", "账户", format!("已移除 {tag}"));
     Ok(())
 }
 

@@ -241,6 +241,8 @@ export type SpreadParams = {
   legSlippageBps?: number;
   hedgeSlippageBps?: number;
   cooldownSec?: number;
+  /** Maximum cross-venue price deviation in bps (default 500 = 5%). */
+  maxPriceDiffBps?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -281,6 +283,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   legSlippageBps: 50,
   hedgeSlippageBps: 20,
   cooldownSec: 0,
+  maxPriceDiffBps: 500,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

@@ -620,9 +620,33 @@ impl ArcusAdapter {
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少品种".to_string()));
         }
-        let (signed_key, kind) = match cancel_id(order_id)? {
-            CancelId::Client => ("c", "clientId"),
-            CancelId::Order => ("id", "orderId"),
+        // Website orders on Arcus carry a UUID clientId alongside a 16-char hex
+        // server orderId. When the store already knows the server orderId for a
+        // non-0x clientId, prefer canceling by server orderId (`kind = "orderId"`).
+        let (signed_key, kind, target_id) = if !order_id.starts_with("0x")
+            && !order_id.starts_with("0X")
+            && !is_arcus_order_id(order_id)
+        {
+            if let Some(stored) = self.orders.get(order_id) {
+                if is_arcus_order_id(&stored.order_id) {
+                    ("id", "orderId", stored.order_id)
+                } else {
+                    match cancel_id(order_id)? {
+                        CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                        CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                    }
+                }
+            } else {
+                match cancel_id(order_id)? {
+                    CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                    CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                }
+            }
+        } else {
+            match cancel_id(order_id)? {
+                CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+            }
         };
         let market = self.market_row(symbol).await?;
         {
@@ -631,7 +655,7 @@ impl ArcusAdapter {
             let msg = sign::canonical_json(&[
                 ("ad", json!(self.address.to_lowercase())),
                 ("ai", json!(0)),
-                (signed_key, json!(order_id)),
+                (signed_key, json!(target_id)),
                 ("ct", json!(ts)),
                 ("m", json!(market.market_id)),
                 ("op", json!(2)),
@@ -645,12 +669,14 @@ impl ArcusAdapter {
                 "timestamp": ts,
             });
             // The id field is named by `kind` ("clientId" / "orderId").
-            body[kind] = json!(order_id);
+            body[kind] = json!(target_id);
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
             self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
                 .await?;
         }
+        // Arcus cancel may return 202 (async); brief settle so immediate reconcile sees Canceled.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         Ok(())
     }
 
@@ -731,10 +757,15 @@ impl ArcusAdapter {
             .collect())
     }
 
-    /// GET /v1/order/{oid} (address only). A 404 maps to UNKNOWN_OID
-    /// in `map_order_error`, so reconcile counts strikes.
-    pub(crate) async fn query_order_by_id_arcus(&self, oid: u64) -> VenueResult<OrderInfo> {
+    /// GET /v1/order/{oid} (address only). Accepts both numeric and hex
+    /// Arcus `orderId` strings (e.g. `e394ef1516284e61`). A 404 maps to
+    /// UNKNOWN_OID in `map_order_error`, so reconcile counts strikes.
+    pub(crate) async fn query_order_by_id_arcus(&self, oid: &str) -> VenueResult<OrderInfo> {
         self.check_cool()?;
+        let oid = oid.trim();
+        if oid.is_empty() {
+            return Err(VenueError::rejected(UNKNOWN_OID.to_string()));
+        }
         let v = self
             .unsigned_get(&format!(
                 "/v1/order/{oid}?address={}&accountIndex=0",
@@ -744,32 +775,45 @@ impl ArcusAdapter {
         Ok(self.parse_order_object(&v))
     }
 
-    /// Query by cloid: the oid comes from the order store.
+    /// Query by cloid (or hex server orderId imported from website openOrders):
+    /// resolves the exchange orderId from the store when present, or queries
+    /// directly when `cloid` itself is a non-0x Arcus server orderId.
     pub(crate) async fn query_order_by_cloid_arcus(&self, cloid: &str) -> VenueResult<OrderInfo> {
         let oid = self
             .orders
             .get(cloid)
-            .and_then(|o| o.order_id.parse::<u64>().ok())
+            .map(|o| o.order_id)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if is_arcus_order_id(cloid) {
+                    Some(cloid.to_string())
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        self.query_order_by_id_arcus(oid).await
+        let mut parsed = self.query_order_by_id_arcus(&oid).await?;
+        if parsed.client_order_id.is_empty() {
+            parsed.client_order_id = cloid.to_string();
+        }
+        Ok(parsed)
     }
 
     /// Query by numeric oid.
     pub(crate) async fn query_order_by_oid_arcus(&self, oid: u64) -> VenueResult<OrderInfo> {
-        self.query_order_by_id_arcus(oid).await
+        self.query_order_by_id_arcus(&oid.to_string()).await
     }
 
     /// GET /v1/fills (address only, this market): filter to the
-    /// order by oid. Fee is a decimal string; currency is USDG.
+    /// order by oid (numeric or hex string). Fee is a decimal string; currency is USDG.
     pub(crate) async fn query_fills_arcus(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         let info = self
             .orders
             .get(cloid)
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        let oid = info
-            .order_id
-            .parse::<u64>()
-            .map_err(|_| VenueError::rejected("订单号无法解析，无法查询成交"))?;
+        if info.order_id.trim().is_empty() {
+            return Err(VenueError::rejected("订单号为空，无法查询成交"));
+        }
         let mut url = format!(
             "/v1/fills?address={}&accountIndex=0&limit=100",
             self.address
@@ -781,7 +825,7 @@ impl ArcusAdapter {
         let arr = v["fills"].as_array().cloned().unwrap_or_default();
         Ok(arr
             .iter()
-            .filter(|f| id_str(&f["orderId"]) == oid.to_string())
+            .filter(|f| id_str(&f["orderId"]).eq_ignore_ascii_case(&info.order_id))
             .map(|f| parse_fill(f, &info))
             .collect())
     }
@@ -812,10 +856,37 @@ enum CancelId {
     Order,
 }
 
+/// Arcus server `orderId` is either a non-empty decimal integer
+/// (e.g. `12345`) or an 8..=64-char hex string without `0x`
+/// (e.g. `e394ef1516284e61`). Short non-numeric strings like `"abc"` are rejected.
+fn is_arcus_order_id(order_id: &str) -> bool {
+    let s = order_id.trim();
+    if s.is_empty() || s.starts_with("0x") || s.starts_with("0X") || s.len() > 64 {
+        return false;
+    }
+    s.chars().all(|c| c.is_ascii_digit())
+        || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Standard 36-char UUID (`8-4-4-4-12` hex with hyphens), used by Arcus
+/// website as `clientId` (e.g. `732e6442-abaf-458b-b48e-3e7fcfcab00b`).
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn cancel_id(order_id: &str) -> Result<CancelId, VenueError> {
-    if order_id.starts_with("0x") {
+    let s = order_id.trim();
+    if s.starts_with("0x") || s.starts_with("0X") || is_uuid(s) {
         Ok(CancelId::Client)
-    } else if order_id.parse::<u64>().is_ok() {
+    } else if is_arcus_order_id(s) {
         Ok(CancelId::Order)
     } else {
         Err(VenueError::rejected(format!(
@@ -839,6 +910,15 @@ mod tests {
             {"tick": "5"}
         ]});
         parse_tick_tiers(&v)
+    }
+
+    #[test]
+    fn cancel_id_accepts_hex_and_decimal_order_ids() {
+        assert!(matches!(cancel_id("0xabcdef123456"), Ok(CancelId::Client)));
+        assert!(matches!(cancel_id("e394ef1516284e61"), Ok(CancelId::Order)));
+        assert!(matches!(cancel_id("123456789"), Ok(CancelId::Order)));
+        assert!(cancel_id("").is_err());
+        assert!(cancel_id("not-hex!").is_err());
     }
 
     #[test]
@@ -1011,6 +1091,10 @@ mod tests {
     fn cancel_id_selects_client_or_order() {
         assert!(matches!(cancel_id("0xabc").unwrap(), CancelId::Client));
         assert!(matches!(cancel_id("12345").unwrap(), CancelId::Order));
+        assert!(matches!(
+            cancel_id("732e6442-abaf-458b-b48e-3e7fcfcab00b").unwrap(),
+            CancelId::Client
+        ));
         assert!(cancel_id("abc").is_err());
         assert!(cancel_id("").is_err());
     }

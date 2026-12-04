@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -122,6 +122,14 @@ fn next_monotonic_nonce(fetched: i64, last: Option<i64>) -> i64 {
 /// True when Lighter rejected a tx specifically for an invalid/stale nonce.
 fn is_invalid_nonce_err(err: &VenueError) -> bool {
     matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
+}
+
+/// Parsed status of a Lighter transaction from `GET /api/v1/tx?by=hash`.
+/// Official status codes: 0 = Failed, 1 = Pending, 2 = Executed, 3 = Pending - Final State.
+#[derive(Debug, Clone)]
+pub(crate) struct LighterTxStatus {
+    pub status: i64,
+    pub reason: Option<String>,
 }
 
 /// One market's order precision, from `GET /api/v1/orderBookDetails`.
@@ -517,7 +525,7 @@ impl LighterAdapter {
             sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
         // place/cancel calls never collide on the same nonce.
-        {
+        let tx_hash = {
             let _write_guard = self.write_lock.lock().await;
             let nonce = self.allocate_nonce().await?;
             let signed = self
@@ -536,11 +544,13 @@ impl LighterAdapter {
                     nonce,
                 )
                 .map_err(VenueError::rejected)?;
-            // sendTx returns only a tx hash, never the order index;
-            // the tx hash itself is not stored (no field for it) — the
-            // accepted tx is the order.
+            // sendTx returns only a tx_hash (queued, not executed). Save it so
+            // we can poll `/api/v1/tx` for execution/rejection status.
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(_) => self.record_nonce(nonce),
+                Ok(h) => {
+                    self.record_nonce(nonce);
+                    h
+                }
                 Err(e) => {
                     if is_invalid_nonce_err(&e) {
                         self.reset_nonce();
@@ -550,8 +560,103 @@ impl LighterAdapter {
                     return Err(e);
                 }
             }
+        };
+        self.remember_tx_hash(&cloid, &tx_hash);
+
+        let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
+        if is_taker {
+            // Poll sequencer execution via `/api/v1/tx` + `/api/v1/accountOrders`
+            // (Standard tier taker queue ~300ms; poll up to ~2.0s).
+            let deadline = Instant::now() + Duration::from_millis(2_000);
+            let mut interval = Duration::from_millis(200);
+            let mut last_parsed: Option<OrderInfo> = None;
+            while Instant::now() < deadline {
+                tokio::time::sleep(interval).await;
+                interval = (interval + Duration::from_millis(100)).min(Duration::from_millis(400));
+
+                if let Ok(v) = self.account_orders_by_client_index(client_order_index).await {
+                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                        let parsed = self.parse_order_object(&row, &cloid);
+                        if parsed.status.is_terminal() || parsed.filled_quantity > 0.0 {
+                            return Ok(Order::from(&parsed));
+                        }
+                        last_parsed = Some(parsed);
+                    }
+                }
+
+                if !tx_hash.is_empty() {
+                    if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
+                        if tx.status == 0 {
+                            let reason = tx
+                                .reason
+                                .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
+                            return Err(VenueError::rejected(reason));
+                        }
+                        if tx.status == 2 {
+                            // Executed on sequencer — give accountOrders up to 3 quick reads to index.
+                            for _ in 0..3 {
+                                if let Ok(v) =
+                                    self.account_orders_by_client_index(client_order_index).await
+                                {
+                                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                                        let parsed = self.parse_order_object(&row, &cloid);
+                                        if parsed.status.is_terminal()
+                                            || parsed.filled_quantity > 0.0
+                                        {
+                                            return Ok(Order::from(&parsed));
+                                        }
+                                        last_parsed = Some(parsed);
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // Still not confirmed terminal after 2s: return Unresolved (NOT
+            // Submitted with filled=0) so strategy/rescue waits for reconcile.
+            let now = now_ms();
+            let mut info = last_parsed.unwrap_or_else(|| OrderInfo {
+                order_id: String::new(),
+                client_order_id: cloid.clone(),
+                exchange_id: self.id.clone(),
+                account_id: self.account_id.clone(),
+                symbol: req.symbol.clone(),
+                side: req.side.clone(),
+                order_type: req.order_type.clone(),
+                status: OrderStatus::Unresolved,
+                price: Some(price),
+                quantity: req.quantity,
+                filled_quantity: 0.0,
+                remaining_quantity: req.quantity,
+                average_fill_price: None,
+                trigger_px: req.trigger_px,
+                tpsl: req.tpsl,
+                error: None,
+                origin: String::new(),
+                created_at: now,
+                updated_at: now,
+            });
+            if !info.status.is_terminal() {
+                info.status = OrderStatus::Unresolved;
+            }
+            return Ok(Order::from(&info));
         }
-        // Best-effort oid resolution (see resolve_order_index).
+
+        // Passive order (limit / post_only): check fast tx rejection + best-effort oid.
+        if !tx_hash.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
+                if tx.status == 0 {
+                    let reason = tx
+                        .reason
+                        .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
+                    return Err(VenueError::rejected(reason));
+                }
+            }
+        }
         let order_id = self
             .resolve_order_index(client_order_index)
             .await
@@ -611,7 +716,7 @@ impl LighterAdapter {
             )));
         };
         let precision = self.market_precision(symbol).await?;
-        {
+        let cancel_tx_hash = {
             let _write_guard = self.write_lock.lock().await;
             let nonce = self.allocate_nonce().await?;
             let signed = self
@@ -619,7 +724,10 @@ impl LighterAdapter {
                 .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(_) => self.record_nonce(nonce),
+                Ok(h) => {
+                    self.record_nonce(nonce);
+                    h
+                }
                 Err(e) => {
                     if is_invalid_nonce_err(&e) {
                         self.reset_nonce();
@@ -627,6 +735,25 @@ impl LighterAdapter {
                         self.record_nonce(nonce);
                     }
                     return Err(e);
+                }
+            }
+        };
+        // Wait briefly for Lighter sequencer to execute the cancel tx so the
+        // immediate reconcile sees Canceled on the very first click instead of
+        // returning stale Open ("挂单中").
+        if !cancel_tx_hash.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(1_800);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Some(tx) = self.fetch_tx_status(&cancel_tx_hash).await {
+                    if tx.status == 2 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        break;
+                    }
+                    if tx.status == 0 {
+                        // Cancel tx rejected on sequencer (e.g. order already gone); let reconcile decide.
+                        break;
+                    }
                 }
             }
         }
@@ -686,6 +813,46 @@ impl LighterAdapter {
     /// client order index derived from the cloid. An empty result
     /// is UNKNOWN_OID (the order is not indexed yet — reconcile
     /// counts a strike, it does not mean the order was never placed).
+    /// Remember `cloid -> tx_hash` (capped at 512 entries).
+    fn remember_tx_hash(&self, cloid: &str, tx_hash: &str) {
+        if cloid.is_empty() || tx_hash.is_empty() {
+            return;
+        }
+        let mut q = self.tx_hashes.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((cloid.to_string(), tx_hash.to_string()));
+        while q.len() > 512 {
+            q.pop_front();
+        }
+    }
+
+    /// Look up the saved `tx_hash` for a `cloid`.
+    fn tx_hash_for(&self, cloid: &str) -> Option<String> {
+        let q = self.tx_hashes.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter()
+            .rev()
+            .find(|(c, _)| c == cloid)
+            .map(|(_, h)| h.clone())
+    }
+
+    /// Query `GET /api/v1/tx?by=hash&value={tx_hash}` (official status mapping:
+    /// 0 = Failed, 1 = Pending, 2 = Executed, 3 = Pending - Final State).
+    async fn fetch_tx_status(&self, tx_hash: &str) -> Option<LighterTxStatus> {
+        let url = format!("/api/v1/tx?by=hash&value={tx_hash}");
+        let v = self.get_json_read(&url).await.ok()?;
+        let status = v
+            .get("status")
+            .and_then(|s| s.as_i64())
+            .or_else(|| v.get("tx").and_then(|t| t.get("status")).and_then(|s| s.as_i64()))?;
+        let reason = v
+            .get("event_info")
+            .or_else(|| v.get("message"))
+            .or_else(|| v.get("error"))
+            .and_then(|r| r.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(LighterTxStatus { status, reason })
+    }
+
     pub(crate) async fn query_order_by_cloid_lighter(&self, cloid: &str) -> VenueResult<OrderInfo> {
         self.check_cool()?;
         let client_order_index = sign::cloid_to_client_order_index(cloid)
@@ -693,11 +860,48 @@ impl LighterAdapter {
         let v = self
             .account_orders_by_client_index(client_order_index)
             .await?;
-        let row = Self::orders_of(&v)
-            .into_iter()
-            .next()
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        Ok(self.parse_order_object(&row, cloid))
+        if let Some(row) = Self::orders_of(&v).into_iter().next() {
+            return Ok(self.parse_order_object(&row, cloid));
+        }
+        // Not indexed in accountOrders: check saved tx_hash via /api/v1/tx so
+        // sequencer-rejected transactions (status == 0) resolve immediately to
+        // Rejected instead of looping on UNKNOWN_OID.
+        if let Some(tx_hash) = self.tx_hash_for(cloid) {
+            if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
+                if tx.status == 0 {
+                    let now = now_ms();
+                    let mut info = self.orders.get(cloid).unwrap_or_else(|| OrderInfo {
+                        order_id: String::new(),
+                        client_order_id: cloid.to_string(),
+                        exchange_id: self.id.clone(),
+                        account_id: self.account_id.clone(),
+                        symbol: String::new(),
+                        side: String::new(),
+                        order_type: "limit".to_string(),
+                        status: OrderStatus::Rejected,
+                        price: None,
+                        quantity: 0.0,
+                        filled_quantity: 0.0,
+                        remaining_quantity: 0.0,
+                        average_fill_price: None,
+                        trigger_px: None,
+                        tpsl: None,
+                        error: None,
+                        origin: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                    });
+                    info.status = OrderStatus::Rejected;
+                    info.error = Some(
+                        tx.reason
+                            .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string()),
+                    );
+                    info.updated_at = now;
+                    return Ok(info);
+                }
+            }
+        }
+        Err(VenueError::rejected(UNKNOWN_OID.to_string()))
     }
 
     /// Query by exchange order index: scan the active list, then

@@ -419,8 +419,8 @@ pub async fn place_maker_then_hedge(
     if (maker_filled - hedge_filled).abs() >= step {
         deps.bus.log(
             "warn",
-            "maker",
-            format!("maker/hedge 数量差超过一步长：maker {maker_filled} vs hedge {hedge_filled}"),
+            "委托",
+            format!("做市/对冲数量差超过一步长：做市 {maker_filled} vs 对冲 {hedge_filled}"),
         );
     }
     if let Some(err) = cancel_err {

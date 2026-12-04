@@ -71,6 +71,10 @@ fn default_hedge_slippage_bps() -> f64 {
     20.0
 }
 
+fn default_max_price_diff_bps() -> f64 {
+    crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +128,10 @@ pub struct SpreadParams {
     /// Minimum seconds between filled rounds (0 = no cooldown).
     #[serde(default)]
     pub cooldown_sec: f64,
+    /// Hard upper bound on cross-venue price deviation in bps (default 500 bps = 5%).
+    /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
+    #[serde(default = "default_max_price_diff_bps")]
+    pub max_price_diff_bps: f64,
 }
 
 impl SpreadParams {
@@ -138,6 +146,14 @@ impl SpreadParams {
 
     pub fn effective_fee_b(&self) -> f64 {
         self.fee_b_bps.unwrap_or(self.fee_bps_b)
+    }
+
+    pub fn effective_max_price_diff_bps(&self) -> f64 {
+        if self.max_price_diff_bps.is_finite() && self.max_price_diff_bps > 0.0 {
+            self.max_price_diff_bps
+        } else {
+            crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
+        }
     }
 }
 
@@ -166,6 +182,27 @@ pub struct StrategyInstance {
     #[serde(default)]
     pub record_only: bool,
     pub created_at: i64,
+}
+
+impl StrategyInstance {
+    /// Human-readable tag for console logs, e.g. `Arcus/Lighter QNT(#e4b1d5c1)`.
+    pub fn display_tag(&self) -> String {
+        let ex_a = crate::core::util::exchange_label(&self.leg_a.exchange_id);
+        let ex_b = crate::core::util::exchange_label(&self.leg_b.exchange_id);
+        let sym = self
+            .active_symbol
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                let s = self.leg_a.symbol.trim();
+                if s.is_empty() { None } else { Some(s) }
+            });
+        let label = match sym {
+            Some(s) => format!("{ex_a}/{ex_b} {s}"),
+            None => format!("{ex_a}/{ex_b}"),
+        };
+        crate::core::util::strategy_tag(&self.id, &label)
+    }
 }
 
 /// What the frontend sends to save (create or replace) an instance.
@@ -715,7 +752,7 @@ pub fn delete_strategy(
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
     streams.release_all_for(&format!("strategy:{id}"));
-    streams.log("info", "strategy", format!("策略 {id} 已删除"));
+    streams.log("info", "策略", format!("策略 {} 已删除", crate::core::util::short_id(id)));
     Ok(removed)
 }
 
@@ -983,7 +1020,7 @@ mod tests {
         assert!(streams.is_wanted(&leg_a), "ui leg survives the delete");
         let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
         for key in [&leg_a, &leg_b] {
-            let line = format!("stream {} {} 已释放（策略停止）", key.0, key.1);
+            let line = format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1);
             assert_eq!(
                 msgs.iter().filter(|m| m.as_str() == line.as_str()).count(),
                 1,
@@ -992,7 +1029,7 @@ mod tests {
         }
         assert_eq!(
             msgs.iter()
-                .filter(|m| m.as_str() == "策略 strat-del 已删除")
+                .filter(|m| m.as_str() == "策略 #strat-del 已删除")
                 .count(),
             1,
             "delete logs one line: {msgs:?}"

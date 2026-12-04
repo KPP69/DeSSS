@@ -419,10 +419,17 @@ impl HyperliquidAdapter {
     /// Resolve a catalog symbol to `(asset_index, sz_decimals, only_isolated)`,
     /// using the cached meta universe (5 min TTL) (N36).
     async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
-        let dex = self.dex_name();
+        let primary_dex = self.dex_name();
+        let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
+        let dex = if use_main_fallback { "" } else { primary_dex };
         let dex_is_isolated = !dex.is_empty();
+        let meta_slot = if use_main_fallback {
+            &self.main_asset_meta
+        } else {
+            &self.asset_meta
+        };
         {
-            let cache = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = cache.as_ref() {
                 if m.fetched_at.elapsed() < ASSET_META_TTL {
                     return m
@@ -508,7 +515,7 @@ impl HyperliquidAdapter {
                 )
             })
             .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
-        *self.asset_meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
+        *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
             sz_decimals,
@@ -623,16 +630,51 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
-        let mut body = serde_json::json!({
+        let dex = self.dex_name();
+        if dex.is_empty() {
+            let body = serde_json::json!({
+                "type": "frontendOpenOrders",
+                "user": self.address,
+            });
+            let v = self.post_info(body).await?;
+            return parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport);
+        }
+        // Entropy balances/positions merge `main` + `io`, so open orders must
+        // query both legs (deduped by order_id) so website orders on either
+        // dex always appear in DeSSS.
+        let body_io = serde_json::json!({
+            "type": "frontendOpenOrders",
+            "user": self.address,
+            "dex": dex,
+        });
+        let body_main = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
         });
-        let dex = self.dex_name();
-        if !dex.is_empty() {
-            body["dex"] = Value::String(dex.to_string());
+        let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+        for res in [res_io, res_main] {
+            match res {
+                Ok(v) => {
+                    any_ok = true;
+                    if let Ok(orders) = parse_open_orders(&v, &self.id, &self.account_id) {
+                        for o in orders {
+                            if seen.insert(o.order_id.clone()) {
+                                merged.push(o);
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
-        let v = self.post_info(body).await?;
-        parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport)
+        if !any_ok {
+            return Err(last_err.unwrap_or_else(|| VenueError::transport("拉取挂单失败".to_string())));
+        }
+        Ok(merged)
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {

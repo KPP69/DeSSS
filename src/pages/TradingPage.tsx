@@ -136,7 +136,6 @@ export default function TradingPage() {
           venueName={data.venueName}
           cancelingId={data.cancelingId}
           onCancel={data.cancel}
-          cancelResult={data.cancelResult}
         />
       )}
 
