@@ -379,10 +379,11 @@ pub fn evaluate(
     let is_closing = !is_flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
-    if is_closing {
+    if is_closing && net_qty.abs() >= spec_a.step_size.max(spec_b.step_size) {
         // Never overshoot the remaining open position on closing orders:
         // oversizing forces reduce-only IOC partial fills (`Canceled`) on
-        // venues like Lighter.
+        // venues like Lighter. Sub-step dust (< 1 step) is treated as flat
+        // so it never crushes `align_qty` to 0.
         raw_qty = raw_qty.min(net_qty.abs());
     }
     let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
