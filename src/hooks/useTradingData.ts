@@ -1,3 +1,5 @@
+import { displaySymbol } from "../lib/symbol";
+import { fmtPrice, fmtQty } from "../lib/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
@@ -363,7 +365,6 @@ export function useTradingData() {
   }, [positionKeys, tradableKey]);
 
   const [cancelingId, setCancelingId] = useState<string | null>(null);
-  const [cancelResult, setCancelResult] = useState<OrderInfo | null>(null);
   const [closingStrategyId, setClosingStrategyId] = useState<string | null>(null);
 
   const closeStrategy = async (strategyId: string) => {
@@ -381,21 +382,30 @@ export function useTradingData() {
 
   const cancel = async (order: OrderInfo) => {
     setCancelingId(order.orderId || order.clientOrderId);
-    setCancelResult(null);
     try {
       const info = await api.cancelOrder(
         order.accountId,
         order.orderId || order.clientOrderId,
         order.symbol,
       );
-      setCancelResult(info);
-      // A failed cancel shows inline (cancelResult.error, unchanged)
-      // AND toasts the backend text verbatim, once per cancel call —
-      // the toast lives here, not in render, so a re-render or the
-      // 10s refresh can never re-toast the same failure.
-      if (info.error) toast.error(info.error);
+      const sym = displaySymbol(info.symbol || order.symbol);
+      const sideLabel = (info.side || order.side) === "buy" ? "买入" : "卖出";
+      const qtyStr = fmtQty(info.quantity || order.quantity);
+      const px = info.price ?? order.price;
+      const pxStr = px != null ? ` @ ${fmtPrice(px)}` : "";
+      const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
+      if (info.error) {
+        toast.error(`${summary}：${info.error}`);
+      } else if (info.status === "canceled") {
+        toast.success(`已撤销：${summary}`);
+      } else if (info.status === "filled") {
+        toast.success(`订单已成交：${summary}`);
+      } else {
+        const st = STATUS_LABEL[info.status] ?? info.status;
+        toast.error(`撤单未完成（当前${st}）：${summary}`);
+      }
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setCancelingId(null);
       lists.refresh();
@@ -439,7 +449,6 @@ export function useTradingData() {
     refresh: lists.refresh,
     cancel,
     cancelingId,
-    cancelResult,
     askClose,
     closeStrategy,
     closingStrategyId,

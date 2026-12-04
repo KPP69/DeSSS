@@ -623,16 +623,51 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
-        let mut body = serde_json::json!({
+        let dex = self.dex_name();
+        if dex.is_empty() {
+            let body = serde_json::json!({
+                "type": "frontendOpenOrders",
+                "user": self.address,
+            });
+            let v = self.post_info(body).await?;
+            return parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport);
+        }
+        // Entropy balances/positions merge `main` + `io`, so open orders must
+        // query both legs (deduped by order_id) so website orders on either
+        // dex always appear in DeSSS.
+        let body_io = serde_json::json!({
+            "type": "frontendOpenOrders",
+            "user": self.address,
+            "dex": dex,
+        });
+        let body_main = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
         });
-        let dex = self.dex_name();
-        if !dex.is_empty() {
-            body["dex"] = Value::String(dex.to_string());
+        let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+        for res in [res_io, res_main] {
+            match res {
+                Ok(v) => {
+                    any_ok = true;
+                    if let Ok(orders) = parse_open_orders(&v, &self.id, &self.account_id) {
+                        for o in orders {
+                            if seen.insert(o.order_id.clone()) {
+                                merged.push(o);
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
-        let v = self.post_info(body).await?;
-        parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport)
+        if !any_ok {
+            return Err(last_err.unwrap_or_else(|| VenueError::transport("拉取挂单失败".to_string())));
+        }
+        Ok(merged)
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {

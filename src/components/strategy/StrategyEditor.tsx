@@ -533,6 +533,15 @@ export default function StrategyEditor({
                 "默认 0",
               )}
               {renderField(
+                "maxPriceDiffBps",
+                "最大价差保护",
+                "双边标的价格偏离超过该阈值时拒绝选币与开仓，防止异常标的大额误开",
+                draft.params.maxPriceDiffBps ?? "",
+                (v) => setParam("maxPriceDiffBps", v),
+                "bps",
+                "默认 500",
+              )}
+              {renderField(
                 "inventoryScaleBps",
                 "库存偏移",
                 "满仓时对加仓方向附加的最大门槛，抑制单边追高",

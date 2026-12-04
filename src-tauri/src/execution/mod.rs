@@ -722,11 +722,11 @@ async fn reconcile_order(
                     deps,
                     "info",
                     format!(
-                        "订单 {} 对账：成交 {}（均价 {}），状态 {:?}",
+                        "[REST] 订单 {} 对账：成交 {}（均价 {}），状态 {}",
                         info.client_order_id,
                         merged.filled_quantity,
                         merged.average_fill_price.unwrap_or(0.0),
-                        merged.status
+                        merged.status.label_zh()
                     ),
                 );
             }
@@ -737,8 +737,9 @@ async fn reconcile_order(
                 deps,
                 "warn",
                 format!(
-                    "订单 {} 在交易所暂无记录（unknownOid），保持未确认状态",
-                    info.client_order_id
+                    "[REST] 订单 {} 在交易所暂无记录，保持{}",
+                    info.client_order_id,
+                    info.status.label_zh()
                 ),
             );
             deps.orders
@@ -750,8 +751,9 @@ async fn reconcile_order(
                 deps,
                 "warn",
                 format!(
-                    "订单 {} 对账查询失败（{e}），保持未确认状态",
-                    info.client_order_id
+                    "[REST] 订单 {} 对账查询失败（{e}），保持{}",
+                    info.client_order_id,
+                    info.status.label_zh()
                 ),
             );
             deps.orders
@@ -824,18 +826,80 @@ pub async fn cancel_order(
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
             // The cancel was accepted, or its outcome is unknown:
             // either way the order's fate is decided by the query.
-            Ok(reconcile_order(deps, &adapter, &info).await)
+            let mut updated = reconcile_order(deps, &adapter, &info).await;
+            // Zombie Submitted cleanup: if a local Submitted order still cannot
+            // be found on the exchange after cancel AND is absent from live open
+            // orders (older than 15s), mark it Failed so it never sticks forever.
+            let now = crate::core::util::now_ms();
+            if updated.status == OrderStatus::Submitted && now - updated.created_at > 15_000 {
+                if let Ok(live_open) = adapter.get_open_orders(account_id).await {
+                    let still_live = live_open.iter().any(|o| {
+                        (!updated.order_id.is_empty() && o.order_id == updated.order_id)
+                            || (!o.client_order_id.is_empty()
+                                && o.client_order_id == updated.client_order_id)
+                    });
+                    if !still_live {
+                        updated.transition(OrderStatus::Failed, now).ok();
+                        updated.error =
+                            Some("交易所无此订单记录，已清理本地残留".to_string());
+                        deps.orders.insert(updated.clone());
+                        deps.orders.clear_unknown_oid(&updated.client_order_id);
+                        log(
+                            deps,
+                            "warn",
+                            format!(
+                                "[REST] 撤单清理：{} {}（{}）在交易所无记录，已标记为失败并移出挂单",
+                                adapter.id(),
+                                symbol,
+                                updated.client_order_id
+                            ),
+                        );
+                        return Ok(updated);
+                    }
+                }
+            }
+            let level = if updated.status == OrderStatus::Canceled
+                || updated.status == OrderStatus::Filled
+            {
+                "info"
+            } else {
+                "warn"
+            };
+            log(
+                deps,
+                level,
+                format!(
+                    "[REST] 撤单结果：{} {}（{}）→ {}",
+                    adapter.id(),
+                    symbol,
+                    if !updated.order_id.is_empty() {
+                        updated.order_id.as_str()
+                    } else {
+                        updated.client_order_id.as_str()
+                    },
+                    updated.status.label_zh()
+                ),
+            );
+            Ok(updated)
         }
-        // The pre_send() set (v3 §2.1): definitely not sent — no
-        // key, bad symbol, bad oid, ordering not implemented, or
-        // the exchange refused before acting. There is nothing on
-        // the exchange to query for, so report the reason; the
-        // record refreshes on the next open-orders poll.
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
+            log(
+                deps,
+                "warn",
+                format!("[REST] 撤单被拒：{} {}（{}）：{msg}", adapter.id(), symbol, cancel_id),
+            );
             Err(msg)
         }
-        Err(VenueError::Unsupported(_)) => Err("该交易所撤单将在下一阶段接入".to_string()),
-        Err(VenueError::NotConnected) => Err("账户未连接，无法撤单".to_string()),
+        Err(VenueError::Unsupported(_)) => {
+            let msg = "该交易所撤单将在下一阶段接入".to_string();
+            log(deps, "warn", format!("[REST] 撤单失败：{}：{msg}", adapter.id()));
+            Err(msg)
+        }
+        Err(VenueError::NotConnected) => {
+            let msg = "账户未连接，无法撤单".to_string();
+            log(deps, "warn", format!("[REST] 撤单失败：{}：{msg}", adapter.id()));
+            Err(msg)
+        }
     }
 }
 
@@ -858,7 +922,7 @@ async fn reconcile_unresolved(
         .into_iter()
         .filter(|o| {
             o.account_id == account_id
-                && o.status == OrderStatus::Unresolved
+                && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
                 && now - o.updated_at > 30_000
         })
         .collect();
@@ -948,8 +1012,10 @@ pub async fn sync_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<O
                 deps,
                 "info",
                 format!(
-                    "订单 {} 已不在 {} 挂单中，状态更新为 {:?}",
-                    record.client_order_id, record.exchange_id, updated.status
+                    "[REST] 订单 {} 已不在 {} 挂单中，状态更新为 {}",
+                    record.client_order_id,
+                    record.exchange_id,
+                    updated.status.label_zh()
                 ),
             );
         }

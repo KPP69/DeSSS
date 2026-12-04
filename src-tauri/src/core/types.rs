@@ -138,6 +138,22 @@ impl OrderStatus {
                 | OrderStatus::Failed
         )
     }
+
+    /// Canonical Chinese label shared by console logs and UI feedback.
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            OrderStatus::Pending => "待发送",
+            OrderStatus::Submitted => "已发送",
+            OrderStatus::Open => "挂单中",
+            OrderStatus::PartiallyFilled => "部分成交",
+            OrderStatus::Filled => "已成交",
+            OrderStatus::Rejected => "已拒绝",
+            OrderStatus::Canceled => "已撤销",
+            OrderStatus::Expired => "已过期",
+            OrderStatus::Failed => "失败",
+            OrderStatus::Unresolved => "未确认",
+        }
+    }
 }
 
 /// Canonical order record (phase 5A §3, field names per the §3 spec).

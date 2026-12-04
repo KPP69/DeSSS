@@ -575,10 +575,11 @@ fn sync_auto_spread_pool_and_sample(
         let ranked: &[crate::market::catalog::CommonSymbolRank] = match ranked_opt {
             Some(r) => r,
             None => {
-                owned_ranked = deps.exec.catalog.rank_common_symbols(
+                owned_ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
                     &inst.kind,
+                    inst.params.effective_max_price_diff_bps(),
                 );
                 &owned_ranked
             }
@@ -760,10 +761,11 @@ fn resolve_auto_instance(
         invalidate_strategy_cache(&deps.db);
     }
 
-    let ranked = deps.exec.catalog.rank_common_symbols(
+    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
         &inst.kind,
+        inst.params.effective_max_price_diff_bps(),
     );
     if ranked.is_empty() {
         set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
@@ -1144,6 +1146,20 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let snap_a = BookSnapshot::from_order_book(&book_a);
     let snap_b = BookSnapshot::from_order_book(&book_b);
+    if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
+        if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
+            let max_diff = inst.params.effective_max_price_diff_bps();
+            if dev_bps > max_diff && net.abs() < spec_a.step_size {
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "双边价差异常（{dev_bps:.1} bps > 上限 {max_diff:.0} bps，A={ma} / B={mb}），拒绝开仓"
+                    ),
+                );
+            }
+        }
+    }
     let mut state = {
         let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(&inst.id).unwrap_or_default()
@@ -1338,6 +1354,35 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     }
     if coin_bad {
         disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+        return;
+    }
+    // Never counter-flatten when either leg is still non-terminal
+    // (Submitted / Pending / Open / Unresolved): async sequencers like Lighter
+    // or Arcus (HTTP 202) may still fill milliseconds later, so flattening the
+    // other leg immediately would create a naked single-leg position.
+    let non_terminal_a = ra
+        .as_ref()
+        .is_ok_and(|info| !info.status.is_terminal());
+    let non_terminal_b = rb
+        .as_ref()
+        .is_ok_and(|info| !info.status.is_terminal());
+    if non_terminal_a || non_terminal_b {
+        let st_a = ra
+            .as_ref()
+            .map(|i| i.status.label_zh())
+            .unwrap_or("错误");
+        let st_b = rb
+            .as_ref()
+            .map(|i| i.status.label_zh())
+            .unwrap_or("错误");
+        log(
+            deps,
+            "warn",
+            format!(
+                "策略 {} 存在非终态订单（A={st_a} / B={st_b}），暂不反手补平，等待对账确认",
+                inst.id
+            ),
+        );
         return;
     }
     // Balance the fills: the leg that filled more is flattened down

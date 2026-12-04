@@ -113,12 +113,15 @@ pub async fn rescue_orphan_with_base(
         .await
         {
             Ok(info) => {
-                if info.status == crate::core::types::OrderStatus::Unresolved {
-                    // N12: never fire the next slippage step while an earlier
-                    // rescue order has an unknown outcome (risk of double-fill / reverse open).
+                if !info.status.is_terminal() {
+                    // N12 + async-venue guard: never fire the next slippage step while
+                    // an earlier rescue order is still in-flight or unresolved (risk of
+                    // double-fill / reverse open on Lighter/Arcus async sequencers).
                     return Err(format!(
-                        "孤腿补平第 {} bps 档返回 Unresolved（cloid {}），停止加档等待对账",
-                        slip_bps, info.client_order_id
+                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                        slip_bps,
+                        info.status.label_zh(),
+                        info.client_order_id
                     ));
                 }
                 remaining = (remaining - info.filled_quantity).max(0.0);

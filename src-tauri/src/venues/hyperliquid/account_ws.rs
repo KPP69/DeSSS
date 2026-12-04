@@ -81,6 +81,8 @@ pub(crate) struct WsLegs {
     pub(crate) main: Option<Snapshot>,
     pub(crate) io: Option<Snapshot>,
     pub(crate) spot: Option<Vec<SpotBalance>>,
+    pub(crate) open_main: Vec<Order>,
+    pub(crate) open_io: Vec<Order>,
 }
 
 /// Per-connection session timestamps (N1). Replaced wholesale on every
@@ -324,7 +326,7 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "账户 {} 私有 WS 意外结束，{}s 后重连",
+                            "[私有 WS] 账户 {} 意外结束，{}s 后重连",
                             self.account_id,
                             backoff.as_secs()
                         ),
@@ -334,7 +336,7 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "账户 {} 私有 WS 断开：{e}，{}s 后重连",
+                            "[私有 WS] 账户 {} 断开：{e}，{}s 后重连",
                             self.account_id,
                             backoff.as_secs()
                         ),
@@ -510,7 +512,7 @@ impl HyperliquidAdapter {
                 self.log(
                     "info",
                     format!(
-                        "账户 {} 私有 WS 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
+                        "[私有 WS] 账户 {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
                         self.account_id
                     ),
                 );
@@ -530,27 +532,67 @@ impl HyperliquidAdapter {
             return;
         }
         self.note_ws_frame();
-        if dex == self.dex_name() {
-            let _ = self.orders.merge_open_orders(&self.account_id, &orders);
-        }
+        let merged = {
+            let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+            if dex.is_empty() {
+                legs.open_main = orders;
+            } else {
+                legs.open_io = orders;
+            }
+            if self.dex_name().is_empty() {
+                legs.open_main.clone()
+            } else {
+                // Entropy merges `io` + `main` open orders (dedup by order_id).
+                let mut combined = legs.open_io.clone();
+                let mut seen: std::collections::HashSet<String> =
+                    combined.iter().map(|o| o.order_id.clone()).collect();
+                for o in &legs.open_main {
+                    if seen.insert(o.order_id.clone()) {
+                        combined.push(o.clone());
+                    }
+                }
+                combined
+            }
+        };
+        let _ = self.orders.merge_open_orders(&self.account_id, &merged);
     }
 
     /// An `orderUpdates` frame applies each order status to the store
     /// — this is the execution layer's main confirmation path (Phase
-    /// 3.3 §5). The Trading page polls the store, so the update shows
-    /// there on its next refresh.
+    /// 3.3 §5). Unknown active website orders are imported so they appear
+    /// immediately without waiting for the 60s REST sync.
     fn on_order_updates_frame(&self, data: &Value) {
         let dex = self.dex_name();
         let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)
             .into_iter()
-            .filter(|info| coin_matches_dex(&info.symbol, dex))
+            .filter(|info| {
+                if dex.is_empty() {
+                    coin_matches_dex(&info.symbol, "")
+                } else {
+                    coin_matches_dex(&info.symbol, dex) || coin_matches_dex(&info.symbol, "")
+                }
+            })
             .collect();
         if updates.is_empty() {
             return;
         }
         self.note_ws_frame();
         for info in &updates {
-            self.orders.apply_query(info);
+            if self.orders.get(&info.client_order_id).is_some()
+                || (!info.order_id.is_empty() && self.orders.get_by_oid(&info.order_id).is_some())
+            {
+                self.orders.apply_query(info);
+            } else if matches!(
+                info.status,
+                crate::core::types::OrderStatus::Open
+                    | crate::core::types::OrderStatus::PartiallyFilled
+            ) {
+                let mut imported = info.clone();
+                if imported.origin.is_empty() {
+                    imported.origin = "external".to_string();
+                }
+                self.orders.insert(imported);
+            }
         }
     }
 
@@ -614,7 +656,7 @@ impl HyperliquidAdapter {
             drop(st);
             self.log(
                 "info",
-                format!("账户 {} 数据恢复：WS 已恢复", self.account_id),
+                format!("[私有 WS] 账户 {} 数据已恢复", self.account_id),
             );
         }
     }

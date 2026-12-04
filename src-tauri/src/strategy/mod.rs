@@ -71,6 +71,10 @@ fn default_hedge_slippage_bps() -> f64 {
     20.0
 }
 
+fn default_max_price_diff_bps() -> f64 {
+    crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +128,10 @@ pub struct SpreadParams {
     /// Minimum seconds between filled rounds (0 = no cooldown).
     #[serde(default)]
     pub cooldown_sec: f64,
+    /// Hard upper bound on cross-venue price deviation in bps (default 500 bps = 5%).
+    /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
+    #[serde(default = "default_max_price_diff_bps")]
+    pub max_price_diff_bps: f64,
 }
 
 impl SpreadParams {
@@ -138,6 +146,14 @@ impl SpreadParams {
 
     pub fn effective_fee_b(&self) -> f64 {
         self.fee_b_bps.unwrap_or(self.fee_bps_b)
+    }
+
+    pub fn effective_max_price_diff_bps(&self) -> f64 {
+        if self.max_price_diff_bps.is_finite() && self.max_price_diff_bps > 0.0 {
+            self.max_price_diff_bps
+        } else {
+            crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
+        }
     }
 }
 
