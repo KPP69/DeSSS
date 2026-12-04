@@ -1,0 +1,243 @@
+//! Arcus Scheme 1 signing (Ed25519, `ring`).
+//!
+//! The signed message is the canonical JSON of the payload:
+//! compact, keys sorted, no whitespace, integers unquoted. Only
+//! `ad` is case-folded (lowercase); `c` / `id` go in verbatim.
+//! The same nanosecond timestamp feeds both `ct` and the
+//! `X-Timestamp` header — one source, never two clocks.
+//!
+//! `goodTilTime` is always now + 40 days (≥ 1 month, per the
+//! auth doc); the body carries it as a microsecond string, the
+//! signed `g` as nanoseconds (µs × 1000).
+
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use ring::signature::KeyPair;
+use serde_json::Value;
+
+static LAST_NS: AtomicI64 = AtomicI64::new(0);
+
+/// Ed25519 signer: the keypair plus its public key in hex (the
+/// `X-API-Key` header value). Built once from the 32-byte seed;
+/// the seed itself is never stored beyond construction.
+pub struct ArcusSigner {
+    keypair: ring::signature::Ed25519KeyPair,
+    pubkey_hex: String,
+}
+
+impl ArcusSigner {
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
+        let keypair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|e| format!("Ed25519 密钥无效：{e}"))?;
+        let pubkey_hex = hex::encode(keypair.public_key().as_ref());
+        Ok(Self {
+            keypair,
+            pubkey_hex,
+        })
+    }
+
+    pub fn public_key_hex(&self) -> &str {
+        &self.pubkey_hex
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.keypair.sign(msg).as_ref().to_vec()
+    }
+
+    pub fn sign_hex(&self, msg: &[u8]) -> String {
+        hex::encode(self.sign(msg))
+    }
+
+    /// Scheme 2 legacy signing (e.g. `setLeverage`): Ed25519 sign of
+    /// `"{ts_ns}{action}{body_json}"` where `body_json` is canonical
+    /// key-sorted compact JSON.
+    pub fn sign_legacy_action(&self, ts_ns: i64, action: &str, body_json: &str) -> String {
+        let msg = legacy_action_message(ts_ns, action, body_json);
+        self.sign_hex(msg.as_bytes())
+    }
+}
+
+/// Build the Scheme 2 legacy signing payload: `"{ts_ns}{action}{body_json}"`.
+pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> String {
+    format!("{ts_ns}{action}{body_json}")
+}
+
+/// Decode the API signing key the user pastes: 64 hex chars
+/// (optional `0x` prefix), 32 bytes. Hex only — the same format
+/// as the AsterDEX agent key; base64 is not accepted.
+pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
+    let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+    let bytes =
+        hex::decode(s).map_err(|_| "API 签名私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "API 签名私钥格式不正确（应为 64 位十六进制）".to_string())
+}
+
+/// Canonical JSON: the pairs in key-sorted order, compact, no
+/// whitespace. `serde_json::Map` is a BTreeMap (no preserve_order
+/// feature), so serializing it sorts the keys.
+pub fn canonical_json(pairs: &[(&str, Value)]) -> String {
+    let mut map = serde_json::Map::new();
+    for (k, v) in pairs {
+        map.insert((*k).to_string(), v.clone());
+    }
+    serde_json::to_string(&Value::Object(map)).unwrap_or_default()
+}
+
+/// Strictly monotonic wall-clock nanoseconds since the Unix epoch
+/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses
+/// even under concurrent calls or backward clock adjustments.
+pub fn now_ns() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let mut prev = LAST_NS.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev + 1);
+        match LAST_NS.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// goodTilTime, microseconds: now + 40 days (≥ 1 month, the
+/// guide's value). The signed `g` is this × 1000 (nanoseconds).
+pub fn good_til_us() -> i64 {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    now_us + 40 * 24 * 3600 * 1_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A fixed place payload (op 1), pairs deliberately unsorted
+    /// to prove the builder sorts them.
+    fn place_pairs() -> Vec<(&'static str, Value)> {
+        vec![
+            ("v", json!(1)),
+            ("t", json!(0)),
+            ("s", json!(0)),
+            ("r", json!(0)),
+            ("q", json!(100000)),
+            ("p", json!(600001)),
+            ("op", json!(1)),
+            ("m", json!(1)),
+            ("g", json!(1799044490732000000i64)),
+            ("ct", json!(1795588490732000000i64)),
+            ("c", json!("0xabc")),
+            ("ai", json!(0)),
+            ("ad", json!("0x1111111111111111111111111111111111111111")),
+        ]
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_is_compact() {
+        let msg = canonical_json(&place_pairs());
+        assert_eq!(
+            msg,
+            r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"c":"0xabc","ct":1795588490732000000,"g":1799044490732000000,"m":1,"op":1,"p":600001,"q":100000,"r":0,"s":0,"t":0,"v":1}"#
+        );
+    }
+
+    #[test]
+    fn rfc8032_test1_empty_message() {
+        // RFC 8032 §7.1 TEST 1 (verified against the RFC text):
+        // seed 9d61…7f60 → pubkey d75a…11a, empty message →
+        // signature e556…00b. This validates the Ed25519 primitive
+        // itself, not just that signing "ran once".
+        let seed = decode_seed("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            .expect("rfc seed");
+        let signer = ArcusSigner::from_seed(&seed).expect("keypair");
+        assert_eq!(
+            signer.public_key_hex(),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        assert_eq!(
+            signer.sign_hex(b""),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+    }
+
+    #[test]
+    fn self_constructed_place_vector() {
+        // Derivation: fixed seed [0x11; 32] (the HL golden-test
+        // key) + the fixed canonical place payload above, signed
+        // with Ed25519 (deterministic per RFC 8032 — the same
+        // seed + message always yields this signature).
+        let signer = ArcusSigner::from_seed(&[0x11; 32]).expect("keypair");
+        let msg = canonical_json(&place_pairs());
+        let sig = signer.sign_hex(msg.as_bytes());
+        assert_eq!(
+            sig,
+            "cf5e4a3773cb87412ab50dd38625e07237b2d23edef4fb29b5bf98e57887b1642\
+             3667d3f5561e9452bb007b0725261491042c9ac0b9c4e8728ea4237458cc30d"
+        );
+    }
+
+    #[test]
+    fn good_til_is_40_days_out() {
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        let g = good_til_us();
+        // ≥ 1 month ahead, and within a minute of now + 40d.
+        assert!(g > now_us + 30 * 24 * 3600 * 1_000_000);
+        assert!((g - (now_us + 40 * 24 * 3600 * 1_000_000)).abs() < 60 * 1_000_000);
+    }
+
+    #[test]
+    fn decode_seed_accepts_hex_only() {
+        assert_eq!(decode_seed(&"11".repeat(32)).unwrap(), [0x11; 32]);
+        assert_eq!(
+            decode_seed(&format!("0x{}", "ab".repeat(32))).unwrap(),
+            [0xab; 32]
+        );
+        assert!(decode_seed("zz").is_err());
+        assert!(decode_seed(&"11".repeat(16)).is_err());
+    }
+
+    #[test]
+    fn now_ns_is_strictly_monotonic() {
+        let mut prev = now_ns();
+        for _ in 0..1000 {
+            let next = now_ns();
+            assert!(next > prev, "expected {next} > {prev}");
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn legacy_action_signing_message_format() {
+        let body = canonical_json(&[
+            ("marketId", json!(1)),
+            ("leverage", json!(10)),
+            ("isolated", json!(false)),
+            ("address", json!("0x1111111111111111111111111111111111111111")),
+            ("accountIndex", json!(0)),
+        ]);
+        assert_eq!(
+            body,
+            r#"{"accountIndex":0,"address":"0x1111111111111111111111111111111111111111","isolated":false,"leverage":10,"marketId":1}"#
+        );
+        let ts = 1795588490732000000i64;
+        let msg = legacy_action_message(ts, "setLeverage", &body);
+        assert_eq!(
+            msg,
+            r#"1795588490732000000setLeverage{"accountIndex":0,"address":"0x1111111111111111111111111111111111111111","isolated":false,"leverage":10,"marketId":1}"#
+        );
+        let signer = ArcusSigner::from_seed(&[0x11; 32]).expect("keypair");
+        let sig = signer.sign_legacy_action(ts, "setLeverage", &body);
+        assert_eq!(sig, signer.sign_hex(msg.as_bytes()));
+        assert_eq!(sig.len(), 128);
+    }
+}

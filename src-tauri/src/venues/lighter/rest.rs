@@ -1,0 +1,698 @@
+//! Lighter account reads (PR-1.3 commit 1): REST polling only, no
+//! market WS is opened for an account. Moved verbatim from
+//! `adapters/lighter.rs` except for the PnL fix (see `parse_account`).
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::{LighterAdapter, LighterNetwork, Snapshot};
+use crate::bus::AppEvent;
+use crate::core::error::{VenueError, VenueResult};
+use crate::core::types::{
+    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
+};
+use crate::core::util::{f64_from, now_ms};
+use crate::venues::ExchangeAdapter;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+fn u64_from(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Parse the market list from a `GET /api/v1/orderBooks` response, lenient
+/// about the wire shape: the outer list is `order_books` (snake_case) on
+/// the live API, with `orderBooks` accepted as a fallback. Only active
+/// perpetual markets are kept (`market_type == "perp"` when present,
+/// `status == "active"` when present). Returns symbol -> market_id.
+fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
+    let list = v
+        .get("order_books")
+        .or_else(|| v.get("orderBooks"))
+        .and_then(|l| l.as_array())
+        .ok_or_else(|| {
+            let keys: Vec<&str> = v
+                .as_object()
+                .map(|o| o.keys().map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            format!("no order_books/orderBooks array in response (top-level keys: {keys:?})")
+        })?;
+    let mut out = Vec::new();
+    for m in list {
+        if let Some(t) = m.get("market_type").and_then(|t| t.as_str()) {
+            if t != "perp" {
+                continue;
+            }
+        }
+        if let Some(s) = m.get("status").and_then(|s| s.as_str()) {
+            if s != "active" {
+                continue;
+            }
+        }
+        let Some(sym) = m.get("symbol").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let Some(mid) = m.get("market_id").and_then(u64_from) else {
+            continue;
+        };
+        out.push((sym.to_string(), mid));
+    }
+    Ok(out)
+}
+
+/// First `n` characters of a response body (char-boundary safe), for error
+/// messages that would otherwise hide the real payload.
+fn body_snippet(text: &str, n: usize) -> &str {
+    match text.char_indices().nth(n) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    }
+}
+
+impl LighterAdapter {
+    /// Latency is always one measured round-trip: the last REST request
+    /// time. Frame staleness and wall-clock subtraction are never used —
+    /// a stale frame timestamp is what made latency run away to 1.5M ms.
+    fn latency_ms(&self) -> Option<u64> {
+        self.last_rest_rtt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|r| r.as_millis() as u64)
+    }
+    /// One console log line for the in-app drawer.
+    fn log(&self, level: &str, message: String) {
+        self.bus.log(level, self.name(), message);
+    }
+    fn publish_live(&self) {
+        let snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let status = crate::core::util::live_status(
+            self.rest_ok.load(Ordering::SeqCst),
+            self.last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+        )
+        .to_string();
+        let error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let live = AccountLive {
+            account_id: self.account_id.clone(),
+            adapter_id: self.id.clone(),
+            wallet_key: None,
+            status,
+            latency_ms: self.latency_ms(),
+            equity_usd: snap.equity,
+            available_usd: Some(snap.available),
+            pnl_usd: snap.pnl,
+            currency: self.network.currency().to_string(),
+            positions: snap.positions,
+            source: "rest".to_string(),
+            degraded: false,
+            error,
+            ts: now_ms(),
+        };
+        if let Ok(mut map) = self.live.write() {
+            map.insert(self.account_id.clone(), live.clone());
+        }
+        self.bus.publish(AppEvent::AccountLive(live));
+    }
+    /// REST state changed: record it and republish.
+    fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
+        self.rest_ok.store(ok, Ordering::SeqCst);
+        if let Some(r) = rtt {
+            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }
+        self.publish_live();
+    }
+    pub(crate) fn symbol_for(&self, market_id: u64) -> String {
+        self.symbols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&market_id)
+            .cloned()
+            .unwrap_or_else(|| format!("market-{market_id}"))
+    }
+    /// Resolve BTC/ETH market ids from the public market list. Market ids
+    /// differ between deployments and over time, so they are never hardcoded.
+    async fn fetch_markets(&self) -> Result<(), String> {
+        let url = format!("{}/api/v1/orderBooks", self.network.rest_base());
+        let resp = crate::net::send_read(|| self.http.get(&url))
+            .await
+            .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "lighter orderBooks returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Lighter 盘口读取失败：{}", crate::net::http_error(&e)))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "Lighter 盘口响应不是有效 JSON（{e}）；内容：{}",
+                body_snippet(&text, 500)
+            )
+        })?;
+        let parsed = parse_order_books(&v).map_err(|e| {
+            format!(
+                "lighter orderBooks: {e}; body: {}",
+                body_snippet(&text, 500)
+            )
+        })?;
+        let mut names = HashMap::new();
+        for (sym, mid) in parsed {
+            names.entry(mid).or_insert(sym);
+        }
+        if names.is_empty() {
+            return Err(format!(
+                "lighter market list has no active perps; body: {}",
+                body_snippet(&text, 500)
+            ));
+        }
+        *self.symbols.lock().unwrap_or_else(|e| e.into_inner()) = names;
+        Ok(())
+    }
+    /// One REST read of the public account endpoint.
+    async fn fetch_account(&self) -> Result<Snapshot, String> {
+        let url = format!(
+            "{}/api/v1/account?by=index&value={}",
+            self.network.rest_base(),
+            self.account_index
+        );
+        let resp = crate::net::send_read(|| self.http.get(&url))
+            .await
+            .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("lighter account returned HTTP {}", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("账户响应解析失败：{e}"))?;
+        let Some(acc) = v["accounts"].as_array().and_then(|a| a.first()) else {
+            return Err(format!("Lighter 账户 {} 不存在", self.account_index));
+        };
+        let (equity, available, pnl, positions) = self.parse_account(acc);
+        Ok(Snapshot {
+            equity,
+            available,
+            pnl,
+            positions,
+        })
+    }
+    /// Parse one `/api/v1/account` account object (pure except
+    /// for the market-id -> symbol lookup): equity, available, PnL
+    /// and the kept positions. The account object carries no
+    /// `unrealized_pnl` (verified live 2026-11-27 against mainnet
+    /// accounts 0-13), so PnL is summed from the kept positions:
+    /// a kept position without the field makes the sum
+    /// untrustworthy and PnL is `None`; no positions at all is a
+    /// real zero (`Some(0.0)`). A future account-level field, if
+    /// one ever appears, is ignored on purpose.
+    fn parse_account(&self, acc: &Value) -> (f64, f64, Option<f64>, Vec<LivePosition>) {
+        let equity = f64_from(&acc["total_asset_value"]);
+        let available = f64_from(&acc["available_balance"]);
+        let mut positions = Vec::new();
+        let mut pnl_sum = 0.0;
+        let mut pnl_known = true;
+        if let Some(list) = acc["positions"].as_array() {
+            for p in list {
+                let qty_raw = f64_from(&p["position"]);
+                if qty_raw == 0.0 {
+                    continue;
+                }
+                let symbol = p["symbol"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| u64_from(&p["market_id"]).map(|id| self.symbol_for(id)))
+                    .unwrap_or_default();
+                let sign = p["sign"]
+                    .as_i64()
+                    .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
+                let qty = qty_raw.abs();
+                let entry = f64_from(&p["avg_entry_price"]);
+                let value = f64_from(&p["position_value"]);
+                let mark = if qty > 0.0 && value != 0.0 {
+                    value / qty
+                } else {
+                    entry
+                };
+                let upnl = f64_from(&p["unrealized_pnl"]);
+                if p["unrealized_pnl"].is_number()
+                    || p["unrealized_pnl"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().parse::<f64>().is_ok())
+                {
+                    pnl_sum += upnl;
+                } else {
+                    pnl_known = false;
+                }
+                positions.push(LivePosition {
+                    symbol,
+                    side: if sign >= 0 {
+                        "long".to_string()
+                    } else {
+                        "short".to_string()
+                    },
+                    qty,
+                    entry_price: entry,
+                    mark_price: mark,
+                    unrealized_pnl: upnl,
+                });
+            }
+        }
+        (equity, available, pnl_known.then_some(pnl_sum), positions)
+    }
+
+    async fn poll_account(&self) {
+        // Post-fill grace (spec §3): a poll landing inside the window
+        // would return a pre-fill snapshot and overwrite the fresh
+        // local estimate — skip the round entirely.
+        if self.reconcile.in_grace(&self.account_id) {
+            return;
+        }
+        if self.check_cool().is_err() {
+            return;
+        }
+        let started = Instant::now();
+        match self.fetch_account().await {
+            Ok(snap) => {
+                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                self.set_rest(true, Some(started.elapsed()));
+            }
+            Err(e) => {
+                self.log("error", format!("账户轮询失败：{e}"));
+                self.set_rest(false, None);
+            }
+        }
+    }
+    /// REST poll loop: as long as REST works, equity and positions keep
+    /// showing. The market list is resolved once up front so positions that carry only
+    /// a market id can be named; a failure there only warns.
+    async fn rest_loop(&self) {
+        if let Err(e) = self.fetch_markets().await {
+            self.log(
+                "warn",
+                format!("市场列表读取失败，持仓可能显示 market-id：{e}"),
+            );
+        }
+        self.poll_account().await;
+        let mut tick = tokio::time::interval(POLL_INTERVAL);
+        tick.tick().await;
+        while self.running.load(Ordering::SeqCst) {
+            // Either the 10s tick or an out-of-cycle wake (position
+            // reconciliation) triggers the next poll.
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.wake.notified() => {}
+            }
+            if !self.running.load(Ordering::SeqCst) {
+                break;
+            }
+            if self
+                .symbols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                if let Err(e) = self.fetch_markets().await {
+                    self.log(
+                        "warn",
+                        format!("市场列表重试读取失败，持仓可能显示 market-id：{e}"),
+                    );
+                }
+            }
+            self.poll_account().await;
+        }
+    }
+    /// 429/5xx cool-down: order calls and account polling pause until it lapses.
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        self.cool_down.check("Lighter")
+    }
+    /// Record a 2-minute cool-down after a 429/5xx.
+    fn note_cool(&self, code: i64) {
+        self.cool_down.note(Some(code), super::order::COOL_DOWN_SECS);
+    }
+    /// The `{code, message}` envelope: a non-200 code is a
+    /// rejection (e.g. 20001: auth missing).
+    fn ensure_code_ok(v: &Value) -> VenueResult<()> {
+        match v.get("code").and_then(|c| c.as_i64()) {
+            Some(200) | None => Ok(()),
+            Some(code) => Err(VenueError::Rejected {
+                code: Some(code),
+                msg: v["message"]
+                    .as_str()
+                    .unwrap_or("Lighter 接口返回错误")
+                    .to_string(),
+            }),
+        }
+    }
+    /// Parse a response body as JSON, enforcing the
+    /// `{code, message}` envelope. 429/5xx notes the cool-down
+    /// before the error is returned.
+    async fn json_body(&self, resp: reqwest::Response) -> VenueResult<Value> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| crate::net::http_error(&e))
+            .map_err(VenueError::transport)?;
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.note_cool(status.as_u16() as i64);
+        }
+        if !status.is_success() {
+            return Err(super::order::map_order_error(status, &text));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| VenueError::transport(format!("Lighter 响应不是有效 JSON（{e}）")))?;
+        Self::ensure_code_ok(&v)?;
+        Ok(v)
+    }
+    /// One authenticated GET (order reads): the Authorization header
+    /// carries a fresh auth token from the DLL. A token failure is
+    /// pre-send (the read was never sent).
+    pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
+        let token = self.signer.auth_token().map_err(VenueError::rejected)?;
+        let url = format!("{}{}", self.network.rest_base(), path);
+        let resp =
+            crate::net::send_read(|| self.http.get(&url).header("Authorization", token.clone()))
+                .await
+                .map_err(VenueError::transport)?;
+        self.json_body(resp).await
+    }
+    /// One public GET (nextNonce, orderBookDetails, trades).
+    pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
+        let url = format!("{}{}", self.network.rest_base(), path);
+        let resp = crate::net::send_read(|| self.http.get(&url))
+            .await
+            .map_err(VenueError::transport)?;
+        self.json_body(resp).await
+    }
+    /// One sendTx POST (form `tx_type` + `tx_info`). Sent once,
+    /// plainly — never retried: a retried write can execute twice.
+    /// A transport failure is `UnknownOutcome` (the tx may have
+    /// been accepted). Returns the accepted tx hash.
+    pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+        let url = format!("{}/api/v1/sendTx", self.network.rest_base());
+        let req = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .form(&[
+                ("tx_type", tx_type.to_string()),
+                ("tx_info", tx_info.to_string()),
+            ]);
+        let resp = crate::net::send_write(req).await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 发送失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 响应读取失败，订单状态未知：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
+        if status.as_u16() == 429 {
+            self.note_cool(429);
+            return Err(super::order::map_order_error(status, &text));
+        }
+        if status.is_server_error() {
+            self.note_cool(status.as_u16() as i64);
+            return Err(VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 返回 HTTP {status}，订单状态未知"
+            )));
+        }
+        if !status.is_success() {
+            return Err(super::order::map_order_error(status, &text));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Lighter sendTx 响应不是有效 JSON（{e}），订单状态未知"
+            ))
+        })?;
+        Self::ensure_code_ok(&v)?;
+        v.get("tx_hash")
+            .and_then(|h| h.as_str())
+            .map(|h| h.to_string())
+            .ok_or_else(|| {
+                VenueError::UnknownOutcome("Lighter sendTx 响应缺少 tx_hash".to_string())
+            })
+    }
+}
+
+#[async_trait]
+impl ExchangeAdapter for LighterAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        if self.network == LighterNetwork::Robinhood {
+            "Lighter RH"
+        } else {
+            "Lighter"
+        }
+    }
+
+    async fn connect(&self) -> VenueResult<()> {
+        self.running.store(true, Ordering::SeqCst);
+        if let Err(msg) = super::sign::resolve_dll_path() {
+            self.log(
+                "warn",
+                format!("账户 {} 预检警告：{msg}（当前仅支持行情与持仓读取，无法调杠杆/下单）", self.account_id),
+            );
+        }
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> VenueResult<()> {
+        self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+        self.open_orders_lighter().await
+    }
+
+    async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.place_order_lighter(req).await
+    }
+
+    async fn cancel_order(
+        &self,
+        _account_id: &str,
+        order_id: &str,
+        symbol: &str,
+    ) -> VenueResult<()> {
+        self.cancel_order_lighter(order_id, symbol).await
+    }
+
+    async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+        self.query_order_by_cloid_lighter(cloid).await
+    }
+
+    async fn query_order_by_oid(&self, _account_id: &str, oid: u64) -> VenueResult<OrderInfo> {
+        self.query_order_by_oid_lighter(oid).await
+    }
+
+    async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.query_fills_lighter(cloid).await
+    }
+
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_lighter(symbol, leverage).await
+    }
+
+    async fn run(&self) {
+        // Account sync is REST polling only: no market WS is opened for
+        // an account (public market data comes from the on-demand
+        // catalog, never from a per-account connection).
+        self.rest_loop().await;
+    }
+
+    fn wake_sync(&self) {
+        self.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, RwLock};
+
+    use crate::bus::EventBus;
+    use crate::market::reconcile::ReconcileState;
+
+    #[test]
+    fn network_endpoints_are_distinct() {
+        assert_eq!(
+            LighterNetwork::Mainnet.rest_base(),
+            "https://mainnet.zklighter.elliot.ai"
+        );
+        assert_eq!(LighterNetwork::Mainnet.chain_id(), 304);
+        assert_eq!(LighterNetwork::Mainnet.currency(), "USDC");
+        assert_eq!(
+            LighterNetwork::Robinhood.rest_base(),
+            "https://api.rh.lighter.xyz"
+        );
+        assert_eq!(LighterNetwork::Robinhood.chain_id(), 466324);
+        assert_eq!(LighterNetwork::Robinhood.currency(), "USDG");
+    }
+
+    #[test]
+    fn order_books_parses_snake_case_and_filters_perps() {
+        let v = serde_json::json!({
+            "code": 200,
+            "order_books": [
+                {"symbol": "BTC", "market_id": 1, "market_type": "perp", "status": "active"},
+                {"symbol": "ETH", "market_id": 0, "market_type": "perp", "status": "active"},
+                {"symbol": "BTC/USDC", "market_id": 2049, "market_type": "spot", "status": "active"},
+                {"symbol": "SOL", "market_id": 2, "market_type": "perp", "status": "inactive"}
+            ]
+        });
+        let parsed = parse_order_books(&v).expect("parse");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains(&("BTC".to_string(), 1)));
+        assert!(parsed.contains(&("ETH".to_string(), 0)));
+    }
+
+    #[test]
+    fn order_books_accepts_camel_case_fallback_and_reports_keys() {
+        let v = serde_json::json!({
+            "orderBooks": [
+                {"symbol": "BTC", "market_id": 1},
+                {"symbol": "ETH", "market_id": 0}
+            ]
+        });
+        assert_eq!(parse_order_books(&v).expect("parse").len(), 2);
+        let bad = serde_json::json!({"code": 200, "total": 0});
+        let err = parse_order_books(&bad).unwrap_err();
+        assert!(
+            err.contains("order_books"),
+            "error must name the expected fields: {err}"
+        );
+        assert!(
+            err.contains("code"),
+            "error must list the keys present: {err}"
+        );
+    }
+
+    fn test_adapter() -> LighterAdapter {
+        LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            0,
+            4,
+            Arc::new(crate::venues::lighter::sign::LighterSigner::new(
+                304,
+                4,
+                0,
+                format!("0x{}", "11".repeat(40)),
+            )),
+            "acc-1".to_string(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(crate::store::orders::OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        )
+    }
+
+    #[test]
+    fn ensure_code_ok_rejects_the_auth_missing_envelope() {
+        // 20001: the order reads need an auth token (verified live
+        // 2026-11-28) — a 200 HTTP with this code is a rejection.
+        let v = serde_json::json!({"code":20001,"message":"invalid param : auth query param and Authorization header are empty"});
+        let e = LighterAdapter::ensure_code_ok(&v).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                VenueError::Rejected {
+                    code: Some(20001),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.pre_send());
+        // code 200 passes; a missing code passes.
+        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({"code":200})).is_ok());
+        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({})).is_ok());
+    }
+
+    #[test]
+    fn parse_account_sums_position_pnl_and_ignores_account_level_field() {
+        // Shape mirrors the real /api/v1/account response (verified
+        // live 2026-11-27): the account object has no
+        // unrealized_pnl; positions carry it as a string. The
+        // account-level "999" below must be ignored.
+        let acc = serde_json::json!({
+            "total_asset_value": 1000.0,
+            "available_balance": 800.0,
+            "unrealized_pnl": "999",
+            "positions": [
+                {"symbol": "BTC", "position": "0.1", "sign": 1,
+                 "avg_entry_price": "90000", "position_value": "9500",
+                 "unrealized_pnl": "500.000000"},
+                {"symbol": "ETH", "position": "-2", "sign": -1,
+                 "avg_entry_price": "3000", "position_value": "5800",
+                 "unrealized_pnl": -200.5}
+            ]
+        });
+        let (equity, available, pnl, positions) = test_adapter().parse_account(&acc);
+        assert_eq!(equity, 1000.0);
+        assert_eq!(available, 800.0);
+        assert_eq!(pnl, Some(299.5));
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].unrealized_pnl, 500.0);
+    }
+
+    #[test]
+    fn parse_account_pnl_is_none_when_a_position_lacks_the_field() {
+        let acc = serde_json::json!({
+            "total_asset_value": 1000.0,
+            "available_balance": 800.0,
+            "positions": [
+                {"symbol": "BTC", "position": "0.1", "sign": 1,
+                 "avg_entry_price": "90000", "position_value": "9500",
+                 "unrealized_pnl": "10"},
+                {"symbol": "ETH", "position": "2", "sign": 1,
+                 "avg_entry_price": "3000", "position_value": "6000"}
+            ]
+        });
+        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        assert_eq!(pnl, None);
+        assert_eq!(positions.len(), 2);
+    }
+
+    #[test]
+    fn parse_account_pnl_is_zero_when_no_positions() {
+        let acc = serde_json::json!({
+            "total_asset_value": 500.0,
+            "available_balance": 500.0,
+            "positions": []
+        });
+        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        assert_eq!(pnl, Some(0.0));
+        assert!(positions.is_empty());
+    }
+}

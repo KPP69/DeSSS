@@ -1,0 +1,341 @@
+//! Hyperliquid / Entropy venue (PR-1.2): one implementation, two
+//! registry entries — the mainnet perp dex and the HIP-3 `io` dex
+//! differ only by the dex parameter, never by a branch on the
+//! exchange id.
+//!
+//! - Market data: none. The adapter opens no WS connection at all —
+//!   public market data comes from the on-demand catalog.
+//! - Account (read-only): `POST https://api.hyperliquid.xyz/info`
+//!   `clearinghouseState` — real equity, withdrawable margin, open
+//!   positions and unrealised PnL.
+//! - Orders (phase 5A §4): real limit / post-only / IOC orders via
+//!   `POST /exchange` with pure-Rust EIP-712 L1 signing
+//!   (`core/signing.rs`, golden-vector tested against the
+//!   official Python SDK). The signing key is the account's
+//!   Agent/API wallet private key, decoded at connect time; accounts
+//!   without one stay read-only. Orders are one-shot sends — a
+//!   write is NEVER retried, and a send with no usable answer
+//!   returns `UnknownOutcome`, never a guessed fill.
+//! - Unified account: one master wallet shares a single pool across
+//!   mainnet perp (`dex = ""`), Entropy (`dex = "io"`) and spot. The
+//!   account read always aggregates all three, so the Hyperliquid and
+//!   Entropy adapters publish identical numbers for the same wallet.
+
+pub mod account_ws;
+pub mod catalog;
+pub mod order;
+pub mod rest;
+pub mod sign;
+pub mod stream;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+
+use crate::bus::EventBus;
+use crate::core::market::MarketInfo;
+use crate::core::types::{AccountLive, LivePosition};
+use crate::market::reconcile::ReconcileState;
+use crate::store::orders::OrderStore;
+use crate::venues::ExchangeAdapter;
+use crate::venues::{
+    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+};
+
+use account_ws::{WsLegs, WsState};
+
+pub const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
+pub const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
+
+/// Asset-index cache TTL: the meta universe changes only when the
+/// exchange lists/delists a market.
+const ASSET_META_TTL: Duration = Duration::from_secs(300);
+
+/// One-shot write timeout: an order send that hangs longer than this
+/// is an unknown outcome, not a failure — the caller reconciles.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Last REST snapshot, published as `AccountLive`.
+#[derive(Clone, Default)]
+pub(crate) struct Snapshot {
+    pub(crate) equity_usd: f64,
+    pub(crate) available_usd: f64,
+    pub(crate) margin_used_usd: f64,
+    pub(crate) pnl_usd: f64,
+    pub(crate) positions: Vec<LivePosition>,
+}
+
+pub struct HyperliquidAdapter {
+    id: String,
+    dex: Option<String>,
+    address: String,
+    account_id: String,
+    http: reqwest::Client,
+    bus: EventBus,
+    live: Arc<RwLock<HashMap<String, AccountLive>>>,
+    running: Arc<AtomicBool>,
+    snapshot: Mutex<Snapshot>,
+    rest_ok: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    last_rest_rtt: Mutex<Option<Duration>>,
+    /// Post-fill reconciliation grace (spec §3): polls skip their write
+    /// while the account is inside the window.
+    reconcile: Arc<ReconcileState>,
+    /// Woken by `wake_sync` for an immediate out-of-cycle poll.
+    wake: Arc<tokio::sync::Notify>,
+    /// Signaled by `disconnect` to cancel WS reconnect backoff / active loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
+    /// Agent/API wallet private key for order signing, when the
+    /// account saved one. Never logged, never returned, never sent
+    /// anywhere except into the EIP-712 signature. `None` means the
+    /// account is read-only: reads work, orders fail with a clear
+    /// message.
+    agent_secret: Option<[u8; 32]>,
+    /// Address the agent key signs as (derived from the key).
+    agent_address: Option<String>,
+    /// Cached asset-index universe for order placement (meta +
+    /// perpDexs offset for HIP-3). Refreshed lazily, 5 min TTL.
+    asset_meta: Mutex<Option<AssetMeta>>,
+    /// Order store (Phase 3.3): the account WS applies orderUpdates /
+    /// openOrders / userFills frames to it. Shared with the execution
+    /// layer — the store is the single record of orders and fills.
+    orders: Arc<OrderStore>,
+    /// Sync manager (D10): the account WS applies fills through it —
+    /// one position writer, shared with the execution layer.
+    sync: Arc<crate::market::sync::SyncManager>,
+    /// Per-dex account snapshots for the WS merge (Phase 3.3): the
+    /// clearinghouseState channel pushes one dex at a time, and the
+    /// published snapshot is main + io + spot, exactly like the REST
+    /// aggregation in `fetch_account_state`.
+    ws_legs: Mutex<WsLegs>,
+    /// Account-WS connection state (Phase 3.3): socket up/down, last
+    /// frame time, degraded flag. The single source for
+    /// `AccountLive.source` / `degraded` and for the REST cadence.
+    ws_state: Mutex<WsState>,
+    /// Last REST poll that actually fetched (not a grace skip): the
+    /// 60s healthy cadence counts from here.
+    last_poll: Mutex<Option<Instant>>,
+    /// Consecutive empty `assetPositions` REST responses while a previous
+    /// non-zero position snapshot existed (flash-0 stickiness: require 2).
+    empty_pos_streak: Mutex<u8>,
+}
+
+/// Cached `meta` universe for one dex: symbol order IS the asset
+/// index (main dex offset 0; HIP-3 dexes start at 110000, +10000 per
+/// further dex — the SDK's `perp_dex_to_offset` rule).
+#[derive(Clone)]
+struct AssetMeta {
+    fetched_at: Instant,
+    universe: Vec<String>,
+    /// `szDecimals` parallel to `universe` (D10 §6: one quantity step
+    /// per symbol, for the reconcile-mismatch check).
+    sz_decimals: Vec<u8>,
+    /// `onlyIsolated` parallel to `universe` (N36: main-dex isolated-only coins
+    /// and all HIP-3 builder dex markets must send `isCross: false`).
+    only_isolated: Vec<bool>,
+    dex_offset: u32,
+}
+
+impl HyperliquidAdapter {
+    // A constructor threading nine dependencies (the adapter owns its
+    // stores, bus handle and both WS legs); splitting it would only
+    // move the arity elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: &str,
+        dex: Option<&str>,
+        address: String,
+        account_id: String,
+        bus: EventBus,
+        live: Arc<RwLock<HashMap<String, AccountLive>>>,
+        reconcile: Arc<ReconcileState>,
+        agent_secret: Option<[u8; 32]>,
+        orders: Arc<OrderStore>,
+        sync: Arc<crate::market::sync::SyncManager>,
+    ) -> Self {
+        let agent_address = agent_secret
+            .as_ref()
+            .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
+        Self {
+            id: id.to_string(),
+            dex: dex.map(|d| d.to_string()),
+            address: address.to_lowercase(),
+            account_id,
+            http: crate::net::shared_http_client(),
+            bus,
+            live,
+            running: Arc::new(AtomicBool::new(false)),
+            snapshot: Mutex::new(Snapshot::default()),
+            rest_ok: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            last_rest_rtt: Mutex::new(None),
+            reconcile,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            stop: Arc::new(tokio::sync::Notify::new()),
+            agent_secret,
+            agent_address,
+            asset_meta: Mutex::new(None),
+            orders,
+            sync,
+            ws_legs: Mutex::new(WsLegs::default()),
+            ws_state: Mutex::new(WsState::default()),
+            last_poll: Mutex::new(None),
+            empty_pos_streak: Mutex::new(0),
+        }
+    }
+
+    /// The dex this adapter trades on: `""` for mainnet perp,
+    /// `"io"` for Entropy.
+    pub(crate) fn dex_name(&self) -> &str {
+        self.dex.as_deref().unwrap_or("")
+    }
+}
+
+/// One venue entry: the id and the dex parameter are data, not
+/// branches — Hyperliquid and Entropy share this implementation
+/// exactly, and no code here tests which entry it is.
+pub struct HyperliquidVenue {
+    id: &'static str,
+    dex: Option<&'static str>,
+}
+
+pub static HYPERLIQUID: HyperliquidVenue = HyperliquidVenue {
+    id: "hyperliquid",
+    dex: None,
+};
+pub static ENTROPY: HyperliquidVenue = HyperliquidVenue {
+    id: "entropy",
+    dex: Some("io"),
+};
+
+#[async_trait]
+impl Venue for HyperliquidVenue {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn capabilities(&self) -> VenueCapabilities {
+        VenueCapabilities {
+            trading: true,
+            trigger_orders: true,
+            account_ws: true,
+            set_leverage: true,
+        }
+    }
+
+    fn display_name(&self) -> &'static str {
+        match self.id {
+            "entropy" => "Entropy",
+            _ => "Hyperliquid",
+        }
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        match self.id {
+            "entropy" => Some("复用 Hyperliquid HIP-3 接入模式"),
+            _ => None,
+        }
+    }
+
+    fn credentials(&self) -> &'static [CredentialField] {
+        &[
+            CredentialField {
+                key: "wallet_address",
+                label: "主钱包地址",
+                secret: false,
+                required: true,
+                kind: CredentialKind::Text,
+                min: None,
+                max: None,
+                forbidden: &[],
+                hint: None,
+            },
+            CredentialField {
+                key: "agent_private_key",
+                label: "Agent/API 钱包私钥",
+                secret: true,
+                required: true,
+                kind: CredentialKind::Text,
+                min: None,
+                max: None,
+                forbidden: &[],
+                hint: None,
+            },
+        ]
+    }
+
+    fn validate_credentials(
+        &self,
+        creds: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<String, String> {
+        // Entropy reuses the Hyperliquid HIP-3 access pattern: same fields.
+        let wallet = crate::accounts::require_str(creds, "wallet_address", "主钱包地址")?;
+        crate::accounts::require_str(creds, "agent_private_key", "Agent/API 钱包私钥")?;
+        Ok(crate::accounts::mask_address(&wallet))
+    }
+
+    fn build(
+        &self,
+        creds: &serde_json::Value,
+        ctx: &VenueCtx,
+    ) -> Result<Arc<dyn ExchangeAdapter>, String> {
+        let address = crate::market::sync::valid_address(creds, "wallet_address", "主钱包地址")?;
+        // The Agent/API wallet private key is optional at connect
+        // time: accounts saved before it was required (or saved
+        // without one) stay read-only; place_order fails with a
+        // clear message instead of a signing error. A present but
+        // malformed key fails fast here, like AsterDEX.
+        let agent_secret = match creds.get("agent_private_key").and_then(|v| v.as_str()) {
+            Some(k) if !k.trim().is_empty() => Some(
+                crate::core::signing::decode_agent_secret(k)
+                    .map_err(|e| format!("Agent 钱包私钥不正确：{e}"))?,
+            ),
+            _ => None,
+        };
+        Ok(Arc::new(HyperliquidAdapter::new(
+            self.id,
+            self.dex,
+            address,
+            ctx.account_id.clone(),
+            ctx.bus.clone(),
+            ctx.live.clone(),
+            ctx.reconcile.clone(),
+            agent_secret,
+            ctx.orders.clone(),
+            ctx.sync.clone(),
+        )))
+    }
+
+    async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {
+        catalog::fetch_hyperliquid(http, self.dex).await
+    }
+
+    async fn fetch_quotes(
+        &self,
+        http: &reqwest::Client,
+    ) -> Result<Vec<crate::core::market::QuoteUpdate>, String> {
+        // The batch quote endpoint is the same metaAndAssetCtxs
+        // response as the bulk fetch: map its rows to quote updates.
+        let rows = catalog::fetch_hyperliquid(http, self.dex).await?;
+        Ok(rows.iter().map(|r| r.to_quote_update()).collect())
+    }
+
+    fn stream(&self, symbol: &str, _market_id: Option<u64>) -> Result<StreamPlan, String> {
+        Ok(stream::stream_plan(symbol))
+    }
+
+    async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {
+        let (bid, ask) = catalog::fetch_l2book(http, &row.symbol).await?;
+        if bid.is_some() {
+            row.bid_px = bid;
+        }
+        if ask.is_some() {
+            row.ask_px = ask;
+        }
+        Ok(())
+    }
+}

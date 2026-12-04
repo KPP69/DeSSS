@@ -1,33 +1,175 @@
-import React from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
+
+const VIRTUAL_THRESHOLD = 200;
+const OVERSCAN = 5;
+const VIEWPORT_MAX_H = 560;
+const ROW_ESTIMATE = 36;
+
+export type ColAlign = "left" | "right" | "center";
+
+const ALIGN_CLS: Record<ColAlign, string> = {
+  left: "text-left",
+  right: "text-right",
+  center: "text-center",
+};
+
+function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
+  if (!React.isValidElement(node)) return node;
+  const el = node as React.ReactElement<Record<string, unknown>>;
+  if (el.type === React.Fragment) {
+    const kids = React.Children.toArray(el.props.children as React.ReactNode);
+    if (kids.length === 0) return node;
+    const first = kids[0];
+    if (!React.isValidElement(first)) return node;
+    const tagged = React.cloneElement(first as React.ReactElement, {
+      "data-vgroup": i,
+    } as Record<string, unknown>);
+    return React.cloneElement(el, {}, [tagged, ...kids.slice(1)]);
+  }
+  return React.cloneElement(el, { "data-vgroup": i } as Record<string, unknown>);
+}
 
 /**
- * Centered data table with a horizontal-scroll wrapper.
- * Headers and cells are always center-aligned; rows highlight on hover.
- * Pass body rows as `rows` (arrays of cell nodes) or as children <tbody>
- * content via `children` for full control (e.g. a pinned first row).
+ * Unified DataTable: single comfortable density (36px rows, px-2.5, 13px body),
+ * slice-before-map + O(1) fixed-height windowing on the `rows` prop path,
+ * variable-height measured windowing on the `children` path.
  */
 export default function DataTable({
   headers,
   rows,
   emptyText,
-  minWidth = 720,
+  minWidth = 680,
   children,
-  compact = false,
   colWidths,
+  colAligns,
+  onRowClick,
+  onRowKeyDown,
 }: {
-  headers: string[];
+  headers: React.ReactNode[];
   rows?: React.ReactNode[][];
   emptyText?: string;
   minWidth?: number;
   children?: React.ReactNode;
-  /** Compact rows: tighter padding and smaller text (e.g. account list). */
-  compact?: boolean;
-  /** Fixed column widths (px or CSS length), one per header. */
   colWidths?: (number | string)[];
+  colAligns?: ColAlign[];
+  onRowClick?: (index: number) => void;
+  onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
-  const isEmpty = !children && (!rows || rows.length === 0);
+  const isRowsPath = rows !== undefined;
+  const childArray = isRowsPath ? null : React.Children.toArray(children);
+  const count = isRowsPath ? rows.length : childArray!.length;
+  const isEmpty = count === 0;
+  const virtualized = count > VIRTUAL_THRESHOLD;
+  const interactive = Boolean(onRowClick || onRowKeyDown);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const heightsRef = useRef(new Map<number, number>());
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(VIEWPORT_MAX_H);
+  const [, setMeasureTick] = useState(0);
+
+  const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
+
+  useEffect(() => {
+    if (isRowsPath) return;
+    for (const k of [...heightsRef.current.keys()]) {
+      if (k >= count) heightsRef.current.delete(k);
+    }
+  }, [count, isRowsPath]);
+
+  const win = virtualized
+    ? isRowsPath
+      ? computeFixedWindow(count, ROW_ESTIMATE, scrollTop, viewportH, OVERSCAN)
+      : computeWindow(count, heightAt, scrollTop, viewportH, OVERSCAN)
+    : null;
+
+  const alignCls = (idx: number) => ALIGN_CLS[colAligns?.[idx] ?? "left"];
+
+  const renderedGroups: React.ReactNode[] = isRowsPath
+    ? (win ? rows.slice(win.start, win.end) : rows).map((cells, k) => {
+        const absIndex = win ? win.start + k : k;
+        return (
+          <tr
+            key={absIndex}
+            tabIndex={interactive ? 0 : undefined}
+            onClick={onRowClick ? () => onRowClick(absIndex) : undefined}
+            onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(absIndex, e) : undefined}
+            className={`h-9 border-t border-ds-line hover:bg-ds-hover transition-colors ${
+              interactive
+                ? "cursor-pointer active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none"
+                : ""
+            }`}
+          >
+            {cells.map((cell, j) => (
+              <td
+                key={j}
+                className={`${alignCls(j)} px-2.5 py-2 text-[13px] text-ds-text-1`}
+              >
+                {cell}
+              </td>
+            ))}
+          </tr>
+        );
+      })
+    : win
+      ? childArray!.slice(win.start, win.end).map((g, k) => tagGroup(g, win.start + k))
+      : childArray!;
+
+  // Only measure variable heights on the `children` path (expandable rows).
+  useLayoutEffect(() => {
+    if (isRowsPath || !virtualized || !tbodyRef.current) return;
+    const next = new Map(heightsRef.current);
+    let current: number | null = null;
+    let acc = 0;
+    const flush = () => {
+      if (current != null) next.set(current, acc);
+    };
+    tbodyRef.current.querySelectorAll("tr").forEach((tr) => {
+      const g = tr.getAttribute("data-vgroup");
+      if (g != null) {
+        flush();
+        current = Number(g);
+        acc = tr.offsetHeight;
+        return;
+      }
+      if (tr.hasAttribute("data-vspacer")) return;
+      if (current != null) acc += tr.offsetHeight;
+    });
+    flush();
+    let changed = next.size !== heightsRef.current.size;
+    if (!changed) {
+      next.forEach((h, i) => {
+        if (heightsRef.current.get(i) !== h) changed = true;
+      });
+    }
+    if (changed) {
+      heightsRef.current = next;
+      setMeasureTick((t) => t + 1);
+    }
+  }, [isRowsPath, virtualized, count, win?.start, win?.end]);
+
+  const rafRef = useRef(0);
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      setScrollTop(el.scrollTop);
+      setViewportH(el.clientHeight);
+    });
+  };
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+
   return (
-    <div className="bg-ds-panel border border-ds-line rounded-[10px] shadow-card overflow-x-auto">
+    <div
+      ref={virtualized ? scrollRef : undefined}
+      onScroll={virtualized ? onScroll : undefined}
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto ${
+        virtualized ? "max-h-[560px] overflow-y-auto" : ""
+      }`}
+    >
       <table className={`w-full ${colWidths ? "table-fixed" : ""}`} style={{ minWidth }}>
         {colWidths && (
           <colgroup>
@@ -37,12 +179,12 @@ export default function DataTable({
           </colgroup>
         )}
         <thead>
-          <tr>
-            {headers.map((h) => (
+          <tr className="border-b border-ds-line bg-ds-panel-2/60">
+            {headers.map((h, i) => (
               <th
-                key={h}
-                className={`text-center font-medium text-ds-text-2 whitespace-nowrap ${
-                  compact ? "px-3 py-1.5 text-xs" : "px-4 py-3 text-xs"
+                key={i}
+                className={`${alignCls(i)} font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
+                  virtualized ? "sticky top-0 bg-ds-panel-2 z-ds-sticky" : ""
                 }`}
               >
                 {h}
@@ -50,26 +192,21 @@ export default function DataTable({
             ))}
           </tr>
         </thead>
-        <tbody>
-          {children}
-          {rows?.map((cells, i) => (
-            <tr key={i} className="border-t border-ds-line hover:bg-ds-panel-2/50 transition-colors">
-              {cells.map((cell, j) => (
-                <td
-                  key={j}
-                  className={`text-center text-ds-text-1 ${compact ? "px-3 py-1.5 text-[13px]" : "px-4 py-3"}`}
-                >
-                  {cell}
-                </td>
-              ))}
+        <tbody ref={virtualized ? tbodyRef : undefined}>
+          {win && (
+            <tr aria-hidden="true" data-vspacer>
+              <td colSpan={headers.length} style={{ height: win.offsetBefore, padding: 0, border: 0 }} />
             </tr>
-          ))}
+          )}
+          {renderedGroups}
+          {win && (
+            <tr aria-hidden="true" data-vspacer>
+              <td colSpan={headers.length} style={{ height: win.offsetAfter, padding: 0, border: 0 }} />
+            </tr>
+          )}
           {isEmpty && (
             <tr className="border-t border-ds-line">
-              <td
-                colSpan={headers.length}
-                className="text-center px-4 py-8 text-ds-text-3"
-              >
+              <td colSpan={headers.length} className="py-10 px-4 text-center text-[13px] text-ds-text-3">
                 {emptyText ?? "暂无数据"}
               </td>
             </tr>
@@ -80,8 +217,8 @@ export default function DataTable({
   );
 }
 
-/** Shared centered cell classes for hand-built rows inside DataTable. */
-export const tdCls = "text-center px-4 py-3 text-ds-text-1";
-export const trCls = "border-t border-ds-line hover:bg-ds-panel-2/50 transition-colors";
-/** Compact variant: tighter padding and smaller text for dense lists. */
-export const tdClsCompact = "text-center px-3 py-1.5 text-[13px] text-ds-text-1";
+export const trCls =
+  "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
+export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactRight = "num text-right px-2.5 py-2 text-[13px] text-ds-text-1";
+export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

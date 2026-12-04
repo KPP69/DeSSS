@@ -12,7 +12,8 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::data_engine::{AccountRow, DataEngine};
+use crate::data_engine::DataEngine;
+use crate::store::accounts::AccountRow;
 use crate::vault::{VaultError, VaultStore};
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,6 +27,8 @@ pub struct AccountView {
     pub updated_at: i64,
     pub status: String,
     pub credential_configured: bool,
+    pub maker_fee_pct: f64,
+    pub taker_fee_pct: f64,
 }
 
 impl From<&AccountRow> for AccountView {
@@ -39,24 +42,17 @@ impl From<&AccountRow> for AccountView {
             updated_at: row.updated_at,
             status: row.status.clone(),
             credential_configured: row.credential_configured,
+            maker_fee_pct: row.maker_fee_pct,
+            taker_fee_pct: row.taker_fee_pct,
         }
     }
 }
-
-pub const SUPPORTED_EXCHANGES: [&str; 6] = [
-    "hyperliquid",
-    "entropy",
-    "lighter",
-    "lighter_robinhood",
-    "asterdex",
-    "arcus",
-];
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn field_str<'a>(creds: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn field_str<'a>(creds: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     creds
         .get(key)
         .and_then(|v| v.as_str())
@@ -64,7 +60,11 @@ fn field_str<'a>(creds: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn require_str(creds: &Map<String, Value>, key: &str, label: &str) -> Result<String, String> {
+pub(crate) fn require_str(
+    creds: &Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<String, String> {
     field_str(creds, key)
         .map(|s| s.to_string())
         .ok_or_else(|| format!("缺少必填项：{label}"))
@@ -79,11 +79,15 @@ fn field_index(creds: &Map<String, Value>, key: &str) -> Option<i64> {
     }
 }
 
-fn require_index(creds: &Map<String, Value>, key: &str, label: &str) -> Result<i64, String> {
+pub(crate) fn require_index(
+    creds: &Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<i64, String> {
     field_index(creds, key).ok_or_else(|| format!("字段缺失或无效：{label}"))
 }
 
-fn mask_address(addr: &str) -> String {
+pub(crate) fn mask_address(addr: &str) -> String {
     let chars: Vec<char> = addr.chars().collect();
     if chars.len() > 10 {
         let head: String = chars.iter().take(6).collect();
@@ -94,80 +98,25 @@ fn mask_address(addr: &str) -> String {
     }
 }
 
-fn mask_api_key(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    if chars.len() > 8 {
-        let head: String = chars.iter().take(4).collect();
-        let tail: String = chars.iter().skip(chars.len() - 4).collect();
-        format!("{head}…{tail}")
-    } else {
-        "••••••".to_string()
-    }
-}
-
 /// Validate a full credential set for `exchange_id` and derive the masked
 /// identifier stored in SQLite. Error messages name fields, never values.
+/// Every venue validates its own credentials (PR-1.3 commit 2: the
+/// per-exchange match is gone); an unregistered id is unsupported.
 pub fn validate_credentials(
     exchange_id: &str,
     creds: &Map<String, Value>,
 ) -> Result<String, String> {
-    match exchange_id {
-        // Entropy reuses the Hyperliquid HIP-3 access pattern: same fields.
-        "hyperliquid" | "entropy" => {
-            let wallet = require_str(creds, "wallet_address", "主钱包地址")?;
-            require_str(creds, "agent_private_key", "Agent/API 钱包私钥")?;
-            Ok(mask_address(&wallet))
-        }
-        "lighter" => {
-            let account_index = require_index(creds, "account_index", "Account Index")?;
-            let api_key_index = require_index(creds, "api_key_index", "API Key Index")?;
-            if !(4..=254).contains(&api_key_index) {
-                return Err("Lighter API Key Index 须在 4–254 之间".to_string());
-            }
-            require_str(creds, "api_key_private_key", "API Key 私钥")?;
-            Ok(format!(
-                "Account #{account_index} · API key #{api_key_index}"
-            ))
-        }
-        "lighter_robinhood" => {
-            let account_index = require_index(creds, "account_index", "Account Index")?;
-            let api_key_index = require_index(creds, "api_key_index", "API Key Index")?;
-            if api_key_index == 157 {
-                return Err("Lighter RH 的 API Key Index 157 已保留，不可用".to_string());
-            }
-            if !(4..=156).contains(&api_key_index) && !(158..=254).contains(&api_key_index) {
-                return Err("Lighter RH API Key Index 须为 4–156 或 158–254".to_string());
-            }
-            require_str(creds, "api_key_private_key", "API Key 私钥")?;
-            Ok(format!(
-                "Account #{account_index} · API key #{api_key_index}"
-            ))
-        }
-        "asterdex" => {
-            let mode = field_str(creds, "mode").unwrap_or("api");
-            match mode {
-                "agent" => {
-                    // V3 signing needs the master wallet (user) as well as
-                    // the agent address (signer) and the agent private key.
-                    let master = require_str(creds, "master_wallet_address", "主钱包地址")?;
-                    require_str(creds, "agent_wallet_address", "Agent 钱包地址")?;
-                    require_str(creds, "agent_private_key", "Agent 钱包私钥")?;
-                    Ok(mask_address(&master))
-                }
-                _ => {
-                    let api_key = require_str(creds, "api_key", "API Key")?;
-                    require_str(creds, "api_secret", "API Secret")?;
-                    Ok(mask_api_key(&api_key))
-                }
-            }
-        }
-        "arcus" => {
-            let wallet = require_str(creds, "wallet_address", "钱包地址")?;
-            require_str(creds, "signing_private_key", "交易签名私钥/凭证")?;
-            Ok(mask_address(&wallet))
-        }
-        other => Err(format!("不支持的交易所：{other}")),
+    let Some(v) = crate::venues::all().iter().find(|v| v.id() == exchange_id) else {
+        return Err(format!("不支持的交易所：{exchange_id}"));
+    };
+    v.validate_credentials(creds)
+}
+
+fn validate_fee_pct(value: f64, field_label: &str) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 || value > 10.0 {
+        return Err(format!("{field_label} 必须在 0% 到 10% 之间"));
     }
+    Ok(value)
 }
 
 fn validate_label(label: &str) -> Result<String, String> {
@@ -202,11 +151,7 @@ fn with_rollback_error(main_err: String, rollback: Result<(), VaultError>) -> St
 }
 
 pub fn list_accounts(db: &DataEngine) -> Result<Vec<AccountView>, String> {
-    Ok(db
-        .list_accounts()?
-        .iter()
-        .map(AccountView::from)
-        .collect())
+    Ok(db.list_accounts()?.iter().map(AccountView::from).collect())
 }
 
 pub fn create_account(
@@ -215,9 +160,17 @@ pub fn create_account(
     label: &str,
     exchange_id: &str,
     credentials: Map<String, Value>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
     let label = validate_label(label)?;
-    if !SUPPORTED_EXCHANGES.contains(&exchange_id) {
+    let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率")?;
+    let taker_fee_pct = validate_fee_pct(taker_fee_pct.unwrap_or(0.0), "Taker 费率")?;
+    if crate::venues::all()
+        .iter()
+        .find(|v| v.id() == exchange_id)
+        .is_none()
+    {
         return Err(format!("不支持的交易所：{exchange_id}"));
     }
     let masked = validate_credentials(exchange_id, &credentials)?;
@@ -237,6 +190,8 @@ pub fn create_account(
         updated_at: now,
         status: "configured".to_string(),
         credential_configured: true,
+        maker_fee_pct,
+        taker_fee_pct,
     };
     if let Err(e) = db.insert_account(&row) {
         return Err(with_rollback_error(e, vault.remove(&id).map(|_| ())));
@@ -244,6 +199,7 @@ pub fn create_account(
     Ok(AccountView::from(&row))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_account(
     db: &DataEngine,
     vault: &VaultStore,
@@ -251,6 +207,8 @@ pub fn update_account(
     label: &str,
     exchange_id: &str,
     credentials: Option<Map<String, Value>>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
     let existing = db
         .get_account(id)?
@@ -264,11 +222,15 @@ pub fn update_account(
         );
     }
     let label = validate_label(label)?;
+    let maker_fee_pct =
+        validate_fee_pct(maker_fee_pct.unwrap_or(existing.maker_fee_pct), "Maker 费率")?;
+    let taker_fee_pct =
+        validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率")?;
     let now = now_ms();
 
     let replacing = credentials
         .as_ref()
-        .map(|c| has_new_credentials(c))
+        .map(has_new_credentials)
         .unwrap_or(false);
 
     if replacing {
@@ -278,7 +240,9 @@ pub fn update_account(
         vault
             .set(id, Value::Object(creds))
             .map_err(|e| format!("保存凭证失败：{e}"))?;
-        if let Err(e) = db.update_account_meta(id, &label, &masked, true, now) {
+        if let Err(e) =
+            db.update_account_meta(id, &label, &masked, true, maker_fee_pct, taker_fee_pct, now)
+        {
             // Roll the vault back to the previous credentials.
             let rollback = match old_creds {
                 Some(old) => vault.set(id, old),
@@ -290,6 +254,8 @@ pub fn update_account(
         view.label = label;
         view.masked_identifier = masked;
         view.credential_configured = true;
+        view.maker_fee_pct = maker_fee_pct;
+        view.taker_fee_pct = taker_fee_pct;
         view.updated_at = now;
         Ok(view)
     } else {
@@ -299,10 +265,14 @@ pub fn update_account(
             &label,
             &existing.masked_identifier,
             existing.credential_configured,
+            maker_fee_pct,
+            taker_fee_pct,
             now,
         )?;
         let mut view = AccountView::from(&existing);
         view.label = label;
+        view.maker_fee_pct = maker_fee_pct;
+        view.taker_fee_pct = taker_fee_pct;
         view.updated_at = now;
         Ok(view)
     }
@@ -370,7 +340,8 @@ mod tests {
         let paths = temp_paths("crud");
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
-        let view = create_account(&db, &vault, "Main HL", "hyperliquid", hl_creds()).expect("create");
+        let view =
+            create_account(&db, &vault, "Main HL", "hyperliquid", hl_creds(), Some(0.01), Some(0.025)).expect("create");
         assert!(view.credential_configured);
         assert!(view.masked_identifier.contains('…'));
         assert!(!view.masked_identifier.contains("deadbeef"));
@@ -388,8 +359,8 @@ mod tests {
     #[test]
     fn exchange_change_is_rejected_by_the_backend() {
         let (db, vault) = setup("lock");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
-        let err = update_account(&db, &vault, &view.id, "A", "lighter", None)
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
+        let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
             .expect_err("must reject exchange change");
         assert!(err.contains("cannot be changed"));
         // And the stored row is untouched.
@@ -400,13 +371,13 @@ mod tests {
     #[test]
     fn empty_credentials_on_update_keep_the_old_ones() {
         let (db, vault) = setup("keep");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let before = vault.get(&view.id);
         let empty = serde_json::json!({"wallet_address": "", "agent_private_key": ""})
             .as_object()
             .unwrap()
             .clone();
-        update_account(&db, &vault, &view.id, "Renamed", "hyperliquid", Some(empty))
+        update_account(&db, &vault, &view.id, "Renamed", "hyperliquid", Some(empty), Some(0.02), Some(0.05))
             .expect("update");
         assert_eq!(vault.get(&view.id), before);
         let row = db.get_account(&view.id).unwrap().unwrap();
@@ -416,15 +387,18 @@ mod tests {
     #[test]
     fn new_credentials_replace_the_old_ones() {
         let (db, vault) = setup("replace");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let mut new_creds = hl_creds();
         new_creds.insert(
             "agent_private_key".to_string(),
             Value::String("0xnewkey".to_string()),
         );
-        update_account(&db, &vault, &view.id, "A", "hyperliquid", Some(new_creds)).expect("update");
+        update_account(&db, &vault, &view.id, "A", "hyperliquid", Some(new_creds), None, None).expect("update");
         let stored = vault.get(&view.id).unwrap();
-        assert_eq!(stored["agent_private_key"], Value::String("0xnewkey".to_string()));
+        assert_eq!(
+            stored["agent_private_key"],
+            Value::String("0xnewkey".to_string())
+        );
     }
 
     #[test]
@@ -432,7 +406,7 @@ mod tests {
         let paths = temp_paths("delete");
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
-        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         delete_account(&db, &vault, &view.id).expect("delete");
         assert!(db.get_account(&view.id).unwrap().is_none());
         assert!(!vault.has(&view.id));
@@ -442,6 +416,30 @@ mod tests {
         let vault2 = VaultStore::open(&paths).expect("vault2");
         assert_eq!(list_accounts(&db2).unwrap().len(), 0);
         assert!(!vault2.has(&view.id));
+    }
+
+    #[test]
+    fn asterdex_old_api_blob_fails_with_missing_field_error() {
+        // A stored api-mode blob carries no wallet_address: with the
+        // mode check deleted (D3), it fails on the missing field —
+        // no migration text, no downgrade, no guessing.
+        let creds = serde_json::json!({
+            "mode": "api", "api_key": "key", "api_secret": "secret"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let err = validate_credentials("asterdex", &creds).expect_err("old blob rejected");
+        assert!(err.contains("缺少必填项：主钱包地址"), "{err}");
+        assert!(!err.contains("已停用"), "{err}");
+        let agent = serde_json::json!({
+            "wallet_address": "0x1111111111111111111111111111111111111111",
+            "agent_private_key": "0xkey"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(validate_credentials("asterdex", &agent).is_ok());
     }
 
     #[test]
@@ -478,7 +476,7 @@ mod tests {
         let paths = temp_paths("no-secrets");
         let db = DataEngine::open(paths.clone()).expect("db");
         let vault = VaultStore::open(&paths).expect("vault");
-        create_account(&db, &vault, "A", "hyperliquid", hl_creds()).expect("create");
+        create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         drop(db);
         let raw = std::fs::read(&paths.db_path).unwrap();
         let text = String::from_utf8_lossy(&raw);

@@ -1,0 +1,721 @@
+//! Hyperliquid / Entropy account reads: the REST poll loop and the
+//! unified-account aggregation (mainnet perp + Entropy + spot).
+//! Moved verbatim from `adapters/hyperliquid.rs` (PR-1.2).
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
+use crate::bus::AppEvent;
+use crate::core::error::VenueError;
+use crate::core::types::{AccountLive, LivePosition};
+use crate::core::util::{f64_from, live_status, now_ms};
+use crate::venues::ExchangeAdapter;
+
+/// One spot balance row from `spotClearinghouseState`.
+#[derive(Clone, Debug)]
+pub(crate) struct SpotBalance {
+    pub(crate) coin: String,
+    pub(crate) total: f64,
+    pub(crate) hold: f64,
+    pub(crate) entry_ntl: f64,
+}
+
+fn parse_spot_balances(v: &Value) -> Vec<SpotBalance> {
+    v["balances"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| {
+                    let coin = b["coin"].as_str()?.to_string();
+                    Some(SpotBalance {
+                        coin,
+                        total: f64_from(&b["total"]),
+                        hold: f64_from(&b["hold"]),
+                        entry_ntl: f64_from(&b["entryNtl"]),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Merge spot balances into a perp snapshot (mainnet only). Under a unified
+/// account the perp `clearinghouseState` alone shows $0: the USDC pool and
+/// spot holdings live in `spotClearinghouseState`, which the docs call the
+/// source of truth for the trading-account balance under unified/portfolio
+/// margin. Total equity = perp account value + spot USDC + spot holdings
+/// valued at the live book mid (or entry notional when no book is known);
+/// available = perp withdrawable + free spot USDC.
+pub(crate) fn merge_spot(
+    perp: Snapshot,
+    spot: &[SpotBalance],
+    mark: &dyn Fn(&str) -> Option<f64>,
+) -> Snapshot {
+    let mut snap = perp;
+    // Under Hyperliquid Unified Account, isolated perp / HIP-3 (`io`) margin is
+    // reflected in BOTH `clearinghouseState.accountValue` and
+    // `spotClearinghouseState.USDC.hold` (included in `b.total`). Subtract the
+    // overlap `b.hold.min(perp_equity)` once so unified equity is never
+    // double-counted, while pure-spot accounts (`perp_equity == 0`) keep their
+    // full spot USDC including open spot order holds.
+    let perp_margin = snap.margin_used_usd.max(0.0);
+    let mut spot_pnl = 0.0;
+    for b in spot {
+        if b.coin == "USDC" {
+            snap.equity_usd += (b.total - b.hold.min(perp_margin)).max(0.0);
+            snap.available_usd += (b.total - b.hold).max(0.0);
+            continue;
+        }
+        if b.total == 0.0 {
+            continue;
+        }
+        let entry = b.entry_ntl / b.total;
+        let mid = mark(&b.coin).unwrap_or(entry);
+        let value = mid * b.total;
+        let upnl = value - b.entry_ntl;
+        spot_pnl += upnl;
+        snap.equity_usd += value;
+        snap.positions.push(LivePosition {
+            symbol: format!("{} (spot)", b.coin),
+            side: "long".to_string(),
+            qty: b.total,
+            entry_price: entry,
+            mark_price: mid,
+            unrealized_pnl: upnl,
+        });
+    }
+    snap.pnl_usd += spot_pnl;
+    snap
+}
+
+/// Add one perp snapshot into another (same master wallet, different
+/// dex): equity, available margin and PnL sum, positions concatenate.
+pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
+    dst.equity_usd += src.equity_usd;
+    dst.available_usd += src.available_usd;
+    dst.margin_used_usd += src.margin_used_usd;
+    dst.pnl_usd += src.pnl_usd;
+    dst.positions.extend(src.positions);
+    dst
+}
+
+/// Check `extraAgents` response for the configured agent address's `validUntil`.
+/// Returns a user-visible warning if the agent is already expired or expires within 24h.
+pub(crate) fn check_extra_agents_expiry(
+    v: &Value,
+    agent_addr: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let arr = v.as_array()?;
+    let target = agent_addr.to_lowercase();
+    let entry = arr.iter().find(|a| {
+        a["address"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase() == target)
+    })?;
+    let valid_until = entry["validUntil"].as_i64()?;
+    if valid_until <= now_ms {
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权已过期，请在官网重新授权"
+        ))
+    } else if valid_until - now_ms <= 24 * 3600 * 1000 {
+        let hours = ((valid_until - now_ms) / (3600 * 1000)).max(1);
+        Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）授权将在约 {hours} 小时内过期，请及时续期"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
+/// snapshots before clearing a previously non-zero position list.
+pub(crate) fn apply_flash0_stickiness(
+    prev_positions: &[LivePosition],
+    new_snap: &mut Snapshot,
+    empty_streak: &mut u8,
+) {
+    if !new_snap.positions.is_empty() {
+        *empty_streak = 0;
+    } else if !prev_positions.is_empty() {
+        *empty_streak = empty_streak.saturating_add(1);
+        if *empty_streak < 2 {
+            new_snap.positions = prev_positions.to_vec();
+        }
+    } else {
+        *empty_streak = 0;
+    }
+}
+
+/// Parse one `clearinghouseState` object (REST response or WS
+/// `clearinghouseState` frame — the shapes are identical) into a
+/// snapshot. Pure, so the account WS reuses it (Phase 3.3).
+pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
+    let margin = &v["marginSummary"];
+    let equity = f64_from(&margin["accountValue"]);
+    let margin_used = f64_from(&margin["totalMarginUsed"]);
+    let withdrawable = f64_from(&v["withdrawable"]);
+    let mut positions = Vec::new();
+    let mut pnl = 0.0;
+    if let Some(list) = v["assetPositions"].as_array() {
+        for item in list {
+            let p = &item["position"];
+            if p.is_null() {
+                continue;
+            }
+            let szi = f64_from(&p["szi"]);
+            if szi == 0.0 {
+                continue;
+            }
+            let upnl = f64_from(&p["unrealizedPnl"]);
+            pnl += upnl;
+            positions.push(LivePosition {
+                symbol: p["coin"].as_str().unwrap_or("").to_string(),
+                side: if szi >= 0.0 {
+                    "long".to_string()
+                } else {
+                    "short".to_string()
+                },
+                qty: szi.abs(),
+                entry_price: f64_from(&p["entryPx"]),
+                mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
+                unrealized_pnl: upnl,
+            });
+        }
+    }
+    Snapshot {
+        equity_usd: equity,
+        available_usd: withdrawable,
+        margin_used_usd: margin_used,
+        pnl_usd: pnl,
+        positions,
+    }
+}
+
+impl HyperliquidAdapter {
+    /// Latency is always one measured round-trip: the last REST request
+    /// time. Frame staleness and wall-clock subtraction are never used —
+    /// a stale frame timestamp is what made latency run away to 1.5M ms.
+    fn latency_ms(&self) -> Option<u64> {
+        self.last_rest_rtt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|r| r.as_millis() as u64)
+    }
+
+    /// One console log line for the in-app drawer.
+    pub(crate) fn log(&self, level: &str, message: String) {
+        self.bus.log(level, self.name(), message);
+    }
+
+    /// D10 §6: one quantity step for a symbol, from the cached `meta`
+    /// universe (`szDecimals`); None before the first order resolved
+    /// an asset — no local fill can exist yet then, so nothing to
+    /// compare.
+    fn step_for(&self, symbol: &str) -> Option<f64> {
+        let m = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
+        let m = m.as_ref()?;
+        let i = m.universe.iter().position(|n| n == symbol)?;
+        Some(10f64.powi(-(m.sz_decimals.get(i).copied().unwrap_or(0) as i32)))
+    }
+
+    pub(crate) fn publish_live(&self, source: &'static str) {
+        let snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let status = live_status(
+            self.rest_ok.load(Ordering::SeqCst),
+            self.last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+        )
+        .to_string();
+        let error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // D10 §6: flag drift bigger than one step (snapshot wins; log
+        // only, never block or retry). Compared against the live map's
+        // current estimate, before this replace overwrites it.
+        if !self.reconcile.in_grace(&self.account_id) {
+          if let Ok(map) = self.live.read() {
+            if let Some(old) = map.get(&self.account_id) {
+                let mut syms: Vec<&str> =
+                    snap.positions.iter().map(|p| p.symbol.as_str()).collect();
+                for q in &old.positions {
+                    if !syms.contains(&q.symbol.as_str()) {
+                        syms.push(&q.symbol);
+                    }
+                }
+                for s in syms {
+                    let signed = |ps: &[LivePosition]| {
+                        ps.iter()
+                            .find(|p| p.symbol == s)
+                            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+                            .unwrap_or(0.0)
+                    };
+                    let (o, n) = (signed(&old.positions), signed(&snap.positions));
+                    if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
+                        self.log(
+                            "warn",
+                            format!("reconcile mismatch: {s} 本地 {o:+} → 快照 {n:+}"),
+                        );
+                    }
+                }
+            }
+          }
+        }
+        let live = AccountLive {
+            account_id: self.account_id.clone(),
+            adapter_id: self.id.clone(),
+            wallet_key: Some(self.address.to_lowercase()),
+            status,
+            latency_ms: self.latency_ms(),
+            equity_usd: snap.equity_usd,
+            available_usd: Some(snap.available_usd),
+            pnl_usd: Some(snap.pnl_usd),
+            currency: "USDC".to_string(),
+            positions: snap.positions,
+            source: source.to_string(),
+            degraded: self
+                .ws_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .degraded,
+            error,
+            ts: now_ms(),
+        };
+        if let Ok(mut map) = self.live.write() {
+            map.insert(self.account_id.clone(), live.clone());
+        }
+        self.bus.publish(AppEvent::AccountLive(live));
+    }
+
+    /// REST state changed: record it and republish.
+    fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
+        self.rest_ok.store(ok, Ordering::SeqCst);
+        if let Some(r) = rtt {
+            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }
+        self.publish_live("rest");
+    }
+
+    /// One REST read of clearinghouseState for one dex (`None` = mainnet
+    /// perp, `Some("io")` = Entropy).
+    async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<Snapshot, String> {
+        let mut body = serde_json::json!({
+            "type": "clearinghouseState",
+            "user": self.address,
+        });
+        if let Some(dex) = dex {
+            body["dex"] = Value::String(dex.to_string());
+        }
+        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+            .await
+            .map_err(|e| format!("Hyperliquid 账户请求失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Hyperliquid 账户接口返回 HTTP {}", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("账户响应解析失败：{e}"))?;
+        Ok(parse_clearinghouse_state(&v))
+    }
+
+    /// One REST read of spotClearinghouseState (mainnet only; the dex
+    /// variant has no spot side). Returns the raw balance rows.
+    async fn fetch_spot_state(&self) -> Result<Vec<SpotBalance>, String> {
+        let body = serde_json::json!({ "type": "spotClearinghouseState", "user": self.address });
+        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+            .await
+            .map_err(|e| format!("Hyperliquid 现货账户请求失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "hyperliquid spot info returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("现货账户响应解析失败：{e}"))?;
+        Ok(parse_spot_balances(&v))
+    }
+
+    /// Full account read: mainnet perp + Entropy (dex "io") + spot, all
+    /// aggregated into one unified snapshot for this master wallet. The
+    /// mainnet leg is required; the io and spot legs only warn on failure
+    /// (an unused io sub-account or a missing spot pool must not hide the
+    /// main account). Because both the Hyperliquid and the Entropy
+    /// adapters run this same aggregation, the two sides always show the
+    /// same available balance and positions.
+    pub(crate) async fn fetch_account_state(&self) -> Result<Snapshot, String> {
+        let (main, io, spot) = tokio::join!(
+            self.fetch_clearinghouse(None),
+            self.fetch_clearinghouse(Some("io")),
+            self.fetch_spot_state(),
+        );
+        let mut snap = main?;
+        // Phase 3.3: keep the per-leg snapshots for the WS merge —
+        // a WS frame replaces one dex leg, the other legs stay as the
+        // last REST poll left them. A failed leg keeps its old value,
+        // never a zeroed one.
+        {
+            let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+            legs.main = Some(snap.clone());
+            if let Ok(io_snap) = &io {
+                legs.io = Some(io_snap.clone());
+            }
+            if let Ok(rows) = &spot {
+                legs.spot = Some(rows.clone());
+            }
+        }
+        match io {
+            Ok(io_snap) => snap = merge_perp(snap, io_snap),
+            Err(e) => {
+                // Ensure an initial `io` REST failure does not block `main` WS publishing.
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.io.get_or_insert_with(Snapshot::default);
+                drop(legs);
+                self.log("warn", format!("Entropy 账户读取失败，只用主站：{e}"));
+            }
+        }
+        match spot {
+            Ok(spot) => {
+                // No book is subscribed any more, so spot holdings are
+                // valued at their entry notional (unrealised PnL 0) until
+                // a live mark exists.
+                snap = merge_spot(snap, &spot, &|_| None);
+            }
+            Err(e) => {
+                self.log("warn", format!("现货账户读取失败，只用永续仓位：{e}"));
+            }
+        }
+        Ok(snap)
+    }
+
+    pub(crate) async fn poll_account(&self) {
+        // Post-fill grace (spec §3): a poll landing inside the window
+        // would return a pre-fill snapshot and overwrite the fresh
+        // local estimate — skip the round entirely.
+        if self.reconcile.in_grace(&self.account_id) {
+            return;
+        }
+        // Phase 3.3: the 60s healthy cadence counts from the last
+        // fetch that actually ran, not from a grace skip.
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let started = Instant::now();
+        match self.fetch_account_state().await {
+            Ok(mut snap) => {
+                let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(&guard.positions, &mut snap, &mut streak);
+                *guard = snap;
+                drop(streak);
+                drop(guard);
+                // D10 §5: this REST snapshot is a base too — forget
+                // fills applied since the last one.
+                self.orders.note_snapshot(&self.account_id, Instant::now());
+                self.set_rest(true, Some(started.elapsed()));
+            }
+            Err(e) => {
+                self.log("error", format!("账户轮询失败：{e}"));
+                self.set_rest(false, None);
+            }
+        }
+    }
+
+    /// REST poll loop (Phase 3.3 cadence): degraded → every 10s
+    /// (the REST fallback carries the account); healthy → every 60s
+    /// (pure reconciliation — the WS frames carry the live state).
+    /// A wake (post-fill reconcile, WS reconnect snapshot) always
+    /// polls at once. The first poll also fills the snapshot that
+    /// dex symbol resolution needs (current holdings' coins).
+    pub(crate) async fn rest_loop(&self) {
+        self.poll_account().await;
+        let mut tick = tokio::time::interval(POLL_INTERVAL);
+        tick.tick().await;
+        while self.running.load(Ordering::SeqCst) {
+            // Either the 10s tick or an out-of-cycle wake (position
+            // reconciliation) triggers the next poll.
+            let woken = tokio::select! {
+                _ = tick.tick() => false,
+                _ = self.wake.notified() => true,
+            };
+            if !self.running.load(Ordering::SeqCst) {
+                break;
+            }
+            if woken || self.ws_degraded() || self.rest_poll_due() {
+                self.poll_account().await;
+            }
+        }
+    }
+
+    /// True when the last REST fetch is 60s or older (healthy
+    /// cadence). The WS reconnect snapshot and post-fill wakes
+    /// bypass this — they poll at once.
+    fn rest_poll_due(&self) -> bool {
+        self.last_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true)
+    }
+
+    /// Non-blocking `extraAgents` expiry preflight on `connect()`.
+    pub(crate) fn spawn_agent_expiry_preflight(&self) {
+        let Some(agent_addr) = self.agent_address.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let bus = self.bus.clone();
+        let address = self.address.clone();
+        let adapter_name = self.name().to_string();
+        tokio::spawn(async move {
+            let body = serde_json::json!({
+                "type": "extraAgents",
+                "user": address,
+            });
+            if let Ok(resp) = crate::net::send_read(|| http.post(HL_INFO_URL).json(&body)).await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(warn_msg) =
+                            check_extra_agents_expiry(&v, &agent_addr, now_ms())
+                        {
+                            bus.log("warn", &adapter_name, warn_msg);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// One `/info` read (read-only: retry-once via `send_read`).
+    pub(crate) async fn post_info(&self, body: Value) -> Result<Value, VenueError> {
+        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+            .await
+            .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(VenueError::transport(format!(
+                "Hyperliquid 查询返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.json()
+            .await
+            .map_err(|e| VenueError::transport(format!("Hyperliquid 响应解析失败：{e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::market::reconcile::ReconcileState;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn merge_perp_adds_two_dex_snapshots() {
+        let main = Snapshot {
+            equity_usd: 1000.0,
+            available_usd: 800.0,
+            margin_used_usd: 200.0,
+            pnl_usd: 10.0,
+            positions: vec![LivePosition {
+                symbol: "BTC".to_string(),
+                side: "long".to_string(),
+                qty: 0.1,
+                entry_price: 58000.0,
+                mark_price: 58100.0,
+                unrealized_pnl: 10.0,
+            }],
+        };
+        let io = Snapshot {
+            equity_usd: 200.0,
+            available_usd: 150.0,
+            margin_used_usd: 50.0,
+            pnl_usd: -5.0,
+            positions: vec![LivePosition {
+                symbol: "io:NVDA".to_string(),
+                side: "short".to_string(),
+                qty: 2.0,
+                entry_price: 143.0,
+                mark_price: 140.0,
+                unrealized_pnl: 6.0,
+            }],
+        };
+        let merged = merge_perp(main, io);
+        assert!((merged.equity_usd - 1200.0).abs() < 1e-9);
+        assert!((merged.available_usd - 950.0).abs() < 1e-9);
+        assert!((merged.pnl_usd - 5.0).abs() < 1e-9);
+        assert_eq!(merged.positions.len(), 2);
+    }
+
+    #[test]
+    fn spot_merge_adds_usdc_and_valued_holdings_to_unified_equity() {
+        let perp = Snapshot {
+            equity_usd: 0.0,
+            available_usd: 0.0,
+            margin_used_usd: 0.0,
+            pnl_usd: 0.0,
+            positions: vec![],
+        };
+        let spot = vec![
+            SpotBalance {
+                coin: "USDC".to_string(),
+                total: 100.0,
+                hold: 5.0,
+                entry_ntl: 0.0,
+            },
+            SpotBalance {
+                coin: "BTC".to_string(),
+                total: 0.1,
+                hold: 0.0,
+                entry_ntl: 6000.0,
+            },
+        ];
+        let mark = |coin: &str| if coin == "BTC" { Some(65000.0) } else { None };
+        let merged = merge_spot(perp, &spot, &mark);
+        assert!((merged.equity_usd - 6600.0).abs() < 1e-6);
+        assert!((merged.available_usd - 95.0).abs() < 1e-6);
+        assert!((merged.pnl_usd - 500.0).abs() < 1e-6);
+        assert_eq!(merged.positions.len(), 1);
+        assert_eq!(merged.positions[0].symbol, "BTC (spot)");
+        assert!((merged.positions[0].entry_price - 60000.0).abs() < 1e-6);
+        assert!((merged.positions[0].mark_price - 65000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_merge_does_not_double_count_unified_perp_margin() {
+        // Real unified-account case: io isolated margin ($18.10) with -$0.03 uPnL
+        // (accountValue = $18.07, totalMarginUsed = $18.10) + free spot $1.48.
+        let perp = Snapshot {
+            equity_usd: 18.07,
+            available_usd: 0.0,
+            margin_used_usd: 18.10,
+            pnl_usd: -0.03,
+            positions: vec![],
+        };
+        let spot = vec![SpotBalance {
+            coin: "USDC".to_string(),
+            total: 19.58,
+            hold: 18.10,
+            entry_ntl: 0.0,
+        }];
+        let merged = merge_spot(perp, &spot, &|_| None);
+        assert!((merged.equity_usd - 19.55).abs() < 1e-6);
+        assert!((merged.available_usd - 1.48).abs() < 1e-6);
+
+        // I3 counterexample: $50 spot limit-order hold + $18 io margin with +$100 uPnL
+        // (perp equity = 118, margin_used = 18, spot total = 100, spot hold = 68).
+        // Exact equity = 118 + (100 - 18) = 200; free = 32.
+        let perp2 = Snapshot {
+            equity_usd: 118.0,
+            available_usd: 0.0,
+            margin_used_usd: 18.0,
+            pnl_usd: 100.0,
+            positions: vec![],
+        };
+        let spot2 = vec![SpotBalance {
+            coin: "USDC".to_string(),
+            total: 100.0,
+            hold: 68.0,
+            entry_ntl: 0.0,
+        }];
+        let merged2 = merge_spot(perp2, &spot2, &|_| None);
+        assert!((merged2.equity_usd - 200.0).abs() < 1e-6);
+        assert!((merged2.available_usd - 32.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_merge_without_mark_falls_back_to_entry_notional() {
+        let perp = Snapshot::default();
+        let spot = vec![SpotBalance {
+            coin: "SOL".to_string(),
+            total: 2.0,
+            hold: 0.0,
+            entry_ntl: 300.0,
+        }];
+        let merged = merge_spot(perp, &spot, &|_| None);
+        assert!((merged.equity_usd - 300.0).abs() < 1e-6);
+        assert!((merged.pnl_usd - 0.0).abs() < 1e-6);
+    }
+
+    /// D8: the wallet key is the lowercased address, so the same
+    /// wallet saved with different cases dedupes to one entry.
+    #[test]
+    fn publish_live_lowercases_the_wallet_key() {
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let adapter = HyperliquidAdapter::new(
+            "hyperliquid",
+            None,
+            "0xAbC123".to_string(),
+            "acc-1".to_string(),
+            EventBus::new(16),
+            live.clone(),
+            Arc::new(ReconcileState::new()),
+            None,
+            Arc::new(crate::store::orders::OrderStore::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
+        );
+        adapter.publish_live("rest");
+        assert_eq!(
+            live.read()
+                .unwrap()
+                .get("acc-1")
+                .unwrap()
+                .wallet_key
+                .as_deref(),
+            Some("0xabc123")
+        );
+    }
+
+    #[test]
+    fn flash0_stickiness_requires_two_consecutive_empty_snapshots() {
+        let prev = vec![LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        }];
+        let mut streak = 0u8;
+        let mut snap1 = Snapshot::default();
+        apply_flash0_stickiness(&prev, &mut snap1, &mut streak);
+        assert_eq!(streak, 1);
+        assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
+
+        let mut snap2 = Snapshot::default();
+        apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
+        assert_eq!(streak, 2);
+        assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
+    }
+
+    #[test]
+    fn extra_agents_expiry_warns_on_expired_or_expiring_soon() {
+        let now = 1_700_000_000_000i64;
+        let agents = serde_json::json!([
+            {"address": "0xAAA", "validUntil": now - 1000},
+            {"address": "0xBBB", "validUntil": now + 6 * 3600 * 1000},
+            {"address": "0xCCC", "validUntil": now + 7 * 24 * 3600 * 1000}
+        ]);
+        let expired = check_extra_agents_expiry(&agents, "0xaaa", now).unwrap();
+        assert!(expired.contains("已过期"));
+        let soon = check_extra_agents_expiry(&agents, "0xbbb", now).unwrap();
+        assert!(soon.contains("过期"));
+        assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
+    }
+}

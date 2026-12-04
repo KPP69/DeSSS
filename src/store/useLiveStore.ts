@@ -1,40 +1,65 @@
 import { create } from "zustand";
-import type { AccountLive, OrderBook } from "../lib/types";
+import type { AccountLive, OrderBook, OrderInfo } from "../lib/types";
 
 /**
- * Live read-only exchange state (phase 3). Ephemeral only: nothing here is
- * persisted — reconnecting re-fetches everything from the backend.
+ * Live read-only exchange state. Ephemeral only.
  *
- * - `live`: latest AccountLive per account id (real equity, latency, status).
- * - `books`: latest OrderBook per `${adapterId}:${symbol}`.
- *
- * Book updates are throttled at the view layer: the backend still receives
- * every WS frame, but rendering merges them at most once per 150ms so a
- * fast Lighter feed does not thrash the DOM.
+ * Book updates are throttled at 250ms (max 4 Hz) so rapid WS feeds
+ * stay calm and readable over long sessions without DOM thrashing.
  */
-const BOOK_FLUSH_MS = 150;
+const BOOK_FLUSH_MS = 250;
+
+/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
+export function mergeBookUpdate(
+  prev: OrderBook | undefined,
+  next: OrderBook,
+): OrderBook {
+  if (
+    next.bids.length === 0 &&
+    next.asks.length === 0 &&
+    prev != null &&
+    (prev.bids.length > 0 || prev.asks.length > 0)
+  ) {
+    return { ...prev, ts: next.ts };
+  }
+  return next;
+}
 
 type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
+  /** Lossless FIFO queue of pushed `order://update` events (N10: prevents React batching from dropping back-to-back updates). */
+  orderUpdateQueue: OrderInfo[];
+  orderUpdateSeq: number;
   setLive: (a: AccountLive) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
+  pushOrderUpdate: (o: OrderInfo) => void;
+  drainOrderUpdates: () => OrderInfo[];
 };
 
-export const useLiveStore = create<S>((set, get) => {
+export const useLiveStore = create<S>((set) => {
   let pending = new Map<string, OrderBook>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   const flush = () => {
     timer = null;
     if (pending.size === 0) return;
-    const next = pending;
+    const batch = pending;
     pending = new Map();
-    set((s) => ({ books: { ...s.books, ...Object.fromEntries(next) } }));
+    set((s) => {
+      const nextBooks = { ...s.books };
+      batch.forEach((book, key) => {
+        nextBooks[key] = mergeBookUpdate(nextBooks[key], book);
+      });
+      return { books: nextBooks };
+    });
   };
   return {
     live: {},
     books: {},
+
+    orderUpdateQueue: [],
+    orderUpdateSeq: 0,
     setLive: (a) => set((s) => ({ live: { ...s.live, [a.accountId]: a } })),
     removeLive: (accountId) =>
       set((s) => {
@@ -43,18 +68,23 @@ export const useLiveStore = create<S>((set, get) => {
         return { live };
       }),
     setBook: (b) => {
-      pending.set(`${b.adapterId}:${b.symbol}`, b);
+      const key = `${b.adapterId}:${b.symbol}`;
+      pending.set(key, mergeBookUpdate(pending.get(key), b));
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
+    },
+    pushOrderUpdate: (o) =>
+      set((s) => ({
+        orderUpdateQueue: [...s.orderUpdateQueue, o],
+        orderUpdateSeq: s.orderUpdateSeq + 1,
+      })),
+    drainOrderUpdates: () => {
+      let drained: OrderInfo[] = [];
+      set((s) => {
+        if (s.orderUpdateQueue.length === 0) return s;
+        drained = s.orderUpdateQueue;
+        return { orderUpdateQueue: [] };
+      });
+      return drained;
     },
   };
 });
-
-/** Latency light: green < 200ms, yellow < 1000ms, red otherwise/offline.
- * Status comes from REST health only (no WS on an account anymore). */
-export function latencyTone(latencyMs: number | null, status: string): "online" | "warn" | "danger" | "offline" {
-  if (status !== "connected") return status === "connecting" ? "warn" : "offline";
-  if (latencyMs === null) return "warn";
-  if (latencyMs < 200) return "online";
-  if (latencyMs < 1000) return "warn";
-  return "danger";
-}

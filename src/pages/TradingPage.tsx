@@ -1,64 +1,169 @@
-import React from "react";
-import { Badge, DataTable, EmptyState } from "../components/ui";
-import { useLiveStore } from "../store/useLiveStore";
-import { useAccountStore } from "../store/useAccountStore";
-import { getExchange } from "../lib/exchanges";
+import React, { useLayoutEffect, useMemo, useState } from "react";
+import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
+import {
+  useTradingData,
+  type CloseTarget,
+  type PositionRow,
+} from "../hooks/useTradingData";
+import CloseConfirm from "../components/trading/CloseConfirm";
+import OrdersSection from "../components/trading/OrdersSection";
+import PositionsSection from "../components/trading/PositionsSection";
+import ProtectionModal from "../components/trading/ProtectionModal";
+import StrategyRecordsSection from "../components/trading/StrategyRecordsSection";
+import TradesSection from "../components/trading/TradesSection";
+import { fmtUsd } from "../lib/format";
+import { useShellActions } from "../store/useShellActions";
 
-/**
- * Trading page: real positions only. The live book (BBO + top-5 depth)
- * lives on the Data page now; order and trade history are clean empty
- * placeholders until the order flow lands. No mock data anywhere.
- */
+type Segment = "positions" | "open" | "records" | "fills";
+
 export default function TradingPage() {
-  const live = useLiveStore((s) => s.live);
-  const accounts = useAccountStore((s) => s.accounts);
-  const positions = Object.values(live).flatMap((a) =>
-    a.positions.map((p) => ({ ...p, accountId: a.accountId, adapterId: a.adapterId, currency: a.currency }))
+  const data = useTradingData();
+  const [segment, setSegment] = useState<Segment>("positions");
+  const [closeTarget, setCloseTarget] = useState<CloseTarget | null>(null);
+  const [protectTarget, setProtectTarget] = useState<PositionRow | null>(null);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+
+  const register = useShellActions((s) => s.register);
+  const unregister = useShellActions((s) => s.unregister);
+  const segmentOptions = useMemo(
+    () => [
+      { value: "positions", label: "持仓", count: data.positions.length },
+      { value: "open", label: "委托", count: data.openOrders.length },
+      { value: "records", label: "策略记录", count: data.strategyRecords.length },
+      { value: "fills", label: "成交", count: data.fills.length },
+    ],
+    [data.positions.length, data.openOrders.length, data.strategyRecords.length, data.fills.length],
   );
-  const labelOf = (accountId: string) =>
-    accounts.find((a) => a.id === accountId)?.label ?? accountId;
+
+  useLayoutEffect(() => {
+    register("trading", {
+      left: (
+        <>
+          <SegmentedControl
+            ariaLabel="交易视图"
+            options={segmentOptions}
+            value={segment}
+            onChange={(v) => setSegment(v as Segment)}
+          />
+          <RefreshButton loading={data.manualRefreshing} onClick={data.refreshManual} />
+        </>
+      ),
+    });
+    return () => unregister("trading");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
+
+  const stats = useMemo(() => {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const startMs = start.getTime();
+    let volume = 0;
+    let fees = 0;
+    let fillCount = 0;
+    for (const f of data.fills) {
+      if (f.timestamp >= startMs) {
+        volume += Math.abs(f.price * f.quantity);
+        if (f.fee != null) fees += Math.abs(f.fee);
+        fillCount++;
+      }
+    }
+    let realized = 0;
+    let roundCount = 0;
+    for (const r of data.strategyRecords) {
+      if (r.closedAt >= startMs) {
+        realized += r.netPnlUsd;
+        roundCount++;
+      }
+    }
+    const unrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
+    return { volume, fees, fillCount, realized, roundCount, unrealized };
+  }, [data.fills, data.strategyRecords, data.positions]);
+
+  const askClose = (p: PositionRow) => setCloseTarget(data.askClose(p));
 
   return (
-    <div>
-      {/* Real positions */}
-      <div className="font-semibold text-ds-text-1 mb-2">当前持仓 · 来自已连接账户的只读同步</div>
-      {positions.length === 0 ? (
-        <EmptyState>暂无真实持仓 — 连接账户后，交易所同步到的当前持仓会显示在这里。</EmptyState>
-      ) : (
-        <div className="mb-6">
-          <DataTable
-            headers={["账户", "交易所", "交易对", "方向", "数量", "开仓价", "标记价", "未实现盈亏"]}
-            minWidth={760}
-            rows={positions.map((p, i) => [
-              <span key="a">{labelOf(p.accountId)}</span>,
-              <span key="e">{getExchange(p.adapterId).name}</span>,
-              <span key="s" className="num">{p.symbol}</span>,
-              <span key="d">
-                <Badge tone={p.side === "long" ? "up" : "down"}>
-                  {p.side === "long" ? "多" : "空"}
-                </Badge>
-              </span>,
-              <span key="q" className="num">{p.qty}</span>,
-              <span key="ep" className="num">{p.entryPrice.toFixed(2)}</span>,
-              <span key="mp" className="num">{p.markPrice.toFixed(2)}</span>,
-              <span
-                key="p"
-                className={`num ${p.unrealizedPnl > 0 ? "text-ds-up" : p.unrealizedPnl < 0 ? "text-ds-down" : ""}`}
-              >
-                {p.unrealizedPnl > 0 ? "+" : ""}
-                {p.unrealizedPnl.toFixed(2)} {p.currency}
-              </span>,
-            ])}
-          />
-        </div>
+    <div className="flex flex-col">
+      <div className="grid grid-cols-3 gap-3 mb-4">
+        <StatCard
+          title="今日成交额"
+          value={fmtUsd(stats.volume)}
+          sub={`今日成交 ${stats.fillCount} 笔`}
+          compact
+        />
+        <StatCard
+          title="今日已实现盈亏"
+          value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
+          sub={`今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`}
+          tone={stats.realized > 0 ? "profit" : stats.realized < 0 ? "loss" : "default"}
+          compact
+        />
+        <StatCard
+          title="今日手续费"
+          value={fmtUsd(stats.fees)}
+          sub="按今日成交累计"
+          compact
+        />
+      </div>
+
+      {segment === "positions" && (
+        <PositionsSection
+          positions={data.positions}
+          openOrders={data.openOrders}
+          tradable={data.tradable}
+          degraded={data.degraded}
+          labelOf={data.labelOf}
+          venueName={data.venueName}
+          strategyFor={data.strategyFor}
+          expandedKey={expandedKey}
+          onToggleExpand={(key) => setExpandedKey((cur) => (cur === key ? null : key))}
+          onClose={askClose}
+          onProtect={setProtectTarget}
+          onCloseStrategy={data.closeStrategy}
+          closingStrategyId={data.closingStrategyId}
+          cancelingId={data.cancelingId}
+          onCancelOrder={(o) => void data.cancel(o)}
+        />
       )}
 
-      {/* Future order flow: clean placeholders, no fake rows. */}
-      <div className="font-semibold text-ds-text-1 mb-2 mt-6">委托挂单</div>
-      <EmptyState>委托挂单尚未接入 — 下单与撤单功能上线后，当前挂单会显示在这里。</EmptyState>
+      {segment === "open" && (
+        <OrdersSection
+          openOrders={data.openOrders}
+          tradeAccounts={data.tradeAccounts}
+          loading={data.listsLoading}
+          error={data.listsError}
+          onRetry={data.refresh}
+          labelOf={data.labelOf}
+          venueName={data.venueName}
+          cancelingId={data.cancelingId}
+          onCancel={data.cancel}
+          cancelResult={data.cancelResult}
+        />
+      )}
 
-      <div className="font-semibold text-ds-text-1 mb-2 mt-6">成交记录</div>
-      <EmptyState>成交记录尚未接入 — 订单成交后，成交历史会显示在这里。</EmptyState>
+      {segment === "records" && (
+        <StrategyRecordsSection
+          records={data.strategyRecords}
+          loading={data.listsLoading}
+          error={data.listsError}
+          onRetry={data.refresh}
+          venueName={data.venueName}
+        />
+      )}
+
+      {segment === "fills" && (
+        <TradesSection
+          fills={data.fills}
+          records={data.records}
+          loading={data.listsLoading}
+          error={data.listsError}
+          onRetry={data.refresh}
+          labelOf={data.labelOf}
+          venueName={data.venueName}
+        />
+      )}
+
+      <CloseConfirm target={closeTarget} onClose={() => setCloseTarget(null)} onSuccess={data.refresh} />
+      <ProtectionModal target={protectTarget} openOrders={data.openOrders} onClose={() => setProtectTarget(null)} onSaved={data.refresh} />
     </div>
   );
 }

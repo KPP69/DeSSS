@@ -1,19 +1,29 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import AccountModal from "../components/AccountModal";
-import { Badge, Button, ConfirmDialog, DataTable, StatCard, tdClsCompact, trCls } from "../components/ui";
-import { getExchange } from "../lib/exchanges";
-import { api } from "../lib/tauri";
-import { useAccountStore } from "../store/useAccountStore";
+import PageState from "../components/PageState";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  DataTable,
+  RefreshButton,
+  StatCard,
+  TableSkeleton,
+  Tooltip,
+  tdClsCompact,
+  tdClsCompactLeft,
+  tdClsCompactRight,
+  trCls,
+} from "../components/ui";
+import { useVenueSchemas } from "../hooks/useVenueSchemas";
+import { fmtUsd } from "../lib/format";
 import type { AccountView } from "../lib/types";
+import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
-import { useLiveStore, latencyTone } from "../store/useLiveStore";
-
-function fmt(n: number): string {
-  return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-/** Exchanges with a read-only adapter in phase 3. */
-const SYNCABLE = new Set(["hyperliquid", "entropy", "lighter", "lighter_robinhood", "asterdex", "arcus"]);
+import { useLiveStore } from "../store/useLiveStore";
+import { useShellActions } from "../store/useShellActions";
+import { toast } from "../store/useToastStore";
+import { useVenueStore } from "../store/useVenueStore";
 
 const STATUS_LABEL: Record<string, string> = {
   connecting: "连接中",
@@ -22,226 +32,326 @@ const STATUS_LABEL: Record<string, string> = {
   disconnected: "已断开",
 };
 
-const HEADERS = ["账户名", "账户信息", "交易所", "权益 / 可用", "盈亏", "操作"];
+const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
+  connecting: "info",
+  connected: "up",
+  error: "down",
+  disconnected: "neutral",
+};
+
+const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
+const COL_WIDTHS = ["16%", "17%", "17%", "14%", "14%", "22%"];
+const COL_ALIGNS = ["left", "left", "left", "right", "right", "right"] as const;
+
+/**
+ * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
+ * Shared-wallet accounts merge non-null `availableUsd` / `pnlUsd` regardless of
+ * ordering; accounts without `walletKey` fall back to `account:${a.id}`.
+ */
+export function summarizeAccounts(
+  accounts: AccountView[],
+  live: Record<string, { equityUsd: number; availableUsd: number | null; pnlUsd: number | null; walletKey?: string | null }>,
+) {
+  const ordered = [...accounts].sort((a, b) => a.id.localeCompare(b.id));
+  const groups = new Map<
+    string,
+    { equity: number; available: number | null; pnl: number | null }
+  >();
+  for (const a of ordered) {
+    const lv = live[a.id];
+    if (!lv) continue;
+    const key = lv.walletKey ? `wallet:${lv.walletKey}` : `account:${a.id}`;
+    const prev = groups.get(key);
+    if (!prev) {
+      groups.set(key, {
+        equity: lv.equityUsd,
+        available: lv.availableUsd,
+        pnl: lv.pnlUsd,
+      });
+    } else {
+      if (prev.available == null && lv.availableUsd != null) {
+        prev.available = lv.availableUsd;
+      }
+      if (prev.pnl == null && lv.pnlUsd != null) {
+        prev.pnl = lv.pnlUsd;
+      }
+    }
+  }
+  let equity = 0;
+  let available = 0;
+  let availableKnown = false;
+  let pnl = 0;
+  for (const g of groups.values()) {
+    equity += g.equity;
+    if (g.available != null) {
+      available += g.available;
+      availableKnown = true;
+    }
+    if (g.pnl != null) pnl += g.pnl;
+  }
+  return { equity, available, availableKnown, pnl, count: groups.size };
+}
 
 export default function AccountPage() {
   const accounts = useAccountStore((s) => s.accounts);
   const loading = useAccountStore((s) => s.loading);
+  const listError = useAccountStore((s) => s.listError);
   const fetchAll = useAccountStore((s) => s.fetchAll);
   const remove = useAccountStore((s) => s.remove);
+  const connect = useAccountStore((s) => s.connect);
+  const disconnect = useAccountStore((s) => s.disconnect);
   const live = useLiveStore((s) => s.live);
-  const setLive = useLiveStore((s) => s.setLive);
-  const removeLive = useLiveStore((s) => s.removeLive);
+  const { schemas } = useVenueSchemas();
+  const names = useVenueStore((s) => s.names);
+  const venueName = (id: string) => names[id] ?? id;
+  const syncable = useMemo(() => new Set((schemas ?? []).map((s) => s.id)), [schemas]);
 
   const modalOpen = useAccountUiStore((s) => s.modalOpen);
   const editing = useAccountUiStore((s) => s.editing);
+  const openAdd = useAccountUiStore((s) => s.openAdd);
   const openEdit = useAccountUiStore((s) => s.openEdit);
   const closeModal = useAccountUiStore((s) => s.close);
   const [pendingDelete, setPendingDelete] = useState<AccountView | null>(null);
-  const connectTried = useRef<Set<string>>(new Set());
+  const [busyById, setBusyById] = useState<Record<string, "connect" | "disconnect">>({});
+  const [refreshing, setRefreshing] = useState(false);
 
-  // Top overview: sum live equity / available / PnL across accounts.
-  // Hyperliquid and Entropy share one master-wallet pool (the backend
-  // aggregates perp + io + spot into the same snapshot for both), so
-  // accounts of those two exchanges with the same masked wallet address
-  // count once — never double. Every other exchange counts per account.
-  const summary = useMemo(() => {
-    const seen = new Set<string>();
-    let equity = 0;
-    let available = 0;
-    let pnl = 0;
-    let count = 0;
-    for (const a of accounts) {
-      const lv = live[a.id];
-      if (!lv) continue;
-      const key =
-        a.exchangeId === "hyperliquid" || a.exchangeId === "entropy"
-          ? `wallet:${a.maskedIdentifier}`
-          : `account:${a.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      equity += lv.equityUsd;
-      available += lv.availableUsd;
-      pnl += lv.pnlUsd;
-      count++;
+  const onRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await fetchAll();
+    } finally {
+      setRefreshing(false);
     }
-    return { equity, available, pnl, count };
-  }, [accounts, live]);
+  };
+
+  const register = useShellActions((s) => s.register);
+  const unregister = useShellActions((s) => s.unregister);
+  useLayoutEffect(() => {
+    register("account", {
+      left: (
+        <>
+          <Button onClick={openAdd}>添加账户</Button>
+          <RefreshButton onClick={() => void onRefresh()} loading={refreshing} />
+        </>
+      ),
+    });
+    return () => unregister("account");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [register, unregister, openAdd, refreshing]);
+
+  const summary = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
 
   useEffect(() => {
-    fetchAll();
+    void fetchAll();
   }, [fetchAll]);
 
-  // Hydrate live states, then auto-connect every supported account that has
-  // credentials and is not already live. Private keys are never involved:
-  // the backend only reads the public address / account index from the vault.
   useEffect(() => {
-    api
-      .listAccountLive()
-      .then((list) => list.forEach(setLive))
-      .catch(() => {});
-  }, [setLive]);
+    if (listError) toast.error(listError);
+  }, [listError]);
 
-  useEffect(() => {
-    for (const a of accounts) {
-      if (!SYNCABLE.has(a.exchangeId) || !a.credentialConfigured) continue;
-      if (live[a.id] || connectTried.current.has(a.id)) continue;
-      connectTried.current.add(a.id);
-      api
-        .connectAccount(a.id)
-        .then(setLive)
-        // Connect failures are logged to the console by the backend;
-        // nothing is shown here so the list never shifts.
-        .catch(() => {});
+  const onConnect = async (a: AccountView) => {
+    if (busyById[a.id]) return;
+    setBusyById((m) => ({ ...m, [a.id]: "connect" }));
+    try {
+      await connect(a.id);
+    } finally {
+      setBusyById((m) => {
+        const next = { ...m };
+        delete next[a.id];
+        return next;
+      });
     }
-  }, [accounts, live, setLive]);
+  };
 
-  return (
-    <div>
-      <div className="grid grid-cols-3 gap-3 mb-4">
-        <StatCard
-          title="总权益"
-          value={`$${fmt(summary.equity)}`}
-          sub={`已连接 ${summary.count} 个账户（按主钱包去重）`}
-          compact
-        />
-        <StatCard
-          title="可用权益"
-          value={`$${fmt(summary.available)}`}
-          sub="各所可用保证金合计"
-          compact
-        />
-        <StatCard
-          title="总盈亏"
-          value={`${summary.pnl > 0 ? "+" : ""}$${fmt(summary.pnl)}`}
-          tone={summary.pnl > 0 ? "profit" : summary.pnl < 0 ? "loss" : "default"}
-          sub="未实现盈亏合计"
-          compact
+  const onDisconnect = async (a: AccountView) => {
+    if (busyById[a.id]) return;
+    setBusyById((m) => ({ ...m, [a.id]: "disconnect" }));
+    try {
+      await disconnect(a.id);
+    } finally {
+      setBusyById((m) => {
+        const next = { ...m };
+        delete next[a.id];
+        return next;
+      });
+    }
+  };
+
+  const body =
+    loading && accounts.length === 0 ? (
+      <TableSkeleton rows={5} cols={HEADERS.length} colWidths={COL_WIDTHS} />
+    ) : listError && accounts.length === 0 ? (
+      <PageState error={`账户列表加载失败：${listError}`} onRetry={() => void fetchAll()} />
+    ) : accounts.length === 0 ? (
+      <PageState empty>
+        <div>
+          <div className="text-[13px] font-semibold text-ds-text-1">暂无账户</div>
+          <div className="mt-1">点击上方「添加账户」添加第一个账户，凭证只加密保存在本机。</div>
+        </div>
+      </PageState>
+    ) : (
+      <div>
+        <div className="grid grid-cols-3 gap-3 mb-4">
+          <StatCard
+            title="总权益"
+            value={fmtUsd(summary.equity)}
+            sub={`已连接 ${summary.count} 个账户（按主钱包去重）`}
+            compact
+          />
+          <StatCard
+            title="可用权益"
+            value={summary.availableKnown ? fmtUsd(summary.available) : "—"}
+            sub="各所可用保证金合计"
+            compact
+          />
+          <StatCard
+            title="总盈亏"
+            value={fmtUsd(summary.pnl, true)}
+            tone={summary.pnl > 0 ? "profit" : summary.pnl < 0 ? "loss" : "default"}
+            sub="未实现盈亏合计"
+            compact
+          />
+        </div>
+        <DataTable
+          headers={HEADERS}
+          minWidth={720}
+          colWidths={COL_WIDTHS}
+          colAligns={[...COL_ALIGNS]}
+        >
+          {accounts.map((a) => {
+            const lv = live[a.id];
+            const isSyncable = syncable.has(a.exchangeId);
+            const rowBusy = busyById[a.id];
+            const connecting = lv?.status === "connecting" || rowBusy === "connect";
+            const disconnecting = rowBusy === "disconnect";
+            return (
+              <tr
+                key={a.id}
+                className={trCls}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && e.target === e.currentTarget) {
+                    e.preventDefault();
+                    openEdit(a);
+                  }
+                }}
+              >
+                <td className={tdClsCompactLeft}>
+                  <Tooltip content={a.label}>
+                    <span className="block truncate">{a.label}</span>
+                  </Tooltip>
+                  {!a.credentialConfigured && (
+                    <span className="block text-xs text-ds-warn">未配置凭证</span>
+                  )}
+                </td>
+                <td className={`${tdClsCompactLeft} leading-tight`}>
+                  <span className="block">{venueName(a.exchangeId)}</span>
+                  <span className="block text-[11px] text-ds-text-3 num mt-0.5">
+                    M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
+                  </span>
+                </td>
+                <td className={tdClsCompact}>
+                  <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
+                    {lv ? (
+                      <Badge tone={STATUS_TONE[lv.status] ?? "neutral"}>
+                        {STATUS_LABEL[lv.status] ?? lv.status}
+                      </Badge>
+                    ) : (
+                      <Badge tone="neutral">{isSyncable ? "未连接" : "暂不支持"}</Badge>
+                    )}
+                    {lv && lv.status === "connected" && lv.latencyMs !== null && (
+                      <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
+                    )}
+                    {lv && lv.degraded && lv.status === "connected" && (
+                      <Badge tone="warn">降级</Badge>
+                    )}
+                  </div>
+                </td>
+                <td className={tdClsCompactRight}>
+                  {lv ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}
+                </td>
+                <td className={tdClsCompactRight}>
+                  {lv && lv.availableUsd != null ? (
+                    fmtUsd(lv.availableUsd)
+                  ) : (
+                    <span className="text-ds-text-3">—</span>
+                  )}
+                </td>
+                <td className="text-right px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-end gap-1">
+                    {connecting ? (
+                      <Button variant="secondary" size="sm" loading disabled>
+                        连接中
+                      </Button>
+                    ) : lv && lv.status === "connected" ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        loading={disconnecting}
+                        disabled={Boolean(rowBusy)}
+                        onClick={() => void onDisconnect(a)}
+                      >
+                        断开
+                      </Button>
+                    ) : isSyncable && a.credentialConfigured ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={Boolean(rowBusy)}
+                        onClick={() => void onConnect(a)}
+                      >
+                        连接
+                      </Button>
+                    ) : null}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={Boolean(rowBusy)}
+                      onClick={() => openEdit(a)}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={Boolean(rowBusy)}
+                      onClick={() => setPendingDelete(a)}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </DataTable>
+
+        <ConfirmDialog
+          open={pendingDelete !== null}
+          title="确认删除账户"
+          message={
+            pendingDelete && (
+              <>
+                确定要删除账户「{pendingDelete.label}」（{venueName(pendingDelete.exchangeId)}）吗？
+                该账户保存在本机 Vault 中的凭证将一并删除，此操作不可恢复。
+              </>
+            )
+          }
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={async () => {
+            if (!pendingDelete) return;
+            await disconnect(pendingDelete.id);
+            const ok = await remove(pendingDelete.id);
+            if (ok) setPendingDelete(null);
+          }}
         />
       </div>
-      {/* Account columns, strictly locked by percentage (sum 100%):
-          账户名 14% / 账户信息 22% / 交易所 14% / 权益 16% / 盈亏 12% /
-          操作 22%. table-fixed + w-full keeps the ratios at any window
-          size; min-w-700px is the floor, overflow-x-auto is the fallback. */}
-      <DataTable headers={HEADERS} minWidth={700} compact colWidths={["14%", "22%", "14%", "16%", "12%", "22%"]}>
-        {accounts.map((a) => {
-          const lv = live[a.id];
-          const syncable = SYNCABLE.has(a.exchangeId);
-          const tone = lv ? latencyTone(lv.latencyMs, lv.status) : "offline";
-          return (
-          <tr key={a.id} className={trCls}>
-            <td className={tdClsCompact}>
-              <span className="block truncate">{a.label}</span>
-            </td>
-            <td className={tdClsCompact}>
-              <div className="flex flex-col items-center gap-0.5 leading-tight w-full">
-                <span className="block w-full truncate text-xs text-ds-text-3 num">{a.maskedIdentifier}</span>
-                <Badge tone={a.credentialConfigured ? "configured" : "warn"}>
-                  {a.credentialConfigured ? "凭证已配置" : "未配置凭证"}
-                </Badge>
-                {lv && (
-                  <Badge tone={tone}>
-                    {STATUS_LABEL[lv.status] ?? lv.status}
-                    {lv.latencyMs !== null && lv.status === "connected"
-                      ? ` · ${lv.latencyMs}ms`
-                      : ""}
-                  </Badge>
-                )}
-              </div>
-            </td>
-            <td className={`${tdClsCompact} leading-tight`}>{getExchange(a.exchangeId).name}</td>
-            {lv ? (
-              <>
-                <td className={`${tdClsCompact} num`}>
-                  <div>${fmt(lv.equityUsd)} <span className="text-ds-text-3 text-xs">{lv.currency}</span></div>
-                  <div className="text-ds-text-3 text-xs">可用 ${fmt(lv.availableUsd)}</div>
-                </td>
-                <td className={`${tdClsCompact} num ${lv.pnlUsd > 0 ? "text-ds-up" : lv.pnlUsd < 0 ? "text-ds-down" : ""}`}>
-                  {lv.pnlUsd > 0 ? "+" : ""}${fmt(lv.pnlUsd)}
-                </td>
-              </>
-            ) : (
-              <>
-                <td className={`${tdClsCompact} text-ds-text-3`}>{syncable ? "未连接" : "本阶段不支持"}</td>
-                <td className={`${tdClsCompact} text-ds-text-3`}>—</td>
-              </>
-            )}
-            <td className="text-center px-2 py-1.5 text-[13px] text-ds-text-1 whitespace-nowrap">
-              <div className="flex items-center justify-center gap-1.5">
-                {syncable && a.credentialConfigured && !lv && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => api.connectAccount(a.id).then(setLive).catch(() => {})}
-                  >
-                    连接
-                  </Button>
-                )}
-                {lv && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      api
-                        .disconnectAccount(a.id)
-                        .then(() => removeLive(a.id))
-                        .catch(() => {})
-                    }
-                  >
-                    断开
-                  </Button>
-                )}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => openEdit(a)}
-                >
-                  编辑
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => setPendingDelete(a)}>
-                  删除
-                </Button>
-              </div>
-            </td>
-          </tr>
-          );
-        })}
-        {accounts.length === 0 && (
-          <tr className="border-t border-ds-line">
-            <td colSpan={HEADERS.length} className="text-center px-4 py-8 text-ds-text-3">
-              {loading ? "加载中…" : "暂无真实账户，点击上方「添加账户」创建。账户凭证只加密保存在本机。"}
-            </td>
-          </tr>
-        )}
-      </DataTable>
+    );
 
+  return (
+    <>
+      {body}
       <AccountModal open={modalOpen} editing={editing} onClose={closeModal} />
-
-      <ConfirmDialog
-        open={pendingDelete !== null}
-        title="确认删除账户"
-        message={
-          pendingDelete && (
-            <>
-              确定要删除账户「{pendingDelete.label}」（{getExchange(pendingDelete.exchangeId).name}）吗？
-              该账户保存在本机 Vault 中的凭证将一并删除，此操作不可恢复。
-            </>
-          )
-        }
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={async () => {
-          if (!pendingDelete) return;
-          await api.disconnectAccount(pendingDelete.id).catch(() => {});
-          removeLive(pendingDelete.id);
-          const ok = await remove(pendingDelete.id);
-          if (ok) {
-            // Clear the frontend pending-connect queue for this account so
-            // the auto-connect effect never retries a deleted account.
-            connectTried.current.delete(pendingDelete.id);
-            setPendingDelete(null);
-          }
-        }}
-      />
-    </div>
+    </>
   );
 }

@@ -1,161 +1,116 @@
 /**
- * DeSSS design tokens — three themes, one variable scheme.
+ * DeSSS design tokens — two themes, one variable scheme.
  *
- * Every color is an RGB channel triplet (no alpha baked in); Tailwind maps
- * them with `rgb(var(--ds-*) / <alpha-value>)`, so any token can be used
- * at any opacity (`bg-ds-accent-soft/10`, `border-ds-line/50`, ...).
+ * Dark (default): Hyperliquid-inspired deep obsidian teal (#0B1214 bg,
+ * #0F1A1D panel, #152429 elevated, #1E3137 borders) with signature
+ * mint-teal accent (#50D2C1) and balanced emerald/coral up/down.
  *
- * Theme is selected with `:root[data-theme="light" | "warm" | "dark"]`
- * (see src/store/useThemeStore.ts). Plain `:root` carries the dark values
- * as a fallback so the first paint is never unstyled.
- *
- * 90/10 rule: 90% of the UI is neutral bg / panel / text; the remaining
- * 10% is accent (primary actions, selected state, focus) and up/down
- * (PnL, book, direction badges). Status is always carried by text or a
- * +/- sign as well, never by color alone.
- *
- * `-soft` channels reuse the base hue and are used at low alpha
- * (e.g. selected-row / badge backgrounds). `-contrast` is the text color
- * on a filled surface of that hue. `--ds-overlay` is the modal scrim.
+ * Warm: low-glare aged Xuan-paper (#E4DCCB bg, #ECE5D6 panel,
+ * #DFD6C3 elevated) with warm parchment borders and sepia ink text.
  */
 
-/* ---- Fallback: dark (also the value before the store applies) ---- */
 :root {
-  --ds-bg: 11 15 20;
-  --ds-bg-2: 16 22 30;
-  --ds-panel: 17 24 34;
-  --ds-panel-2: 23 32 44;
-  --ds-line: 34 48 63;
-  --ds-line-strong: 49 66 83;
-  --ds-text-1: 232 238 246;
-  --ds-text-2: 159 174 190;
-  --ds-text-3: 108 122 138;
-  --ds-accent: 91 141 239;
-  --ds-accent-hover: 122 165 245;
-  --ds-accent-soft: 91 141 239;
-  --ds-accent-contrast: 255 255 255;
-  --ds-up: 46 211 160;
-  --ds-up-hover: 74 223 178;
-  --ds-up-soft: 46 211 160;
-  --ds-up-contrast: 5 46 34;
-  --ds-down: 255 107 107;
-  --ds-down-hover: 255 133 133;
-  --ds-down-soft: 255 107 107;
-  --ds-down-contrast: 42 10 10;
-  --ds-warn: 245 181 68;
-  --ds-warn-hover: 247 194 100;
-  --ds-warn-soft: 245 181 68;
-  --ds-warn-contrast: 46 32 4;
-  --ds-info: 86 199 216;
-  --ds-info-hover: 116 211 224;
-  --ds-info-soft: 86 199 216;
-  --ds-info-contrast: 4 42 48;
-  --ds-overlay: 0 0 0;
-  --ds-ring: 91 141 239;
-  --ds-shadow-card: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 12px rgb(0 0 0 / 0.35);
+  --preview-warm-bg: 228 220 203;
+  --preview-warm-panel: 236 229 214;
+  --preview-warm-accent: 140 90 38;
+  --preview-dark-bg: 11 18 20;
+  --preview-dark-panel: 15 26 29;
+  --preview-dark-accent: 80 210 193;
+
+  /* ---- Sharp Fintech Radius Scale ---- */
+  --ds-radius-xs: 4px;
+  --ds-radius-sm: 6px;
+  --ds-radius-md: 8px;
+  --ds-radius-pill: 9999px;
+
+  /* ---- Motion & Easing ---- */
+  --ds-dur-press: 100ms;
+  --ds-dur-fast: 140ms;
+  --ds-dur-normal: 180ms;
+  --ds-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* ---- Z-Index Scale ---- */
+  --ds-z-sticky: 10;
+  --ds-z-drawer: 30;
+  --ds-z-modal: 40;
+  --ds-z-popover: 50;
+  --ds-z-toast: 60;
+  --ds-z-tooltip: 70;
 }
 
-:root[data-theme="light"] {
-  --ds-bg: 244 246 249;
-  --ds-bg-2: 238 242 247;
-  --ds-panel: 255 255 255;
-  --ds-panel-2: 247 249 252;
-  --ds-line: 220 227 236;
-  --ds-line-strong: 198 208 221;
-  --ds-text-1: 16 24 40;
-  --ds-text-2: 71 84 103;
-  --ds-text-3: 122 134 153;
-  --ds-accent: 46 95 232;
-  --ds-accent-hover: 37 79 209;
-  --ds-accent-soft: 46 95 232;
-  --ds-accent-contrast: 255 255 255;
-  --ds-up: 8 127 91;
-  --ds-up-hover: 6 107 76;
-  --ds-up-soft: 8 127 91;
-  --ds-up-contrast: 255 255 255;
-  --ds-down: 201 42 31;
-  --ds-down-hover: 169 35 24;
-  --ds-down-soft: 201 42 31;
-  --ds-down-contrast: 255 255 255;
-  --ds-warn: 181 71 8;
-  --ds-warn-hover: 150 64 10;
-  --ds-warn-soft: 181 71 8;
-  --ds-warn-contrast: 255 255 255;
-  --ds-info: 14 112 144;
-  --ds-info-hover: 11 92 118;
-  --ds-info-soft: 14 112 144;
-  --ds-info-contrast: 255 255 255;
-  --ds-overlay: 16 24 40;
-  --ds-ring: 46 95 232;
-  --ds-shadow-card: 0 1px 2px rgb(16 24 40 / 0.05), 0 1px 3px rgb(16 24 40 / 0.08);
-}
-
-:root[data-theme="warm"] {
-  --ds-bg: 245 240 230;
-  --ds-bg-2: 239 232 218;
-  --ds-panel: 255 252 245;
-  --ds-panel-2: 246 240 227;
-  --ds-line: 226 214 194;
-  --ds-line-strong: 205 189 164;
-  --ds-text-1: 42 33 24;
-  --ds-text-2: 106 89 71;
-  --ds-text-3: 153 136 114;
-  --ds-accent: 140 90 43;
-  --ds-accent-hover: 117 74 34;
-  --ds-accent-soft: 140 90 43;
-  --ds-accent-contrast: 255 255 255;
-  --ds-up: 46 125 79;
-  --ds-up-hover: 37 104 64;
-  --ds-up-soft: 46 125 79;
-  --ds-up-contrast: 255 255 255;
-  --ds-down: 178 58 46;
-  --ds-down-hover: 150 46 36;
-  --ds-down-soft: 178 58 46;
-  --ds-down-contrast: 255 255 255;
-  --ds-warn: 152 106 18;
-  --ds-warn-hover: 126 87 15;
-  --ds-warn-soft: 152 106 18;
-  --ds-warn-contrast: 255 255 255;
-  --ds-info: 20 108 99;
-  --ds-info-hover: 15 87 77;
-  --ds-info-soft: 20 108 99;
-  --ds-info-contrast: 255 255 255;
-  --ds-overlay: 42 33 24;
-  --ds-ring: 140 90 43;
-  --ds-shadow-card: 0 1px 2px rgb(42 33 24 / 0.06), 0 1px 3px rgb(42 33 24 / 0.09);
-}
-
+/* ---- Default / Dark theme (Hyperliquid style) ---- */
+:root,
 :root[data-theme="dark"] {
-  --ds-bg: 11 15 20;
-  --ds-bg-2: 16 22 30;
-  --ds-panel: 17 24 34;
-  --ds-panel-2: 23 32 44;
-  --ds-line: 34 48 63;
-  --ds-line-strong: 49 66 83;
-  --ds-text-1: 232 238 246;
-  --ds-text-2: 159 174 190;
-  --ds-text-3: 108 122 138;
-  --ds-accent: 91 141 239;
-  --ds-accent-hover: 122 165 245;
-  --ds-accent-soft: 91 141 239;
-  --ds-accent-contrast: 255 255 255;
-  --ds-up: 46 211 160;
-  --ds-up-hover: 74 223 178;
-  --ds-up-soft: 46 211 160;
-  --ds-up-contrast: 5 46 34;
-  --ds-down: 255 107 107;
-  --ds-down-hover: 255 133 133;
-  --ds-down-soft: 255 107 107;
-  --ds-down-contrast: 42 10 10;
-  --ds-warn: 245 181 68;
-  --ds-warn-hover: 247 194 100;
-  --ds-warn-soft: 245 181 68;
-  --ds-warn-contrast: 46 32 4;
-  --ds-info: 86 199 216;
-  --ds-info-hover: 116 211 224;
-  --ds-info-soft: 86 199 216;
-  --ds-info-contrast: 4 42 48;
+  --ds-bg: 11 18 20;
+  --ds-bg-2: 13 22 25;
+  --ds-panel: 15 26 29;
+  --ds-panel-2: 21 36 41;
+  --ds-line: 30 49 55;
+  --ds-line-strong: 43 70 79;
+  --ds-control-line: 60 92 102;
+  --ds-text-1: 234 244 242;
+  --ds-text-2: 148 176 172;
+  --ds-text-3: 101 128 125;
+  --ds-accent: 80 210 193;
+  --ds-accent-hover: 122 232 218;
+  --ds-accent-soft: 80 210 193;
+  --ds-accent-contrast: 10 22 21;
+  --ds-up: 32 178 134;
+  --ds-up-soft: 32 178 134;
+  --ds-down: 234 94 108;
+  --ds-down-hover: 242 120 132;
+  --ds-down-soft: 234 94 108;
+  --ds-down-contrast: 42 12 16;
+  --ds-warn: 227 179 83;
+  --ds-warn-soft: 227 179 83;
+  --ds-info: 86 188 212;
+  --ds-info-soft: 86 188 212;
   --ds-overlay: 0 0 0;
-  --ds-ring: 91 141 239;
-  --ds-shadow-card: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 12px rgb(0 0 0 / 0.35);
+  --ds-focus-ring: 80 210 193;
+  --ds-hover: 20 34 39;
+  --ds-hover-strong: 27 45 52;
+  --ds-active: 34 56 64;
+  --ds-text-disabled: 78 102 100;
+  --ds-bg-disabled: 18 30 34;
+  --ds-shadow-card: none;
+  --ds-shadow-popover: 0 8px 24px -4px rgb(0 0 0 / 0.50), 0 2px 6px -1px rgb(0 0 0 / 0.34);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(0 0 0 / 0.70), 0 4px 12px -2px rgb(0 0 0 / 0.40);
+}
+
+/* ---- Aged Xuan-paper warm theme ---- */
+:root[data-theme="warm"] {
+  --ds-bg: 228 220 203;
+  --ds-bg-2: 219 210 191;
+  --ds-panel: 236 229 214;
+  --ds-panel-2: 223 214 195;
+  --ds-line: 199 188 164;
+  --ds-line-strong: 176 162 134;
+  --ds-control-line: 142 126 98;
+  --ds-text-1: 44 36 27;
+  --ds-text-2: 90 77 61;
+  --ds-text-3: 123 108 87;
+  --ds-accent: 140 90 38;
+  --ds-accent-hover: 116 74 30;
+  --ds-accent-soft: 140 90 38;
+  --ds-accent-contrast: 248 244 236;
+  --ds-up: 38 110 73;
+  --ds-up-soft: 38 110 73;
+  --ds-down: 168 62 54;
+  --ds-down-hover: 142 50 43;
+  --ds-down-soft: 168 62 54;
+  --ds-down-contrast: 248 244 236;
+  --ds-warn: 148 102 21;
+  --ds-warn-soft: 148 102 21;
+  --ds-info: 36 102 98;
+  --ds-info-soft: 36 102 98;
+  --ds-overlay: 44 36 27;
+  --ds-focus-ring: 140 90 38;
+  --ds-hover: 227 218 199;
+  --ds-hover-strong: 218 208 187;
+  --ds-active: 208 197 174;
+  --ds-text-disabled: 152 138 114;
+  --ds-bg-disabled: 220 211 193;
+  --ds-shadow-card: 0 1px 2px rgb(44 36 27 / 0.06);
+  --ds-shadow-popover: 0 8px 24px -4px rgb(44 36 27 / 0.16), 0 2px 6px -1px rgb(44 36 27 / 0.09);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(44 36 27 / 0.24), 0 4px 12px -2px rgb(44 36 27 / 0.12);
 }

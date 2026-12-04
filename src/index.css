@@ -4,6 +4,14 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="warm"] {
+  color-scheme: light;
+}
+
 html,
 body,
 #root {
@@ -14,31 +22,85 @@ body {
   margin: 0;
   background: rgb(var(--ds-bg));
   color: rgb(var(--ds-text-1));
-  /* System UI font stack, no bundled fonts. */
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  /* Type scale: top-bar title 18px / section title 13px semibold /
-     body & tables 13px / helper & table headers 12px / badges & timestamps 11px. */
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.5;
+  caret-color: rgb(var(--ds-accent));
+  text-underline-offset: 3px;
   -webkit-font-smoothing: antialiased;
 }
 
-/* All numeric readouts (amounts, prices, quantities, latency) use the
-   system monospace stack + tabular figures so live updates never jitter
-   horizontally. */
+::selection {
+  background: rgb(var(--ds-accent) / 0.28);
+  color: rgb(var(--ds-text-1));
+}
+
+.sw-warm-panel { background: rgb(var(--preview-warm-panel)); }
+.sw-warm-bg { background: rgb(var(--preview-warm-bg)); }
+.sw-dark-panel { background: rgb(var(--preview-dark-panel)); }
+.sw-dark-bg { background: rgb(var(--preview-dark-bg)); }
+
+/* Tabular monospace strictly for numeric cells/readouts — never Chinese prose. */
 .num {
   font-variant-numeric: tabular-nums;
   font-family: "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
 }
 
-/* Slim scrollbars that follow the current theme. */
+/* Remove browser default up/down spin arrows on number inputs. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* Unified standard + WebKit scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ds-text-3) / 0.35) transparent;
+}
 *::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgb(var(--ds-text-3) / 0.45);
+  background: rgb(var(--ds-text-3) / 0.32);
   border-radius: 4px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ds-text-3) / 0.55);
 }
 *::-webkit-scrollbar-track {
   background: transparent;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Unified keyboard focus ring utility (keyboard focus-visible only). */
+.ds-focus-ring:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgb(var(--ds-panel)), 0 0 0 4px rgb(var(--ds-focus-ring) / 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="dark"] {
+    --ds-line: 72 84 104;
+    --ds-control-line: 118 134 156;
+  }
 }

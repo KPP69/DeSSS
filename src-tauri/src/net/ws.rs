@@ -119,13 +119,30 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
         return Err(format!("不支持的行情地址：{url}"));
     };
     let hostport = rest.split(['/', '?']).next().unwrap_or("");
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| format!("行情地址端口无效：{url}"))?,
-        ),
-        None => (hostport.to_string(), if tls { 443 } else { 80 }),
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{url}"))?;
+        let p = if let Some(port_str) = tail.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("行情地址端口无效：{url}"))?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(format!("行情地址无效：{url}"));
+        };
+        (h.to_string(), p)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| format!("行情地址端口无效：{url}"))?,
+            ),
+            None => (hostport.to_string(), default_port),
+        }
     };
     if host.is_empty() {
         return Err(format!("行情地址无效：{url}"));
@@ -165,7 +182,8 @@ async fn connect_via_proxy(
     if status.is_empty() {
         return Err("代理关闭了 CONNECT 连接".to_string());
     }
-    if !status.contains(" 200 ") {
+    let status_code = status.split_whitespace().nth(1);
+    if status_code != Some("200") {
         return Err(format!("代理拒绝 CONNECT：{}", status.trim()));
     }
     loop {
@@ -187,6 +205,7 @@ async fn connect_via_proxy(
 static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
     std::sync::OnceLock::new();
 
+#[allow(deprecated)]
 fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     CRYPTO_PROVIDER
         .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
@@ -212,7 +231,11 @@ fn tls_roots() -> rustls::RootCertStore {
     let mut store = rustls::RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[cfg(test)]
-    for r in TEST_TLS_ROOTS.lock().unwrap().iter() {
+    for r in TEST_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         let _ = store.add(r.clone());
     }
     store
@@ -229,14 +252,34 @@ static TEST_TLS_ROOTS: std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'s
 /// mid-handshake (the parallel `cargo test` flake).
 #[cfg(test)]
 pub fn set_test_tls_roots(roots: Vec<rustls::pki_types::CertificateDer<'static>>) {
-    TEST_TLS_ROOTS.lock().unwrap().extend(roots);
+    TEST_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(roots);
+}
+
+#[cfg(not(test))]
+static TLS_CLIENT_CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+    std::sync::OnceLock::new();
+
+fn shared_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    #[cfg(not(test))]
+    {
+        TLS_CLIENT_CONFIG
+            .get_or_init(|| std::sync::Arc::new(tls_client_config()))
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(tls_client_config())
+    }
 }
 
 async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     host: &str,
 ) -> Result<tokio_rustls::client::TlsStream<S>, String> {
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_client_config()));
+    let connector = tokio_rustls::TlsConnector::from(shared_tls_config());
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("行情地址无效 {host}：{e}"))?;
     connector

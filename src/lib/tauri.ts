@@ -1,31 +1,162 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppInfo, AccountView, CredentialMap, OrderBook, AccountLive, LogEntry, RuntimeSnapshot, ProxyState, MarketInfo, CatalogRefresh } from "./types";
+import type {
+  AppInfo,
+  AccountView,
+  CredentialMap,
+  OrderBook,
+  AccountLive,
+  LogEntry,
+  RuntimeSnapshot,
+  ProxyState,
+  MarketInfo,
+  CatalogRefresh,
+  QuoteVenueResult,
+  CatalogStatus,
+  CommonSymbolRank,
+  OrderInfo,
+  TradeInfo,
+  VenueSchema,
+  StrategyView,
+  StrategyInstance,
+  StrategyRecord,
+  SaveStrategyInput,
+  SaveStrategyResult,
+  PremiumAnalysis,
+} from "./types";
+
+const FIELD_NAMES: Record<string, string> = {
+  accountId: "账户",
+  orderId: "订单号",
+  clientOrderId: "客户端订单号",
+  orderType: "订单类型",
+  exchangeId: "交易所",
+  symbol: "交易对",
+  quantity: "数量",
+  price: "价格",
+  side: "方向",
+};
+
+function describeInvokeError(command: string, err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const missing = msg.match(/missing field `?([A-Za-z0-9_]+)`?/);
+  if (msg.includes("invalid args input for command") && missing) {
+    const field = missing[1];
+    const label = FIELD_NAMES[field] ?? field;
+    return `调用 ${command} 的参数不完整：缺少「${label}」（${field}）。请重试；如果一直出现，请把这条提示发给开发者`;
+  }
+  if (msg.includes("invalid args input for command")) {
+    return `调用 ${command} 的参数不正确，可能是前后端字段不一致。请重试；如果一直出现，请把这条提示发给开发者`;
+  }
+  const unknown = msg.match(/unknown field `?([A-Za-z0-9_]+)`?/);
+  if (unknown) {
+    return `调用 ${command} 时传了后端不认识的字段 ${unknown[1]}，请更新到最新版本后重试`;
+  }
+  if (msg.includes("command not found")) {
+    return `命令 ${command} 不存在，请更新到最新版本后重试`;
+  }
+  return msg;
+}
+
+async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await tauriInvoke<T>(command, args);
+  } catch (e) {
+    throw new Error(describeInvokeError(command, e));
+  }
+}
 
 export const api = {
   getAppInfo: () => invoke<AppInfo>("get_app_info"),
   getRuntimeSnapshot: () => invoke<RuntimeSnapshot>("get_runtime_snapshot"),
   getProxy: () => invoke<ProxyState>("get_proxy"),
   setProxy: (url: string) => invoke<ProxyState>("set_proxy", { url }),
-  // Market catalog (phase 4): bulk specs + prices + funding for all six
-  // exchanges, searched on demand (empty query returns nothing).
-  // A search fetches only the checked exchanges whose cache is older
-  // than 30s; the refresh button forces a refetch of the checked ones.
+  getVenueSchemas: () => invoke<VenueSchema[]>("get_venue_schemas"),
+
+  // Market catalog & streaming
   searchMarketInfo: (query: string, exchangeIds: string[]) =>
     invoke<MarketInfo[]>("search_market_info", { query, exchangeIds }),
+  rankCommonSymbols: (exchangeA: string, exchangeB: string, kind: string) =>
+    invoke<CommonSymbolRank[]>("rank_common_symbols", { exchangeA, exchangeB, kind }),
   refreshMarketCatalog: (exchangeIds: string[]) =>
     invoke<CatalogRefresh>("refresh_market_catalog", { exchangeIds }),
-  // Account center (phase 2). Credentials go to the Rust vault exactly once;
-  // nothing secret is ever returned.
+  refreshQuotes: (exchangeIds: string[], force: boolean) =>
+    invoke<QuoteVenueResult[]>("refresh_quotes", { exchangeIds, force }),
+  getCatalogStatus: () => invoke<CatalogStatus>("get_catalog_status"),
+  setStreamSymbols: (keys: { exchangeId: string; symbol: string }[]) =>
+    invoke<void>("set_stream_symbols", { keys }),
+
+  // Orders & fills
+  placeOrder: (input: {
+    accountId: string;
+    symbol: string;
+    side: string;
+    orderType: string;
+    quantity: number;
+    price: number;
+    reduceOnly?: boolean;
+    triggerPx?: number;
+    tpsl?: "tp" | "sl";
+    isMarket?: boolean;
+    triggerIsMarket?: boolean;
+  }) => invoke<OrderInfo>("place_order", { input }),
+  closeStrategyPositions: (strategyId: string) =>
+    invoke<string>("close_strategy_positions", { strategyId }),
+  cancelOrder: (accountId: string, orderId: string, symbol: string) =>
+    invoke<OrderInfo>("cancel_order", { accountId, orderId, symbol }),
+  listOpenOrders: (accountId: string) =>
+    invoke<OrderInfo[]>("list_open_orders", { accountId }),
+  listOrderRecords: () => invoke<OrderInfo[]>("list_order_records"),
+  listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
+
+  // Strategies
+  listStrategies: () => invoke<StrategyView[]>("list_strategies"),
+  listStrategyRecords: (limit?: number) =>
+    invoke<StrategyRecord[]>("list_strategy_records", limit != null ? { limit } : {}),
+  saveStrategy: (input: SaveStrategyInput) =>
+    invoke<SaveStrategyResult>("save_strategy", { input }),
+  setStrategyEnabled: (id: string, enabled: boolean) =>
+    invoke<StrategyInstance>("set_strategy_enabled", { id, enabled }),
+  deleteStrategy: (id: string) =>
+    invoke<StrategyInstance>("delete_strategy", { id }),
+  disableAllStrategies: () => invoke<number>("disable_all_strategies"),
+  analyzePremium: (pairKey: string, hours: number, feesBps: number) =>
+    invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
+
+  // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),
-  createAccount: (label: string, exchangeId: string, credentials: CredentialMap) =>
-    invoke<AccountView>("create_account", { label, exchangeId, credentials }),
-  updateAccount: (id: string, label: string, exchangeId: string, credentials: CredentialMap | null) =>
-    invoke<AccountView>("update_account", { id, label, exchangeId, credentials }),
+  createAccount: (
+    label: string,
+    exchangeId: string,
+    credentials: CredentialMap,
+    makerFeePct?: number,
+    takerFeePct?: number,
+  ) =>
+    invoke<AccountView>("create_account", {
+      label,
+      exchangeId,
+      credentials,
+      makerFeePct,
+      takerFeePct,
+    }),
+  updateAccount: (
+    id: string,
+    label: string,
+    exchangeId: string,
+    credentials: CredentialMap | null,
+    makerFeePct?: number,
+    takerFeePct?: number,
+  ) =>
+    invoke<AccountView>("update_account", {
+      id,
+      label,
+      exchangeId,
+      credentials,
+      makerFeePct,
+      takerFeePct,
+    }),
   deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
   getVaultStatus: () => invoke<string | null>("get_vault_status"),
-  // Real read-only exchange sync (phase 3). The backend reads the address /
-  // account index from the vault; private keys are never used or returned.
   connectAccount: (id: string) => invoke<AccountLive>("connect_account", { id }),
   disconnectAccount: (id: string) => invoke<void>("disconnect_account", { id }),
   listAccountLive: () => invoke<AccountLive[]>("list_account_live"),
@@ -34,8 +165,14 @@ export const api = {
 export function onBook(cb: (b: OrderBook) => void): Promise<UnlistenFn> {
   return listen<OrderBook>("market://book", (e) => cb(e.payload));
 }
+export function onCatalogUpdated(cb: () => void): Promise<UnlistenFn> {
+  return listen("catalog://updated", () => cb());
+}
 export function onAccountLive(cb: (a: AccountLive) => void): Promise<UnlistenFn> {
   return listen<AccountLive>("account://live", (e) => cb(e.payload));
+}
+export function onOrderUpdate(cb: (o: OrderInfo) => void): Promise<UnlistenFn> {
+  return listen<OrderInfo>("order://update", (e) => cb(e.payload));
 }
 export function onLog(cb: (l: LogEntry) => void): Promise<UnlistenFn> {
   return listen<LogEntry>("app://log", (e) => cb(e.payload));

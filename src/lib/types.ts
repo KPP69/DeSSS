@@ -1,6 +1,4 @@
-export type Position = { adapterId: string; accountId: string; symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 export type AppInfo = { name: string; version: string; dataDir: string; dbPath: string; portable: boolean };
-export type LegBinding = { legId: string; adapterId: string; accountId: string; symbol: string; ratio: number; side: string; enabled: boolean };
 
 /** Account metadata as returned by the Rust backend. Never contains secrets. */
 export type AccountView = {
@@ -12,10 +10,45 @@ export type AccountView = {
   updatedAt: number;
   status: string;
   credentialConfigured: boolean;
+  makerFeePct: number;
+  takerFeePct: number;
 };
 
-/** Credential values keyed by the field keys defined in lib/exchanges.ts. */
+/** Credential values keyed by the field keys of the backend venue
+ * schemas (`get_venue_schemas`); the frontend holds no field table. */
 export type CredentialMap = Record<string, string | number>;
+
+/** One credential field as the backend venue schema defines it
+ * (Phase 2, I10). The account form renders exactly this. */
+export type VenueSchemaField = {
+  key: string;
+  label: string;
+  kind: "text" | "password" | "number";
+  required: boolean;
+  min?: number;
+  max?: number;
+  forbidden?: number[];
+  hint?: string;
+};
+
+/** Per-venue runtime capabilities reported by `get_venue_schemas`. */
+export type VenueCapabilities = {
+  trading: boolean;
+  triggerOrders: boolean;
+  accountWs: boolean;
+  setLeverage?: boolean;
+};
+
+/** One venue's form definition from `get_venue_schemas`. */
+export type VenueSchema = {
+  id: string;
+  name: string;
+  note?: string;
+  /** Whether the venue can take orders (legacy flag; prefer `capabilities.trading`). */
+  supportsTrading: boolean;
+  capabilities?: VenueCapabilities;
+  fields: VenueSchemaField[];
+};
 
 /** One price level of an order book: [price, quantity]. */
 export type PriceLevel = [number, number];
@@ -46,11 +79,18 @@ export type AccountLive = {
   status: string;
   latencyMs: number | null;
   equityUsd: number;
-  availableUsd: number;
-  pnlUsd: number;
+  /** Free margin, or null when the venue does not report it — never a fake 0. */
+  availableUsd: number | null;
+  pnlUsd: number | null;
   currency: string;
   positions: LivePosition[];
   error: string | null;
+  /** "ws" | "rest" — where this snapshot came from (Phase 3.3) */
+  source: "ws" | "rest";
+  /** true while the account WS is down or silent: REST fallback (Phase 3.3) */
+  degraded: boolean;
+  /** Shared wallet identifier for cross-venue equity deduplication (e.g. HL + Entropy). */
+  walletKey?: string | null;
   ts: number;
 };
 
@@ -81,8 +121,276 @@ export type MarketInfo = {
   nextFundingTime: number | null;
   volume24hUsd: number | null;
   openInterestUsd: number | null;
+  change24h: number | null;
+  /** When the quote fields were last written, unix ms (PR-B1); null
+   * until the first bulk or quote refresh (e.g. after a restart). */
+  quoteAt: number | null;
   updatedAt: number;
 };
 
 /** Result of a manual catalog refresh: cached rows + refresh timestamp. */
 export type CatalogRefresh = { count: number; updatedAt: number };
+
+/** Per-venue result of a batch quote refresh (PR-B1). */
+export type QuoteVenueResult = { exchangeId: string; ok: boolean; rows: number; error: string | null };
+
+/** Per-venue catalog status (PR-0.3): row count, newest row time, last error. */
+export type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
+export type CatalogStatus = { venues: VenueCatalogStatus[]; logDir: string; dataDir: string };
+
+/** Ranked common symbol across two exchanges (`rank_common_symbols`). */
+export type CommonSymbolRank = {
+  baseSymbol: string;
+  symbolA: string;
+  symbolB: string;
+  spreadBps: number;
+  maxLeverageA: number | null;
+  maxLeverageB: number | null;
+  maxLeverage: number | null;
+  priceA: number | null;
+  priceB: number | null;
+  volume24hUsd: number;
+};
+
+/** Canonical order status (snake_case wire names). */
+export type OrderStatus =
+  | "pending"
+  | "submitted"
+  | "open"
+  | "partially_filled"
+  | "filled"
+  | "rejected"
+  | "canceled"
+  | "expired"
+  | "failed"
+  | "unresolved";
+
+/** Canonical order record (phase 5A §3/§4). */
+export type OrderInfo = {
+  orderId: string;
+  clientOrderId: string;
+  exchangeId: string;
+  accountId: string;
+  symbol: string;
+  side: string;
+  orderType: string;
+  status: OrderStatus;
+  price: number | null;
+  quantity: number;
+  filledQuantity: number;
+  remainingQuantity: number;
+  averageFillPrice: number | null;
+  error: string | null;
+  /** Trigger price for TP/SL orders, null otherwise. */
+  triggerPx: number | null;
+  /** Trigger purpose: "tp" | "sl", null for non-trigger orders. */
+  tpsl: string | null;
+  /** Where the order came from: "manual", or "strategy:<id>". */
+  origin: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** One fill of an order. */
+export type TradeInfo = {
+  tradeId: string;
+  exchangeId: string;
+  orderId: string;
+  clientOrderId: string;
+  accountId: string;
+  symbol: string;
+  side: string;
+  price: number;
+  quantity: number;
+  fee: number | null;
+  feeCurrency: string | null;
+  timestamp: number;
+};
+
+/** Spread strategy (Phase 3.1): one leg = one account row. HL main
+ * and Entropy are two rows of the same wallet. */
+export type LegRef = { accountId: string; exchangeId: string; symbol: string };
+
+/** One leg of the strategy form (editable; same shape as LegRef). */
+export type LegForm = { exchangeId: string; accountId: string; symbol: string };
+
+/** Mean-reversion spread parameters (all bps unless noted). */
+export type SpreadParams = {
+  midlineBps: number;
+  upperBps: number;
+  lowerBps: number;
+  persistSec: number;
+  takeFraction: number;
+  /** Legacy per-order notional cap (migration source only). */
+  maxNotionalUsd: number;
+  feeBpsA: number;
+  feeBpsB: number;
+
+  /** Margin per leg, USD (one pair). Shared by both kinds. */
+  marginPerLegUsd: number;
+  leverageA: number;
+  leverageB: number;
+  /** How many pairs may be open at once (>= 1). */
+  pairs: number;
+
+  /** Auto-disable this strategy after N consecutive order failures (0 = off). */
+  maxConsecutiveFailures?: number;
+  /** Advanced mean-reversion parameters (optional, backend defaults apply). */
+  inventoryScaleBps?: number;
+  inventoryFloorFrac?: number;
+  legSlippageBps?: number;
+  hedgeSlippageBps?: number;
+  cooldownSec?: number;
+};
+
+/** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
+export type InstantParams = {
+  sizeBase: number;
+  maxPositionBase: number;
+  enterBps: number;
+  feeMakerBps: number;
+  feeTakerBps: number;
+  fillTimeoutMs: number;
+  slippageBps: number;
+  /** Advanced instant-spread parameters (optional, backend defaults apply). */
+  longThresholdBps?: number;
+  shortThresholdBps?: number;
+  cooldownSec?: number;
+  hedgeSlippageBps?: number;
+};
+
+/** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
+export const DEFAULT_PARAMS: SpreadParams = {
+  midlineBps: 0,
+  upperBps: 4,
+  lowerBps: 4,
+  persistSec: 0.3,
+  takeFraction: 0.5,
+  maxNotionalUsd: 5000,
+  feeBpsA: 0,
+  feeBpsB: 0,
+
+  marginPerLegUsd: 100,
+  leverageA: 1,
+  leverageB: 1,
+  pairs: 1,
+
+  maxConsecutiveFailures: 3,
+  inventoryScaleBps: 10,
+  inventoryFloorFrac: 0.5,
+  legSlippageBps: 50,
+  hedgeSlippageBps: 20,
+  cooldownSec: 0,
+};
+
+export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
+
+/** Instant-spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
+export const DEFAULT_INSTANT_PARAMS: InstantParams = {
+  sizeBase: 0,
+  maxPositionBase: 0,
+  enterBps: 10,
+  feeMakerBps: 3,
+  feeTakerBps: 3,
+  fillTimeoutMs: 1500,
+  slippageBps: 50,
+  longThresholdBps: 0,
+  shortThresholdBps: 0,
+  cooldownSec: 0,
+  hedgeSlippageBps: 20,
+};
+
+export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
+
+/** Native wire symbol for a display name (Entropy carries the io: prefix). */
+export const toNativeSymbol = (exchangeId: string, display: string) =>
+  exchangeId === "entropy" ? `io:${display}` : display;
+
+export type StrategyInstance = {
+  id: string;
+  kind: string;
+  mode?: "manual" | "auto";
+  activeSymbol?: string | null;
+  legA: LegRef;
+  legB: LegRef;
+  params: SpreadParams;
+  /** Instant-spread parameters (only when kind is "spread_instant"). */
+  instantParams?: InstantParams | null;
+  enabled: boolean;
+  /** Record-only (calibration): sample the books, never order. */
+  recordOnly: boolean;
+  createdAt: number;
+};
+
+/** One instance plus its live view state (Phase 3.1, commit 2). */
+export type StrategyView = StrategyInstance & {
+  lastEvalMs: number | null;
+  lastError: string | null;
+  ordersPlaced: number;
+};
+
+export type SaveStrategyInput = {
+  id?: string | null;
+  kind: string;
+  mode?: "manual" | "auto";
+  legA: LegRef;
+  legB: LegRef;
+  params: SpreadParams;
+  /** Required when kind is "spread_instant". */
+  instantParams?: InstantParams | null;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type TriggerTier = { bandwidth: number; perDay: number };
+
+/** Completed strategy round record (`list_strategy_records`). */
+export type StrategyRecord = {
+  id: string;
+  strategyId: string;
+  strategyKind: string;
+  symbol: string;
+  exchangeA: string;
+  exchangeB: string;
+  openedAt: number;
+  closedAt: number;
+  notionalUsd: number;
+  feeUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  closeReason: string;
+};
+
+/** Mean-reversion calibration result (analyze_premium). */
+export type PremiumAnalysis = {
+  minutes: number;
+  samples: number;
+  midline: number;
+  upper: number;
+  lower: number;
+  triggerPerDay: TriggerTier[];
+  warnings: string[];
+};
+
+export type SaveStrategyResult = { instance: StrategyInstance; warning: string | null };
+
+/** The form values a strategy save needs. */
+export type StrategyFormValues = {
+  id: string | null;
+  kind: string;
+  mode: "manual" | "auto";
+  legA: LegForm;
+  legB: LegForm;
+  params: Record<keyof SpreadParams, string>;
+  instantParams: Record<keyof InstantParams, string>;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+/** What a strategy save returns: the field errors, or the backend
+ * warning (null when the save is clean), or null when the API call
+ * itself failed. */
+export type SaveOutcome =
+  | { ok: true; warning: string | null }
+  | { ok: false; errors: Record<string, string> }
+  | null;

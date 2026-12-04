@@ -1,19 +1,30 @@
 import { create } from "zustand";
 
-/** Data page view: which half of the page is shown. */
-export type DataView = "search" | "signals";
-
 /**
- * Data page view state lives here (not in DataPage) so the AppShell
- * toolbar owns the view toggle, like the account page's "添加账户"
- * button in the same slot.
+ * Data page UI state: search input, submitted query, and selected venues.
+ * Persists across page switches so returning keeps the user's filter.
  */
 type S = {
-  view: DataView;
-  setView: (v: DataView) => void;
+  query: string;
+  setQuery: (q: string) => void;
+  submittedQuery: string;
+  setSubmittedQuery: (q: string) => void;
+  checked: string[];
+  checkedInitialized: boolean;
+  setChecked: (ids: string[]) => void;
+  initChecked: (ids: string[]) => void;
 };
 
-export const useDataUiStore = create<S>((set) => ({
-  view: "search",
-  setView: (view) => set({ view }),
+export const useDataUiStore = create<S>((set, get) => ({
+  query: "",
+  setQuery: (query) => set({ query }),
+  submittedQuery: "",
+  setSubmittedQuery: (submittedQuery) => set({ submittedQuery }),
+  checked: [],
+  checkedInitialized: false,
+  setChecked: (checked) => set({ checked }),
+  initChecked: (ids) => {
+    if (get().checkedInitialized) return;
+    set({ checked: ids, checkedInitialized: true });
+  },
 }));
