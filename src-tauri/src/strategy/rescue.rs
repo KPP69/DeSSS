@@ -543,7 +543,10 @@ mod tests {
     async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
         let now = now_ms();
         let (deps, inst, fake_a, _fake_b) = orphan_harness(now);
-        // Connected account, 0 fill fraction so all 4 IOC ladder steps miss.
+        // Connected account, 0 fill fraction and IOC misses return Canceled so all 4 IOC ladder steps escalate.
+        fake_a
+            .ioc_miss_canceled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         deps.exec
             .sync
             .live_map()

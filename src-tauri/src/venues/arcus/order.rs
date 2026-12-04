@@ -832,15 +832,16 @@ enum CancelId {
     Order,
 }
 
-/// Arcus server `orderId` is a non-empty hex string without `0x`
-/// (e.g. `e394ef1516284e61`) or a decimal integer.
+/// Arcus server `orderId` is either a non-empty decimal integer
+/// (e.g. `12345`) or an 8..=64-char hex string without `0x`
+/// (e.g. `e394ef1516284e61`). Short non-numeric strings like `"abc"` are rejected.
 fn is_arcus_order_id(order_id: &str) -> bool {
     let s = order_id.trim();
-    !s.is_empty()
-        && !s.starts_with("0x")
-        && !s.starts_with("0X")
-        && s.len() <= 64
-        && s.chars().all(|c| c.is_ascii_hexdigit())
+    if s.is_empty() || s.starts_with("0x") || s.starts_with("0X") || s.len() > 64 {
+        return false;
+    }
+    s.chars().all(|c| c.is_ascii_digit())
+        || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn cancel_id(order_id: &str) -> Result<CancelId, VenueError> {

@@ -578,21 +578,11 @@ impl HyperliquidAdapter {
         }
         self.note_ws_frame();
         for info in &updates {
-            if self.orders.get(&info.client_order_id).is_some()
-                || (!info.order_id.is_empty() && self.orders.get_by_oid(&info.order_id).is_some())
-            {
-                self.orders.apply_query(info);
-            } else if matches!(
-                info.status,
-                crate::core::types::OrderStatus::Open
-                    | crate::core::types::OrderStatus::PartiallyFilled
-            ) {
-                let mut imported = info.clone();
-                if imported.origin.is_empty() {
-                    imported.origin = "external".to_string();
-                }
-                self.orders.insert(imported);
+            let mut update = info.clone();
+            if update.origin.is_empty() {
+                update.origin = "external".to_string();
             }
+            self.orders.apply_query(&update);
         }
     }
 
@@ -1156,9 +1146,10 @@ mod tests {
         assert_eq!(hl_orders.list_fills().len(), 1);
         assert_eq!(hl_orders.list_fills()[0].symbol, "BTC");
 
-        // Entropy only kept "io:BTC" order and fill; ignored "BTC".
+        // Entropy merges io + main order updates (website orders can be on either dex),
+        // while fills remain scoped to io.
         assert!(entropy_orders.get("0x2222").is_some());
-        assert!(entropy_orders.get("0x1111").is_none());
+        assert!(entropy_orders.get("0x1111").is_some());
         assert_eq!(entropy_orders.list_fills().len(), 1);
         assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
     }
