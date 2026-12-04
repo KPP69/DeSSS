@@ -440,6 +440,35 @@ fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
     stats.entry(inst_id.to_string()).or_default().status_note = note;
 }
 
+/// Update `status_note` for Auto-mode selection and log to the console only
+/// when the chosen symbol genuinely becomes ready or switches to a new symbol.
+fn log_auto_symbol_transition(deps: &RunnerDeps, sel: &StrategyInstance) {
+    let new_sym = sel.active_symbol.as_deref();
+    let new_note = new_sym.map(|sym| format!("自动优选：{sym}"));
+    let prev_note = {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = stats.entry(sel.id.clone()).or_default();
+        std::mem::replace(&mut entry.status_note, new_note.clone())
+    };
+    let Some(sym) = new_sym else { return };
+    if prev_note.as_deref() == new_note.as_deref() {
+        return;
+    }
+    if let Some(old_sym) = prev_note.as_deref().and_then(|n| n.strip_prefix("自动优选：")) {
+        log(
+            deps,
+            "info",
+            format!("策略 {} 自动优选切换：{old_sym} → {sym}", sel.display_tag()),
+        );
+    } else {
+        log(
+            deps,
+            "info",
+            format!("策略 {} 自动优选就绪：{sym}", sel.display_tag()),
+        );
+    }
+}
+
 /// Track per-strategy consecutive order failures and auto-disable ONLY
 /// this strategy when `max_consecutive_failures` is reached.
 fn record_strategy_outcome(
@@ -936,13 +965,7 @@ fn resolve_auto_instance(
             }
         }
         if let Some((_, _, _, _, sel)) = best {
-            set_status_note(
-                deps,
-                &inst.id,
-                sel.active_symbol
-                    .as_ref()
-                    .map(|s| format!("自动优选：{s}")),
-            );
+            log_auto_symbol_transition(deps, &sel);
             return Some(sel);
         }
         // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
@@ -974,13 +997,7 @@ fn resolve_auto_instance(
     // `spread_instant` auto mode: pick top ranked common symbol directly.
     let top = &ranked[0];
     let sel = apply_candidate(inst, top, None);
-    set_status_note(
-        deps,
-        &inst.id,
-        sel.active_symbol
-            .as_ref()
-            .map(|s| format!("自动优选：{s}")),
-    );
+    log_auto_symbol_transition(deps, &sel);
     Some(sel)
 }
 
@@ -997,9 +1014,23 @@ fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
 }
 
 fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
-    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = stats.get_mut(&inst.id) {
-        entry.last_skip = None;
+    let prev = {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats
+            .get_mut(&inst.id)
+            .and_then(|entry| entry.last_skip.take())
+    };
+    if let Some(prev_reason) = prev {
+        if !prev_reason.starts_with("录制中") {
+            log(
+                deps,
+                "info",
+                format!(
+                    "策略 {} 已恢复正常监控（此前：{prev_reason}）",
+                    inst.display_tag()
+                ),
+            );
+        }
     }
 }
 
@@ -1175,6 +1206,7 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
             }
         }
     }
+    clear_skip(deps, inst);
     let mut state = {
         let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(&inst.id).unwrap_or_default()
@@ -1407,20 +1439,23 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     //   original closing direction (`reduce_only: true` closes its remaining
     //   position; reversing the already-closed leg would try to re-open a
     //   position and get rejected with `Reduce only order would increase position`).
-    let matched = fill_a.min(fill_b);
+    let mut matched = fill_a.min(fill_b);
+    let mut rescue_fill_a: Option<(f64, f64)> = None;
+    let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
-    let rescue_plan: [(&LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
+    // (is_leg_a, leg, orig_side, excess, fallback_px, spec)
+    let rescue_plan: [(bool, &LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
         [
-            (&inst.leg_b, flip(&ib.side), fill_a - matched, ib.price, &spec_b),
-            (&inst.leg_a, flip(&ia.side), fill_b - matched, ia.price, &spec_a),
+            (false, &inst.leg_b, flip(&ib.side), fill_a - matched, ib.price, &spec_b),
+            (true, &inst.leg_a, flip(&ia.side), fill_b - matched, ia.price, &spec_a),
         ]
     } else {
         [
-            (&inst.leg_a, ia.side.as_str(), fill_a - matched, ia.price, &spec_a),
-            (&inst.leg_b, ib.side.as_str(), fill_b - matched, ib.price, &spec_b),
+            (true, &inst.leg_a, ia.side.as_str(), fill_a - matched, ia.price, &spec_a),
+            (false, &inst.leg_b, ib.side.as_str(), fill_b - matched, ib.price, &spec_b),
         ]
     };
-    for (leg, orig_side, excess, fallback_px, spec) in rescue_plan {
+    for (is_leg_a, leg, orig_side, excess, fallback_px, spec) in rescue_plan {
         if excess <= 0.0 {
             continue;
         }
@@ -1444,15 +1479,24 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         .await
         {
             Ok(info) => {
+                let r_px = info.average_fill_price.or(info.price).unwrap_or(0.0);
+                if is_closing && info.filled_quantity > 0.0 {
+                    matched += info.filled_quantity;
+                    if is_leg_a {
+                        rescue_fill_a = Some((info.filled_quantity, r_px));
+                    } else {
+                        rescue_fill_b = Some((info.filled_quantity, r_px));
+                    }
+                }
                 log(
                     deps,
                     "info",
                     format!(
                         "策略 {} 补平：{} {} x {excess} @ {}",
-                        inst.id,
+                        inst.display_tag(),
                         leg.symbol,
                         info.side,
-                        info.price.unwrap_or(0.0)
+                        r_px
                     ),
                 );
             }
@@ -1465,16 +1509,36 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     // Phase 4: record completed round in `strategy_records` when closing,
     // or track open round when opening from flat.
     if matched > 0.0 {
-        let px_a = ra
+        let base_px_a = ra
             .as_ref()
             .ok()
             .and_then(|i| i.average_fill_price.or(i.price))
             .unwrap_or(ia.price);
-        let px_b = rb
+        let base_px_b = rb
             .as_ref()
             .ok()
             .and_then(|i| i.average_fill_price.or(i.price))
             .unwrap_or(ib.price);
+        let px_a = match rescue_fill_a {
+            Some((rq, rpx)) if rq > 0.0 && rpx > 0.0 => {
+                if fill_a > 0.0 {
+                    (fill_a * base_px_a + rq * rpx) / (fill_a + rq)
+                } else {
+                    rpx
+                }
+            }
+            _ => base_px_a,
+        };
+        let px_b = match rescue_fill_b {
+            Some((rq, rpx)) if rq > 0.0 && rpx > 0.0 => {
+                if fill_b > 0.0 {
+                    (fill_b * base_px_b + rq * rpx) / (fill_b + rq)
+                } else {
+                    rpx
+                }
+            }
+            _ => base_px_b,
+        };
         let closing = !is_flat(net, spec_a.step_size)
             && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
         if closing {
