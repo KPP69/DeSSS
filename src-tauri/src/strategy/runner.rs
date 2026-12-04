@@ -440,9 +440,6 @@ fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
     stats.entry(inst_id.to_string()).or_default().status_note = note;
 }
 
-/// Maximum common symbols recorded concurrently in Auto `spread` mode
-/// (<= 20 records 100% of common symbols; > 20 rotates via hysteresis).
-const AUTO_RECORDING_POOL_MAX: usize = 20;
 
 /// Update `status_note` for Auto-mode selection and log ONCE when the
 /// recording pool transitions from warming/empty to ready monitoring
@@ -654,7 +651,7 @@ fn sync_auto_spread_pool_and_sample(
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool(pool, &ranked_bases, &progress_map, AUTO_RECORDING_POOL_MAX);
+            update_auto_recording_pool(pool, &ranked_bases, &progress_map, inst.params.effective_auto_pool_size());
             pool.clone()
         };
         let fresh: Vec<crate::market::catalog::CommonSymbolRank> = pool_bases
@@ -1000,7 +997,7 @@ fn resolve_auto_instance(
     // `spread_instant` auto mode: pick top ranked common symbol directly.
     let top = &ranked[0];
     let sel = apply_candidate(inst, top, None);
-    log_auto_pool_ready(deps, inst, &sel, ranked.len().min(AUTO_RECORDING_POOL_MAX));
+    log_auto_pool_ready(deps, inst, &sel, ranked.len().min(inst.params.effective_auto_pool_size()));
     Some(sel)
 }
 

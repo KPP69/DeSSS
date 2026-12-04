@@ -331,6 +331,7 @@ pub fn params() -> SpreadParams {
         hedge_slippage_bps: 20.0,
         cooldown_sec: 0.0,
         max_price_diff_bps: crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS,
+        auto_pool_size: 20,
     }
 }
 

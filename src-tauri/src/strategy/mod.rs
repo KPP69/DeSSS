@@ -75,6 +75,10 @@ fn default_max_price_diff_bps() -> f64 {
     crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
 }
 
+fn default_auto_pool_size() -> usize {
+    20
+}
+
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -132,6 +136,9 @@ pub struct SpreadParams {
     /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
     #[serde(default = "default_max_price_diff_bps")]
     pub max_price_diff_bps: f64,
+    /// Maximum common symbols recorded concurrently in Auto `spread` mode (default 20, clamped 1..=100).
+    #[serde(default = "default_auto_pool_size")]
+    pub auto_pool_size: usize,
 }
 
 impl SpreadParams {
@@ -153,6 +160,14 @@ impl SpreadParams {
             self.max_price_diff_bps
         } else {
             crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
+        }
+    }
+
+    pub fn effective_auto_pool_size(&self) -> usize {
+        if self.auto_pool_size == 0 {
+            20
+        } else {
+            self.auto_pool_size.clamp(1, 100)
         }
     }
 }

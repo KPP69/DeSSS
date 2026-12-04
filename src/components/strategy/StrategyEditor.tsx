@@ -154,12 +154,12 @@ export default function StrategyEditor({
     unit?: string,
     placeholder?: string,
   ) => (
-    <div key={key}>
-      <label className="block text-xs font-medium text-ds-text-1">
+    <div key={key} title={hint}>
+      <label className="block text-xs font-medium text-ds-text-1 truncate">
         {label}
         {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
       </label>
-      <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1.5">{hint}</p>
+      <p className="text-[11px] leading-tight text-ds-text-3 truncate mt-0.5 mb-1">{hint}</p>
       <Input
         type="number"
         inputMode="decimal"
@@ -172,9 +172,9 @@ export default function StrategyEditor({
   );
 
   return (
-    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-5 shadow-ds-card">
+    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card">
       {/* Header: strategy kind + manual/auto toggle + back to list */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-5 border-b border-ds-line">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-3 border-b border-ds-line">
         <div className="flex items-center gap-3">
           <div className="text-base font-semibold text-ds-text-1">
             {isInstant ? "即时价差套利" : "价差均值回归"}
@@ -203,7 +203,7 @@ export default function StrategyEditor({
       {/* 2-column editor body */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left column: Legs, Symbol, Permanent Info Box, Margin/Leverage/Pairs/Fees/FailureLimit */}
-        <div className="space-y-4">
+        <div className="space-y-2.5">
           <div className="text-[13px] font-semibold text-ds-text-1">交易腿与仓位</div>
 
           {/* A leg */}
@@ -285,14 +285,14 @@ export default function StrategyEditor({
           </div>
 
           {/* Permanent 2-row Info Box — always rendered so layout never jumps */}
-          <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-2.5 text-xs">
-            <div className="grid grid-cols-4 gap-2 text-ds-text-3 pb-1.5 border-b border-ds-line/70">
+          <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-1.5 text-xs">
+            <div className="grid grid-cols-4 gap-2 text-ds-text-3 pb-1 border-b border-ds-line/70">
               <span>交易所</span>
               <span>账户</span>
               <span className="text-right">可用资金</span>
               <span className="text-right">标的最大杠杆</span>
             </div>
-            <div className="grid grid-cols-4 gap-2 pt-2 text-ds-text-1 items-center">
+            <div className="grid grid-cols-4 gap-2 pt-1 text-ds-text-1 items-center">
               <span className="truncate">{draft.exA ? venueName(draft.exA) : "—"}</span>
               <span className="truncate text-ds-text-2">{accountAObj?.label ?? "—"}</span>
               <span className="num text-right">{availA != null ? fmtUsd(availA) : "—"}</span>
@@ -300,7 +300,7 @@ export default function StrategyEditor({
                 {selectedRank?.maxLeverageA != null ? `${selectedRank.maxLeverageA}x` : "—"}
               </span>
             </div>
-            <div className="grid grid-cols-4 gap-2 pt-1.5 text-ds-text-1 items-center">
+            <div className="grid grid-cols-4 gap-2 pt-1 text-ds-text-1 items-center">
               <span className="truncate">{draft.exB ? venueName(draft.exB) : "—"}</span>
               <span className="truncate text-ds-text-2">{accountBObj?.label ?? "—"}</span>
               <span className="num text-right">{availB != null ? fmtUsd(availB) : "—"}</span>
@@ -311,7 +311,7 @@ export default function StrategyEditor({
           </div>
 
           {/* Unified margin, single leverage, pairs, fees, failure auto-disable */}
-          <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-2">
             {renderField(
               "marginPerLegUsd",
               "每腿保证金",
@@ -326,7 +326,7 @@ export default function StrategyEditor({
                 <label className="block text-xs font-medium text-ds-text-1">
                   两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
                 </label>
-                <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1.5">
+                <p className="text-[11px] leading-tight text-ds-text-3 truncate mt-0.5 mb-1" title="自动取两所共同允许的最大杠杆，开仓前自动同步">
                   自动取两所共同允许的最大杠杆，开仓前自动同步
                 </p>
                 <div className="flex items-center h-8">
@@ -377,7 +377,7 @@ export default function StrategyEditor({
         </div>
 
         {/* Right column: Strategy-specific params (all shown directly) + dry-run / enable switches */}
-        <div className="space-y-4">
+        <div className="space-y-2.5">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-semibold text-ds-text-1">参数</div>
             {isEdit && instance && !isInstant && onAnalyze && (
@@ -393,7 +393,7 @@ export default function StrategyEditor({
           </div>
 
           {isInstant ? (
-            <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
               {renderField(
                 "enterBps",
                 "进场门槛",
@@ -459,7 +459,7 @@ export default function StrategyEditor({
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
+            <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
               {renderField(
                 "upperBps",
                 "上轨",
@@ -533,6 +533,15 @@ export default function StrategyEditor({
                 "默认 0",
               )}
               {renderField(
+                "autoPoolSize",
+                "自动录制池上限",
+                "自动模式同时录制的共同标的上限（1–100），超出后按迟滞轮换",
+                draft.params.autoPoolSize ?? "",
+                (v) => setParam("autoPoolSize", v),
+                "个",
+                "默认 20",
+              )}
+              {renderField(
                 "maxPriceDiffBps",
                 "最大价差保护",
                 "双边标的价格偏离超过该阈值时拒绝选币与开仓，防止异常标的大额误开",
@@ -562,11 +571,11 @@ export default function StrategyEditor({
             </div>
           )}
 
-          <div className="border-t border-ds-line pt-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-[13px] text-ds-text-1">演练开关（只录不下单）</div>
-                <div className="text-xs text-ds-text-3">仅采集盘口与价差，不发送真实委托</div>
+          <div className="border-t border-ds-line pt-2.5 grid grid-cols-2 gap-3">
+            <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-ds-text-1 truncate">演练开关（只录不下单）</div>
+                <div className="text-[11px] text-ds-text-3 truncate">仅采集盘口与价差</div>
               </div>
               <Switch
                 checked={draft.recordOnly}
@@ -574,10 +583,10 @@ export default function StrategyEditor({
                 label="演练开关"
               />
             </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-[13px] text-ds-text-1">保存后启用</div>
-                <div className="text-xs text-ds-text-3">保存后立即由后台策略引擎接管运行</div>
+            <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-ds-text-1 truncate">保存后启用</div>
+                <div className="text-[11px] text-ds-text-3 truncate">保存后立即后台运行</div>
               </div>
               <Switch
                 checked={draft.enabled}
@@ -596,7 +605,7 @@ export default function StrategyEditor({
       </div>
 
       {/* Bottom right-aligned footer: Cancel + Save */}
-      <div className="mt-6 pt-4 border-t border-ds-line flex items-center justify-end gap-2">
+      <div className="mt-3 pt-3 border-t border-ds-line flex items-center justify-end gap-2">
         <Button variant="secondary" onClick={onCancel} disabled={saving}>
           取消
         </Button>

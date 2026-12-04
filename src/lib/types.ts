@@ -243,6 +243,8 @@ export type SpreadParams = {
   cooldownSec?: number;
   /** Maximum cross-venue price deviation in bps (default 500 = 5%). */
   maxPriceDiffBps?: number;
+  /** Maximum common symbols recorded concurrently in Auto mode (default 20, 1–100). */
+  autoPoolSize?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -284,6 +286,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   hedgeSlippageBps: 20,
   cooldownSec: 0,
   maxPriceDiffBps: 500,
+  autoPoolSize: 20,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

@@ -137,6 +137,7 @@ export function useStrategies() {
       hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
       maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
+      autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 20,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
