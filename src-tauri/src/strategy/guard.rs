@@ -14,6 +14,15 @@ use super::{LegRef, StrategyInstance};
 
 /// A book older than this (when connection has no heartbeat) is stale (spec §2.8: 10s).
 pub const BOOK_STALE_MS: i64 = 10_000;
+/// Maximum allowed timestamp skew between leg A and leg B order books when
+/// evaluating a live signal (I-2: prevents chasing stale quotes on a slower venue).
+pub const BOOK_SKEW_MAX_MS: i64 = 1_500;
+
+/// Returns `true` when both books are synchronized within `BOOK_SKEW_MAX_MS`
+/// (or if either synthetic/test book omits a positive timestamp).
+pub(crate) fn books_in_sync(ts_a: i64, ts_b: i64) -> bool {
+    ts_a <= 0 || ts_b <= 0 || (ts_a - ts_b).abs() <= BOOK_SKEW_MAX_MS
+}
 /// A WS-backed position snapshot older than this is stale (HL/Entropy WS).
 pub const POSITION_STALE_MS: i64 = 5_000;
 /// A REST-polled position snapshot older than this is stale (Arcus/Lighter/AsterDEX 10s poll).
@@ -149,6 +158,9 @@ pub fn check_ready(
     }
     if inst.record_only {
         return ReadyResult::RecordOnly { book_a, book_b };
+    }
+    if !books_in_sync(book_a.ts, book_b.ts) {
+        return ReadyResult::Skip("双腿盘口时间差过大".to_string());
     }
     if let Some(ts) = last_trade_ts {
         if book_a.ts <= ts || book_b.ts <= ts {

@@ -364,18 +364,11 @@ pub fn evaluate(
     if accum <= 0.0 {
         return None;
     }
-    let (buy_price, sell_price) = match dir {
-        Dir::SellA => (b.best_ask().unwrap(), a.best_bid().unwrap()),
-        Dir::BuyA => (a.best_ask().unwrap(), b.best_bid().unwrap()),
-    };
-    // Per-order notional cap (one pair) per leg: margin * leverage.
-    // price_a / price_b are the legs' own trade prices.
-    let (price_a, price_b) = match dir {
-        Dir::SellA => (sell_price, buy_price),
-        Dir::BuyA => (buy_price, sell_price),
-    };
-    let cap_a = p.per_order_notional(p.leverage_a) / price_a;
-    let cap_b = p.per_order_notional(p.leverage_b) / price_b;
+    // I-6: Price notional caps and min-notional checks off the actual deepest
+    // walked level (`worst_px_a` / `worst_px_b`) rather than L1 only, so
+    // multi-level sweeps can never exceed `margin * leverage`.
+    let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
+    let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
     let is_closing = !is_flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
@@ -391,24 +384,12 @@ pub fn evaluate(
         return None;
     }
     if let Some(min) = spec_a.min_notional {
-        let notional_a = qty
-            * if dir == Dir::SellA {
-                sell_price
-            } else {
-                buy_price
-            };
-        if notional_a < min {
+        if qty * worst_px_a < min {
             return None;
         }
     }
     if let Some(min) = spec_b.min_notional {
-        let notional_b = qty
-            * if dir == Dir::SellA {
-                buy_price
-            } else {
-                sell_price
-            };
-        if notional_b < min {
+        if qty * worst_px_b < min {
             return None;
         }
     }

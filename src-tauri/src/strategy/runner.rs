@@ -595,6 +595,8 @@ fn sync_auto_spread_pool_and_sample(
     now: i64,
 ) -> Vec<crate::market::catalog::CommonSymbolRank> {
     let extra_owned = extra_pair.map(|(a, b)| (a.to_string(), b.to_string()));
+    let eff_pool_size = inst.params.effective_auto_pool_size();
+    let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
     let cached_hit = {
         let cache = deps
             .auto_pool_cache
@@ -603,6 +605,8 @@ fn sync_auto_spread_pool_and_sample(
         cache.get(&inst.id).and_then(|e| {
             if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
                 && e.extra_pair == extra_owned
+                && e.auto_pool_size == eff_pool_size
+                && e.max_price_diff_bps_bits == eff_max_diff_bits
                 && !e.top5.is_empty()
             {
                 Some(e.top5.clone())
@@ -687,6 +691,8 @@ fn sync_auto_spread_pool_and_sample(
                 AutoPoolCacheEntry {
                     ts_ms: now,
                     extra_pair: extra_owned,
+                    auto_pool_size: eff_pool_size,
+                    max_price_diff_bps_bits: eff_max_diff_bits,
                     top5: fresh.clone(),
                 },
             );
@@ -1338,16 +1344,17 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         record_strategy_outcome(deps, inst, false, &err_msg);
         return;
     }
-    if ra.is_err() || rb.is_err() {
-        let err_msg = format!(
+    // I-3: Defer single-leg failure accounting / auto-disable until AFTER
+    // orphan rescue finishes so public WS books remain live during rescue.
+    let single_leg_err: Option<String> = if ra.is_err() || rb.is_err() {
+        Some(format!(
             "单腿下单失败：A={:?} / B={:?}",
             ra.as_ref().err(),
             rb.as_ref().err()
-        );
-        record_strategy_outcome(deps, inst, false, &err_msg);
+        ))
     } else {
-        record_strategy_outcome(deps, inst, true, "");
-    }
+        None
+    };
     if fill_a > 0.0 || fill_b > 0.0 {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.entry(inst.id.clone()).or_default().last_trade_ts = Some(book_a.ts.max(book_b.ts));
@@ -1505,6 +1512,14 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
                 return;
             }
         }
+    }
+    // I-3: Record outcome (and trigger auto-disable + WS stream release if
+    // consecutive failure threshold is reached) only AFTER orphan rescue has
+    // safely flattened any excess leg.
+    if let Some(ref err_msg) = single_leg_err {
+        record_strategy_outcome(deps, inst, false, err_msg);
+    } else {
+        record_strategy_outcome(deps, inst, true, "");
     }
     // Phase 4: record completed round in `strategy_records` when closing,
     // or track open round when opening from flat.

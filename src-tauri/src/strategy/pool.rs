@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 pub struct AutoPoolCacheEntry {
     pub ts_ms: i64,
     pub extra_pair: Option<(String, String)>,
+    pub auto_pool_size: usize,
+    pub max_price_diff_bps_bits: u64,
     pub top5: Vec<crate::market::catalog::CommonSymbolRank>,
 }
 
