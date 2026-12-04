@@ -285,30 +285,44 @@ export default function StrategyEditor({
           </div>
 
           {/* Permanent 2-row Info Box — always rendered so layout never jumps */}
-          <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-1.5 text-xs">
-            <div className="grid grid-cols-4 gap-2 text-ds-text-3 pb-1 border-b border-ds-line/70">
-              <span>交易所</span>
-              <span>账户</span>
-              <span className="text-right">可用资金</span>
-              <span className="text-right">标的最大杠杆</span>
-            </div>
-            <div className="grid grid-cols-4 gap-2 pt-1 text-ds-text-1 items-center">
-              <span className="truncate">{draft.exA ? venueName(draft.exA) : "—"}</span>
-              <span className="truncate text-ds-text-2">{accountAObj?.label ?? "—"}</span>
-              <span className="num text-right">{availA != null ? fmtUsd(availA) : "—"}</span>
-              <span className="num text-right">
-                {selectedRank?.maxLeverageA != null ? `${selectedRank.maxLeverageA}x` : "—"}
-              </span>
-            </div>
-            <div className="grid grid-cols-4 gap-2 pt-1 text-ds-text-1 items-center">
-              <span className="truncate">{draft.exB ? venueName(draft.exB) : "—"}</span>
-              <span className="truncate text-ds-text-2">{accountBObj?.label ?? "—"}</span>
-              <span className="num text-right">{availB != null ? fmtUsd(availB) : "—"}</span>
-              <span className="num text-right">
-                {selectedRank?.maxLeverageB != null ? `${selectedRank.maxLeverageB}x` : "—"}
-              </span>
-            </div>
-          </div>
+          {(() => {
+            const feeA = isInstant ? (accountAObj?.makerFeePct ?? 0) : (accountAObj?.takerFeePct ?? 0);
+            const feeB = accountBObj?.takerFeePct ?? 0;
+            const feeTypeA = isInstant ? "Maker" : "Taker";
+            return (
+              <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-1.5 text-xs">
+                <div className="grid grid-cols-5 gap-2 text-ds-text-3 pb-1 border-b border-ds-line/70">
+                  <span>交易所</span>
+                  <span>账户</span>
+                  <span className="text-right" title="手续费自动取自账户设置">手续费</span>
+                  <span className="text-right">可用资金</span>
+                  <span className="text-right">标的最大杠杆</span>
+                </div>
+                <div className="grid grid-cols-5 gap-2 pt-1 text-ds-text-1 items-center">
+                  <span className="truncate">{draft.exA ? venueName(draft.exA) : "—"}</span>
+                  <span className="truncate text-ds-text-2">{accountAObj?.label ?? "—"}</span>
+                  <span className="num text-right text-ds-text-2" title={`A 腿（${feeTypeA}）自动取自账户设置`}>
+                    {feeA}%
+                  </span>
+                  <span className="num text-right">{availA != null ? fmtUsd(availA) : "—"}</span>
+                  <span className="num text-right">
+                    {selectedRank?.maxLeverageA != null ? `${selectedRank.maxLeverageA}x` : "—"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-2 pt-1 text-ds-text-1 items-center">
+                  <span className="truncate">{draft.exB ? venueName(draft.exB) : "—"}</span>
+                  <span className="truncate text-ds-text-2">{accountBObj?.label ?? "—"}</span>
+                  <span className="num text-right text-ds-text-2" title="B 腿（Taker）自动取自账户设置">
+                    {feeB}%
+                  </span>
+                  <span className="num text-right">{availB != null ? fmtUsd(availB) : "—"}</span>
+                  <span className="num text-right">
+                    {selectedRank?.maxLeverageB != null ? `${selectedRank.maxLeverageB}x` : "—"}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Unified margin, single leverage, pairs, fees, failure auto-disable */}
           <div className="grid grid-cols-2 gap-x-3 gap-y-2">
@@ -344,35 +358,49 @@ export default function StrategyEditor({
                 "默认 1",
               )
             )}
-            {renderField(
-              "pairs",
-              "配对",
-              "最大同时持仓组数，决定策略总持仓上限",
-              draft.params.pairs,
-              (v) => setParam("pairs", v),
-              "对",
-              "默认 1",
+            {isInstant ? (
+              <>
+                {renderField(
+                  "pairs",
+                  "配对",
+                  "最大同时持仓组数，决定策略总持仓上限",
+                  draft.params.pairs,
+                  (v) => setParam("pairs", v),
+                  "对",
+                  "默认 1",
+                )}
+                {renderField(
+                  "maxConsecutiveFailures",
+                  "连续失败自动停用",
+                  "任意单腿连续失败达此次数即停用策略",
+                  draft.params.maxConsecutiveFailures ?? "",
+                  (v) => setParam("maxConsecutiveFailures", v),
+                  "次",
+                  "默认3，0关闭",
+                )}
+              </>
+            ) : (
+              <>
+                {renderField(
+                  "autoPoolSize",
+                  "自动录制池上限",
+                  "自动模式同时录制的共同标的上限（1–100），超出后按迟滞轮换",
+                  draft.params.autoPoolSize ?? "",
+                  (v) => setParam("autoPoolSize", v),
+                  "个",
+                  "默认 20",
+                )}
+                {renderField(
+                  "maxPriceDiffBps",
+                  "最大价差保护",
+                  "双边标的价格偏离超过该阈值时拒绝选币与开仓，防止异常标的大额误开",
+                  draft.params.maxPriceDiffBps ?? "",
+                  (v) => setParam("maxPriceDiffBps", v),
+                  "bps",
+                  "默认 500",
+                )}
+              </>
             )}
-            {renderField(
-              "maxConsecutiveFailures",
-              "连续失败自动停用",
-              "任意单腿连续失败达此次数即停用策略",
-              draft.params.maxConsecutiveFailures ?? "",
-              (v) => setParam("maxConsecutiveFailures", v),
-              "次",
-              "默认3，0关闭",
-            )}
-            {(() => {
-              const feeA = isInstant ? (accountAObj?.makerFeePct ?? 0) : (accountAObj?.takerFeePct ?? 0);
-              const feeB = accountBObj?.takerFeePct ?? 0;
-              return (
-                <div className="col-span-2 text-xs text-ds-text-3 bg-ds-surface/60 border border-ds-line/60 rounded-ds-sm px-2.5 py-1.5">
-                  手续费自动取自账户设置：A 腿（{isInstant ? "Maker" : "Taker"}）
-                  <span className="num text-ds-text-2">{feeA}%</span> · B 腿（Taker）
-                  <span className="num text-ds-text-2">{feeB}%</span>
-                </div>
-              );
-            })()}
           </div>
         </div>
 
@@ -524,33 +552,6 @@ export default function StrategyEditor({
                 "默认 0.5",
               )}
               {renderField(
-                "cooldownSec",
-                "冷却时间",
-                "每轮成交后的最短等待间隔，0 不冷却",
-                draft.params.cooldownSec ?? "",
-                (v) => setParam("cooldownSec", v),
-                "秒",
-                "默认 0",
-              )}
-              {renderField(
-                "autoPoolSize",
-                "自动录制池上限",
-                "自动模式同时录制的共同标的上限（1–100），超出后按迟滞轮换",
-                draft.params.autoPoolSize ?? "",
-                (v) => setParam("autoPoolSize", v),
-                "个",
-                "默认 20",
-              )}
-              {renderField(
-                "maxPriceDiffBps",
-                "最大价差保护",
-                "双边标的价格偏离超过该阈值时拒绝选币与开仓，防止异常标的大额误开",
-                draft.params.maxPriceDiffBps ?? "",
-                (v) => setParam("maxPriceDiffBps", v),
-                "bps",
-                "默认 500",
-              )}
-              {renderField(
                 "inventoryScaleBps",
                 "库存偏移",
                 "满仓时对加仓方向附加的最大门槛，抑制单边追高",
@@ -567,6 +568,33 @@ export default function StrategyEditor({
                 (v) => setParam("inventoryFloorFrac", v),
                 undefined,
                 "默认 0.5",
+              )}
+              {renderField(
+                "cooldownSec",
+                "冷却时间",
+                "每轮成交后的最短等待间隔，0 不冷却",
+                draft.params.cooldownSec ?? "",
+                (v) => setParam("cooldownSec", v),
+                "秒",
+                "默认 0",
+              )}
+              {renderField(
+                "pairs",
+                "配对",
+                "最大同时持仓组数，决定策略总持仓上限",
+                draft.params.pairs,
+                (v) => setParam("pairs", v),
+                "对",
+                "默认 1",
+              )}
+              {renderField(
+                "maxConsecutiveFailures",
+                "连续失败自动停用",
+                "任意单腿连续失败达此次数即停用策略",
+                draft.params.maxConsecutiveFailures ?? "",
+                (v) => setParam("maxConsecutiveFailures", v),
+                "次",
+                "默认3，0关闭",
               )}
             </div>
           )}
