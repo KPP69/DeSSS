@@ -440,31 +440,33 @@ fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
     stats.entry(inst_id.to_string()).or_default().status_note = note;
 }
 
-/// Update `status_note` for Auto-mode selection and log to the console only
-/// when the chosen symbol genuinely becomes ready or switches to a new symbol.
-fn log_auto_symbol_transition(deps: &RunnerDeps, sel: &StrategyInstance) {
+/// Maximum common symbols recorded concurrently in Auto `spread` mode
+/// (<= 20 records 100% of common symbols; > 20 rotates via hysteresis).
+const AUTO_RECORDING_POOL_MAX: usize = 20;
+
+/// Update `status_note` for Auto-mode selection and log ONCE when the
+/// recording pool transitions from warming/empty to ready monitoring
+/// (never spamming per-tick symbol switches while idle).
+fn log_auto_pool_ready(deps: &RunnerDeps, base_inst: &StrategyInstance, sel: &StrategyInstance, pool_count: usize) {
     let new_sym = sel.active_symbol.as_deref();
     let new_note = new_sym.map(|sym| format!("自动优选：{sym}"));
     let prev_note = {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(sel.id.clone()).or_default();
-        std::mem::replace(&mut entry.status_note, new_note.clone())
+        std::mem::replace(&mut entry.status_note, new_note)
     };
-    let Some(sym) = new_sym else { return };
-    if prev_note.as_deref() == new_note.as_deref() {
-        return;
-    }
-    if let Some(old_sym) = prev_note.as_deref().and_then(|n| n.strip_prefix("自动优选：")) {
+    let was_ready = prev_note
+        .as_deref()
+        .is_some_and(|n| n.starts_with("自动优选："));
+    if !was_ready && new_sym.is_some() {
         log(
             deps,
             "info",
-            format!("策略 {} 自动优选切换：{old_sym} → {sym}", sel.display_tag()),
-        );
-    } else {
-        log(
-            deps,
-            "info",
-            format!("策略 {} 自动优选就绪：{sym}", sel.display_tag()),
+            format!(
+                "策略 {} 录制就绪（{} 个标的），实时监控中",
+                base_inst.display_tag(),
+                pool_count.max(1)
+            ),
         );
     }
 }
@@ -652,7 +654,7 @@ fn sync_auto_spread_pool_and_sample(
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool(pool, &ranked_bases, &progress_map, 5);
+            update_auto_recording_pool(pool, &ranked_bases, &progress_map, AUTO_RECORDING_POOL_MAX);
             pool.clone()
         };
         let fresh: Vec<crate::market::catalog::CommonSymbolRank> = pool_bases
@@ -965,7 +967,7 @@ fn resolve_auto_instance(
             }
         }
         if let Some((_, _, _, _, sel)) = best {
-            log_auto_symbol_transition(deps, &sel);
+            log_auto_pool_ready(deps, inst, &sel, top5.len());
             return Some(sel);
         }
         // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
@@ -988,7 +990,8 @@ fn resolve_auto_instance(
             })
             .map(|(_, sym, mins)| (sym, mins))
             .unwrap_or((top5[0].base_symbol.as_str(), 0));
-        let note = format!("录制中 {best_sym} {best_mins}/30 分钟");
+        let _ = best_sym;
+        let note = format!("录制中（{} 个标的）{best_mins}/30 分钟", top5.len());
         set_status_note(deps, &inst.id, Some(note.clone()));
         skip(deps, inst, &note);
         return None;
@@ -997,7 +1000,7 @@ fn resolve_auto_instance(
     // `spread_instant` auto mode: pick top ranked common symbol directly.
     let top = &ranked[0];
     let sel = apply_candidate(inst, top, None);
-    log_auto_symbol_transition(deps, &sel);
+    log_auto_pool_ready(deps, inst, &sel, ranked.len().min(AUTO_RECORDING_POOL_MAX));
     Some(sel)
 }
 
