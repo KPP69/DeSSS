@@ -274,4 +274,142 @@ proptest! {
             );
         }
     }
+
+    /// Bug regression (SUI +2.2/-187 incident + asymmetric step counterexample):
+    /// `detect_anomaly` must catch single-leg exposure, same-direction double
+    /// exposure, and opposite-direction imbalance >= the heavier leg's step size.
+    #[test]
+    fn prop_detect_anomaly_complete_classification(
+        net_a in -500.0f64..500.0,
+        net_b in -500.0f64..500.0,
+        step_a in prop_oneof![Just(0.001f64), Just(0.01), Just(0.1), Just(1.0)],
+        step_b in prop_oneof![Just(0.001f64), Just(0.01), Just(0.1), Just(1.0)],
+    ) {
+        use crate::core::precision::is_flat;
+        use crate::strategy::rescue::{detect_anomaly, ExposureAnomaly};
+
+        let flat_a = is_flat(net_a, step_a);
+        let flat_b = is_flat(net_b, step_b);
+        let res = detect_anomaly(net_a, step_a, net_b, step_b);
+
+        if flat_a && flat_b {
+            prop_assert_eq!(res, None);
+        } else if flat_a {
+            prop_assert_eq!(res, Some(ExposureAnomaly::AZeroBOpen));
+        } else if flat_b {
+            prop_assert_eq!(res, Some(ExposureAnomaly::BZeroAOpen));
+        } else if net_a * net_b > 0.0 {
+            prop_assert_eq!(res, Some(ExposureAnomaly::SameDirection));
+        } else {
+            let a_heavier = net_a.abs() > net_b.abs();
+            let diff = (net_a.abs() - net_b.abs()).abs();
+            let heavier_step = if a_heavier { step_a } else { step_b };
+            if diff >= heavier_step.max(1e-9) {
+                prop_assert_eq!(res, Some(ExposureAnomaly::Imbalanced { a_heavier }));
+            } else {
+                prop_assert_eq!(res, None);
+            }
+        }
+    }
+
+    /// Bug regression (rustls URL leak + UTF-8 truncation + idempotence):
+    /// `sanitize_error` and `sanitize_console_message` never panic on arbitrary
+    /// UTF-8, never leak http(s)/ws(s) URLs, and `sanitize_console_message` is
+    /// idempotent: `f(f(x)) == f(x)`.
+    #[test]
+    fn prop_sanitize_error_idempotent_no_urls_and_utf8_safe(
+        head in "[\\u{4e00}-\\u{9fa5}a-zA-Z0-9 _:-]{0,40}",
+        scheme in prop_oneof![Just("https://"), Just("http://"), Just("wss://"), Just("ws://")],
+        host in r"[a-z]{3,10}\.[a-z]{2,4}",
+        path in "[a-z0-9/_#?-]{1,30}",
+        tail in "[\\u{4e00}-\\u{9fa5}a-zA-Z0-9 _，。]{0,40}",
+    ) {
+        let raw = format!("{head} {scheme}{host}/{path} {tail}");
+        let err_clean = crate::core::util::sanitize_error(&raw);
+        prop_assert!(!err_clean.contains("http://"));
+        prop_assert!(!err_clean.contains("https://"));
+        prop_assert!(!err_clean.contains("ws://"));
+        prop_assert!(!err_clean.contains("wss://"));
+        prop_assert!(err_clean.chars().count() <= 81);
+
+        let msg1 = crate::core::util::sanitize_console_message(&raw);
+        let msg2 = crate::core::util::sanitize_console_message(&msg1);
+        prop_assert_eq!(msg1.clone(), msg2);
+        prop_assert!(!msg1.contains("http://"));
+        prop_assert!(!msg1.contains("https://"));
+        prop_assert!(!msg1.contains("ws://"));
+        prop_assert!(!msg1.contains("wss://"));
+    }
+
+    /// Bug regression (post-submit confirmation vs Strategy 2 post_only timeout):
+    /// Resting orders (`post_only`/`limit`) must settle immediately on `Open` or
+    /// any terminal status; IOC/market orders must settle ONLY on terminal status.
+    #[test]
+    fn prop_order_settle_predicate_distinguishes_resting_and_ioc(
+        status in prop_oneof![
+            Just(OrderStatus::Pending),
+            Just(OrderStatus::Submitted),
+            Just(OrderStatus::Open),
+            Just(OrderStatus::PartiallyFilled),
+            Just(OrderStatus::Filled),
+            Just(OrderStatus::Canceled),
+            Just(OrderStatus::Rejected),
+            Just(OrderStatus::Expired),
+            Just(OrderStatus::Failed),
+            Just(OrderStatus::Unresolved),
+        ],
+        is_resting in any::<bool>(),
+    ) {
+        let settled = crate::execution::order_is_settled(&status, is_resting);
+        if status.is_terminal() {
+            prop_assert!(settled);
+        } else if status == OrderStatus::Open {
+            prop_assert_eq!(settled, is_resting);
+        } else {
+            prop_assert!(!settled);
+        }
+    }
+
+    /// Bug regression (quiet venue alive_ts freshness, 10s threshold):
+    /// Book freshness depends solely on `max(book_ts, alive_ts) >= now - 10_000`.
+    #[test]
+    fn prop_book_freshness_respects_max_of_book_and_alive_ts(
+        now in 1_000_000i64..2_000_000_000,
+        book_age in 0i64..30_000,
+        alive_age in 0i64..30_000,
+    ) {
+        let book_ts = now - book_age;
+        let alive_ts = now - alive_age;
+        let fresh = (now - book_ts.max(alive_ts)) <= crate::strategy::guard::BOOK_STALE_MS;
+        let expected = book_age <= 10_000 || alive_age <= 10_000;
+        prop_assert_eq!(fresh, expected);
+    }
+
+    /// Bug regression (aggressive reduce_only flatten price direction):
+    /// Buying to close a short always crosses >= best ask; selling to close a
+    /// long always crosses <= best bid, monotonically with slippage_bps.
+    #[test]
+    fn prop_aggressive_flatten_price_crosses_book_monotonically(
+        bid in 10.0f64..100_000.0,
+        spread in 0.01f64..50.0,
+        slip1 in 0.0f64..75.0,
+        slip2 in 75.0f64..150.0,
+    ) {
+        use crate::core::types::{OrderBook, PriceLevel};
+        let ask = bid + spread;
+        let book = OrderBook {
+            adapter_id: "test".to_string(),
+            symbol: "BTC".to_string(),
+            bids: vec![PriceLevel(bid, 10.0)],
+            asks: vec![PriceLevel(ask, 10.0)],
+            ts: 1000,
+        };
+        let buy1 = crate::execution::aggressive_flatten_price(Some(&book), "buy", ask, slip1);
+        let buy2 = crate::execution::aggressive_flatten_price(Some(&book), "buy", ask, slip2);
+        prop_assert!(buy1 >= ask && buy2 >= buy1);
+
+        let sell1 = crate::execution::aggressive_flatten_price(Some(&book), "sell", bid, slip1);
+        let sell2 = crate::execution::aggressive_flatten_price(Some(&book), "sell", bid, slip2);
+        prop_assert!(sell1 <= bid && sell2 <= sell1);
+    }
 }

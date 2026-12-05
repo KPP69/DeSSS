@@ -183,9 +183,11 @@ async fn close_residual(
     }
     let fallback_px = params.maker_price.to_f64().unwrap_or(0.0);
     let base_slip = params.hedge_protection_bps.to_f64().unwrap_or(20.0);
-    crate::strategy::rescue::rescue_orphan_with_base(
+    super::flatten_leg_ladder(
         deps,
-        &params.maker,
+        &params.maker.account_id,
+        &params.maker.exchange_id,
+        &params.maker.symbol,
         maker_side,
         residual_f,
         fallback_px,

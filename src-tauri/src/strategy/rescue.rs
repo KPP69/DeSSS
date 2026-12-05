@@ -13,10 +13,10 @@ use std::time::Duration;
 use crate::core::precision::is_flat;
 use crate::core::types::{OrderBook, OrderInfo};
 use crate::core::util::now_ms;
-use crate::execution::{self, ExecDeps, PlaceIntent};
+use crate::execution::{self, ExecDeps};
 
 use super::guard::{
-    find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
+    fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
 };
 use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
@@ -35,23 +35,10 @@ pub fn aggressive_rescue_price(
     fallback_px: f64,
     slippage_bps: f64,
 ) -> f64 {
-    let slip = slippage_bps / 10_000.0;
-    if rescue_side == "buy" {
-        let base = book
-            .and_then(|b| b.asks.first().map(|l| l.0))
-            .unwrap_or(fallback_px);
-        base * (1.0 + slip)
-    } else {
-        let base = book
-            .and_then(|b| b.bids.first().map(|l| l.0))
-            .unwrap_or(fallback_px);
-        base * (1.0 - slip)
-    }
+    execution::aggressive_flatten_price(book, rescue_side, fallback_px, slippage_bps)
 }
 
-
-/// Flatten `excess` on `leg` using a 4-step escalating-slippage IOC
-/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps).
+/// Flatten `excess` on `leg` via Layer 2's 4-step escalating `reduce_only` IOC ladder.
 pub async fn rescue_orphan_with_base(
     exec: &ExecDeps,
     leg: &LegRef,
@@ -61,174 +48,36 @@ pub async fn rescue_orphan_with_base(
     origin: &str,
     base_slippage_bps: f64,
 ) -> Result<OrderInfo, String> {
-    let rescue_side = if original_side == "sell" {
-        "buy"
-    } else {
-        "sell"
-    };
-    let step_size = spec_for(exec, leg).map(|s| s.step_size).unwrap_or(0.0);
-    let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(150.0)
-    } else {
-        RESCUE_SLIPPAGE_LADDER_BPS[0]
-    };
-    let ladder = [
-        base,
-        (base * 2.5).min(150.0),
-        (base * 5.0).min(150.0),
-        150.0,
-    ];
-    let mut remaining = excess;
-    let mut last_order: Option<OrderInfo> = None;
-    let mut last_err: Option<String> = None;
-
-    for &slip_bps in &ladder {
-        if is_flat(remaining, step_size) {
-            break;
-        }
-        let latest_book = find_book(exec, leg);
-        let price = aggressive_rescue_price(
-            latest_book.as_deref(),
-            rescue_side,
-            fallback_px,
-            slip_bps,
-        );
-        match execution::place_order(
-            exec,
-            PlaceIntent {
-                account_id: leg.account_id.clone(),
-                symbol: leg.symbol.clone(),
-                side: rescue_side.to_string(),
-                order_type: "ioc".to_string(),
-                quantity: remaining,
-                price,
-                reduce_only: true,
-                trigger_px: None,
-                tpsl: None,
-                is_market: None,
-                trigger_is_market: None,
-                origin: origin.to_string(),
-            },
-        )
-        .await
-        {
-            Ok(mut info) => {
-                if !info.status.is_terminal() {
-                    // Async venues (e.g. Arcus, Lighter) often return `Submitted` on HTTP
-                    // submit even though the IOC order fills within ~200-500ms. Briefly
-                    // confirm via order store / cloid query / authoritative REST position
-                    // (up to 4 x 400ms = 1.6s) before treating it as pending.
-                    if let Some(confirmed) =
-                        confirm_async_rescue_fill(exec, leg, &info, remaining, step_size).await
-                    {
-                        info = confirmed;
-                    } else {
-                        // N12 + async-venue guard: never fire the next slippage step while
-                        // an earlier rescue order is still in-flight or unresolved.
-                        return Err(format!(
-                            "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
-                            slip_bps,
-                            info.status.label_zh(),
-                            info.client_order_id
-                        ));
-                    }
-                }
-                remaining = (remaining - info.filled_quantity).max(0.0);
-                last_order = Some(info);
-                if is_flat(remaining, step_size) {
-                    return Ok(last_order.unwrap());
-                }
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-
-    if is_flat(remaining, step_size) {
-        if let Some(info) = last_order {
-            return Ok(info);
-        }
-    }
-    Err(format!(
-        "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
-        last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
-    ))
-}
-
-/// Briefly poll an async `Submitted` rescue order (up to 4 × 400ms = 1.6s)
-/// using the local WS order store, `query_order_by_cloid`, and authoritative
-/// REST `fetch_positions_rest()` so venues like Arcus/Lighter that return
-/// `Submitted` on IOC submit are recognized as filled instead of false-failing.
-async fn confirm_async_rescue_fill(
-    exec: &ExecDeps,
-    leg: &LegRef,
-    submitted: &OrderInfo,
-    expected_qty: f64,
-    step_size: f64,
-) -> Option<OrderInfo> {
-    let adapter = exec.sync.adapter(&leg.account_id);
-    for attempt in 0..4 {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        // 1. Check if private WS already updated the local order store to terminal.
-        if let Some(stored) = exec
-            .orders
-            .list()
-            .into_iter()
-            .find(|o| o.client_order_id == submitted.client_order_id && o.status.is_terminal())
-        {
-            return Some(stored);
-        }
-        // 2. Query order by cloid directly if adapter supports it.
-        if let Some(ref adp) = adapter {
-            if let Ok(Ok(queried)) = tokio::time::timeout(
-                Duration::from_millis(1_000),
-                adp.query_order_by_cloid(&leg.account_id, &submitted.client_order_id),
-            )
-            .await
-            {
-                if queried.status.is_terminal() {
-                    return Some(queried);
-                }
-            }
-            // 3. Authoritative REST position check (from attempt 1 onward):
-            // if the exchange confirms the position is now flat, the IOC filled.
-            if attempt >= 1 {
-                if let Ok(Ok(Some(rest_positions))) = tokio::time::timeout(
-                    Duration::from_millis(1_500),
-                    adp.fetch_positions_rest(),
-                )
-                .await
-                {
-                    let rest_net = rest_positions
-                        .iter()
-                        .find(|p| p.symbol == leg.symbol)
-                        .map(|p| if p.side == "short" { -p.qty } else { p.qty })
-                        .unwrap_or(0.0);
-                    if is_flat(rest_net, step_size) {
-                        let mut filled = submitted.clone();
-                        filled.status = crate::core::types::OrderStatus::Filled;
-                        filled.filled_quantity = expected_qty;
-                        return Some(filled);
-                    }
-                }
-            }
-        }
-    }
-    None
+    execution::flatten_leg_ladder(
+        exec,
+        &leg.account_id,
+        &leg.exchange_id,
+        &leg.symbol,
+        original_side,
+        excess,
+        fallback_px,
+        origin,
+        base_slippage_bps,
+    )
+    .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExposureAnomaly {
+pub(crate) enum ExposureAnomaly {
     AZeroBOpen,
     BZeroAOpen,
     SameDirection,
-    /// Opposite-direction legs whose sizes disagree by >= max(step_a, step_b).
+    /// Opposite-direction legs whose sizes disagree by >= the heavier leg's step size.
     /// `a_heavier == true` means `|net_a| > |net_b|`, so leg A must reduce by excess.
     Imbalanced { a_heavier: bool },
 }
 
-fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<ExposureAnomaly> {
+pub(crate) fn detect_anomaly(
+    net_a: f64,
+    step_a: f64,
+    net_b: f64,
+    step_b: f64,
+) -> Option<ExposureAnomaly> {
     let flat_a = is_flat(net_a, step_a);
     let flat_b = is_flat(net_b, step_b);
     if flat_a && !flat_b {
@@ -238,12 +87,12 @@ fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<Ex
     } else if !flat_a && !flat_b && net_a * net_b > 0.0 {
         Some(ExposureAnomaly::SameDirection)
     } else if !flat_a && !flat_b {
+        let a_heavier = net_a.abs() > net_b.abs();
         let diff = (net_a.abs() - net_b.abs()).abs();
-        let tol = step_a.max(step_b).max(1e-9);
+        let heavier_step = if a_heavier { step_a } else { step_b };
+        let tol = heavier_step.max(1e-9);
         if diff >= tol {
-            Some(ExposureAnomaly::Imbalanced {
-                a_heavier: net_a.abs() > net_b.abs(),
-            })
+            Some(ExposureAnomaly::Imbalanced { a_heavier })
         } else {
             None
         }
@@ -252,19 +101,18 @@ fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<Ex
     }
 }
 
-/// Immediate active post-trade reconciliation for async/non-terminal orders
-/// (e.g. Arcus HTTP 202 `Submitted`). Never waits for the 10s poll or 30s
-/// timeout: actively probes private WS + REST `query_order_by_cloid` +
-/// dual-leg `fetch_positions_rest()` (0.3s -> 0.5s -> 0.8s -> 1.2s, <= 2.8s),
-/// computes authoritative net exposure `net_a + net_b`, and immediately
-/// flattens any excess `>= max(step_a, step_b)` via `reduce_only` IOC.
+/// Immediate post-trade dual-leg authoritative REST position check:
+/// Layer 2 (`execution::place_order`) already completed single-order WS+REST
+/// short confirmation; this function fetches both legs' authoritative REST
+/// positions (NaN-safe on timeout/error) and immediately flattens any net
+/// exposure anomaly via `reduce_only` IOC.
 pub async fn reconcile_pair_immediately(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     leg_a: &LegRef,
     leg_b: &LegRef,
-    ra: &Result<OrderInfo, String>,
-    rb: &Result<OrderInfo, String>,
+    _ra: &Result<OrderInfo, String>,
+    _rb: &Result<OrderInfo, String>,
 ) {
     let (Some(adapter_a), Some(adapter_b)) = (
         deps.exec.sync.adapter(&leg_a.account_id),
@@ -274,80 +122,13 @@ pub async fn reconcile_pair_immediately(
     };
     let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
     let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
-    let delays_ms = [300u64, 500, 800, 1_200];
 
-    let mut term_a = ra.as_ref().map(|i| i.status.is_terminal()).unwrap_or(true);
-    let mut term_b = rb.as_ref().map(|i| i.status.is_terminal()).unwrap_or(true);
     let mut final_pos_a: Option<Vec<crate::core::types::LivePosition>> = None;
     let mut final_pos_b: Option<Vec<crate::core::types::LivePosition>> = None;
-
-    for delay in delays_ms {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        // 1. Check private WS store / REST query_order_by_cloid for any non-terminal leg.
-        if !term_a {
-            if let Ok(info_a) = ra {
-                if deps.exec.orders.get(&info_a.client_order_id).is_some_and(|o| o.status.is_terminal()) {
-                    term_a = true;
-                } else if let Ok(Ok(q)) = tokio::time::timeout(
-                    Duration::from_millis(1_500),
-                    adapter_a.query_order_by_cloid(&leg_a.account_id, &info_a.client_order_id),
-                )
-                .await
-                {
-                    let merged = deps.exec.orders.apply_query(&q);
-                    if merged.status.is_terminal() {
-                        term_a = true;
-                        deps.exec.bus.log(
-                            "info",
-                            "委托",
-                            format!(
-                                "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                                deps.exec.bus.account_tag_with_exchange(&leg_a.account_id, &leg_a.exchange_id),
-                                leg_a.symbol,
-                                merged.status.label_zh(),
-                                merged.filled_quantity,
-                                merged.quantity,
-                                merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                                crate::core::util::short_id(&info_a.client_order_id),
-                            ),
-                        );
-                    }
-                }
-            }
+    for delay in [0u64, 400] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        if !term_b {
-            if let Ok(info_b) = rb {
-                if deps.exec.orders.get(&info_b.client_order_id).is_some_and(|o| o.status.is_terminal()) {
-                    term_b = true;
-                } else if let Ok(Ok(q)) = tokio::time::timeout(
-                    Duration::from_millis(1_500),
-                    adapter_b.query_order_by_cloid(&leg_b.account_id, &info_b.client_order_id),
-                )
-                .await
-                {
-                    let merged = deps.exec.orders.apply_query(&q);
-                    if merged.status.is_terminal() {
-                        term_b = true;
-                        deps.exec.bus.log(
-                            "info",
-                            "委托",
-                            format!(
-                                "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                                deps.exec.bus.account_tag_with_exchange(&leg_b.account_id, &leg_b.exchange_id),
-                                leg_b.symbol,
-                                merged.status.label_zh(),
-                                merged.filled_quantity,
-                                merged.quantity,
-                                merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                                crate::core::util::short_id(&info_b.client_order_id),
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-
-        // 2. Actively query BOTH venues' authoritative REST positions.
         let (pa, pb) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(3), adapter_a.fetch_positions_rest()),
             tokio::time::timeout(Duration::from_secs(3), adapter_b.fetch_positions_rest()),
@@ -355,9 +136,7 @@ pub async fn reconcile_pair_immediately(
         if let (Ok(Ok(Some(va))), Ok(Ok(Some(vb)))) = (pa, pb) {
             final_pos_a = Some(va);
             final_pos_b = Some(vb);
-            if term_a && term_b {
-                break;
-            }
+            break;
         }
     }
 

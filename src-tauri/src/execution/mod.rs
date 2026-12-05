@@ -831,16 +831,131 @@ fn apply_cum_fill_deduped(
 }
 
 
+/// Pure settlement predicate for post-submit confirmation:
+/// - `ioc` / `market` orders settle only on a terminal status.
+/// - `post_only` / `limit` orders settle on `Open` OR any terminal status.
+pub fn order_is_settled(status: &OrderStatus, is_resting_order: bool) -> bool {
+    status.is_terminal() || (is_resting_order && *status == OrderStatus::Open)
+}
+
+/// Aggressive crossing price for `reduce_only` IOC flattening.
+pub fn aggressive_flatten_price(
+    book: Option<&crate::core::types::OrderBook>,
+    close_side: &str,
+    fallback_px: f64,
+    slippage_bps: f64,
+) -> f64 {
+    let slip = slippage_bps / 10_000.0;
+    if close_side == "buy" {
+        let base = book
+            .and_then(|b| b.asks.first().map(|l| l.0))
+            .unwrap_or(fallback_px);
+        base * (1.0 + slip)
+    } else {
+        let base = book
+            .and_then(|b| b.bids.first().map(|l| l.0))
+            .unwrap_or(fallback_px);
+        base * (1.0 - slip)
+    }
+}
+
+/// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
+/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps). Relies on
+/// `execution::place_order`'s built-in WS+REST short confirmation instead of
+/// duplicating order polling in upper layers.
+#[allow(clippy::too_many_arguments)]
+pub async fn flatten_leg_ladder(
+    exec: &ExecDeps,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    original_side: &str,
+    excess: f64,
+    fallback_px: f64,
+    origin: &str,
+    base_slippage_bps: f64,
+) -> Result<OrderInfo, String> {
+    let close_side = if original_side == "sell" { "buy" } else { "sell" };
+    let step_size = exec
+        .catalog
+        .get_exact(exchange_id, symbol)
+        .and_then(|i| i.step_size)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(0.0);
+    let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
+        base_slippage_bps.min(150.0)
+    } else {
+        20.0
+    };
+    let ladder = [
+        base,
+        (base * 2.5).min(150.0),
+        (base * 5.0).min(150.0),
+        150.0,
+    ];
+    let mut remaining = excess;
+    let mut last_order: Option<OrderInfo> = None;
+    let mut last_err: Option<String> = None;
+
+    for &slip_bps in &ladder {
+        if crate::core::precision::is_flat(remaining, step_size) {
+            break;
+        }
+        let latest_book = exec.bus.get_book(exchange_id, symbol);
+        let price = aggressive_flatten_price(latest_book.as_deref(), close_side, fallback_px, slip_bps);
+        match place_order(
+            exec,
+            PlaceIntent {
+                account_id: account_id.to_string(),
+                symbol: symbol.to_string(),
+                side: close_side.to_string(),
+                order_type: "ioc".to_string(),
+                quantity: remaining,
+                price,
+                reduce_only: true,
+                trigger_px: None,
+                tpsl: None,
+                is_market: None,
+                trigger_is_market: None,
+                origin: origin.to_string(),
+            },
+        )
+        .await
+        {
+            Ok(info) => {
+                if !info.status.is_terminal() {
+                    return Err(format!(
+                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                        slip_bps,
+                        info.status.label_zh(),
+                        crate::core::util::short_id(&info.client_order_id)
+                    ));
+                }
+                remaining = (remaining - info.filled_quantity).max(0.0);
+                last_order = Some(info);
+                if crate::core::precision::is_flat(remaining, step_size) {
+                    return Ok(last_order.unwrap());
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if crate::core::precision::is_flat(remaining, step_size) {
+        if let Some(info) = last_order {
+            return Ok(info);
+        }
+    }
+    Err(format!(
+        "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
+        last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
+    ))
+}
+
 /// Short active confirmation cadence after a non-terminal (`Submitted` /
-/// `Unresolved`) order placement: listens to private WS `OrderStore`
-/// notifications first and falls back to REST `reconcile_order` across 4
-/// quick probes (`0.3s → 0.5s → 0.8s → 1.2s`).
-///
-/// - For `ioc` / `market` orders: exits immediately once any terminal status
-///   is reached.
-/// - For `post_only` / `limit` orders: exits immediately once `Open` OR any
-///   terminal status is reached so resting orders never block the caller's
-///   fill-timeout window.
+/// `Unresolved`) order placement (`0.3s → 0.5s → 0.8s → 1.2s`).
 async fn confirm_order_after_submit(
     deps: &ExecDeps,
     adapter: &Arc<dyn ExchangeAdapter>,
@@ -848,9 +963,7 @@ async fn confirm_order_after_submit(
     is_resting_order: bool,
 ) -> OrderInfo {
     let cloid = initial.client_order_id.clone();
-    let is_settled = |st: &OrderStatus| {
-        st.is_terminal() || (is_resting_order && *st == OrderStatus::Open)
-    };
+    let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
     if is_settled(&initial.status) {
         return initial;
     }
