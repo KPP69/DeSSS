@@ -18,7 +18,7 @@ use crate::execution::{self, ExecDeps, PlaceIntent};
 use super::guard::{
     find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for, POSITION_STALE_MS,
 };
-use super::runner::{disable_instance, record_round_close, RunnerDeps};
+use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
 /// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 150 bps).
@@ -223,32 +223,83 @@ async fn check_holding_orphan_with_delay(
 
     let net_a = net_qty(&live_a, &leg_a.symbol);
     let net_b = net_qty(&live_b, &leg_b.symbol);
-    let Some(anomaly1) = detect_anomaly(net_a, step_a, net_b, step_b) else {
+    let Some(_anomaly1) = detect_anomaly(net_a, step_a, net_b, step_b) else {
         return false;
     };
 
-    // Two-step confirmation (防闪 0 误判): wake the affected adapter(s),
-    // wait 500ms, and re-verify ALL safety guards + both legs' positions.
-    match anomaly1 {
-        ExposureAnomaly::AZeroBOpen => {
-            if let Some(adapter) = deps.exec.sync.adapter(&leg_a.account_id) {
-                adapter.wake_sync();
-            }
-        }
-        ExposureAnomaly::BZeroAOpen => {
-            if let Some(adapter) = deps.exec.sync.adapter(&leg_b.account_id) {
-                adapter.wake_sync();
-            }
-        }
-        ExposureAnomaly::SameDirection => {
-            for acc in [&leg_a.account_id, &leg_b.account_id] {
-                if let Some(adapter) = deps.exec.sync.adapter(acc) {
-                    adapter.wake_sync();
-                }
-            }
-        }
-    }
+    // Authoritative two-step confirmation (严禁仅凭本地 WS 内存误平):
+    // 1) Wait `confirm_delay_ms` for any in-flight exchange settlement to land.
+    // 2) Concurrently query BOTH venues' REST API (`fetch_positions_rest`) with
+    //    a 5s timeout. Any REST error/timeout is treated as `NaN` -> ABORT.
+    // 3) Compute `(net_a2, net_b2)` from exchange REST responses (falling back
+    //    to `live_map` only for unit-test stubs returning `Ok(None)`).
+    // 4) If REST confirms anomaly, flatten ALL REST-confirmed non-zero legs and
+    //    NEVER disable the strategy: on success keep running; on failure block
+    //    new opens for this tick (`return true`) and keep retrying on next ticks
+    //    until REST confirms both legs are flat.
     tokio::time::sleep(Duration::from_millis(confirm_delay_ms)).await;
+
+    let (Some(adapter_a), Some(adapter_b)) = (
+        deps.exec.sync.adapter(&leg_a.account_id),
+        deps.exec.sync.adapter(&leg_b.account_id),
+    ) else {
+        return false;
+    };
+    let rest_timeout = Duration::from_secs(5);
+    let (res_a, res_b) = tokio::join!(
+        tokio::time::timeout(rest_timeout, adapter_a.fetch_positions_rest()),
+        tokio::time::timeout(rest_timeout, adapter_b.fetch_positions_rest()),
+    );
+    let rest_pos_a = match res_a {
+        Ok(Ok(opt)) => opt,
+        Ok(Err(e)) => {
+            deps.exec.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    inst.display_tag()
+                ),
+            );
+            return false;
+        }
+        Err(_) => {
+            deps.exec.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止防误平",
+                    inst.display_tag()
+                ),
+            );
+            return false;
+        }
+    };
+    let rest_pos_b = match res_b {
+        Ok(Ok(opt)) => opt,
+        Ok(Err(e)) => {
+            deps.exec.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    inst.display_tag()
+                ),
+            );
+            return false;
+        }
+        Err(_) => {
+            deps.exec.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止防误平",
+                    inst.display_tag()
+                ),
+            );
+            return false;
+        }
+    };
 
     let now2 = now_ms();
     let (Some(live_a2), Some(live_b2)) = (
@@ -257,8 +308,6 @@ async fn check_holding_orphan_with_delay(
     ) else {
         return false;
     };
-    // Re-check health, staleness, in-flight, unresolved, and 5s grace
-    // AFTER waking up — never treat an unreadable/stale leg as 0.0.
     if live_a2.status != "connected"
         || live_b2.status != "connected"
         || live_a2.degraded
@@ -273,9 +322,34 @@ async fn check_holding_orphan_with_delay(
         return false;
     }
 
-    let net_a2 = net_qty(&live_a2, &leg_a.symbol);
-    let net_b2 = net_qty(&live_b2, &leg_b.symbol);
+    let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> f64 {
+        positions
+            .iter()
+            .filter(|p| p.symbol == sym)
+            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+            .sum()
+    };
+    let net_a2 = match &rest_pos_a {
+        Some(pos) => signed_from_slice(pos, &leg_a.symbol),
+        None => net_qty(&live_a2, &leg_a.symbol),
+    };
+    let net_b2 = match &rest_pos_b {
+        Some(pos) => signed_from_slice(pos, &leg_b.symbol),
+        None => net_qty(&live_b2, &leg_b.symbol),
+    };
     let Some(anomaly2) = detect_anomaly(net_a2, step_a, net_b2, step_b) else {
+        if rest_pos_a.is_some() || rest_pos_b.is_some() {
+            deps.exec.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[孤腿复核拦截] 策略 {} 本地缓存异常（A={net_a}, B={net_b}），交易所 REST 实查双边正常（A={net_a2}, B={net_b2}），已拦截误平并触发同步",
+                    inst.display_tag()
+                ),
+            );
+            adapter_a.wake_sync();
+            adapter_b.wake_sync();
+        }
         return false;
     };
 
@@ -319,20 +393,28 @@ async fn check_holding_orphan_with_delay(
                         mark_of(&live_b2, &leg_b.symbol)
                     };
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
-                    let msg = format!(
-                        "[孤腿平仓] 策略 {} 检测到单边裸仓（A={net_a2}, B={net_b2}），二次确认后已市价平仓并停用",
-                        inst.id
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[孤腿平仓] 策略 {} 经交易所 REST 权威复核确认单边裸仓（A={net_a2}, B={net_b2}），已市价平仓，策略保持运行继续监控",
+                            inst.display_tag()
+                        ),
                     );
-                    deps.exec.bus.log("warn", "策略", msg.clone());
-                    disable_instance(deps, inst, &msg);
                 }
                 Err(e) => {
-                    let msg = format!(
-                        "[孤腿平仓失败] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）平仓失败：{e}，已停用策略请立即人工处理",
-                        inst.display_tag()
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[孤腿平仓重试] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）本次平仓失败：{e}，已暂停开新仓并将持续自动重试直至归零",
+                            inst.display_tag()
+                        ),
                     );
-                    deps.exec.bus.log("error", "策略", msg.clone());
-                    disable_instance(deps, inst, &msg);
                 }
             }
         }
@@ -359,6 +441,8 @@ async fn check_holding_orphan_with_delay(
                     inst.params.hedge_slippage_bps,
                 ),
             );
+            adapter_a.wake_sync();
+            adapter_b.wake_sync();
             match (&ra, &rb) {
                 (Ok(ia), Ok(ib)) => {
                     let exit_a = ia
@@ -370,22 +454,26 @@ async fn check_holding_orphan_with_delay(
                         .or(ib.price)
                         .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
-                    let msg = format!(
-                        "[孤腿平仓] 策略 {} 检测到同向双边敞口（A={net_a2}, B={net_b2}），二次确认后已双腿平仓并停用",
-                        inst.id
+                    deps.exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[孤腿平仓] 策略 {} 经交易所 REST 权威复核确认同向双边敞口（A={net_a2}, B={net_b2}），已双腿平仓，策略保持运行继续监控",
+                            inst.display_tag()
+                        ),
                     );
-                    deps.exec.bus.log("warn", "策略", msg.clone());
-                    disable_instance(deps, inst, &msg);
                 }
                 _ => {
-                    let msg = format!(
-                        "[孤腿平仓失败] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）平仓未完全成功（A={:?}, B={:?}），已停用策略请人工核对",
-                        inst.display_tag(),
-                        ra.as_ref().err(),
-                        rb.as_ref().err(),
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[孤腿平仓重试] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）本次平仓未完全成功（A={:?}, B={:?}），已暂停开新仓并将持续自动重试直至归零",
+                            inst.display_tag(),
+                            ra.as_ref().err(),
+                            rb.as_ref().err(),
+                        ),
                     );
-                    deps.exec.bus.log("error", "策略", msg.clone());
-                    disable_instance(deps, inst, &msg);
                 }
             }
         }
@@ -478,7 +566,7 @@ mod tests {
         assert!((placed_a[0].quantity - 0.05).abs() < 1e-12);
         assert!(fake_b.placed.lock().unwrap().is_empty());
         let saved = crate::strategy::load_strategies(&deps.db).unwrap();
-        assert!(!saved[0].enabled, "strategy must be disabled after orphan flatten");
+        assert!(saved[0].enabled, "strategy must remain enabled to keep monitoring after orphan flatten");
     }
 
     #[tokio::test]
@@ -617,6 +705,136 @@ mod tests {
         assert!(handled, "same-direction exposure must be flattened");
         assert_eq!(fake_a.placed.lock().unwrap().len(), 1);
         assert_eq!(fake_b.placed.lock().unwrap().len(), 1);
-        assert!(!crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);
+        assert!(crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn holding_orphan_aborts_when_rest_shows_hedged_despite_stale_ws_zero() {
+        let now = now_ms();
+        let (deps, inst, fake_a, fake_b) = orphan_harness(now);
+        {
+            let map = deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".to_string(),
+                make_live(
+                    "acc-a",
+                    "hyperliquid",
+                    Some(LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 4.46,
+                        entry_price: 36.04,
+                        mark_price: 36.04,
+                        unrealized_pnl: 0.0,
+                    }),
+                    now,
+                ),
+            );
+            m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
+        }
+        *fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 4.46,
+            entry_price: 36.04,
+            mark_price: 36.04,
+            unrealized_pnl: 0.0,
+        }]));
+        *fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
+            symbol: "io:BTC".into(),
+            side: "short".into(),
+            qty: 4.46,
+            entry_price: 36.10,
+            mark_price: 36.04,
+            unrealized_pnl: 0.26,
+        }]));
+
+        let handled =
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+        assert!(!handled, "REST-confirmed hedged position must NEVER be flattened");
+        assert!(fake_a.placed.lock().unwrap().is_empty());
+        assert!(fake_b.placed.lock().unwrap().is_empty());
+        assert!(crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn holding_orphan_aborts_when_rest_confirm_fails() {
+        let now = now_ms();
+        let (deps, inst, fake_a, fake_b) = orphan_harness(now);
+        {
+            let map = deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".to_string(),
+                make_live(
+                    "acc-a",
+                    "hyperliquid",
+                    Some(LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 4.46,
+                        entry_price: 36.04,
+                        mark_price: 36.04,
+                        unrealized_pnl: 0.0,
+                    }),
+                    now,
+                ),
+            );
+            m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
+        }
+        *fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 4.46,
+            entry_price: 36.04,
+            mark_price: 36.04,
+            unrealized_pnl: 0.0,
+        }]));
+        *fake_b.rest_positions.lock().unwrap() = Some(Err("timeout".to_string()));
+
+        let handled =
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+        assert!(!handled, "REST error must be treated as NaN and abort orphan flatten");
+        assert!(fake_a.placed.lock().unwrap().is_empty());
+        assert!(fake_b.placed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn holding_orphan_failure_keeps_strategy_enabled_for_auto_retry() {
+        let now = now_ms();
+        let (deps, inst, fake_a, fake_b) = orphan_harness(now);
+        fake_a
+            .ioc_miss_canceled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let map = deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".to_string(),
+                make_live(
+                    "acc-a",
+                    "hyperliquid",
+                    Some(LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 0.05,
+                        entry_price: 90000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 0.0,
+                    }),
+                    now,
+                ),
+            );
+            m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
+        }
+        let handled =
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+        assert!(handled, "failed flatten must still block new opens on this tick");
+        assert!(fake_b.placed.lock().unwrap().is_empty());
+        assert!(
+            crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled,
+            "strategy must stay enabled on flatten failure so subsequent ticks keep retrying"
+        );
     }
 }

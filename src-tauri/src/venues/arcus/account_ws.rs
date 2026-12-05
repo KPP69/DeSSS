@@ -295,11 +295,49 @@ impl ArcusAdapter {
     }
 
     fn on_account_frame(&self, contents: &Value, recv: Instant) {
-        let Some(snap) = parse_ws_account_contents(contents) else {
+        let Some(mut snap) = parse_ws_account_contents(contents) else {
             return;
         };
         self.note_ws_frame();
-        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+        {
+            let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let has_positions = contents
+                .get("positions")
+                .and_then(|v| v.as_object())
+                .is_some();
+            let is_snapshot = contents
+                .get("isSnapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !has_positions {
+                snap.positions = cur.positions.clone();
+            } else if !is_snapshot {
+                let mut merged = cur.positions.clone();
+                if let Some(map) = contents["positions"].as_object() {
+                    for p in map.values() {
+                        let sym = p["marketDisplayName"]
+                            .as_str()
+                            .or_else(|| p["market"].as_str())
+                            .unwrap_or("");
+                        if sym.is_empty() {
+                            continue;
+                        }
+                        if f64_from(&p["size"]).abs() == 0.0 {
+                            merged.retain(|x| x.symbol != sym);
+                        }
+                    }
+                }
+                for next in snap.positions {
+                    if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
+                        *slot = next;
+                    } else {
+                        merged.push(next);
+                    }
+                }
+                snap.positions = merged;
+            }
+            *cur = snap;
+        }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
         self.publish_live("ws");

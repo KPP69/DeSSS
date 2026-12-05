@@ -224,4 +224,53 @@ proptest! {
         prop_assert!(buy_p + 1e-12 >= price, "buy {buy_p} < {price}");
         prop_assert!(sell_p <= price + 1e-12, "sell {sell_p} > {price}");
     }
+
+    /// Adding orders must NEVER push total position notional above
+    /// `max_pos_usd = margin_per_leg_usd * min(leverage_a, leverage_b) * pairs`.
+    #[test]
+    fn prop_spread_adding_never_exceeds_max_pos_usd(
+        margin in 10.0f64..500.0,
+        lev_a in 1.0f64..20.0,
+        lev_b in 1.0f64..20.0,
+        pairs in 1.0f64..5.0,
+        fill_frac in 0.0f64..0.95,
+        px in 20.0f64..200.0,
+    ) {
+        let mut p = testkit::input().params;
+        p.margin_per_leg_usd = margin;
+        p.leverage_a = lev_a;
+        p.leverage_b = lev_b;
+        p.pairs = pairs;
+        p.upper_bps = 5.0;
+        p.lower_bps = 5.0;
+        p.fee_a_bps = Some(0.0);
+        p.fee_b_bps = Some(0.0);
+        p.persist_sec = 0.0;
+        p.take_fraction = 1.0;
+
+        let eff_lev = lev_a.min(lev_b);
+        let max_pos_usd = margin * eff_lev * pairs;
+        let open_qty = (max_pos_usd * fill_frac) / px;
+
+        let book_a = BookSnapshot {
+            bids: vec![(px * 0.999, 1000.0)],
+            asks: vec![(px, 1000.0)],
+            last_update_ms: 1000,
+        };
+        let book_b = BookSnapshot {
+            bids: vec![(px * 1.01, 1000.0)],
+            asks: vec![(px * 1.011, 1000.0)],
+            last_update_ms: 1000,
+        };
+        let spec = make_spec(0.01, 0.01);
+        let mut st = SpreadState::default();
+        if let Some(intents) = evaluate(&book_a, &book_b, &spec, &spec, &p, &mut st, open_qty, 1000) {
+            let added = intents[0].quantity;
+            let total_notional = (open_qty + added) * px;
+            prop_assert!(
+                total_notional <= max_pos_usd + 1e-4,
+                "adding overshot max_pos_usd: open={open_qty}, added={added}, px={px}, total={total_notional} > cap={max_pos_usd}"
+            );
+        }
+    }
 }

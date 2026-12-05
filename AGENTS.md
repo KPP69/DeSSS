@@ -64,7 +64,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
    - 已彻底移除全局 `risk/` 与风控页。不可配置的底层硬安全不变量（账户已连接、非 reduce-only 盘口未过期、正数且 Decimal 对齐、`min_notional`、未确认重复单拦截）直接内联在 `execution/mod.rs`；业务级限额（保证金、杠杆、配对数、连续失败自动停用）归各策略实例自有（`strategy/`）。
 6. **内置持仓期孤腿平仓（`strategy::rescue::check_holding_orphan`）**：
    - 仅在双边已连接、非降级、持仓新鲜（`<= 3s`）、无在途/新未确认单，且双边均不在 5s 成交宽限期（`ReconcileState::in_grace`）内触发。
-   - **必须执行二次确认（防闪 0 误判）**：先对 0 仓侧调用 `adapter.wake_sync()`，等待 `500ms` 后复查双边持仓；确认仍为单边裸仓后，使用 `rescue_orphan`（最新实时盘口 ±20 bps、`order_type: "ioc"`、`reduce_only: true`）市价平仓并停用该策略实例。
+   - **必须执行交易所 REST 权威二次确认（严禁仅凭本地 WS 内存误平，且绝不草率停用）**：等待 `500ms` 后并发 `await` 双边 `adapter.fetch_positions_rest()`（5s 超时）；任一侧 REST 失败/超时按 `NaN` 中止，REST 实查双边正常则拦截并唤醒同步；仅在 REST 权威快照同样确认单边裸仓/同向敞口后才调用 `rescue_orphan` 阶梯 IOC 平仓，且无论平仓成功还是失败均**保持策略启用**（成功继续监控，失败则本轮拦截开新仓并在后续轮次持续自动重试直至双腿归零）。
 7. **便携目录 `./data` 存储与非阻塞落盘规范**：
    - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 6 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
 8. **IPC 对齐、运行时性能与静态门禁**：

@@ -378,6 +378,11 @@ pub fn evaluate(
         // venues like Lighter. Sub-step dust (< 1 step) is treated as flat
         // so it never crushes `align_qty` to 0.
         raw_qty = raw_qty.min(net_qty.abs());
+    } else if !is_closing && max_pos_usd > 0.0 {
+        // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
+        let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
+        let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
+        raw_qty = raw_qty.min(rem_a).min(rem_b);
     }
     let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {

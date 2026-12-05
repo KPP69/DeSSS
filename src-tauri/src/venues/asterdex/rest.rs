@@ -42,7 +42,7 @@ use crate::core::types::{
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Sum one numeric field across the `assets[]` rows, if non-empty.
 fn sum_assets(v: &Value, field: &str) -> Option<f64> {
@@ -446,7 +446,7 @@ impl AsterdexAdapter {
         self.last_poll
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .map(|t| t.elapsed() >= Duration::from_secs(10))
             .unwrap_or(true)
     }
     /// REST 轮询循环：私有 WS 健康时 60s 对账一次，降级时 10s 兜底，wake_sync 立即触发。
@@ -538,6 +538,10 @@ impl ExchangeAdapter for AsterdexAdapter {
 
     fn wake_sync(&self) {
         self.wake.notify_one();
+    }
+
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        self.fetch_account_state().await.map(|s| Some(s.positions))
     }
 }
 

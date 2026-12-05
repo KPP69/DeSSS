@@ -294,6 +294,13 @@ pub trait ExchangeAdapter: Send + Sync {
     /// reconciliation). Default is a no-op; adapters with a REST loop
     /// override it to notify their loop.
     fn wake_sync(&self) {}
+
+    /// Query authoritative positions directly from the exchange REST API
+    /// (bypassing local WS cache). Returns `Ok(None)` only for unit-test
+    /// stubs without a REST endpoint; real venue adapters MUST override this.
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        Ok(None)
+    }
 }
 
 /// The registry: adding a venue is one directory + one line here.

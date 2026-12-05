@@ -478,7 +478,7 @@ impl HyperliquidAdapter {
         self.last_poll
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .map(|t| t.elapsed() >= Duration::from_secs(10))
             .unwrap_or(true)
     }
 
