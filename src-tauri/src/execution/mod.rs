@@ -371,7 +371,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             .streams
             .is_stale(&(exchange_id.clone(), symbol.clone()))
     {
-        Some("行情已过期（超过 5 秒未更新），禁止下单".to_string())
+        Some("行情已过期（超过 10 秒未更新），禁止下单".to_string())
     } else if aligned_qty <= Decimal::ZERO || !is_aligned(aligned_qty, step) {
         Some(format!("数量 {aligned_qty} 未按步长 {step} 对齐"))
     } else if aligned_price <= Decimal::ZERO || !is_aligned(aligned_price, tick) {

@@ -39,7 +39,7 @@ use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 
 /// Milliseconds without a frame after which a streamed book counts as
 /// stale (the Data page then shows the 2s REST values instead).
-pub const STREAM_STALE_MS: i64 = 5_000;
+pub const STREAM_STALE_MS: i64 = 10_000;
 
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);

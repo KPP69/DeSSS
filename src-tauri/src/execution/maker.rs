@@ -766,7 +766,7 @@ mod tests {
         let h = harness(now_ms());
         // Maker book 10s old: the pre-check must reject before any
         // order, not after a partial placement.
-        let stale = now_ms() - 10_000;
+        let stale = now_ms() - BOOK_STALE_MS - 1_000;
         h.deps.streams.inject_book(
             &("hyperliquid".to_string(), "BTC".to_string()),
             OrderBook {
