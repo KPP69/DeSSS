@@ -1765,7 +1765,19 @@ async fn run_instance(
                 inst.display_tag()
             ),
         );
-        rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb).await;
+        let needs_async_reconcile = [&ra, &rb].into_iter().any(|r| {
+            r.as_ref().is_ok_and(|i| {
+                matches!(
+                    i.status,
+                    crate::core::types::OrderStatus::Submitted
+                        | crate::core::types::OrderStatus::Unresolved
+                        | crate::core::types::OrderStatus::Pending
+                )
+            })
+        });
+        if needs_async_reconcile {
+            rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb).await;
+        }
         return;
     }
     // Balance the fills:
@@ -3277,7 +3289,11 @@ mod tests {
             instance_enabled(&h.deps, &h.inst_id),
             "must remain enabled for REST rescue retry"
         );
-        assert!(placed(&h.fake_a).is_empty(), "must block new opens");
+        let orders_a = placed(&h.fake_a);
+        assert!(
+            orders_a.iter().all(|o| o.reduce_only),
+            "must block new opens (only reduce_only imbalance rescue allowed): {orders_a:?}"
+        );
     }
 
     /// Reverse signal: holding a long, a short signal sells the
