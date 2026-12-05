@@ -3146,6 +3146,7 @@ mod tests {
         let mut input = testkit::input();
         input.id = Some(h.inst_id.clone());
         input.params.cooldown_sec = 5.0;
+        input.params.pairs = 2.0;
         crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
             .expect("save cooldown");
         invalidate_strategy_cache(&h.deps.db);
