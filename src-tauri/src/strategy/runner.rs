@@ -2613,13 +2613,13 @@ mod tests {
     async fn stale_book_skips_the_round_without_placing() {
         let now = now_ms();
         let h = harness(now).await;
-        // Re-inject leg B's book 6s old: stale.
+        // Re-inject leg B's book older than STALE_MS (10s): stale.
         let old = book(
             "entropy",
             "io:BTC",
             &[(89990.0, 1.0)],
             &[(90000.0, 1.0)],
-            now - 6_000,
+            now - spread::STALE_MS - 1_000,
         );
         h.streams
             .inject_book(&("entropy".to_string(), "io:BTC".to_string()), old);
