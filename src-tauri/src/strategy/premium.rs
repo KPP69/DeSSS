@@ -56,16 +56,35 @@ struct Minute {
 /// Default lookback hydrated into the in-memory midline ring cache (24h).
 const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 
-/// Per-`(db_path, pair_key)` in-memory ring of qualifying minute closes
-/// (`samples >= MIN_SAMPLES`), ordered by ascending `minute_ts`.
+/// Rolling 24h statistical profile for one pair (computed from recorded
+/// `premium_minutes`, cached in O(1) per minute bucket).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollingProfile {
+    pub midline_bps: f64,
+    /// Auto p90 upper band (sell-A direction, net of `fees_bps`, >= 1.0 bps).
+    pub upper_bps: f64,
+    /// Auto p90 lower band (buy-A direction, net of `fees_bps`, >= 1.0 bps).
+    pub lower_bps: f64,
+    /// Expected daily net bps = `triggers_per_day * avg(upper_bps, lower_bps)`.
+    pub hist_daily_bps: f64,
+    pub triggers_per_day: f64,
+    pub valid_minutes: usize,
+}
+
+/// Per-`(db_path, pair_key)` in-memory ring of qualifying minute summaries
+/// `(minute_ts, premium_close, sell_edge_max, buy_edge_max)` with
+/// `samples >= MIN_SAMPLES`, ordered by ascending `minute_ts`.
 #[derive(Default)]
 struct MidlineRing {
-    points: VecDeque<(i64, f64)>,
+    points: VecDeque<(i64, f64, f64, f64)>,
     window_ms: i64,
     /// Cached `(cutoff_minute, window_ms, rounded_midline, valid_count)` so
     /// hot-path `rolling_midline` / `recent_minute_count` run in O(1) with
     /// zero heap allocation and zero sorting between minute rollovers.
     cached_summary: Option<(i64, i64, f64, usize)>,
+    /// Cached `(cutoff_minute, window_ms, fees_bps_bits, RollingProfile)` so
+    /// hot-path `rolling_profile` runs in O(1) between minute rollovers.
+    cached_profile: Option<(i64, i64, u64, RollingProfile)>,
 }
 
 /// Global per-DB in-memory ring cache for `rolling_midline` / `recent_minute_count`.
@@ -81,6 +100,8 @@ fn cache_push_minute(
     pair_key: &str,
     minute_ts: i64,
     premium_close: f64,
+    sell_edge_max: f64,
+    buy_edge_max: f64,
     samples: i64,
 ) {
     let key = (db.paths.db_path.clone(), pair_key.to_string());
@@ -88,40 +109,42 @@ fn cache_push_minute(
         return;
     };
     let Some(ring) = map.get_mut(&key) else {
-        // Not hydrated yet; first `rolling_midline` / `recent_minute_count` will hydrate from SQLite.
+        // Not hydrated yet; first `rolling_midline` / `rolling_profile` will hydrate from SQLite.
         return;
     };
     ring.cached_summary = None;
+    ring.cached_profile = None;
     if samples < MIN_SAMPLES {
-        ring.points.retain(|&(ts, _)| ts != minute_ts);
+        ring.points.retain(|&(ts, _, _, _)| ts != minute_ts);
         return;
     }
+    let pt = (minute_ts, premium_close, sell_edge_max, buy_edge_max);
     match ring.points.back_mut() {
-        Some((last_ts, last_close)) if *last_ts == minute_ts => {
-            *last_close = premium_close;
+        Some(last) if last.0 == minute_ts => {
+            *last = pt;
         }
-        Some((last_ts, _)) if *last_ts < minute_ts => {
-            ring.points.push_back((minute_ts, premium_close));
+        Some(last) if last.0 < minute_ts => {
+            ring.points.push_back(pt);
         }
         None => {
-            ring.points.push_back((minute_ts, premium_close));
+            ring.points.push_back(pt);
         }
         Some(_) => {
             // Out-of-order insert: replace if present, else insert keeping ascending order.
-            if let Some((_, c)) = ring.points.iter_mut().find(|(ts, _)| *ts == minute_ts) {
-                *c = premium_close;
+            if let Some(existing) = ring.points.iter_mut().find(|p| p.0 == minute_ts) {
+                *existing = pt;
             } else {
                 let pos = ring
                     .points
                     .iter()
-                    .position(|&(ts, _)| ts > minute_ts)
+                    .position(|&(ts, _, _, _)| ts > minute_ts)
                     .unwrap_or(ring.points.len());
-                ring.points.insert(pos, (minute_ts, premium_close));
+                ring.points.insert(pos, pt);
             }
         }
     }
     let cutoff = minute_ts - ring.window_ms;
-    while matches!(ring.points.front(), Some(&(ts, _)) if ts < cutoff) {
+    while matches!(ring.points.front(), Some(&(ts, _, _, _)) if ts < cutoff) {
         ring.points.pop_front();
     }
 }
@@ -153,10 +176,10 @@ fn ensure_ring_hydrated(db: &DataEngine, pair_key: &str, window_ms: i64, now: i6
     let hydrate_window_ms = window_ms.max(DEFAULT_CACHE_WINDOW_MS);
     let hydrate_since = now - hydrate_window_ms;
     let rows = query_minutes(db, pair_key, hydrate_since).ok()?;
-    let points: VecDeque<(i64, f64)> = rows
+    let points: VecDeque<(i64, f64, f64, f64)> = rows
         .into_iter()
         .filter(|r| r.samples >= MIN_SAMPLES)
-        .map(|r| (r.minute_ts, r.premium_close))
+        .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
     if let Ok(mut map) = midline_cache().write() {
         map.insert(
@@ -165,6 +188,7 @@ fn ensure_ring_hydrated(db: &DataEngine, pair_key: &str, window_ms: i64, now: i6
                 points,
                 window_ms: hydrate_window_ms,
                 cached_summary: None,
+                cached_profile: None,
             },
         );
     }
@@ -202,8 +226,8 @@ fn cached_midline_summary(
             let mut vals: Vec<f64> = ring
                 .points
                 .iter()
-                .filter(|&&(ts, _)| ts >= cutoff)
-                .map(|&(_, close)| close)
+                .filter(|&&(ts, _, _, _)| ts >= cutoff)
+                .map(|&(_, close, _, _)| close)
                 .collect();
             let cnt = vals.len();
             let mid = round1(median_in_place(&mut vals));
@@ -381,7 +405,7 @@ fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(),
     )
     .map_err(|e| format!("写入溢价分钟数据失败：{e}"))?;
     drop(conn);
-    cache_push_minute(db, pair_key, agg.minute_ts, agg.premium_close, agg.samples);
+    cache_push_minute(db, pair_key, agg.minute_ts, agg.premium_close, agg.sell_edge_max, agg.buy_edge_max, agg.samples);
     Ok(())
 }
 
@@ -550,6 +574,89 @@ pub fn rolling_midline(
 /// Number of valid recorded minutes (`samples >= MIN_SAMPLES`) for
 /// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
 /// Zero-allocation fast path off the in-memory ring.
+/// Compute the rolling 24h statistical profile (`midline_bps`, p90 `upper_bps`
+/// and `lower_bps` net of `fees_bps`, and `hist_daily_bps` expected daily net
+/// yield) in O(1) when cached for the current minute bucket. Returns `None`
+/// until at least `min_minutes` qualifying minutes are recorded.
+pub fn rolling_profile(
+    db: &DataEngine,
+    pair_key: &str,
+    window_hours: i64,
+    min_minutes: usize,
+    fees_bps: f64,
+) -> Option<RollingProfile> {
+    let now = now_ms();
+    let window_ms = window_hours.max(1) * 3_600_000;
+    let cutoff = now - window_ms;
+    let cutoff_min = cutoff / 60_000;
+    let fees = if fees_bps.is_finite() { fees_bps.max(0.0) } else { 0.0 };
+    let fees_bits = fees.to_bits();
+    ensure_ring_hydrated(db, pair_key, window_ms, now)?;
+    let key = (db.paths.db_path.clone(), pair_key.to_string());
+
+    if let Ok(map) = midline_cache().read() {
+        if let Some(ring) = map.get(&key) {
+            if let Some((c_min, c_win, c_fees, prof)) = ring.cached_profile {
+                if c_min == cutoff_min && c_win == window_ms && c_fees == fees_bits {
+                    return if prof.valid_minutes >= min_minutes {
+                        Some(prof)
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+    }
+
+    if let Ok(mut map) = midline_cache().write() {
+        if let Some(ring) = map.get_mut(&key) {
+            let mut closes = Vec::new();
+            let mut sells = Vec::new();
+            let mut buys = Vec::new();
+            for &(ts, close, sell_max, buy_max) in &ring.points {
+                if ts >= cutoff {
+                    closes.push(close);
+                    sells.push(sell_max);
+                    buys.push(buy_max);
+                }
+            }
+            let valid_minutes = closes.len();
+            if valid_minutes == 0 {
+                return None;
+            }
+            let midline_bps = round1(median_in_place(&mut closes));
+            let sell_rooms: Vec<f64> = sells.iter().map(|&s| s - midline_bps - fees).collect();
+            let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
+            let upper_bps = round_half(quantile(&sell_rooms, 0.9)).max(1.0);
+            let lower_bps = round_half(quantile(&buy_rooms, 0.9)).max(1.0);
+            let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
+            let mut hits = 0usize;
+            for i in 0..valid_minutes {
+                if sell_rooms[i] >= upper_bps || buy_rooms[i] >= lower_bps {
+                    hits += 1;
+                }
+            }
+            let triggers_per_day = hits as f64 / days;
+            let hist_daily_bps = triggers_per_day * ((upper_bps + lower_bps) * 0.5);
+            let prof = RollingProfile {
+                midline_bps,
+                upper_bps,
+                lower_bps,
+                hist_daily_bps,
+                triggers_per_day,
+                valid_minutes,
+            };
+            ring.cached_profile = Some((cutoff_min, window_ms, fees_bits, prof));
+            return if valid_minutes >= min_minutes {
+                Some(prof)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
 pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -> usize {
     let now = now_ms();
     let window_ms = window_hours.max(1) * 3_600_000;
@@ -563,7 +670,7 @@ pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -
         .ok()
         .and_then(|map| {
             map.get(&key)
-                .map(|ring| ring.points.iter().filter(|&&(ts, _)| ts >= cutoff).count())
+                .map(|ring| ring.points.iter().filter(|&&(ts, _, _, _)| ts >= cutoff).count())
         })
         .unwrap_or(0)
 }
@@ -792,5 +899,37 @@ mod tests {
             rolling_midline(&db, &key, 24, 30).expect("ring cache updated on rollover");
         assert_eq!(count, 30);
         assert!((mid - 10.0).abs() < 0.2, "got {mid}");
+    }
+
+    #[test]
+    fn rolling_profile_computes_p90_bands_and_hist_daily_bps() {
+        let (db, root) = temp_db();
+        let pk = "hyperliquid|BTC|entropy|io:BTC";
+        let now = now_ms() / 60_000 * 60_000;
+        let conn = db.lock();
+        for i in 0..40 {
+            let ts = now - (40 - i) * 60_000;
+            // 36 calm minutes (edge ~4 bps) + 4 spiky minutes (edge ~16 bps)
+            let edge = if i >= 36 { 16.0 } else { 4.0 };
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, ?3, ?4, 30)",
+                rusqlite::params![pk, ts, 1.0 + edge, -1.0 + edge],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let prof = rolling_profile(&db, pk, 24, 30, 2.0).expect("40 mins >= 30");
+        assert!((prof.midline_bps - 1.0).abs() < 1e-6);
+        // p90 of 36*(4-2=2) and 4*(16-2=14): rank = ceil(0.9 * 40) = 36 -> index 35 -> 2.0
+        // and 4 hits >= upper -> triggers_per_day > 0, hist_daily_bps > 0.
+        assert!(prof.upper_bps >= 1.0);
+        assert!(prof.lower_bps >= 1.0);
+        assert!(prof.triggers_per_day > 0.0);
+        assert!(prof.hist_daily_bps > 0.0);
+        assert_eq!(prof.valid_minutes, 40);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

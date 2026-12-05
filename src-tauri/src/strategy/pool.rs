@@ -95,10 +95,29 @@ impl MarginReservations {
 ///   of `ranked_bases`; once a ready symbol cools off and drops outside top `2 * max_len`,
 ///   it is rotated out so fresher top-ranked symbols can enter the pool.
 /// - `0`-minute symbols (no book / no progress) do not block fresher top-ranked symbols.
+#[cfg(test)]
 pub(crate) fn update_auto_recording_pool(
     pool: &mut Vec<String>,
     ranked_bases: &[String],
     progress: &HashMap<String, usize>,
+    max_len: usize,
+) {
+    let empty_quality: HashMap<String, f64> = HashMap::new();
+    update_auto_recording_pool_with_quality(pool, ranked_bases, progress, &empty_quality, max_len);
+}
+
+/// Quality-aware auto-mode recording pool maintenance:
+/// - Symbols with `1..30` recorded minutes are protected so warm-up completes.
+/// - Ready symbols (`>= 30` minutes) are retained when they either have
+///   positive historical daily net yield (`quality > 0`) or remain within
+///   `top 2 * max_len`, ordered by descending historical quality so proven
+///   profitable pairs stay ahead of dead-water pairs.
+/// - Remaining slots are filled from `ranked_bases`.
+pub(crate) fn update_auto_recording_pool_with_quality(
+    pool: &mut Vec<String>,
+    ranked_bases: &[String],
+    progress: &HashMap<String, usize>,
+    quality: &HashMap<String, f64>,
     max_len: usize,
 ) {
     let valid: HashSet<&str> = ranked_bases.iter().map(|s| s.as_str()).collect();
@@ -114,13 +133,18 @@ pub(crate) fn update_auto_recording_pool(
     let mut kept_ready_hot = Vec::new();
     for s in pool.drain(..) {
         let mins = progress.get(&s).copied().unwrap_or(0);
+        let q = quality.get(&s).copied().unwrap_or(0.0);
         if (1..30).contains(&mins) {
             protected_warming.push(s);
-        } else if mins >= 30 && top_window.contains(s.as_str()) {
-            kept_ready_hot.push(s);
+        } else if mins >= 30 && (q > 0.0 || top_window.contains(s.as_str())) {
+            kept_ready_hot.push((s, q));
         }
     }
-    for s in protected_warming.into_iter().chain(kept_ready_hot) {
+    kept_ready_hot.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    for s in protected_warming
+        .into_iter()
+        .chain(kept_ready_hot.into_iter().map(|(s, _)| s))
+    {
         if pool.len() >= max_len {
             break;
         }
@@ -206,5 +230,24 @@ mod tests {
         assert!(!pool.contains(&"COLD_READY".to_string()), "cold ready symbol outside top-10 rotates out");
         assert!(!pool.contains(&"ZERO_STUCK".to_string()), "0-min stagnant symbol rotates out");
         assert!(pool.contains(&"NEW1".to_string()));
+    }
+
+    #[test]
+    fn quality_aware_pool_prefers_profitable_ready_symbols_over_dead_water() {
+        let mut pool = vec!["DEAD".to_string(), "PROFIT".to_string()];
+        let ranked: Vec<String> = vec![
+            "NEW1".into(),
+            "NEW2".into(),
+            "DEAD".into(),
+            "PROFIT".into(),
+        ];
+        let mut progress = HashMap::new();
+        progress.insert("DEAD".into(), 60);
+        progress.insert("PROFIT".into(), 60);
+        let mut quality = HashMap::new();
+        quality.insert("DEAD".into(), 0.0);
+        quality.insert("PROFIT".into(), 180.0);
+        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 2);
+        assert_eq!(pool[0], "PROFIT", "profitable ready symbol must rank first");
     }
 }

@@ -71,7 +71,9 @@ fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
 }
 
 pub use super::pool::{AutoPoolCacheEntry, MarginReservationGuard, MarginReservations};
-pub(crate) use super::pool::{isolated_margin_top_up_usd, update_auto_recording_pool};
+pub(crate) use super::pool::{isolated_margin_top_up_usd, update_auto_recording_pool_with_quality};
+#[cfg(test)]
+pub(crate) use super::pool::update_auto_recording_pool;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::{fmt_num, record_round_close, record_round_open};
 
@@ -228,21 +230,31 @@ fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
     }
 }
 
+struct ResolvedAuto {
+    inst: StrategyInstance,
+    precomputed_spread: Option<Vec<spread::PlaceIntent>>,
+    precomputed_instant: Option<instant::InstantEvalDetail>,
+}
+
 async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
     let Some(_inflight) = deps.shutdown.enter() else {
         return;
     };
-    let Some(mut effective) = resolve_auto_instance(deps, inst, now) else {
+    let mut base = inst.clone();
+    apply_account_fees(&deps.db, &mut base);
+    let Some(resolved) = resolve_auto_instance(deps, &base, now) else {
         return;
     };
-    apply_account_fees(&deps.db, &mut effective);
+    let effective = resolved.inst;
     prewarm_leverage(deps, &effective, now);
     if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await {
         return;
     }
     match effective.kind.as_str() {
-        "spread_instant" => run_instant_instance(deps, &effective, now).await,
-        _ => run_instance(deps, &effective, now).await,
+        "spread_instant" => {
+            run_instant_instance(deps, &effective, now, resolved.precomputed_instant).await
+        }
+        _ => run_instance(deps, &effective, now, resolved.precomputed_spread).await,
     }
 }
 
@@ -419,17 +431,22 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         let Some(_inflight) = deps.shutdown.enter() else {
             return;
         };
-        let Some(effective) = resolve_auto_instance(deps, &inst, now) else {
+        let mut base = inst.clone();
+        apply_account_fees(&deps.db, &mut base);
+        let Some(resolved) = resolve_auto_instance(deps, &base, now) else {
             return;
         };
+        let effective = resolved.inst;
         if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await
         {
             return;
         }
 
         match effective.kind.as_str() {
-            "spread_instant" => run_instant_instance(deps, &effective, now).await,
-            _ => run_instance(deps, &effective, now).await,
+            "spread_instant" => {
+                run_instant_instance(deps, &effective, now, resolved.precomputed_instant).await
+            }
+            _ => run_instance(deps, &effective, now, resolved.precomputed_spread).await,
         }
     }))
     .await;
@@ -639,23 +656,32 @@ fn sync_auto_spread_pool_and_sample(
             .map(|c| (c.base_symbol.as_str(), c))
             .collect();
         let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
-        let progress_map: HashMap<String, usize> = ranked
-            .iter()
-            .map(|cand| {
-                let pk = format!(
-                    "{}|{}|{}|{}",
-                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
-                );
-                (
-                    cand.base_symbol.clone(),
-                    premium::recent_minute_count(&deps.db, &pk, 24),
-                )
-            })
-            .collect();
+        let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+        let mut progress_map: HashMap<String, usize> = HashMap::with_capacity(ranked.len());
+        let mut quality_map: HashMap<String, f64> = HashMap::with_capacity(ranked.len());
+        for cand in ranked {
+            let pk = format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+            );
+            let mins = premium::recent_minute_count(&deps.db, &pk, 24);
+            progress_map.insert(cand.base_symbol.clone(), mins);
+            if mins >= 30 {
+                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                    quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
+                }
+            }
+        }
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool(pool, &ranked_bases, &progress_map, inst.params.effective_auto_pool_size());
+            update_auto_recording_pool_with_quality(
+                pool,
+                &ranked_bases,
+                &progress_map,
+                &quality_map,
+                inst.params.effective_auto_pool_size(),
+            );
             pool.clone()
         };
         let fresh: Vec<crate::market::catalog::CommonSymbolRank> = pool_bases
@@ -721,14 +747,23 @@ fn sync_auto_spread_pool_and_sample(
     top5
 }
 
+fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
+    format!("{inst_id}|{pair_key}")
+}
+
 fn resolve_auto_instance(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
-) -> Option<StrategyInstance> {
+) -> Option<ResolvedAuto> {
     if inst.mode != "auto" {
-        return Some(inst.clone());
+        return Some(ResolvedAuto {
+            inst: inst.clone(),
+            precomputed_spread: None,
+            precomputed_instant: None,
+        });
     }
+    let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
     // Check whether an existing auto-locked symbol still holds a position.
     // Never treat unreadable / disconnected / degraded / stale accounts as flat!
     if inst.active_symbol.is_some()
@@ -791,7 +826,11 @@ fn resolve_auto_instance(
                     now,
                 );
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-                if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
+                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                    locked.params.midline_bps = prof.midline_bps;
+                    locked.params.upper_bps = prof.upper_bps;
+                    locked.params.lower_bps = prof.lower_bps;
+                } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
                 }
             }
@@ -803,7 +842,11 @@ fn resolve_auto_instance(
                     .as_ref()
                     .map(|s| format!("持仓锁定：{s}")),
             );
-            return Some(locked);
+            return Some(ResolvedAuto {
+                inst: locked,
+                precomputed_spread: None,
+                precomputed_instant: None,
+            });
         }
         // Confirmed flat on both healthy legs: release lock.
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
@@ -824,13 +867,15 @@ fn resolve_auto_instance(
 
     let apply_candidate = |base: &StrategyInstance,
                            cand: &crate::market::catalog::CommonSymbolRank,
-                           midline: Option<f64>| {
+                           profile: Option<premium::RollingProfile>| {
         let mut out = base.clone();
         out.active_symbol = Some(cand.base_symbol.clone());
         out.leg_a.symbol = cand.symbol_a.clone();
         out.leg_b.symbol = cand.symbol_b.clone();
-        if let Some(m) = midline {
-            out.params.midline_bps = m;
+        if let Some(prof) = profile {
+            out.params.midline_bps = prof.midline_bps;
+            out.params.upper_bps = prof.upper_bps;
+            out.params.lower_bps = prof.lower_bps;
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;
@@ -841,24 +886,23 @@ fn resolve_auto_instance(
     // Guard against async `Unresolved` fills escaping the auto lock:
     // if either account already holds a non-flat position on any ranked
     // common symbol, lock onto that symbol immediately instead of re-ranking.
-    if let (Some(live_a), Some(live_b)) = (
-        live_of(&deps.exec, &inst.leg_a.account_id),
-        live_of(&deps.exec, &inst.leg_b.account_id),
-    ) {
+    let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
+    let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
+    if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
         if let Some(existing) = ranked.iter().find(|cand| {
-            !is_flat(net_qty(&live_a, &cand.symbol_a), 0.0)
-                || !is_flat(net_qty(&live_b, &cand.symbol_b), 0.0)
+            !is_flat(net_qty(live_a, &cand.symbol_a), 0.0)
+                || !is_flat(net_qty(live_b, &cand.symbol_b), 0.0)
         }) {
             let pk = format!(
                 "{}|{}|{}|{}",
                 inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
             );
-            let mid = if inst.kind == "spread" {
-                premium::rolling_midline(&deps.db, &pk, 24, 30).map(|(m, _)| m)
+            let prof = if inst.kind == "spread" {
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps)
             } else {
                 None
             };
-            let locked = apply_candidate(inst, existing, mid);
+            let locked = apply_candidate(inst, existing, prof);
             let _ = update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -872,39 +916,56 @@ fn resolve_auto_instance(
                 &inst.id,
                 Some(format!("持仓锁定：{}", existing.base_symbol)),
             );
-            return Some(locked);
+            return Some(ResolvedAuto {
+                inst: locked,
+                precomputed_spread: None,
+                precomputed_instant: None,
+            });
         }
     }
 
+    // I4: exclude `(account_id, symbol)` pairs already claimed by other
+    // enabled strategies so concurrent strategies sharing an account never
+    // collide on the same symbol.
+    let claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            s.id != inst.id
+                && s.enabled
+                && (s.mode != "auto" || s.active_symbol.is_some())
+        })
+        .flat_map(|s| {
+            [
+                (s.leg_a.account_id, s.leg_a.symbol),
+                (s.leg_b.account_id, s.leg_b.symbol),
+            ]
+        })
+        .collect();
+
     if inst.kind == "spread" {
-        let top5 = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
-        if top5.is_empty() {
+        let pool = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
+        if pool.is_empty() {
             return None;
         }
-        // Evaluate ALL ready (>= 30m) Top-5 candidates using live spread vs
-        // rolling midline so auto mode actively rotates across the pool instead
-        // of staying pinned to the first ready symbol. Keep all Top-5 WS
-        // streams subscribed so every candidate stays warm and recorded.
-        // I4: exclude `(account_id, symbol)` pairs already claimed by other
-        // enabled strategies so concurrent strategies sharing an account never
-        // collide on the same symbol.
-        let claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| {
-                s.id != inst.id
-                    && s.enabled
-                    && (s.mode != "auto" || s.active_symbol.is_some())
-            })
-            .flat_map(|s| {
-                [
-                    (s.leg_a.account_id, s.leg_a.symbol),
-                    (s.leg_b.account_id, s.leg_b.symbol),
-                ]
-            })
-            .collect();
-        let mut best: Option<(bool, f64, f64, usize, StrategyInstance)> = None;
-        for (idx, cand) in top5.iter().enumerate() {
+        // Single-pass executable selection: evaluate every ready (>= 30m)
+        // unclaimed pool candidate using its own rolling p90 bands, real
+        // fees, multi-level walk_depth, per-symbol persist_sec state, and
+        // margin affordability. Rank immediately executable candidates by
+        // 70% real executable net edge + 30% historical daily net yield.
+        let max_diff = inst.params.effective_max_price_diff_bps();
+        let mut best_exec: Option<(
+            f64,
+            usize,
+            String,
+            spread::SpreadState,
+            StrategyInstance,
+            spread::EvaluateDetail,
+            premium::RollingProfile,
+        )> = None;
+        let mut best_idle: Option<(f64, usize, StrategyInstance)> = None;
+
+        for (idx, cand) in pool.iter().enumerate() {
             if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
                 || claimed.contains(&(inst.leg_b.account_id.clone(), cand.symbol_b.clone()))
             {
@@ -921,60 +982,133 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) else {
+            let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) else {
                 continue;
             };
-            let (trigger_excess, mid_dev) = match (
-                find_book(&deps.exec, &la),
-                find_book(&deps.exec, &lb),
-            ) {
-                (Some(ba), Some(bb))
-                    if now - ba.ts <= guard::BOOK_STALE_MS
-                        && now - bb.ts <= guard::BOOK_STALE_MS =>
-                {
-                    let sa = BookSnapshot::from_order_book(&ba);
-                    let sb = BookSnapshot::from_order_book(&bb);
-                    let (ps, pb) = spread::premiums(&sa, &sb);
-                    let sell_edge = ps
-                        .map(|p| p - (mid + inst.params.upper_bps))
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let buy_edge = pb
-                        .map(|p| (mid - inst.params.lower_bps) - p)
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let dev = match (ps, pb) {
-                        (Some(s), Some(b)) => (((s + b) * 0.5) - mid).abs(),
-                        (Some(s), None) => (s - mid).abs(),
-                        (None, Some(b)) => (b - mid).abs(),
-                        (None, None) => 0.0,
-                    };
-                    (sell_edge.max(buy_edge), dev)
-                }
-                _ => (f64::NEG_INFINITY, 0.0),
-            };
-            let triggered = trigger_excess > 0.0;
-            let score = if triggered { trigger_excess } else { mid_dev };
-            let candidate_inst = apply_candidate(inst, cand, Some(mid));
-            let is_better = match &best {
+            let candidate_inst = apply_candidate(inst, cand, Some(prof));
+            let idle_better = match &best_idle {
                 None => true,
-                Some((b_trig, b_score, b_dev, b_idx, _)) => {
-                    (triggered, !*b_trig) == (true, true)
-                        || (triggered == *b_trig
-                            && (score > *b_score + 1e-6
-                                || ((score - *b_score).abs() <= 1e-6
-                                    && (mid_dev > *b_dev + 1e-6
-                                        || ((mid_dev - *b_dev).abs() <= 1e-6 && idx < *b_idx)))))
+                Some((b_hist, b_idx, _)) => {
+                    prof.hist_daily_bps > *b_hist + 1e-6
+                        || ((prof.hist_daily_bps - *b_hist).abs() <= 1e-6 && idx < *b_idx)
+                }
+            };
+            if idle_better {
+                best_idle = Some((prof.hist_daily_bps, idx, candidate_inst.clone()));
+            }
+
+            let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb))
+            else {
+                continue;
+            };
+            if now - ba.ts > spread::STALE_MS
+                || now - bb.ts > spread::STALE_MS
+                || !guard::books_in_sync(ba.ts, bb.ts)
+            {
+                continue;
+            }
+            let (Some(spec_a), Some(spec_b)) = (spec_for(&deps.exec, &la), spec_for(&deps.exec, &lb))
+            else {
+                continue;
+            };
+            let sa = BookSnapshot::from_order_book(&ba);
+            let sb = BookSnapshot::from_order_book(&bb);
+            if let (Some(ma), Some(mb)) = (sa.mid(), sb.mid()) {
+                if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
+                    if dev_bps > max_diff {
+                        continue;
+                    }
+                }
+            }
+            let skey = spread_state_key(&inst.id, &pk);
+            let mut st_probe = {
+                let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.get(&skey).cloned().unwrap_or_default()
+            };
+            let Some(detail) = spread::evaluate_detailed(
+                &sa,
+                &sb,
+                &spec_a,
+                &spec_b,
+                &candidate_inst.params,
+                &mut st_probe,
+                0.0,
+                now,
+            ) else {
+                let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.insert(skey, st_probe);
+                continue;
+            };
+            // Pre-check margin affordability so an unaffordable symbol never
+            // steals the slot from an affordable executable candidate.
+            if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
+                let ia = &detail.intents[0];
+                let ib = &detail.intents[1];
+                let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
+                let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
+                if let Some(avail_a) = live_a.available_usd {
+                    if margin_a > avail_a {
+                        continue;
+                    }
+                }
+                if let Some(avail_b) = live_b.available_usd {
+                    if margin_b > avail_b {
+                        continue;
+                    }
+                }
+            }
+            let hist_component = (prof.hist_daily_bps / 20.0).min(20.0);
+            let score = detail.exec_net_bps * 0.7 + hist_component * 0.3;
+            let is_better = match &best_exec {
+                None => true,
+                Some((b_score, b_idx, _, _, _, _, _)) => {
+                    score > *b_score + 1e-6
+                        || ((score - *b_score).abs() <= 1e-6 && idx < *b_idx)
                 }
             };
             if is_better {
-                best = Some((triggered, score, mid_dev, idx, candidate_inst));
+                best_exec = Some((score, idx, skey, st_probe, candidate_inst, detail, prof));
             }
         }
-        if let Some((_, _, _, _, sel)) = best {
-            log_auto_pool_ready(deps, inst, &sel, top5.len());
-            return Some(sel);
+
+        if let Some((_, _, win_skey, win_state_cleared, sel, detail, prof)) = best_exec {
+            {
+                let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.insert(win_skey, win_state_cleared);
+            }
+            log_auto_pool_ready(deps, inst, &sel, pool.len());
+            set_status_note(
+                deps,
+                &inst.id,
+                sel.active_symbol.as_ref().map(|sym| {
+                    format!(
+                        "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
+                        detail.exec_net_bps,
+                        prof.midline_bps,
+                        prof.upper_bps,
+                        prof.lower_bps,
+                        prof.hist_daily_bps
+                    )
+                }),
+            );
+            return Some(ResolvedAuto {
+                inst: sel,
+                precomputed_spread: Some(detail.intents),
+                precomputed_instant: None,
+            });
         }
+
+        if let Some((_, _, sel)) = best_idle {
+            log_auto_pool_ready(deps, inst, &sel, pool.len());
+            return Some(ResolvedAuto {
+                inst: sel,
+                precomputed_spread: None,
+                precomputed_instant: None,
+            });
+        }
+
         // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
-        let (best_sym, best_mins) = top5
+        let (best_sym, best_mins) = pool
             .iter()
             .enumerate()
             .map(|(idx, cand)| {
@@ -992,21 +1126,152 @@ fn resolve_auto_instance(
                 mins_a.cmp(mins_b).then_with(|| idx_b.cmp(idx_a))
             })
             .map(|(_, sym, mins)| (sym, mins))
-            .unwrap_or((top5[0].base_symbol.as_str(), 0));
+            .unwrap_or((pool[0].base_symbol.as_str(), 0));
         let _ = best_sym;
-        let note = format!("录制中（{} 个标的）{best_mins}/30 分钟", top5.len());
+        let note = format!("录制中（{} 个标的）{best_mins}/30 分钟", pool.len());
         set_status_note(deps, &inst.id, Some(note.clone()));
         skip(deps, inst, &note);
         return None;
     }
 
-    // `spread_instant` auto mode: pick top ranked common symbol directly.
-    let top = &ranked[0];
-    let sel = apply_candidate(inst, top, None);
-    log_auto_pool_ready(deps, inst, &sel, ranked.len().min(inst.params.effective_auto_pool_size()));
-    Some(sel)
-}
+    // `spread_instant` auto mode: maintain a pool of up to `auto_pool_size`
+    // unclaimed common symbols, keep their WS books subscribed, and evaluate
+    // every fresh candidate with fees + hedge depth + margin upfront.
+    let pool_limit = inst.params.effective_auto_pool_size();
+    let instant_pool: Vec<&crate::market::catalog::CommonSymbolRank> = ranked
+        .iter()
+        .filter(|cand| {
+            !claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
+                && !claimed.contains(&(inst.leg_b.account_id.clone(), cand.symbol_b.clone()))
+        })
+        .take(pool_limit)
+        .collect();
+    if instant_pool.is_empty() {
+        set_status_note(deps, &inst.id, Some("所有共同标的已被占用".to_string()));
+        skip(deps, inst, "自动模式：所有共同标的已被其他策略占用");
+        return None;
+    }
+    {
+        let owner = format!("strategy:{}", inst.id);
+        let mut wanted_keys = Vec::with_capacity(instant_pool.len() * 2);
+        for cand in &instant_pool {
+            wanted_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+            wanted_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
+        }
+        if !wanted_keys.is_empty() {
+            deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+        }
+    }
 
+    let mut best_instant: Option<(f64, usize, StrategyInstance, instant::InstantEvalDetail)> = None;
+    if let Some(ip) = inst.instant_params.as_ref() {
+        for (idx, cand) in instant_pool.iter().enumerate() {
+            let la = LegRef {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: cand.symbol_a.clone(),
+            };
+            let lb = LegRef {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: cand.symbol_b.clone(),
+            };
+            let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb))
+            else {
+                continue;
+            };
+            if now - ba.ts > guard::BOOK_STALE_MS
+                || now - bb.ts > guard::BOOK_STALE_MS
+                || !guard::books_in_sync(ba.ts, bb.ts)
+            {
+                continue;
+            }
+            let Some(spec_a) = spec_for(&deps.exec, &la) else {
+                continue;
+            };
+            let candidate_inst = apply_candidate(inst, cand, None);
+            let sa = BookSnapshot::from_order_book(&ba);
+            let sb = BookSnapshot::from_order_book(&bb);
+            let ref_px = sa.best_bid().or_else(|| sa.best_ask()).unwrap_or(0.0);
+            let size_base = if ip.size_base > 0.0 {
+                ip.size_base
+            } else if ref_px > 0.0
+                && candidate_inst.params.leverage_a > 0.0
+                && spec_a.step_size > 0.0
+            {
+                let raw = candidate_inst.params.margin_per_leg_usd
+                    * candidate_inst.params.leverage_a
+                    / ref_px;
+                (raw / spec_a.step_size).floor() * spec_a.step_size
+            } else {
+                0.0
+            };
+            if size_base <= 0.0 {
+                continue;
+            }
+            let Some(detail) =
+                instant::evaluate_with_size_detailed(&sa, &sb, spec_a.tick_size, ip, size_base)
+            else {
+                continue;
+            };
+            if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
+                let maker_margin =
+                    size_base * detail.maker_price / candidate_inst.params.leverage_a.max(1.0);
+                let hedge_px = if detail.dir == InstantDir::Long {
+                    sb.best_bid().unwrap_or(detail.maker_price)
+                } else {
+                    sb.best_ask().unwrap_or(detail.maker_price)
+                };
+                let hedge_margin =
+                    size_base * hedge_px / candidate_inst.params.leverage_b.max(1.0);
+                if let Some(avail_a) = live_a.available_usd {
+                    if maker_margin > avail_a {
+                        continue;
+                    }
+                }
+                if let Some(avail_b) = live_b.available_usd {
+                    if hedge_margin > avail_b {
+                        continue;
+                    }
+                }
+            }
+            let is_better = match &best_instant {
+                None => true,
+                Some((b_edge, b_idx, _, _)) => {
+                    detail.exec_net_bps > *b_edge + 1e-6
+                        || ((detail.exec_net_bps - *b_edge).abs() <= 1e-6 && idx < *b_idx)
+                }
+            };
+            if is_better {
+                best_instant = Some((detail.exec_net_bps, idx, candidate_inst, detail));
+            }
+        }
+    }
+
+    if let Some((edge, _, sel, detail)) = best_instant {
+        log_auto_pool_ready(deps, inst, &sel, instant_pool.len());
+        set_status_note(
+            deps,
+            &inst.id,
+            sel.active_symbol
+                .as_ref()
+                .map(|sym| format!("自动执行：{sym}（净 {edge:.1}bps）")),
+        );
+        return Some(ResolvedAuto {
+            inst: sel,
+            precomputed_spread: None,
+            precomputed_instant: Some(detail),
+        });
+    }
+
+    let sel = apply_candidate(inst, instant_pool[0], None);
+    log_auto_pool_ready(deps, inst, &sel, instant_pool.len());
+    Some(ResolvedAuto {
+        inst: sel,
+        precomputed_spread: None,
+        precomputed_instant: None,
+    })
+}
 /// Skip this round for one instance, logging only when the reason
 /// changed since the last skip.
 fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
@@ -1161,7 +1426,12 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
     }
 }
 
-async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
+async fn run_instance(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+    precomputed_intents: Option<Vec<spread::PlaceIntent>>,
+) {
 
     let last_trade_ts = deps
         .stats
@@ -1213,24 +1483,30 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
         }
     }
     clear_skip(deps, inst);
-    let mut state = {
-        let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
-        states.remove(&inst.id).unwrap_or_default()
+    let intents = if let Some(pre) = precomputed_intents {
+        Some(pre)
+    } else {
+        let skey = spread_state_key(&inst.id, &premium::pair_key(&inst.leg_a, &inst.leg_b));
+        let mut state = {
+            let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+            states.remove(&skey).unwrap_or_default()
+        };
+        let out = spread::evaluate(
+            &snap_a,
+            &snap_b,
+            &spec_a,
+            &spec_b,
+            &inst.params,
+            &mut state,
+            net,
+            now,
+        );
+        {
+            let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+            states.insert(skey, state);
+        }
+        out
     };
-    let intents = spread::evaluate(
-        &snap_a,
-        &snap_b,
-        &spec_a,
-        &spec_b,
-        &inst.params,
-        &mut state,
-        net,
-        now,
-    );
-    {
-        let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
-        states.insert(inst.id.clone(), state);
-    }
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(inst.id.clone()).or_default();
@@ -1592,7 +1868,12 @@ async fn run_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
 /// a no-fill cancel abandons the signal — never a market order.
 /// The net-exposure check runs every round: |maker + market| over
 /// 2 × size_base disables the instance.
-async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) {
+async fn run_instant_instance(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+    precomputed_signal: Option<instant::InstantEvalDetail>,
+) {
     let Some(p) = inst.instant_params.as_ref() else {
         return;
     };
@@ -1668,21 +1949,25 @@ async fn run_instant_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i
     } else {
         inst.params.pairs * size_base
     };
-    // (9) Net exposure: a residual over 2 × size_base disables.
+    // (9) Net exposure: never trust raw WS cache to disable the strategy;
+    // route through dual-leg authoritative REST orphan/exposure rescue and
+    // keep the strategy enabled so it retries cleanly if needed.
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
     if net.abs() > 2.0 * size_base {
-        return disable_instance(
+        let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b).await;
+        return skip(
             deps,
             inst,
-            &format!("净敞口超限：{net}（上限 {}）", 2.0 * size_base),
+            &format!("净敞口超限（{net} > {}），已触发双边 REST 复核救腿", 2.0 * size_base),
         );
     }
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.entry(inst.id.clone()).or_default().last_eval_ms = Some(now);
     }
-    let Some((dir, maker_price)) =
-        instant::evaluate_with_size(&snap_a, &snap_b, spec_a.tick_size, p, size_base)
+    let Some((dir, maker_price)) = precomputed_signal
+        .map(|d| (d.dir, d.maker_price))
+        .or_else(|| instant::evaluate_with_size(&snap_a, &snap_b, spec_a.tick_size, p, size_base))
     else {
         return;
     };
@@ -2920,16 +3205,20 @@ mod tests {
         assert!(instance_enabled(&h.deps, &h.inst_id));
     }
 
-    /// Net exposure over 2 × size_base (0.1) disables the instance.
+    /// Net exposure over 2 × size_base (0.1) blocks new opens and routes
+    /// through dual-leg REST orphan/exposure rescue without disabling the strategy.
     #[tokio::test]
-    async fn instant_net_exposure_over_limit_disables() {
+    async fn instant_net_exposure_over_limit_skips_and_keeps_enabled() {
         let now = now_ms();
         let h = instant_harness(now, true).await;
         set_position(&h.deps, "acc-a", "BTC", "long", 0.20);
         set_position(&h.deps, "acc-b", "io:BTC", "short", 0.05);
         run_round(&h.deps, now).await;
-        assert!(!instance_enabled(&h.deps, &h.inst_id), "must be disabled");
-        assert!(placed(&h.fake_a).is_empty(), "disabled: no orders");
+        assert!(
+            instance_enabled(&h.deps, &h.inst_id),
+            "must remain enabled for REST rescue retry"
+        );
+        assert!(placed(&h.fake_a).is_empty(), "must block new opens");
     }
 
     /// Reverse signal: holding a long, a short signal sells the
@@ -3309,4 +3598,172 @@ mod tests {
         assert!((recs[0].net_pnl_usd - 2.0).abs() < 1e-6);
     }
 
+
+    fn auto_test_row(
+        exchange_id: &str,
+        symbol: &str,
+        _base_symbol: &str,
+        bid: f64,
+        ask: f64,
+        min_notional: Option<f64>,
+    ) -> crate::core::market::MarketInfo {
+        let ins = crate::core::market::Instrument {
+            exchange_id: exchange_id.to_string(),
+            symbol: symbol.to_string(),
+            tick_size: Some(0.01),
+            step_size: Some(0.01),
+            min_notional,
+            max_leverage: Some(5.0),
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".to_string(),
+            market_id: None,
+            status: "trading".to_string(),
+            updated_at: 1,
+        };
+        let mut q = crate::core::market::Quote::default();
+        q.bid_px = Some(bid);
+        q.ask_px = Some(ask);
+        q.mid_px = Some((bid + ask) * 0.5);
+        q.volume_24h_usd = Some(1_000_000.0);
+        crate::core::market::MarketInfo::assemble(&ins, &q)
+    }
+
+    /// Auto `spread` single-pass executable selection:
+    /// Candidate A (`THIN`) has a huge L1 spike (+25 bps) but only 0.01 depth
+    /// (fails `min_notional = 10`). Candidate B (`DEEP`) has a real executable
+    /// +12 bps edge with ample depth. Auto mode must skip `THIN`, select `DEEP`,
+    /// apply its auto p90 bands, and return precomputed intents directly.
+    #[tokio::test]
+    async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
+        let now = now_ms();
+        let h = harness(now).await;
+        h.deps.exec.catalog.store(
+            "hyperliquid",
+            vec![
+                auto_test_row("hyperliquid", "THIN", "THIN", 100.25, 100.30, Some(10.0)),
+                auto_test_row("hyperliquid", "DEEP", "DEEP", 100.12, 100.15, Some(10.0)),
+            ],
+        );
+        h.deps.exec.catalog.store(
+            "entropy",
+            vec![
+                auto_test_row("entropy", "io:THIN", "THIN", 99.95, 100.00, Some(10.0)),
+                auto_test_row("entropy", "io:DEEP", "DEEP", 99.95, 100.00, Some(10.0)),
+            ],
+        );
+
+        // Seed 35 minutes of calm history (midline ~ 0, p90 band ~ 3 bps) for both.
+        {
+            let conn = h.deps.db.lock();
+            let base_min = now / 60_000 * 60_000;
+            for sym in ["THIN", "DEEP"] {
+                let pk = format!("hyperliquid|{sym}|entropy|io:{sym}");
+                for i in 0..35 {
+                    let ts = base_min - (35 - i) * 60_000;
+                    conn.execute(
+                        "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                           premium_open, premium_high, premium_low, premium_close, premium_mean,
+                           premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                         VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 30)",
+                        rusqlite::params![pk, ts],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        for b in [
+            // THIN: huge +25 bps L1 spike, but size 0.01 ($1 < min_notional $10).
+            book("hyperliquid", "THIN", &[(100.25, 0.01)], &[(100.30, 5.0)], now),
+            book("entropy", "io:THIN", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
+            // DEEP: real +12 bps edge with 5.0 depth ($500).
+            book("hyperliquid", "DEEP", &[(100.12, 5.0)], &[(100.15, 5.0)], now),
+            book("entropy", "io:DEEP", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
+        ] {
+            h.deps
+                .exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+
+        let mut auto_inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        auto_inst.mode = "auto".into();
+        auto_inst.active_symbol = None;
+        auto_inst.leg_a.symbol.clear();
+        auto_inst.leg_b.symbol.clear();
+        auto_inst.params.persist_sec = 0.0;
+        auto_inst.params.fee_bps_a = 0.0;
+        auto_inst.params.fee_bps_b = 0.0;
+        auto_inst.params.fee_a_bps = Some(0.0);
+        auto_inst.params.fee_b_bps = Some(0.0);
+        auto_inst.params.margin_per_leg_usd = 100.0;
+
+        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+            .expect("auto mode must resolve DEEP");
+        assert_eq!(resolved.inst.active_symbol.as_deref(), Some("DEEP"));
+        assert!(
+            resolved.precomputed_spread.is_some(),
+            "must return precomputed executable intents directly"
+        );
+    }
+
+    /// Auto `spread_instant` pool selection:
+    /// Candidate A (`THIN`) ranks #1 by raw spread but lacks B-leg depth.
+    /// Candidate B (`DEEP`) has sufficient B-leg depth and positive post-fee edge.
+    /// Auto instant must skip `THIN` and pick `DEEP` with a precomputed signal.
+    #[tokio::test]
+    async fn auto_instant_selects_highest_executable_net_edge_in_pool() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        h.deps.exec.catalog.store(
+            "hyperliquid",
+            vec![
+                auto_test_row("hyperliquid", "THIN", "THIN", 99.90, 100.00, None),
+                auto_test_row("hyperliquid", "DEEP", "DEEP", 99.90, 100.00, None),
+            ],
+        );
+        h.deps.exec.catalog.store(
+            "entropy",
+            vec![
+                auto_test_row("entropy", "io:THIN", "THIN", 100.40, 100.45, None),
+                auto_test_row("entropy", "io:DEEP", "DEEP", 100.25, 100.30, None),
+            ],
+        );
+
+        for b in [
+            // THIN: B-leg bid depth is only 0.01 (< size_base 0.05) -> rejected!
+            book("hyperliquid", "THIN", &[(99.90, 5.0)], &[(100.00, 5.0)], now),
+            book("entropy", "io:THIN", &[(100.40, 0.01)], &[(100.45, 5.0)], now),
+            // DEEP: B-leg bid depth is 5.0 (>= size_base 0.05) -> executable!
+            book("hyperliquid", "DEEP", &[(99.90, 5.0)], &[(100.00, 5.0)], now),
+            book("entropy", "io:DEEP", &[(100.25, 5.0)], &[(100.30, 5.0)], now),
+        ] {
+            h.deps
+                .exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+
+        let mut auto_inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        auto_inst.mode = "auto".into();
+        auto_inst.active_symbol = None;
+        auto_inst.leg_a.symbol.clear();
+        auto_inst.leg_b.symbol.clear();
+
+        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+            .expect("auto instant must resolve DEEP");
+        assert_eq!(resolved.inst.active_symbol.as_deref(), Some("DEEP"));
+        assert!(
+            resolved.precomputed_instant.is_some(),
+            "must return precomputed instant signal directly"
+        );
+    }
 }
