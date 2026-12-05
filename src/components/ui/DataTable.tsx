@@ -105,7 +105,7 @@ export default function DataTable({
             {cells.map((cell, j) => (
               <td
                 key={j}
-                className={`${alignCls(j)} px-2.5 py-2 text-[13px] text-ds-text-1`}
+                className={`${alignCls(j)} px-2.5 py-2 text-[13px] text-ds-text-1 overflow-hidden`}
               >
                 {cell}
               </td>
