@@ -206,7 +206,7 @@ export default function StrategyEditor({
             {isInstant ? "即时价差套利" : "价差均值回归"}
           </div>
           <SegmentedControl
-            ariaLabel="选币模式"
+            ariaLabel="选标的模式"
             options={[
               { value: "manual", label: "手动" },
               { value: "auto", label: "自动" },
