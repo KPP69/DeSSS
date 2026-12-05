@@ -23,6 +23,32 @@ pub const BOOK_SKEW_MAX_MS: i64 = 1_500;
 pub(crate) fn books_in_sync(ts_a: i64, ts_b: i64) -> bool {
     ts_a <= 0 || ts_b <= 0 || (ts_a - ts_b).abs() <= BOOK_SKEW_MAX_MS
 }
+
+/// Effective freshness timestamp for one leg: `max(book.ts, stream.alive_ts)`.
+/// Event-driven venues (e.g. Arcus) only emit orderbook deltas when levels
+/// actually change, while their multiplexed WS socket stays alive via
+/// `touch_alive_all`. Using `max(book.ts, alive_ts)` avoids false
+/// `双腿盘口时间差过大` skips on quiet books while still catching a genuinely
+/// stalled/disconnected venue.
+fn effective_book_ts(exec: &ExecDeps, leg: &LegRef, book: &OrderBook) -> i64 {
+    let alive = exec
+        .streams
+        .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
+        .unwrap_or(0);
+    book.ts.max(alive)
+}
+
+pub(crate) fn books_in_sync_for(
+    exec: &ExecDeps,
+    leg_a: &LegRef,
+    book_a: &OrderBook,
+    leg_b: &LegRef,
+    book_b: &OrderBook,
+) -> bool {
+    let ts_a = effective_book_ts(exec, leg_a, book_a);
+    let ts_b = effective_book_ts(exec, leg_b, book_b);
+    books_in_sync(ts_a, ts_b)
+}
 /// A WS-backed position snapshot older than this is stale (HL/Entropy WS).
 pub const POSITION_STALE_MS: i64 = 5_000;
 /// A REST-polled position snapshot older than this is stale (Arcus/Lighter/AsterDEX 10s poll).
@@ -159,7 +185,7 @@ pub fn check_ready(
     if inst.record_only {
         return ReadyResult::RecordOnly { book_a, book_b };
     }
-    if !books_in_sync(book_a.ts, book_b.ts) {
+    if !books_in_sync_for(exec, &inst.leg_a, &book_a, &inst.leg_b, &book_b) {
         return ReadyResult::Skip("双腿盘口时间差过大".to_string());
     }
     if let Some(ts) = last_trade_ts {
@@ -266,5 +292,51 @@ mod tests {
             check_ready(&exec, &inst, now, None),
             ReadyResult::RecordOnly { .. }
         ));
+    }
+
+    #[test]
+    fn books_in_sync_for_uses_stream_alive_ts_for_quiet_venue() {
+        let now = crate::core::util::now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "entropy".into(),
+            symbol: "io:BTC".into(),
+        };
+        // Leg A book is 4s old (quiet orderbook), Leg B book is fresh `now`.
+        let quiet_a = crate::strategy::testkit::order_book(
+            "hyperliquid",
+            "BTC",
+            &[(100.0, 1.0)],
+            &[(100.1, 1.0)],
+            now - 4_000,
+        );
+        let fresh_b = crate::strategy::testkit::order_book(
+            "entropy",
+            "io:BTC",
+            &[(100.0, 1.0)],
+            &[(100.1, 1.0)],
+            now,
+        );
+        // Without a fresh stream alive_ts, 4s skew is rejected.
+        assert!(!books_in_sync(quiet_a.ts, fresh_b.ts));
+        // Once stream `last_update_at` is refreshed (alive multiplexed socket),
+        // `books_in_sync_for` treats the quiet book as in-sync.
+        env.exec.streams.inject_book(
+            &("hyperliquid".into(), "BTC".into()),
+            crate::strategy::testkit::order_book(
+                "hyperliquid",
+                "BTC",
+                &[(100.0, 1.0)],
+                &[(100.1, 1.0)],
+                now,
+            ),
+        );
+        assert!(books_in_sync_for(&env.exec, &leg_a, &quiet_a, &leg_b, &fresh_b));
     }
 }

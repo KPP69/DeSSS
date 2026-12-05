@@ -1003,7 +1003,7 @@ fn resolve_auto_instance(
             };
             if now - ba.ts > spread::STALE_MS
                 || now - bb.ts > spread::STALE_MS
-                || !guard::books_in_sync(ba.ts, bb.ts)
+                || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
             }
@@ -1182,7 +1182,7 @@ fn resolve_auto_instance(
             };
             if now - ba.ts > guard::BOOK_STALE_MS
                 || now - bb.ts > guard::BOOK_STALE_MS
-                || !guard::books_in_sync(ba.ts, bb.ts)
+                || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
             }

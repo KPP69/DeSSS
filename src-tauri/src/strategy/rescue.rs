@@ -112,17 +112,26 @@ pub async fn rescue_orphan_with_base(
         )
         .await
         {
-            Ok(info) => {
+            Ok(mut info) => {
                 if !info.status.is_terminal() {
-                    // N12 + async-venue guard: never fire the next slippage step while
-                    // an earlier rescue order is still in-flight or unresolved (risk of
-                    // double-fill / reverse open on Lighter/Arcus async sequencers).
-                    return Err(format!(
-                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
-                        slip_bps,
-                        info.status.label_zh(),
-                        info.client_order_id
-                    ));
+                    // Async venues (e.g. Arcus, Lighter) often return `Submitted` on HTTP
+                    // submit even though the IOC order fills within ~200-500ms. Briefly
+                    // confirm via order store / cloid query / authoritative REST position
+                    // (up to 4 x 400ms = 1.6s) before treating it as pending.
+                    if let Some(confirmed) =
+                        confirm_async_rescue_fill(exec, leg, &info, remaining, step_size).await
+                    {
+                        info = confirmed;
+                    } else {
+                        // N12 + async-venue guard: never fire the next slippage step while
+                        // an earlier rescue order is still in-flight or unresolved.
+                        return Err(format!(
+                            "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                            slip_bps,
+                            info.status.label_zh(),
+                            info.client_order_id
+                        ));
+                    }
                 }
                 remaining = (remaining - info.filled_quantity).max(0.0);
                 last_order = Some(info);
@@ -145,6 +154,68 @@ pub async fn rescue_orphan_with_base(
         "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
         last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
     ))
+}
+
+/// Briefly poll an async `Submitted` rescue order (up to 4 × 400ms = 1.6s)
+/// using the local WS order store, `query_order_by_cloid`, and authoritative
+/// REST `fetch_positions_rest()` so venues like Arcus/Lighter that return
+/// `Submitted` on IOC submit are recognized as filled instead of false-failing.
+async fn confirm_async_rescue_fill(
+    exec: &ExecDeps,
+    leg: &LegRef,
+    submitted: &OrderInfo,
+    expected_qty: f64,
+    step_size: f64,
+) -> Option<OrderInfo> {
+    let adapter = exec.sync.adapter(&leg.account_id);
+    for attempt in 0..4 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // 1. Check if private WS already updated the local order store to terminal.
+        if let Some(stored) = exec
+            .orders
+            .list()
+            .into_iter()
+            .find(|o| o.client_order_id == submitted.client_order_id && o.status.is_terminal())
+        {
+            return Some(stored);
+        }
+        // 2. Query order by cloid directly if adapter supports it.
+        if let Some(ref adp) = adapter {
+            if let Ok(Ok(queried)) = tokio::time::timeout(
+                Duration::from_millis(1_000),
+                adp.query_order_by_cloid(&leg.account_id, &submitted.client_order_id),
+            )
+            .await
+            {
+                if queried.status.is_terminal() {
+                    return Some(queried);
+                }
+            }
+            // 3. Authoritative REST position check (from attempt 1 onward):
+            // if the exchange confirms the position is now flat, the IOC filled.
+            if attempt >= 1 {
+                if let Ok(Ok(Some(rest_positions))) = tokio::time::timeout(
+                    Duration::from_millis(1_500),
+                    adp.fetch_positions_rest(),
+                )
+                .await
+                {
+                    let rest_net = rest_positions
+                        .iter()
+                        .find(|p| p.symbol == leg.symbol)
+                        .map(|p| if p.side == "short" { -p.qty } else { p.qty })
+                        .unwrap_or(0.0);
+                    if is_flat(rest_net, step_size) {
+                        let mut filled = submitted.clone();
+                        filled.status = crate::core::types::OrderStatus::Filled;
+                        filled.filled_quantity = expected_qty;
+                        return Some(filled);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
