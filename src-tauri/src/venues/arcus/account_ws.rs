@@ -145,7 +145,7 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 意外结束，{}s 后重连",
+                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{}s 后重连",
                             self.account_tag(),
                             wait.as_secs()
                         ),
@@ -155,8 +155,9 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 断开：{e}，{}s 后重连",
+                            "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
                             self.account_tag(),
+                            crate::core::util::sanitize_error(&e),
                             wait.as_secs()
                         ),
                     );
@@ -194,7 +195,7 @@ impl ArcusAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
+                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);

@@ -683,8 +683,9 @@ impl RealtimeEngine {
                         "warn",
                         "行情",
                         format!(
-                            "[公共 WS] {} 复用流断开：{err}，{}s 后重连",
+                            "[公共WS] {} [断线] {}，{}s 后重连",
                             crate::core::util::exchange_label(&exchange_id),
+                            crate::core::util::sanitize_error(&err),
                             wait.as_secs()
                         ),
                     );

@@ -15,8 +15,10 @@
      - `is_flat(qty, step) = qty.abs() < (step * 0.5).max(1e-12)` 为全仓唯一空仓判定真源；
      - `align_price_for_order_type` 严格区分方向：Taker（`ioc` / `market`）买向上 `ceil`、卖向下 `floor`（绝不抹掉保护滑点）；Maker（`limit` / `post_only`）买向下、卖向上。
    - `venues::common::format_f64_decimal` 杜绝科学计数法（`1e-7`）与浮点尾差。
-3. **单一写管道与内联安全守卫**：
-   - 全部下单/撤单/孤腿平仓经 `execution::*` 进入 `OrderStore`，绝不绕过；无全局 `risk/` 模块，不可配置的硬安全不变量（`reduce_only` 豁免陈旧盘口、对齐后 `min_notional`、60s `Unresolved` 重复单门控）内联在 `execution/mod.rs`。
+3. **单一写管道与下单/撤单终态核实（第 2 层）**：
+   - 全部下单/撤单/补平经 `execution::*` 进入 `OrderStore`，绝不绕过；无全局 `risk/` 模块，不可配置的硬安全不变量（`reduce_only` 豁免陈旧盘口、对齐后 `min_notional`、60s `Unresolved` 重复单门控）内联在 `execution/mod.rs`。
+   - **下单立即短轮询确认**：`execution::place_order` 遇到 `Submitted` / `Unresolved` 时，内置 WS 事件唤醒 + REST 短轮询（`0.3s → 0.5s → 0.8s → 1.2s`）确认真实状态（IOC/市价单等到终态，`post_only`/限价单拿到 `Open` 或终态立刻返回），并由 3s 后台 `reconcile_unresolved` 兜底（5 次明确查无此单标 `Failed`，网络错误按 `NaN` 继续重试）。
+   - **撤单强制 REST 终态核实**：调用 `cancel_order` 后一律走 REST 核实最终为 `Canceled` 或撤单瞬间已 `Filled`，并补齐成交记录。
 4. **零死锁与低延迟内存架构**：
    - 全局分配器使用 `mimalloc`；`[profile.release]` 启用 `opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`（保留 `panic = "unwind"` 以写出 `crash.log`）。
    - 锁序严格无环：`RealtimeEngine`（`ui < pinned < tasks < last_update`）、`OrderStore`（`orders < unresolved_attempts`）。
@@ -57,3 +59,17 @@ GitHub Actions `.github/workflows/build.yml` 每次推送自动执行：
 2. `cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports`（零死代码与零无用导入门禁）；
 3. `cargo test`（350+ 单元测试 + 21 族 `proptest` 属性测试 + 纯 Rust L2 撮合状态机 `strategy/sim_props.rs`）；
 4. `build-windows`（产出无安装器便携目录 `DeSSS-windows-portable`）。
+
+---
+
+## 五、统一控制台日志规范与错误清洗（方案 A）
+
+所有控制台日志经 `EventBus::log` 统一过 `core::util::sanitize_console_message` / `sanitize_error`：
+
+1. **全局错误清洗铁律（零网址、人话化、保错误码）**：
+   - 清洗顺序：先剥离全部 `http(s)://` / `ws(s)://` 网址 → 提取 HTTP 状态码或交易所 `code` → 映射高频错误为简明中文 + 短错误码 → 未知错误去冗余 IO 前缀后截断至 ≤ 80 字符。
+   - 高频映射：`close_notify` / `unexpected-eof` / `Connection reset` → `对端主动断开（EOF）`；`timed out` → `请求超时`；`429` → `触发限频（429）`；`401/403` → `鉴权失败（401/403）`；`5xx` → `交易所服务异常（5xx）`；`badAloPx` / `post only` → `挂单穿盘被拒`；`insufficient margin` → `保证金不足`。
+2. **三层统一格式**：
+   - **第 1 层（连接与同步）**：`[公共WS|私有WS|REST] 对象 [已连接|断线|已恢复|降级|限频|熔断] 简明说明`（正常 10s Ping 与 10s 同步不刷屏）。
+   - **第 2 层（订单全链路零静默断点）**：`[WS|REST] 账户 标的 [委托|已受理|已挂单|已成交|部分成交|未成交已撤|撤单|拒单|结果未知|对账完成|对账失败] 方向 数量 @ 价格（#短单号，属性）`。
+   - **第 3 层（策略独立运行与救腿）**：`[录制中|监控中|暂停|已恢复|开仓信号|加仓信号|平仓信号|对账中|敞口补平|对账完成|手动平仓] 策略名（标的） 核心数据`（`录制中`/`监控中` 60s 心跳节流，异常救腿必带双腿真实持仓 `A/B` 与净敞口 `net`）。

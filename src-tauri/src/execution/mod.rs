@@ -683,6 +683,13 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     }
                     info.transition(other, now_ts).ok();
                     deps.orders.insert(info.clone());
+                    if other == OrderStatus::Submitted {
+                        let is_resting = matches!(
+                            intent.order_type.as_str(),
+                            "post_only" | "limit"
+                        );
+                        return Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await);
+                    }
                     Ok(info)
                 }
             }
@@ -698,13 +705,18 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} [结果未知] 订单 {} 已进入对账（{msg}）",
+                    "{transport} {} {} [结果未知] {}，立即对账（{}）",
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
+                    crate::core::util::sanitize_error(&msg),
                     crate::core::util::short_id(&info.client_order_id)
                 ),
             );
-            Ok(reconcile_order(deps, &adapter, &info).await)
+            let is_resting = matches!(
+                intent.order_type.as_str(),
+                "post_only" | "limit"
+            );
+            Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await)
         }
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
             // A definite exchange rejection.
@@ -816,6 +828,79 @@ fn apply_cum_fill_deduped(
             }
         }
     }
+}
+
+
+/// Short active confirmation cadence after a non-terminal (`Submitted` /
+/// `Unresolved`) order placement: listens to private WS `OrderStore`
+/// notifications first and falls back to REST `reconcile_order` across 4
+/// quick probes (`0.3s → 0.5s → 0.8s → 1.2s`).
+///
+/// - For `ioc` / `market` orders: exits immediately once any terminal status
+///   is reached.
+/// - For `post_only` / `limit` orders: exits immediately once `Open` OR any
+///   terminal status is reached so resting orders never block the caller's
+///   fill-timeout window.
+async fn confirm_order_after_submit(
+    deps: &ExecDeps,
+    adapter: &Arc<dyn ExchangeAdapter>,
+    initial: OrderInfo,
+    is_resting_order: bool,
+) -> OrderInfo {
+    let cloid = initial.client_order_id.clone();
+    let is_settled = |st: &OrderStatus| {
+        st.is_terminal() || (is_resting_order && *st == OrderStatus::Open)
+    };
+    if is_settled(&initial.status) {
+        return initial;
+    }
+
+    #[cfg(test)]
+    const DELAYS_MS: [u64; 4] = [20, 30, 40, 50];
+    #[cfg(not(test))]
+    const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
+
+    let notifier = deps.orders.notifier_for(&cloid);
+    let mut latest = initial;
+
+    for delay_ms in DELAYS_MS {
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Some(cur) = deps.orders.get(&cloid) {
+            latest = cur;
+            if is_settled(&latest.status) {
+                adapter.wake_sync();
+                return latest;
+            }
+        }
+
+        let woke_by_ws = tokio::select! {
+            _ = notified => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
+        };
+
+        if let Some(cur) = deps.orders.get(&cloid) {
+            latest = cur;
+            if is_settled(&latest.status) {
+                adapter.wake_sync();
+                return latest;
+            }
+        }
+
+        if woke_by_ws {
+            continue;
+        }
+
+        latest = reconcile_order(deps, adapter, &latest).await;
+        if is_settled(&latest.status) {
+            adapter.wake_sync();
+            return latest;
+        }
+    }
+    adapter.wake_sync();
+    latest
 }
 
 async fn reconcile_order(

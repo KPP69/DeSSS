@@ -42,7 +42,7 @@ use crate::core::types::{
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Sum one numeric field across the `assets[]` rows, if non-empty.
 fn sum_assets(v: &Value, field: &str) -> Option<f64> {
@@ -453,6 +453,7 @@ impl AsterdexAdapter {
     async fn rest_loop(&self) {
         self.poll_account().await;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {
             let woken = tokio::select! {
@@ -464,6 +465,16 @@ impl AsterdexAdapter {
                 break;
             }
             if woken || !self.ws_healthy() || self.rest_poll_due() {
+                if woken {
+                    let wait = self
+                        .last_poll
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
+                    if let Some(d) = wait {
+                        tokio::time::sleep(d).await;
+                    }
+                }
                 self.poll_account().await;
             }
         }

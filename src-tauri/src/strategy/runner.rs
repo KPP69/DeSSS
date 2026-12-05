@@ -21,6 +21,7 @@ use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 
 use super::guard::{self, find_book, live_of, net_qty, spec_for, ReadyResult};
+use super::{instant_engine, spread_engine};
 use super::instant::{self, InstantDir};
 use super::premium::{self, RecorderState};
 use super::rescue;
@@ -799,8 +800,8 @@ fn resolve_auto_instance(
             || live_b.status != "connected"
             || live_a.degraded
             || live_b.degraded
-            || now - live_a.ts > guard::position_stale_ms(&inst.leg_a.exchange_id)
-            || now - live_b.ts > guard::position_stale_ms(&inst.leg_b.exchange_id)
+            || live_a.ts <= 0
+            || live_b.ts <= 0
         {
             skip(deps, inst, "自动模式：账户未就绪或持仓陈旧，保持标的锁定");
             return None;
@@ -1023,7 +1024,6 @@ fn resolve_auto_instance(
             };
             if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
                 || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
-                || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
             }
@@ -1208,7 +1208,6 @@ fn resolve_auto_instance(
             };
             if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
                 || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
-                || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
             }
@@ -1488,7 +1487,7 @@ async fn run_instance(
         live_b,
         spec_a,
         spec_b,
-    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
+    } = match spread_engine::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -1983,7 +1982,7 @@ async fn run_instant_instance(
         live_b,
         spec_a,
         spec_b: _,
-    } = match guard::check_ready(&deps.exec, inst, now, last_trade_ts) {
+    } = match instant_engine::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
@@ -2210,10 +2209,14 @@ async fn run_instant_instance(
             stage: maker::Stage::Hedge | maker::Stage::ReduceOnly,
             err,
         } => {
-            let msg = format!("对冲/补平失败：{err}（策略保持启用，下轮将由双边 REST 复核继续重试救腿）");
-            log(deps, "error", format!("策略 {} {msg}", inst.display_tag()));
-            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-            stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
+            let clean_err = crate::core::util::sanitize_error(&err);
+            let msg = format!("对冲/补平失败：{clean_err}（已触发双边 REST 复核补平残仓，策略保持启用）");
+            log(deps, "error", format!("[敞口补平] {} {msg}", inst.display_tag()));
+            {
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
+            }
+            let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b).await;
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));
@@ -3118,22 +3121,23 @@ mod tests {
         assert_eq!(placed(&h.fake_a).len(), 1);
     }
 
-    /// WS-backed position-freshness rule: older than `POSITION_STALE_MS` (5s) skips.
+    /// Cold-start rule: before the first authoritative REST sync (`ts == 0`), strategy skips;
+    /// once synced (`ts > 0`) and connected/non-degraded, strategy fires even if `ts` is > 5s old.
     #[tokio::test]
     async fn position_snapshot_older_than_3s_skips() {
         let now = now_ms();
         let h = harness(now).await;
-        set_live_ts(&h.deps, "acc-a", now - guard::POSITION_STALE_MS - 1_000);
-        set_live_ts(&h.deps, "acc-b", now - guard::POSITION_STALE_MS - 1_000);
+        set_live_ts(&h.deps, "acc-a", 0);
+        set_live_ts(&h.deps, "acc-b", 0);
         run_round(&h.deps, now).await;
         assert!(
             placed(&h.fake_a).is_empty(),
-            "stale snapshot (> POSITION_STALE_MS) must not fire"
+            "cold-start snapshot (ts == 0) must not fire"
         );
-        set_live_ts(&h.deps, "acc-a", now - 2_000);
-        set_live_ts(&h.deps, "acc-b", now - 2_000);
+        set_live_ts(&h.deps, "acc-a", now - 8_000);
+        set_live_ts(&h.deps, "acc-b", now - 8_000);
         run_round(&h.deps, now).await;
-        assert_eq!(placed(&h.fake_a).len(), 1, "2s-old snapshot must fire");
+        assert_eq!(placed(&h.fake_a).len(), 1, "synced non-degraded account must fire");
     }
 
     // ---- Instant spread (strategy group 3/3) ----

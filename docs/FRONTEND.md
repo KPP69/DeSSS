@@ -46,6 +46,8 @@
 
 ## 三、页面职责与关键交互
 
+- 策略列表（`StrategyList.tsx`）提供独立「运行状态」列，使用语义 `Badge` + `Tooltip` 展示后端推送的 `statusPhase`（录制中/监控中/持仓中/对账中/补平中/冷却中/已暂停/已停用）与 `statusNote`。
+
 | 页面 | 路径 | 核心交互与不变量 |
 |---|---|---|
 | **账户** | `src/pages/AccountPage.tsx` | 工具栏：`添加账户` → `刷新`。共享 `walletKey` 账户聚合权益置换不变（合并非空 `availableUsd`）；无 `walletKey` 按 `account.id` 隔离防碰撞。 |

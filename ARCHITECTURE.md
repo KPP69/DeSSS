@@ -20,7 +20,7 @@
 | 层级 | 源码路径 | 核心职责 |
 | --- | --- | --- |
 | **前端展示层** | `src/pages/{DataPage, AccountPage, TradingPage, StrategyPage, SystemPage}.tsx`、`src/store/*`、`src/components/ui/*` | 5 个业务页面、Zustand 状态管理、全站左对齐 `DataTable` + `<SplitPair>`、订阅 5 个后端事件与调用 32 个 IPC 命令；详阅 [docs/FRONTEND.md](./docs/FRONTEND.md)。 |
-| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, instant, premium}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动选币、24h 内存环形中轴缓存、内置孤腿平仓（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
+| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, instant, premium}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动标的、24h 内存环形中轴缓存、内置孤腿平仓（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
 | **执行路由层** | `src-tauri/src/execution/{mod, maker}.rs` | 统一收口手动与策略下单：`place_order` / `cancel_order` / `sync_open_orders` / `ensure_leverage` 及 `maker::place_maker_then_hedge`（`OrderStore` `Notify` <0.1ms 唤醒）；内联执行硬安全不变量与 Taker/Maker 方向精度对齐。 |
 | **交易所插件层** | `src-tauri/src/venues/{mod, common, hyperliquid, lighter, asterdex, arcus}` | 统一 `Venue` 与 `ExchangeAdapter` trait 注册表（`venues::all()`），6 家交易所全面支持开平仓、原生止盈止损触发单与调杠杆；详阅 [docs/VENUES.md](./docs/VENUES.md)。 |
 | **基础设施与存储层** | `core/`、`net/`、`bus/`、`data_engine/`、`market/`、`store/`、`vault/`、`accounts/`、`portable.rs`、`logging.rs` | `mimalloc` + `ring` TLS + HTTP/2 保活、Owner 集合幂等 WS 引擎、O(1) `EventBus`/`OrderStore`/`MarketCatalog`/`SyncManager`、SQLite WAL（6 表 + 异步订单历史写线程）、`VaultStore` 与 `ShutdownBarrier`；详阅 [docs/BACKEND.md](./docs/BACKEND.md)。 |
@@ -40,7 +40,7 @@
 - **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，派生 10s 定时循环调用 `catalog.refresh_quotes`（每所独立互斥 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。
 - **Owner 集合幂等 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>` 与 `pinned: HashMap<StreamKey, HashSet<String>>`（按策略/订单所有者去重，杜绝引用计数泄漏）；`wait_for_first_frame` 走 `Notify`（<1ms 唤醒）；`EventBus` 转发前端时按 33ms（30fps）Latest-Wins 合并，策略内核零延迟直读。
 
-### 2.2 账户数据流
+### 2.2 账户数据流（10s WS Ping / 10s 健康同步 / 1s 断线接管）
 
 1. **连接与防并发竞态**：`commands/accounts.rs::connect_account` 通过 RAII `ConnectGuard` 防止同一账户并发重复连接；读取 SQLite `accounts` 元数据与 `VaultStore` 凭证，经 `market::sync::build_adapter` 构造适配器，执行 `adapter.connect().await` 后在 `SyncManager` 中注册并启动 `adapter.run()`。
 2. **WS / REST 同步**：
@@ -81,7 +81,7 @@ pub struct VenueCapabilities {
 | `asterdex` | ✅ | ✅ | 否 | ✅ | V3 Agent 钱包 EIP-712（`STOP`/`TAKE_PROFIT` 触发单 + `/fapi/v3/leverage`） |
 | `arcus` | ✅ | ✅ | 否 | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` 触发单 + Scheme 2 `/v1/setLeverage` + `/v1/time` 时钟偏差预检） |
 
-### 3.2 策略插件（`StrategyInstance` + 手动/自动模式 + 孤腿平仓）
+### 3.2 策略插件（`StrategyInstance` + 策略完全独立 + `statusPhase` 8 态展示）
 
 - **策略模型与持久化**：`strategy/mod.rs` 定义 `StrategyInstance` / `SpreadParams` / `InstantParams` / `StrategyView`，持久化于 `settings["strategies"]`（通过 `list_strategies` / `save_strategy` / `set_strategy_enabled` / `delete_strategy` 管理，前端 `StrategyEditor.tsx` 渲染两套参数面板），当前内置两种策略：
   - `spread`（价差均值回归，`strategy/spread.rs` + `strategy/premium.rs`）
@@ -157,7 +157,7 @@ PRAGMA foreign_keys=ON;
 | | `get_catalog_status` | sync | — | `CatalogStatus` | 各交易所目录条数、更新时间、最近错误与日志路径 |
 | | `get_venue_schemas` | sync | — | `Vec<VenueSchema>` | 6 所凭证表单定义与能力标志 |
 | | `set_stream_symbols` | sync | `keys: Vec<StreamKeyInput>` | `()` | 更新 Data 页按需 WS 订阅集合（不影响策略 `pinned`） |
-| | `rank_common_symbols` | sync | `exchangeA`, `exchangeB`, `kind` | `Result<Vec<CommonSymbolRank>, String>` | 跨所共有品种价差与杠杆排行（Auto 模式选币） |
+| | `rank_common_symbols` | sync | `exchangeA`, `exchangeB`, `kind` | `Result<Vec<CommonSymbolRank>, String>` | 跨所共有品种价差与杠杆排行（Auto 模式标的） |
 | **orders** (5) | `place_order` | async | `input: PlaceOrderInput` | `Result<OrderInfo, String>` | 经执行层硬校验与单次发送下单（含 `triggerIsMarket`） |
 | | `cancel_order` | async | `accountId`, `orderId`, `symbol` | `Result<OrderInfo, String>` | 撤单并更新 `OrderStore` |
 | | `list_open_orders` | async | `accountId` | `Result<Vec<OrderInfo>, String>` | 拉取交易所活跃挂单并与 `OrderStore` 记录合并返回 |

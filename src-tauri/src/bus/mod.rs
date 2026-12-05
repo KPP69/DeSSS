@@ -151,7 +151,7 @@ impl EventBus {
     /// "info" | "warn" | "error"). Retained (newest 300) so a refresh
     /// restores the console, and published so the drawer sees it live.
     pub fn log(&self, level: &str, source: &str, message: String) {
-        let message = crate::net::redact_url_query(&message);
+        let message = crate::core::util::sanitize_console_message(&crate::net::redact_url_query(&message));
         let line = LogEntry {
             level: level.to_string(),
             source: source.to_string(),

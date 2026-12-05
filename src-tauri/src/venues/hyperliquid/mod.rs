@@ -58,7 +58,7 @@ const ASSET_META_TTL: Duration = Duration::from_secs(300);
 /// is an unknown outcome, not a failure — the caller reconciles.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]

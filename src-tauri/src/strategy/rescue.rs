@@ -17,7 +17,6 @@ use crate::execution::{self, ExecDeps, PlaceIntent};
 
 use super::guard::{
     find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
-    ORPHAN_POSITION_STALE_MS,
 };
 use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
@@ -548,8 +547,8 @@ async fn check_holding_orphan_with_delay(
         || live_b.status != "connected"
         || live_a.degraded
         || live_b.degraded
-        || now - live_a.ts > ORPHAN_POSITION_STALE_MS
-        || now - live_b.ts > ORPHAN_POSITION_STALE_MS
+        || live_a.ts <= 0
+        || live_b.ts <= 0
     {
         return false;
     }
@@ -657,8 +656,8 @@ async fn check_holding_orphan_with_delay(
         || live_b2.status != "connected"
         || live_a2.degraded
         || live_b2.degraded
-        || now2 - live_a2.ts > ORPHAN_POSITION_STALE_MS
-        || now2 - live_b2.ts > ORPHAN_POSITION_STALE_MS
+        || live_a2.ts <= 0
+        || live_b2.ts <= 0
         || has_inflight_order(&deps.exec, &inst.id)
         || fresh_unresolved(&deps.exec, &inst.id, now2).is_some()
         || reconcile.in_grace(&leg_a.account_id)

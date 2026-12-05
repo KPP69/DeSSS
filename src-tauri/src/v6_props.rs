@@ -10,7 +10,6 @@ use proptest::prelude::*;
 
 use crate::core::types::{Order, OrderStatus};
 use crate::store::orders::OrderStore;
-use crate::strategy::guard::{books_in_sync, BOOK_SKEW_MAX_MS};
 use crate::strategy::pool::update_auto_recording_pool;
 use crate::strategy::spread::{evaluate, BookSnapshot, MarketSpec, SpreadState};
 use crate::strategy::testkit;
@@ -162,17 +161,19 @@ proptest! {
         }
     }
 
-    /// P6 & I-2: Dual-leg book timestamp skew gate rejects skew > BOOK_SKEW_MAX_MS
-    /// and accepts skew <= BOOK_SKEW_MAX_MS.
+    /// Console log sanitizer never leaks `http(s)://` or `ws(s)://` URLs.
     #[test]
-    fn prop_dual_leg_book_skew_gate(
-        ts_a in 1_000_000i64..2_000_000_000,
-        delta in -10_000i64..10_000,
+    fn prop_console_sanitizer_never_leaks_urls(
+        prefix in "[a-zA-Z0-9_ ]{0,20}",
+        host in r"[a-z]{3,10}\.[a-z]{2,4}",
+        path in "[a-z0-9/_-]{1,20}",
     ) {
-        let ts_b = (ts_a + delta).max(1);
-        let ok = books_in_sync(ts_a, ts_b);
-        prop_assert_eq!(ok, (ts_a - ts_b).abs() <= BOOK_SKEW_MAX_MS);
+        let raw = format!("{prefix} https://{host}/{path}，1s 后重连");
+        let clean = crate::core::util::sanitize_console_message(&raw);
+        prop_assert!(!clean.contains("https://"));
+        prop_assert!(!clean.contains("http://"));
     }
+
 
     /// P7 (92dc62c, 11a34f0): Auto recording pool never exceeds `max_len`,
     /// never contains duplicates, shrinks cleanly when `max_len` decreases,

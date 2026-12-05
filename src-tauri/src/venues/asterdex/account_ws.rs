@@ -240,8 +240,9 @@ impl AsterdexAdapter {
             self.log(
                 "warn",
                 format!(
-                    "[私有 WS] {} 断开：{reason}，{}s 后重连",
+                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
                     self.account_tag(),
+                    crate::core::util::sanitize_error(&reason),
                     wait.as_secs()
                 ),
             );
@@ -280,7 +281,7 @@ impl AsterdexAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
+                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);

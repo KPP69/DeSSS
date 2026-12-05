@@ -454,6 +454,7 @@ impl HyperliquidAdapter {
     pub(crate) async fn rest_loop(&self) {
         self.poll_account().await;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
         while self.running.load(Ordering::SeqCst) {
             // Either the 10s tick or an out-of-cycle wake (position
@@ -466,6 +467,16 @@ impl HyperliquidAdapter {
                 break;
             }
             if woken || self.ws_degraded() || self.rest_poll_due() {
+                if woken {
+                    let wait = self
+                        .last_poll
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
+                    if let Some(d) = wait {
+                        tokio::time::sleep(d).await;
+                    }
+                }
                 self.poll_account().await;
             }
         }

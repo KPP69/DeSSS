@@ -23,7 +23,7 @@ use crate::strategy::LegRef;
 use super::{cancel_order, place_order, ExecDeps, PlaceIntent};
 
 /// Both legs' books must be this fresh (same threshold as the runner).
-const BOOK_STALE_MS: i64 = 5_000;
+const BOOK_STALE_MS: i64 = 10_000;
 /// Quantity comparison tolerance (fills are step-aligned; this only
 /// absorbs f64 → Decimal conversion noise). `Decimal::new` is not a
 /// const fn in this rust_decimal version, so this is a function.
@@ -213,9 +213,14 @@ pub async fn place_maker_then_hedge(
     // 1) Pre-check: both books fresh, qty/price already aligned.
     let now = crate::core::util::now_ms();
     let fresh = |leg: &LegRef| {
-        find_book(deps, leg)
-            .map(|b| now - b.ts <= BOOK_STALE_MS)
-            .unwrap_or(false)
+        let Some(b) = find_book(deps, leg) else {
+            return false;
+        };
+        let alive = deps
+            .streams
+            .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
+            .unwrap_or(0);
+        now - b.ts.max(alive) <= BOOK_STALE_MS
     };
     if !fresh(&params.maker) || !fresh(&params.hedge) {
         return failed(Stage::PreCheck, "盘口不新鲜或未订阅".to_string());

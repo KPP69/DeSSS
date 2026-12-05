@@ -32,7 +32,9 @@ pub mod runner;
 mod sim_props;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub mod instant_engine;
 pub mod spread;
+pub mod spread_engine;
 
 /// One leg of a spread: which account, on which exchange, which
 /// symbol. The two legs carry their own account ids — Hyperliquid
