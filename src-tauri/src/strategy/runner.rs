@@ -1784,7 +1784,10 @@ async fn run_instance(
                 );
             }
             Err(e) => {
-                disable_instance(deps, inst, &format!("补平失败：{e}"));
+                let msg = format!("补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试救腿）");
+                log(deps, "error", format!("策略 {} {msg}", inst.display_tag()));
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
                 return;
             }
         }
@@ -2142,7 +2145,10 @@ async fn run_instant_instance(
             stage: maker::Stage::Hedge | maker::Stage::ReduceOnly,
             err,
         } => {
-            disable_instance(deps, inst, &format!("执行失败：{err}"));
+            let msg = format!("对冲/补平失败：{err}（策略保持启用，下轮将由双边 REST 复核继续重试救腿）");
+            log(deps, "error", format!("策略 {} {msg}", inst.display_tag()));
+            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));

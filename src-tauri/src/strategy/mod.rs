@@ -383,10 +383,10 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
             }
         }
     }
-    if p.upper_bps <= 0.0 {
+    if mode != "auto" && p.upper_bps <= 0.0 {
         return Err("upper_bps 必须大于 0".to_string());
     }
-    if p.lower_bps <= 0.0 {
+    if mode != "auto" && p.lower_bps <= 0.0 {
         return Err("lower_bps 必须大于 0".to_string());
     }
     if p.persist_sec < 0.0 {
@@ -1113,5 +1113,16 @@ mod tests {
         save_strategy(&db, &sync, testkit::input()).unwrap();
         let err = save_strategy(&db, &sync, testkit::instant_input()).unwrap_err();
         assert!(err.contains("标的冲突"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_mode_allows_zero_upper_and_lower_bands() {
+        let mut p = testkit::params();
+        p.upper_bps = 0.0;
+        p.lower_bps = 0.0;
+        p.leverage_a = 0.0;
+        p.leverage_b = 0.0;
+        assert!(validate_params(&p, "auto").is_ok());
+        assert!(validate_params(&p, "manual").is_err());
     }
 }

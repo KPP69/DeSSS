@@ -395,16 +395,39 @@ export default function StrategyEditor({
                   "默认3，0关闭",
                   true,
                 )}
+                {draft.mode === "auto" && (
+                  <>
+                    {renderField(
+                      "autoPoolSize",
+                      "自动候选池上限",
+                      "自动模式同时监控的标的数量上限（1–100）",
+                      draft.params.autoPoolSize ?? "",
+                      (v) => setParam("autoPoolSize", v),
+                      "个",
+                      "默认 10",
+                      true,
+                    )}
+                    {renderField(
+                      "maxPriceDiffBps",
+                      "最大价差保护",
+                      "两所价差超此值拒绝开仓，防异常标的",
+                      draft.params.maxPriceDiffBps ?? "",
+                      (v) => setParam("maxPriceDiffBps", v),
+                      "bps",
+                      "默认 500",
+                    )}
+                  </>
+                )}
               </>
             ) : (
               <>
                 {draft.mode === "manual" ? (
-                  renderReadonlyBadge("自动录制池上限", "个", "自动模式同时录制的币种上限（1–100）", "仅自动模式生效", "neutral")
+                  renderReadonlyBadge("自动候选池上限", "个", "自动模式同时录制的标的数量上限（1–100）", "仅自动模式生效", "neutral")
                 ) : (
                   renderField(
                     "autoPoolSize",
-                    "自动录制池上限",
-                    "自动模式同时录制的币种上限（1–100）",
+                    "自动候选池上限",
+                    "自动模式同时录制的标的数量上限（1–100）",
                     draft.params.autoPoolSize ?? "",
                     (v) => setParam("autoPoolSize", v),
                     "个",
@@ -415,7 +438,7 @@ export default function StrategyEditor({
                 {renderField(
                   "maxPriceDiffBps",
                   "最大价差保护",
-                  "两所价差超此值拒绝开仓，防异常币",
+                  "两所价差超此值拒绝开仓，防异常标的",
                   draft.params.maxPriceDiffBps ?? "",
                   (v) => setParam("maxPriceDiffBps", v),
                   "bps",
@@ -510,23 +533,31 @@ export default function StrategyEditor({
             </div>
           ) : (
             <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
-              {renderField(
-                "upperBps",
-                "上轨",
-                "价差高于中线此值，卖 A 买 B",
-                draft.params.upperBps,
-                (v) => setParam("upperBps", v),
-                "bps",
-                "默认 10",
+              {draft.mode === "auto" ? (
+                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+              ) : (
+                renderField(
+                  "upperBps",
+                  "上轨",
+                  "价差高于中线此值，卖 A 买 B",
+                  draft.params.upperBps,
+                  (v) => setParam("upperBps", v),
+                  "bps",
+                  "默认 10",
+                )
               )}
-              {renderField(
-                "lowerBps",
-                "下轨",
-                "价差低于中线此值，买 A 卖 B",
-                draft.params.lowerBps,
-                (v) => setParam("lowerBps", v),
-                "bps",
-                "默认 10",
+              {draft.mode === "auto" ? (
+                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+              ) : (
+                renderField(
+                  "lowerBps",
+                  "下轨",
+                  "价差低于中线此值，买 A 卖 B",
+                  draft.params.lowerBps,
+                  (v) => setParam("lowerBps", v),
+                  "bps",
+                  "默认 10",
+                )
               )}
               {draft.mode === "auto" ? (
                 renderReadonlyBadge("中线", "bps", "按 24h 滚动价差自动计算", "自动按 24h 价差计算", "info")

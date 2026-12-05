@@ -112,12 +112,16 @@ export default function StrategyList({
             <div className="num text-xs text-ds-text-2 whitespace-nowrap">
               {(() => {
                 const lev =
-                  v.params.leverageA === v.params.leverageB
-                    ? `${v.params.leverageA}x`
-                    : `${v.params.leverageA}x/${v.params.leverageB}x`;
+                  v.mode === "auto"
+                    ? "自动杠杆"
+                    : v.params.leverageA === v.params.leverageB
+                      ? `${v.params.leverageA}x`
+                      : `${v.params.leverageA}x/${v.params.leverageB}x`;
                 return v.kind === "spread_instant" && v.instantParams
                   ? `$${v.params.marginPerLegUsd} · ${lev} · 门槛 ${v.instantParams.enterBps} bps`
-                  : `$${v.params.marginPerLegUsd} · ${lev} · 中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps}`;
+                  : v.mode === "auto"
+                    ? `$${v.params.marginPerLegUsd} · ${lev} · 自动 24h 中轴 / p90 轨`
+                    : `$${v.params.marginPerLegUsd} · ${lev} · 中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps}`;
               })()}
             </div>
           </div>,
