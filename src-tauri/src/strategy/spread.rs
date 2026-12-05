@@ -707,7 +707,7 @@ mod tests {
         )
         .is_none());
         assert!(st.armed_side.is_some());
-        // B's book is 5.001s old: stale.
+        // B's book is STALE_MS + 1ms old: stale.
         let b_old = book(&[(89990.0, 1.0)], &[(90000.0, 1.0)], 1000);
         assert!(evaluate(
             &a,
@@ -717,7 +717,7 @@ mod tests {
             &p,
             &mut st,
             0.0,
-            6001
+            1000 + STALE_MS + 1
         )
         .is_none());
         assert!(st.armed_side.is_none());
