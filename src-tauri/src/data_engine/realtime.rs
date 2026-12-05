@@ -824,7 +824,7 @@ impl RealtimeEngine {
         const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
         let mut ws_ping = tokio::time::interval(Duration::from_secs(5));
         ws_ping.tick().await;
-        let mut app_ping = tokio::time::interval(Duration::from_secs(25));
+        let mut app_ping = tokio::time::interval(Duration::from_secs(10));
         app_ping.tick().await;
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;

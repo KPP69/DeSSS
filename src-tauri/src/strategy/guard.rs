@@ -53,6 +53,8 @@ pub(crate) fn books_in_sync_for(
 pub const POSITION_STALE_MS: i64 = 5_000;
 /// A REST-polled position snapshot older than this is stale (Arcus/Lighter/AsterDEX 10s poll).
 pub const REST_POSITION_STALE_MS: i64 = 25_000;
+/// Orphan-protection freshness window (covers 10s REST poll + quiet private WS).
+pub const ORPHAN_POSITION_STALE_MS: i64 = 15_000;
 /// Fresh Unresolved orders younger than this block new strategy fires.
 pub const UNRESOLVED_GATE_MS: i64 = 60_000;
 
@@ -69,7 +71,7 @@ pub fn position_stale_ms(exchange_id: &str) -> i64 {
     }
 }
 
-fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
+pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
     if now - book.ts <= BOOK_STALE_MS {
         return true;
     }

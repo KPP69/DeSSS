@@ -24,7 +24,7 @@ use crate::venues::common::{id_str, to_ms};
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Parse an Arcus WS `account` `contents` object into a `Snapshot`.
 /// Accepts both `accountEquity` (WS docs) and `equity` (REST shape).

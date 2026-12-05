@@ -457,27 +457,45 @@ fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
     stats.entry(inst_id.to_string()).or_default().status_note = note;
 }
 
+fn set_status_phase(deps: &RunnerDeps, inst_id: &str, phase: &str) {
+    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+    stats.entry(inst_id.to_string()).or_default().status_phase = Some(phase.to_string());
+}
 
-/// Update `status_note` for Auto-mode selection and log ONCE when the
-/// recording pool transitions from warming/empty to ready monitoring
-/// (never spamming per-tick symbol switches while idle).
-fn log_auto_pool_ready(deps: &RunnerDeps, base_inst: &StrategyInstance, sel: &StrategyInstance, pool_count: usize) {
+/// Update `status_phase` / `status_note` for Auto-mode selection and emit a
+/// steady 1-minute `[监控中]` heartbeat (60_000 ms throttle) without ever
+/// delaying real-time execution.
+fn log_auto_pool_ready(
+    deps: &RunnerDeps,
+    base_inst: &StrategyInstance,
+    sel: &StrategyInstance,
+    pool_count: usize,
+    now: i64,
+) {
     let new_sym = sel.active_symbol.as_deref();
     let new_note = new_sym.map(|sym| format!("自动优选：{sym}"));
-    let prev_note = {
+    let should_log = {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(sel.id.clone()).or_default();
-        std::mem::replace(&mut entry.status_note, new_note)
+        entry.status_phase = Some("monitoring".to_string());
+        entry.status_note = new_note;
+        if new_sym.is_some()
+            && entry
+                .last_ready_log_ms
+                .is_none_or(|ts| now.saturating_sub(ts) >= 60_000)
+        {
+            entry.last_ready_log_ms = Some(now);
+            true
+        } else {
+            false
+        }
     };
-    let was_ready = prev_note
-        .as_deref()
-        .is_some_and(|n| n.starts_with("自动优选："));
-    if !was_ready && new_sym.is_some() {
+    if should_log {
         log(
             deps,
             "info",
             format!(
-                "策略 {} 录制就绪（{} 个标的），实时监控中",
+                "[监控中] 策略 {} 实时监控中（{} 个标的）",
                 base_inst.display_tag(),
                 pool_count.max(1)
             ),
@@ -842,6 +860,7 @@ fn resolve_auto_instance(
                     .as_ref()
                     .map(|s| format!("持仓锁定：{s}")),
             );
+            set_status_phase(deps, &inst.id, "holding");
             return Some(ResolvedAuto {
                 inst: locked,
                 precomputed_spread: None,
@@ -916,6 +935,7 @@ fn resolve_auto_instance(
                 &inst.id,
                 Some(format!("持仓锁定：{}", existing.base_symbol)),
             );
+            set_status_phase(deps, &inst.id, "holding");
             return Some(ResolvedAuto {
                 inst: locked,
                 precomputed_spread: None,
@@ -1001,8 +1021,8 @@ fn resolve_auto_instance(
             else {
                 continue;
             };
-            if now - ba.ts > spread::STALE_MS
-                || now - bb.ts > spread::STALE_MS
+            if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
                 || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
@@ -1076,7 +1096,7 @@ fn resolve_auto_instance(
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(win_skey, win_state_cleared);
             }
-            log_auto_pool_ready(deps, inst, &sel, pool.len());
+            log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
             set_status_note(
                 deps,
                 &inst.id,
@@ -1099,7 +1119,7 @@ fn resolve_auto_instance(
         }
 
         if let Some((_, _, sel)) = best_idle {
-            log_auto_pool_ready(deps, inst, &sel, pool.len());
+            log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
             return Some(ResolvedAuto {
                 inst: sel,
                 precomputed_spread: None,
@@ -1129,7 +1149,13 @@ fn resolve_auto_instance(
             .unwrap_or((pool[0].base_symbol.as_str(), 0));
         let _ = best_sym;
         let note = format!("录制中（{} 个标的）{best_mins}/30 分钟", pool.len());
-        set_status_note(deps, &inst.id, Some(note.clone()));
+        {
+            let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = stats.entry(inst.id.clone()).or_default();
+            entry.status_phase = Some("recording".to_string());
+            entry.status_note = Some(note.clone());
+            entry.last_ready_log_ms = None;
+        }
         skip(deps, inst, &note);
         return None;
     }
@@ -1180,8 +1206,8 @@ fn resolve_auto_instance(
             else {
                 continue;
             };
-            if now - ba.ts > guard::BOOK_STALE_MS
-                || now - bb.ts > guard::BOOK_STALE_MS
+            if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
                 || !guard::books_in_sync_for(&deps.exec, &la, &ba, &lb, &bb)
             {
                 continue;
@@ -1249,7 +1275,7 @@ fn resolve_auto_instance(
     }
 
     if let Some((edge, _, sel, detail)) = best_instant {
-        log_auto_pool_ready(deps, inst, &sel, instant_pool.len());
+        log_auto_pool_ready(deps, inst, &sel, instant_pool.len(), now);
         set_status_note(
             deps,
             &inst.id,
@@ -1265,7 +1291,7 @@ fn resolve_auto_instance(
     }
 
     let sel = apply_candidate(inst, instant_pool[0], None);
-    log_auto_pool_ready(deps, inst, &sel, instant_pool.len());
+    log_auto_pool_ready(deps, inst, &sel, instant_pool.len(), now);
     Some(ResolvedAuto {
         inst: sel,
         precomputed_spread: None,
@@ -1275,21 +1301,30 @@ fn resolve_auto_instance(
 /// Skip this round for one instance, logging only when the reason
 /// changed since the last skip.
 fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
+    let is_recording = reason.starts_with("录制中");
     let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
     let entry = stats.entry(inst.id.clone()).or_default();
+    entry.status_phase = Some(if is_recording { "recording" } else { "paused" }.to_string());
+    if !is_recording {
+        entry.status_note = Some(reason.to_string());
+    }
     if entry.last_skip.as_deref() != Some(reason) {
         entry.last_skip = Some(reason.to_string());
         drop(stats);
-        log(deps, "info", format!("策略 {} 跳过本轮：{reason}", inst.display_tag()));
+        let tag = if is_recording { "[录制中]" } else { "[暂停]" };
+        log(deps, "info", format!("{tag} 策略 {} 跳过本轮：{reason}", inst.display_tag()));
     }
 }
 
 fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
     let prev = {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        stats
-            .get_mut(&inst.id)
-            .and_then(|entry| entry.last_skip.take())
+        stats.get_mut(&inst.id).and_then(|entry| {
+            if entry.status_phase.as_deref() == Some("paused") {
+                entry.status_phase = Some("monitoring".to_string());
+            }
+            entry.last_skip.take()
+        })
     };
     if let Some(prev_reason) = prev {
         if !prev_reason.starts_with("录制中") {
@@ -1297,7 +1332,7 @@ fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
                 deps,
                 "info",
                 format!(
-                    "策略 {} 已恢复正常监控（此前：{prev_reason}）",
+                    "[监控中] 策略 {} 已恢复正常监控（此前：{prev_reason}）",
                     inst.display_tag()
                 ),
             );
@@ -1652,11 +1687,26 @@ async fn run_instance(
         prem_buy
     }
     .unwrap_or(0.0);
+    set_status_phase(deps, &inst.id, "trading");
+    let id_a = ra
+        .as_ref()
+        .map(|i| {
+            let k = if !i.order_id.is_empty() { i.order_id.as_str() } else { i.client_order_id.as_str() };
+            crate::core::util::short_id(k)
+        })
+        .unwrap_or_else(|_| "ERR".to_string());
+    let id_b = rb
+        .as_ref()
+        .map(|i| {
+            let k = if !i.order_id.is_empty() { i.order_id.as_str() } else { i.client_order_id.as_str() };
+            crate::core::util::short_id(k)
+        })
+        .unwrap_or_else(|_| "ERR".to_string());
     log(
         deps,
         "info",
         format!(
-            "策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
@@ -1705,14 +1755,17 @@ async fn run_instance(
             .as_ref()
             .map(|i| i.status.label_zh())
             .unwrap_or("错误");
+        set_status_phase(deps, &inst.id, "reconciling");
+        set_status_note(deps, &inst.id, Some(format!("对账中（A={st_a} / B={st_b}）")));
         log(
             deps,
             "warn",
             format!(
-                "策略 {} 存在非终态订单（A={st_a} / B={st_b}），暂不反手补平，等待对账确认",
+                "[对账中] 策略 {} 存在非终态订单（A={st_a} / B={st_b}），立即主动对账确认",
                 inst.display_tag()
             ),
         );
+        rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb).await;
         return;
     }
     // Balance the fills:

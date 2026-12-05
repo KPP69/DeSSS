@@ -28,7 +28,7 @@ use crate::venues::common::{id_str, to_ms};
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
 /// WS protocol Ping every 25s (does not consume Lighter app rate limit).
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
 pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
 

@@ -263,7 +263,10 @@ pub struct StrategyStats {
     pub last_skip: Option<String>,
     pub profit_taken: bool,
     pub consecutive_failures: u32,
+    pub status_phase: Option<String>,
     pub status_note: Option<String>,
+    /// Last timestamp (ms) when `[监控中]` heartbeat log was emitted (60s cadence).
+    pub last_ready_log_ms: Option<i64>,
     /// Book timestamp of the last filled trade; the next round requires
     /// strictly newer books (`book.ts > last_trade_ts`).
     pub last_trade_ts: Option<i64>,
@@ -291,6 +294,7 @@ pub struct StrategyView {
     pub created_at: i64,
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub status_phase: String,
     pub status_note: Option<String>,
     pub orders_placed: usize,
 }
@@ -802,6 +806,12 @@ pub fn list_strategy_views(
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
+                status_phase: if !s.enabled {
+                    "disabled".to_string()
+                } else {
+                    st.and_then(|x| x.status_phase.clone())
+                        .unwrap_or_else(|| "monitoring".to_string())
+                },
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
             }

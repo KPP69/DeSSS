@@ -16,7 +16,8 @@ use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps, PlaceIntent};
 
 use super::guard::{
-    find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for, POSITION_STALE_MS,
+    find_book, fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
+    ORPHAN_POSITION_STALE_MS,
 };
 use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
@@ -223,6 +224,9 @@ enum ExposureAnomaly {
     AZeroBOpen,
     BZeroAOpen,
     SameDirection,
+    /// Opposite-direction legs whose sizes disagree by >= max(step_a, step_b).
+    /// `a_heavier == true` means `|net_a| > |net_b|`, so leg A must reduce by excess.
+    Imbalanced { a_heavier: bool },
 }
 
 fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<ExposureAnomaly> {
@@ -234,9 +238,279 @@ fn detect_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> Option<Ex
         Some(ExposureAnomaly::BZeroAOpen)
     } else if !flat_a && !flat_b && net_a * net_b > 0.0 {
         Some(ExposureAnomaly::SameDirection)
+    } else if !flat_a && !flat_b {
+        let diff = (net_a.abs() - net_b.abs()).abs();
+        let tol = step_a.max(step_b).max(1e-9);
+        if diff >= tol {
+            Some(ExposureAnomaly::Imbalanced {
+                a_heavier: net_a.abs() > net_b.abs(),
+            })
+        } else {
+            None
+        }
     } else {
         None
     }
+}
+
+/// Immediate active post-trade reconciliation for async/non-terminal orders
+/// (e.g. Arcus HTTP 202 `Submitted`). Never waits for the 10s poll or 30s
+/// timeout: actively probes private WS + REST `query_order_by_cloid` +
+/// dual-leg `fetch_positions_rest()` (0.3s -> 0.5s -> 0.8s -> 1.2s, <= 2.8s),
+/// computes authoritative net exposure `net_a + net_b`, and immediately
+/// flattens any excess `>= max(step_a, step_b)` via `reduce_only` IOC.
+pub async fn reconcile_pair_immediately(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    ra: &Result<OrderInfo, String>,
+    rb: &Result<OrderInfo, String>,
+) {
+    let (Some(adapter_a), Some(adapter_b)) = (
+        deps.exec.sync.adapter(&leg_a.account_id),
+        deps.exec.sync.adapter(&leg_b.account_id),
+    ) else {
+        return;
+    };
+    let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
+    let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
+    let delays_ms = [300u64, 500, 800, 1_200];
+
+    let mut term_a = ra.as_ref().map(|i| i.status.is_terminal()).unwrap_or(true);
+    let mut term_b = rb.as_ref().map(|i| i.status.is_terminal()).unwrap_or(true);
+    let mut final_pos_a: Option<Vec<crate::core::types::LivePosition>> = None;
+    let mut final_pos_b: Option<Vec<crate::core::types::LivePosition>> = None;
+
+    for delay in delays_ms {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        // 1. Check private WS store / REST query_order_by_cloid for any non-terminal leg.
+        if !term_a {
+            if let Ok(info_a) = ra {
+                if deps.exec.orders.get(&info_a.client_order_id).is_some_and(|o| o.status.is_terminal()) {
+                    term_a = true;
+                } else if let Ok(Ok(q)) = tokio::time::timeout(
+                    Duration::from_millis(1_500),
+                    adapter_a.query_order_by_cloid(&leg_a.account_id, &info_a.client_order_id),
+                )
+                .await
+                {
+                    let merged = deps.exec.orders.apply_query(&q);
+                    if merged.status.is_terminal() {
+                        term_a = true;
+                        deps.exec.bus.log(
+                            "info",
+                            "委托",
+                            format!(
+                                "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
+                                deps.exec.bus.account_tag_with_exchange(&leg_a.account_id, &leg_a.exchange_id),
+                                leg_a.symbol,
+                                merged.status.label_zh(),
+                                merged.filled_quantity,
+                                merged.quantity,
+                                merged.average_fill_price.or(merged.price).unwrap_or(0.0),
+                                crate::core::util::short_id(&info_a.client_order_id),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if !term_b {
+            if let Ok(info_b) = rb {
+                if deps.exec.orders.get(&info_b.client_order_id).is_some_and(|o| o.status.is_terminal()) {
+                    term_b = true;
+                } else if let Ok(Ok(q)) = tokio::time::timeout(
+                    Duration::from_millis(1_500),
+                    adapter_b.query_order_by_cloid(&leg_b.account_id, &info_b.client_order_id),
+                )
+                .await
+                {
+                    let merged = deps.exec.orders.apply_query(&q);
+                    if merged.status.is_terminal() {
+                        term_b = true;
+                        deps.exec.bus.log(
+                            "info",
+                            "委托",
+                            format!(
+                                "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
+                                deps.exec.bus.account_tag_with_exchange(&leg_b.account_id, &leg_b.exchange_id),
+                                leg_b.symbol,
+                                merged.status.label_zh(),
+                                merged.filled_quantity,
+                                merged.quantity,
+                                merged.average_fill_price.or(merged.price).unwrap_or(0.0),
+                                crate::core::util::short_id(&info_b.client_order_id),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Actively query BOTH venues' authoritative REST positions.
+        let (pa, pb) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3), adapter_a.fetch_positions_rest()),
+            tokio::time::timeout(Duration::from_secs(3), adapter_b.fetch_positions_rest()),
+        );
+        if let (Ok(Ok(Some(va))), Ok(Ok(Some(vb)))) = (pa, pb) {
+            final_pos_a = Some(va);
+            final_pos_b = Some(vb);
+            if term_a && term_b {
+                break;
+            }
+        }
+    }
+
+    adapter_a.wake_sync();
+    adapter_b.wake_sync();
+
+    let (Some(pos_a), Some(pos_b)) = (final_pos_a, final_pos_b) else {
+        deps.exec.bus.log(
+            "warn",
+            "策略",
+            format!(
+                "[对账中] 策略 {} 立即查仓未获双边完整快照（按 NaN 防误平），已交由后台 3s 对账与孤腿巡检持续跟进",
+                inst.display_tag()
+            ),
+        );
+        return;
+    };
+
+    let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> (f64, f64) {
+        let mut net = 0.0;
+        let mut mark = 0.0;
+        for p in positions.iter().filter(|p| p.symbol == sym) {
+            net += if p.side == "long" { p.qty } else { -p.qty };
+            if p.mark_price > 0.0 {
+                mark = p.mark_price;
+            }
+        }
+        (net, mark)
+    };
+    let (net_a, mark_a) = signed_from_slice(&pos_a, &leg_a.symbol);
+    let (net_b, mark_b) = signed_from_slice(&pos_b, &leg_b.symbol);
+
+    let Some(anomaly) = detect_anomaly(net_a, step_a, net_b, step_b) else {
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[对账完成] 策略 {} 双腿持仓已对齐（A={net_a} / B={net_b}）",
+                inst.display_tag()
+            ),
+        );
+        return;
+    };
+
+    let origin = format!("strategy:{}", inst.id);
+    match anomaly {
+        ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
+            let (naked_leg, naked_qty, fallback_px) = if anomaly == ExposureAnomaly::AZeroBOpen {
+                (leg_b, net_b, mark_b)
+            } else {
+                (leg_a, net_a, mark_a)
+            };
+            let orig_side = if naked_qty > 0.0 { "buy" } else { "sell" };
+            match rescue_orphan_with_base(
+                &deps.exec,
+                naked_leg,
+                orig_side,
+                naked_qty.abs(),
+                fallback_px,
+                &origin,
+                inst.params.hedge_slippage_bps,
+            )
+            .await
+            {
+                Ok(_) => deps.exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[对账完成] 策略 {} 立即对账发现单边孤腿（A={net_a} / B={net_b}），已立即平掉裸仓 {}",
+                        inst.display_tag(),
+                        naked_qty.abs()
+                    ),
+                ),
+                Err(e) => deps.exec.bus.log(
+                    "error",
+                    "策略",
+                    format!(
+                        "[风控补平] 策略 {} 立即对账发现单边孤腿（A={net_a} / B={net_b}），本次补平失败：{e}，下轮继续重试",
+                        inst.display_tag()
+                    ),
+                ),
+            }
+        }
+        ExposureAnomaly::Imbalanced { a_heavier } => {
+            let excess = (net_a.abs() - net_b.abs()).abs();
+            let (heavy_leg, heavy_net, fallback_px) = if a_heavier {
+                (leg_a, net_a, mark_a)
+            } else {
+                (leg_b, net_b, mark_b)
+            };
+            let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
+            match rescue_orphan_with_base(
+                &deps.exec,
+                heavy_leg,
+                orig_side,
+                excess,
+                fallback_px,
+                &origin,
+                inst.params.hedge_slippage_bps,
+            )
+            .await
+            {
+                Ok(_) => deps.exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[对账完成] 策略 {} 立即对账发现双腿不等量（A={net_a} / B={net_b}），已按差额补平 {} 数量 {excess}",
+                        inst.display_tag(),
+                        heavy_leg.symbol
+                    ),
+                ),
+                Err(e) => deps.exec.bus.log(
+                    "error",
+                    "策略",
+                    format!(
+                        "[风控补平] 策略 {} 立即对账发现双腿不等量（A={net_a} / B={net_b}），差额 {excess} 补平失败：{e}，下轮继续重试",
+                        inst.display_tag()
+                    ),
+                ),
+            }
+        }
+        ExposureAnomaly::SameDirection => {
+            let side_a = if net_a > 0.0 { "buy" } else { "sell" };
+            let side_b = if net_b > 0.0 { "buy" } else { "sell" };
+            let (fa, fb) = tokio::join!(
+                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.hedge_slippage_bps),
+                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.hedge_slippage_bps),
+            );
+            match (fa, fb) {
+                (Ok(_), Ok(_)) => deps.exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[对账完成] 策略 {} 立即对账发现同向敞口（A={net_a} / B={net_b}），已双腿平仓",
+                        inst.display_tag()
+                    ),
+                ),
+                (ra2, rb2) => deps.exec.bus.log(
+                    "error",
+                    "策略",
+                    format!(
+                        "[风控补平] 策略 {} 立即对账发现同向敞口（A={net_a} / B={net_b}），补平未全成（A={:?} / B={:?}），下轮继续重试",
+                        inst.display_tag(),
+                        ra2.err(),
+                        rb2.err()
+                    ),
+                ),
+            }
+        }
+    }
+    adapter_a.wake_sync();
+    adapter_b.wake_sync();
 }
 
 /// Built-in holding-period 孤腿平仓: detects a naked single leg or
@@ -274,8 +548,8 @@ async fn check_holding_orphan_with_delay(
         || live_b.status != "connected"
         || live_a.degraded
         || live_b.degraded
-        || now - live_a.ts > POSITION_STALE_MS
-        || now - live_b.ts > POSITION_STALE_MS
+        || now - live_a.ts > ORPHAN_POSITION_STALE_MS
+        || now - live_b.ts > ORPHAN_POSITION_STALE_MS
     {
         return false;
     }
@@ -383,8 +657,8 @@ async fn check_holding_orphan_with_delay(
         || live_b2.status != "connected"
         || live_a2.degraded
         || live_b2.degraded
-        || now2 - live_a2.ts > POSITION_STALE_MS
-        || now2 - live_b2.ts > POSITION_STALE_MS
+        || now2 - live_a2.ts > ORPHAN_POSITION_STALE_MS
+        || now2 - live_b2.ts > ORPHAN_POSITION_STALE_MS
         || has_inflight_order(&deps.exec, &inst.id)
         || fresh_unresolved(&deps.exec, &inst.id, now2).is_some()
         || reconcile.in_grace(&leg_a.account_id)
@@ -483,6 +757,52 @@ async fn check_holding_orphan_with_delay(
                         "策略",
                         format!(
                             "[孤腿平仓重试] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）本次平仓失败：{e}，已暂停开新仓并将持续自动重试直至归零",
+                            inst.display_tag()
+                        ),
+                    );
+                }
+            }
+        }
+        ExposureAnomaly::Imbalanced { a_heavier } => {
+            let excess = (net_a2.abs() - net_b2.abs()).abs();
+            let (heavy_leg, heavy_net, fallback_px) = if a_heavier {
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+            } else {
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+            };
+            let original_side = if heavy_net > 0.0 { "buy" } else { "sell" };
+            match rescue_orphan_with_base(
+                &deps.exec,
+                heavy_leg,
+                original_side,
+                excess,
+                fallback_px,
+                &origin,
+                inst.params.hedge_slippage_bps,
+            )
+            .await
+            {
+                Ok(_) => {
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[风控补平] 策略 {} 经 REST 复核确认双腿不等量（A={net_a2}, B={net_b2}），已按差额补平 {} 数量 {excess}，策略保持运行",
+                            inst.display_tag(),
+                            heavy_leg.symbol
+                        ),
+                    );
+                }
+                Err(e) => {
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[风控补平] 策略 {} 双腿不等量（A={net_a2}, B={net_b2}）差额 {excess} 本次补平失败：{e}，下轮持续重试",
                             inst.display_tag()
                         ),
                     );
@@ -907,5 +1227,22 @@ mod tests {
             crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled,
             "strategy must stay enabled on flatten failure so subsequent ticks keep retrying"
         );
+    }
+
+    #[test]
+    fn detect_anomaly_catches_imbalanced_opposite_legs() {
+        // Real incident: Arcus +2.2 vs Lighter -187.0 (184.8 naked exposure)
+        assert_eq!(
+            detect_anomaly(2.2, 0.1, -187.0, 0.1),
+            Some(ExposureAnomaly::Imbalanced { a_heavier: false })
+        );
+        assert_eq!(
+            detect_anomaly(187.0, 0.1, -2.2, 0.1),
+            Some(ExposureAnomaly::Imbalanced { a_heavier: true })
+        );
+        // Matched opposite legs stay clean
+        assert_eq!(detect_anomaly(187.0, 0.1, -187.0, 0.1), None);
+        // Sub-step rounding dust (< step) is ignored
+        assert_eq!(detect_anomaly(10.0, 0.1, -10.05, 0.1), None);
     }
 }

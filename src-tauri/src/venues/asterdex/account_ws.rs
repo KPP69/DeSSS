@@ -25,7 +25,7 @@ use crate::venues::common::id_str;
 
 const ASTER_WS_BASE: &str = "wss://fstream.asterdex.com/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 const LISTEN_KEY_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
 const MAX_CONN_LIFETIME: Duration = Duration::from_secs(23 * 3600);
 pub(crate) const ASTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);

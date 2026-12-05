@@ -44,6 +44,28 @@ type StrategyListProps = {
   accounts: AccountView[];
 };
 
+function phaseMeta(v: StrategyView): { label: string; tone: "neutral" | "info" | "up" | "warn" | "down" } {
+  if (!v.enabled) return { label: "已停用", tone: "neutral" };
+  switch (v.statusPhase) {
+    case "recording":
+      return { label: "录制中", tone: "info" };
+    case "monitoring":
+      return { label: "监控中", tone: "info" };
+    case "holding":
+      return { label: "持仓中", tone: "up" };
+    case "trading":
+      return { label: "交易中", tone: "up" };
+    case "reconciling":
+      return { label: "对账中", tone: "warn" };
+    case "paused":
+      return { label: "暂停", tone: "warn" };
+    case "rescuing":
+      return { label: "风控补平", tone: "down" };
+    default:
+      return { label: "运行中", tone: "info" };
+  }
+}
+
 export default function StrategyList({
   data,
   loading,
@@ -82,10 +104,10 @@ export default function StrategyList({
   return (
     <>
       <DataTable
-        headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
-        minWidth={860}
-        colWidths={["6%", "15%", "15%", "22%", "9%", "11%", "7%", "15%"]}
-        colAligns={["left", "left", "left", "left", "right", "left", "right", "right"]}
+        headers={["启用", "运行状态", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
+        minWidth={980}
+        colWidths={["5%", "13%", "13%", "13%", "20%", "8%", "10%", "6%", "12%"]}
+        colAligns={["left", "left", "left", "left", "left", "right", "left", "right", "right"]}
         rows={instances.map((v) => [
           <Switch
             key="sw"
@@ -97,6 +119,20 @@ export default function StrategyList({
               else setPendingDisable(v);
             }}
           />,
+          (() => {
+            const pm = phaseMeta(v);
+            const note = v.enabled ? v.statusNote : null;
+            return (
+              <div key="st" className="space-y-0.5 min-w-0">
+                <Badge tone={pm.tone}>{pm.label}</Badge>
+                {note && (
+                  <Tooltip content={note}>
+                    <span className="block truncate text-xs text-ds-text-2">{note}</span>
+                  </Tooltip>
+                )}
+              </div>
+            );
+          })(),
           legCell(v.legA, v.mode, names, accounts),
           legCell(v.legB, v.mode, names, accounts),
           <div key="sum" className="space-y-0.5">

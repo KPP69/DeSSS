@@ -115,7 +115,7 @@ pub struct EvaluateDetail {
 
 /// A book older than this is stale: the evaluator returns None and
 /// clears the armed state (spec 4a).
-pub const STALE_MS: i64 = 5_000;
+pub const STALE_MS: i64 = 10_000;
 
 
 

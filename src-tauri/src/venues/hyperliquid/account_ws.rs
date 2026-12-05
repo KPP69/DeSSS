@@ -62,7 +62,7 @@ pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
 pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
 /// Application-level ping, mirroring the official SDK (every 50s).
-const PING_INTERVAL: Duration = Duration::from_secs(50);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Health tick: degradation check + `live.ts` touch while healthy.
 const HEALTH_TICK: Duration = Duration::from_secs(1);
