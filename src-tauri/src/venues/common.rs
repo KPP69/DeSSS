@@ -1,7 +1,7 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -292,6 +292,7 @@ pub(crate) enum WsRpcErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use rust_decimal::dec;
 
     #[test]
@@ -431,12 +432,6 @@ mod tests {
     }
 }
 
-
-/// Healthy private-WS periodic REST reconciliation cadence (20s),
-/// delegated to the unified `crate::reconcile` center.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const HEALTHY_REST_POLL_INTERVAL: Duration =
-    crate::reconcile::HEALTHY_RECONCILE_INTERVAL;
 
 /// Compatibility wrapper around `crate::reconcile::run_account_reconcile_loop`
 /// (kept for existing unit tests; production venue loops invoke
