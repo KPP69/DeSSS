@@ -37,6 +37,7 @@ export type VenueCapabilities = {
   triggerOrders: boolean;
   accountWs: boolean;
   setLeverage?: boolean;
+  asyncOrderAck?: boolean;
 };
 
 /** One venue's form definition from `get_venue_schemas`. */

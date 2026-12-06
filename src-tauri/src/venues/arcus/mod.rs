@@ -195,6 +195,7 @@ impl Venue for ArcusVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            async_order_ack: true,
         }
     }
 

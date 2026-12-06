@@ -30,6 +30,10 @@ pub struct VenueCapabilities {
     pub trigger_orders: bool,
     pub account_ws: bool,
     pub set_leverage: bool,
+    /// True when `place_order` returns an asynchronous `Submitted` ack rather
+    /// than a synchronous terminal fill/reject response (e.g. Arcus, Lighter).
+    #[serde(default)]
+    pub async_order_ack: bool,
 }
 
 /// One credential field, shared by the frontend form and the backend

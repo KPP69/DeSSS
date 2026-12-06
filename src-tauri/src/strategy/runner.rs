@@ -719,12 +719,13 @@ fn pair_exec_cost_bps(
 }
 
 /// Resolve `(open_entry_spread_bps, open_held_secs)` for an open position from
-/// `deps.open_rounds` (falling back to live position `entry_price` after restart).
+/// `deps.open_rounds`. When `open_rounds` has no record (inherited position after
+/// an app restart with unknown open time), returns `(None, 3600.0)` so the
+/// time-decayed `+2.0 bps` profit guard is skipped and old positions close cleanly
+/// on their reversion band without ever jamming.
 fn resolve_open_round_context(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    live_a: &crate::core::types::AccountLive,
-    live_b: &crate::core::types::AccountLive,
     net_a: f64,
     now: i64,
 ) -> (Option<f64>, f64) {
@@ -750,19 +751,49 @@ fn resolve_open_round_context(
             }
         }
     }
-    let pos_a = live_a
-        .positions
+    (None, 3600.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairExecMode {
+    FirstA,
+    FirstB,
+    Concurrent,
+}
+
+fn venue_async_order_ack(exchange_id: &str) -> bool {
+    crate::venues::all()
         .iter()
-        .find(|p| p.symbol == inst.leg_a.symbol)
-        .map(|p| p.entry_price)
-        .unwrap_or(0.0);
-    let pos_b = live_b
-        .positions
-        .iter()
-        .find(|p| p.symbol == inst.leg_b.symbol)
-        .map(|p| p.entry_price)
-        .unwrap_or(0.0);
-    (spread_from_prices(pos_a, pos_b), 0.0)
+        .find(|v| v.id() == exchange_id)
+        .map(|v| v.capabilities().async_order_ack)
+        .unwrap_or(false)
+}
+
+/// Capability-driven pair execution mode (zero hardcoded exchange IDs):
+/// - Both async-ack (e.g. Arcus + Lighter): fall back to concurrent `tokio::join!`
+///   so an async `Submitted` ack never stalls or swallows the second leg.
+/// - One sync-IOC + one async-ack (e.g. Entropy + RH Lighter): always send the
+///   sync-IOC leg first for an immediate 1-RTT terminal fill/reject.
+/// - Both sync-IOC: delegate to `pick_thin_leg_first`.
+pub(crate) fn select_pair_exec_mode(
+    async_a: bool,
+    async_b: bool,
+    book_a: &BookSnapshot,
+    book_b: &BookSnapshot,
+    side_a: &str,
+) -> PairExecMode {
+    match (async_a, async_b) {
+        (true, true) => PairExecMode::Concurrent,
+        (false, true) => PairExecMode::FirstA,
+        (true, false) => PairExecMode::FirstB,
+        (false, false) => {
+            if pick_thin_leg_first(book_a, book_b, side_a) {
+                PairExecMode::FirstA
+            } else {
+                PairExecMode::FirstB
+            }
+        }
+    }
 }
 
 /// Data-driven thin-leg selection (zero exchange hardcoding): returns `true`
@@ -1079,7 +1110,7 @@ fn resolve_auto_instance(
                 }
                 let net_a = net_qty(&live_a, &locked.leg_a.symbol);
                 let (entry_sp, held_secs) =
-                    resolve_open_round_context(deps, &locked, &live_a, &live_b, net_a, now);
+                    resolve_open_round_context(deps, &locked, net_a, now);
                 locked.params.open_entry_spread_bps = entry_sp;
                 locked.params.open_held_secs = held_secs;
             }
@@ -1164,7 +1195,7 @@ fn resolve_auto_instance(
             if inst.kind == "spread" {
                 let net_a = net_qty(live_a, &locked.leg_a.symbol);
                 let (entry_sp, held_secs) =
-                    resolve_open_round_context(deps, &locked, live_a, live_b, net_a, now);
+                    resolve_open_round_context(deps, &locked, net_a, now);
                 locked.params.open_entry_spread_bps = entry_sp;
                 locked.params.open_held_secs = held_secs;
             }
@@ -1838,7 +1869,7 @@ async fn run_instance(
         let mut eval_params = inst.params.clone();
         if inst.mode != "auto" && !is_flat(net, spec_a.step_size) && eval_params.open_entry_spread_bps.is_none() {
             let (entry_sp, held_secs) =
-                resolve_open_round_context(deps, inst, &live_a, &live_b, net, now);
+                resolve_open_round_context(deps, inst, net, now);
             eval_params.open_entry_spread_bps = entry_sp;
             eval_params.open_held_secs = held_secs;
         }
@@ -1941,13 +1972,31 @@ async fn run_instance(
             ),
         );
     }
-    // (c) Thin-leg-first sequential IOC execution (closing orders send `reduce_only: true`):
-    // send the shallower/wider leg first; if it does not fill, never send the thick leg
-    // (zero orphan exposure, zero rescue slippage, and expected IOC misses never trip
-    // `consecutive_failures`).
-    let a_first = pick_thin_leg_first(&snap_a, &snap_b, &ia.side);
-    let first_leg_label = if a_first { "A" } else { "B" };
-    let (ra, rb) = if a_first {
+    // (c) Capability-driven pair IOC execution (closing orders send `reduce_only: true`):
+    // - Sync + Sync: thin-leg-first sequential IOC.
+    // - Sync + Async-ack: always send sync-IOC leg first for 1-RTT terminal fill/reject.
+    // - Async-ack + Async-ack (e.g. Arcus + Lighter): fall back to concurrent `tokio::join!`
+    //   so an async `Submitted` ack never stalls or swallows the second leg.
+    let exec_mode = select_pair_exec_mode(
+        venue_async_order_ack(&inst.leg_a.exchange_id),
+        venue_async_order_ack(&inst.leg_b.exchange_id),
+        &snap_a,
+        &snap_b,
+        &ia.side,
+    );
+    let first_leg_label = match exec_mode {
+        PairExecMode::FirstA => "A",
+        PairExecMode::FirstB => "B",
+        PairExecMode::Concurrent => "并发",
+    };
+    let (ra, rb) = match exec_mode {
+        PairExecMode::Concurrent => {
+            tokio::join!(
+                execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
+                execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
+            )
+        }
+        PairExecMode::FirstA => {
         let first_res =
             execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing))
                 .await;
@@ -2069,7 +2118,8 @@ async fn run_instance(
                 (Ok(info), second_res)
             }
         }
-    } else {
+        }
+        PairExecMode::FirstB => {
         let first_res =
             execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing))
                 .await;
@@ -2190,6 +2240,7 @@ async fn run_instance(
                 };
                 (second_res, Ok(info))
             }
+        }
         }
     };
     for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
@@ -4510,5 +4561,83 @@ mod tests {
         assert!(is_expected_ioc_no_match("IOC 委托未成交"));
         assert!(!is_expected_ioc_no_match("HTTP 502 bad gateway"));
         assert!(!is_expected_ioc_no_match("invalid signature"));
+    }
+
+    #[test]
+    fn select_pair_exec_mode_handles_sync_and_async_venues() {
+        let thin_a = BookSnapshot {
+            bids: vec![(100.0, 1.0)],
+            asks: vec![(100.1, 1.0)],
+            last_update_ms: 1000,
+        };
+        let deep_b = BookSnapshot {
+            bids: vec![(100.0, 20.0)],
+            asks: vec![(100.1, 20.0)],
+            last_update_ms: 1000,
+        };
+        // Both async-ack (Arcus / Lighter) -> Concurrent
+        assert_eq!(
+            select_pair_exec_mode(true, true, &thin_a, &deep_b, "sell"),
+            PairExecMode::Concurrent
+        );
+        // Sync A + Async B -> always FirstA even when B is thinner
+        assert_eq!(
+            select_pair_exec_mode(false, true, &deep_b, &thin_a, "sell"),
+            PairExecMode::FirstA
+        );
+        // Async A + Sync B -> always FirstB even when A is thinner
+        assert_eq!(
+            select_pair_exec_mode(true, false, &thin_a, &deep_b, "sell"),
+            PairExecMode::FirstB
+        );
+        // Both sync -> delegates to thin-leg-first
+        assert_eq!(
+            select_pair_exec_mode(false, false, &thin_a, &deep_b, "sell"),
+            PairExecMode::FirstA
+        );
+        assert_eq!(
+            select_pair_exec_mode(false, false, &deep_b, &thin_a, "sell"),
+            PairExecMode::FirstB
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_open_round_context_releases_guard_after_restart() {
+        let now = now_ms();
+        let h = harness(now).await;
+        let inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        // Empty `open_rounds` (post-restart inherited position): must return (None, 3600.0)
+        // so the +2.0 bps time lock never jams old positions.
+        let (sp_empty, held_empty) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
+        assert!(sp_empty.is_none());
+        assert!(held_empty >= 3600.0);
+
+        // Populated `open_rounds`: returns exact realized entry spread and elapsed seconds.
+        h.deps
+            .open_rounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                inst.id.clone(),
+                OpenRound {
+                    opened_at: now - 600_000,
+                    symbol: "BTC".to_string(),
+                    exchange_a: inst.leg_a.exchange_id.clone(),
+                    exchange_b: inst.leg_b.exchange_id.clone(),
+                    entry_px_a: 100.0,
+                    entry_px_b: 100.1,
+                    qty: 1.0,
+                    side_a: "buy".to_string(),
+                    notional_usd: 100.05,
+                    entry_fee_usd: 0.0,
+                },
+            );
+        let (sp_live, held_live) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
+        assert!((sp_live.unwrap() - 10.0).abs() < 1e-4);
+        assert!((held_live - 600.0).abs() < 1e-6);
     }
 }

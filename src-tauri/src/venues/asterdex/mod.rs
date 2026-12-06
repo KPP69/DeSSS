@@ -214,6 +214,7 @@ impl Venue for AsterdexVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            async_order_ack: false,
         }
     }
 
