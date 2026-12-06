@@ -1977,6 +1977,28 @@ async fn run_instance(
             }
             Ok(info) if !info.status.is_terminal() => {
                 let st_a = info.status.label_zh();
+                let mut coin_bad = false;
+                if let Err(e) = verify_coin(deps, &inst.leg_a, &info).await {
+                    coin_bad = true;
+                    if let Some(adapter) = deps.exec.sync.adapter(&inst.leg_a.account_id) {
+                        let _ = adapter
+                            .cancel_order(
+                                &inst.leg_a.account_id,
+                                &info.client_order_id,
+                                &inst.leg_a.symbol,
+                            )
+                            .await;
+                    }
+                    log(
+                        deps,
+                        "error",
+                        format!(
+                            "策略 {} 首单校验失败（{}）：{e}",
+                            inst.display_tag(),
+                            inst.leg_a.symbol
+                        ),
+                    );
+                }
                 set_status_phase(deps, &inst.id, "reconciling");
                 set_status_note(deps, &inst.id, Some(format!("对账中（先发A={st_a}）")));
                 log(
@@ -1987,11 +2009,29 @@ async fn run_instance(
                         inst.display_tag()
                     ),
                 );
-                let r_a = Ok(info);
-                let r_b: Result<crate::core::types::OrderInfo, String> =
-                    Err("未发送厚腿".to_string());
-                rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &r_a, &r_b)
+                let needs_async_reconcile = matches!(
+                    info.status,
+                    crate::core::types::OrderStatus::Submitted
+                        | crate::core::types::OrderStatus::Unresolved
+                        | crate::core::types::OrderStatus::Pending
+                );
+                if needs_async_reconcile {
+                    let r_a = Ok(info);
+                    let r_b: Result<crate::core::types::OrderInfo, String> =
+                        Err("未发送厚腿".to_string());
+                    rescue::reconcile_pair_immediately(
+                        deps,
+                        inst,
+                        &inst.leg_a,
+                        &inst.leg_b,
+                        &r_a,
+                        &r_b,
+                    )
                     .await;
+                }
+                if coin_bad {
+                    disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+                }
                 return;
             }
             Ok(info) if info.filled_quantity <= 0.0 => {
@@ -2059,6 +2099,28 @@ async fn run_instance(
             }
             Ok(info) if !info.status.is_terminal() => {
                 let st_b = info.status.label_zh();
+                let mut coin_bad = false;
+                if let Err(e) = verify_coin(deps, &inst.leg_b, &info).await {
+                    coin_bad = true;
+                    if let Some(adapter) = deps.exec.sync.adapter(&inst.leg_b.account_id) {
+                        let _ = adapter
+                            .cancel_order(
+                                &inst.leg_b.account_id,
+                                &info.client_order_id,
+                                &inst.leg_b.symbol,
+                            )
+                            .await;
+                    }
+                    log(
+                        deps,
+                        "error",
+                        format!(
+                            "策略 {} 首单校验失败（{}）：{e}",
+                            inst.display_tag(),
+                            inst.leg_b.symbol
+                        ),
+                    );
+                }
                 set_status_phase(deps, &inst.id, "reconciling");
                 set_status_note(deps, &inst.id, Some(format!("对账中（先发B={st_b}）")));
                 log(
@@ -2069,11 +2131,29 @@ async fn run_instance(
                         inst.display_tag()
                     ),
                 );
-                let r_a: Result<crate::core::types::OrderInfo, String> =
-                    Err("未发送厚腿".to_string());
-                let r_b = Ok(info);
-                rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &r_a, &r_b)
+                let needs_async_reconcile = matches!(
+                    info.status,
+                    crate::core::types::OrderStatus::Submitted
+                        | crate::core::types::OrderStatus::Unresolved
+                        | crate::core::types::OrderStatus::Pending
+                );
+                if needs_async_reconcile {
+                    let r_a: Result<crate::core::types::OrderInfo, String> =
+                        Err("未发送厚腿".to_string());
+                    let r_b = Ok(info);
+                    rescue::reconcile_pair_immediately(
+                        deps,
+                        inst,
+                        &inst.leg_a,
+                        &inst.leg_b,
+                        &r_a,
+                        &r_b,
+                    )
                     .await;
+                }
+                if coin_bad {
+                    disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+                }
                 return;
             }
             Ok(info) if info.filled_quantity <= 0.0 => {
@@ -3058,8 +3138,9 @@ mod tests {
     async fn both_legs_placed_concurrently_with_strategy_origin() {
         let now = now_ms();
         let h = harness(now).await;
+        fill_both(&h);
         run_round(&h.deps, now).await;
-        // Both legs were placed (join: no guaranteed order).
+        // Thin-leg-first sequential placement: once Leg A fills, Leg B is placed.
         assert_eq!(placed_accounts(&h.fake_a), vec!["acc-a"]);
         assert_eq!(placed_accounts(&h.fake_b), vec!["acc-b"]);
         // The stored records carry the strategy origin.
@@ -3293,7 +3374,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            1
+            0,
+            "unfilled resting first leg must not fire second leg"
         );
         // The skip is logged (deduped by skip()).
         let skip = h
@@ -3368,6 +3450,7 @@ mod tests {
     async fn entry_orders_are_ioc() {
         let now = now_ms();
         let h = harness(now).await;
+        fill_both(&h);
         run_round(&h.deps, now).await;
         // Both entry legs are IOC; the prices are unchanged (the
         // protection-bps worst acceptable price).
@@ -3421,22 +3504,21 @@ mod tests {
         let now = now_ms();
         let h = harness(now).await;
         run_round(&h.deps, now).await;
-        // Nothing filled: no protection, no hedge, instance stays enabled.
+        // Nothing filled on first leg: second leg is NOT sent (zero orphan risk),
+        // no protection, no hedge, instance stays enabled.
         let placed_a = placed(&h.fake_a);
         let placed_b = placed(&h.fake_b);
         assert_eq!(placed_a.len(), 1);
-        assert_eq!(placed_b.len(), 1);
+        assert_eq!(placed_b.len(), 0);
         assert_eq!(placed_a[0].order_type, "ioc");
-        assert_eq!(placed_b[0].order_type, "ioc");
         assert!(placed_a.iter().all(|r| r.trigger_px.is_none()));
-        assert!(placed_b.iter().all(|r| r.trigger_px.is_none()));
         assert!(instance_enabled(&h.deps, &h.inst_id));
         // The exchange cancels the unfilled IOC remainder; the next
         // round evaluates and fires again.
         set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Canceled);
         run_round(&h.deps, now).await;
         assert_eq!(placed(&h.fake_a).len(), 2, "round 2 fires again");
-        assert_eq!(placed(&h.fake_b).len(), 2);
+        assert_eq!(placed(&h.fake_b).len(), 0);
         assert!(instance_enabled(&h.deps, &h.inst_id));
     }
 
