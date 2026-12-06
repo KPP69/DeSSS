@@ -11,17 +11,17 @@
 
 - **标的模式与全成本自动淘汰**：
   - 手动指定标的，或自动模式按用户自定 `autoPoolSize`（默认 10）维护共同标的录制池；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`（回归平仓轨下限保留 `1.0 bps` 防卡仓）。
-  - **单程全成本与硬淘汰**：按每标的实时盘口/报价与 `tick_size` 计算 `tick_bps = (tick_a/mid_a + tick_b/mid_b) × 10000`、`exec_cost_bps = max(3.0, tick_bps × 1.5) + 1.0`、`auto_floor_bps = exec_cost_bps + 1.0`；仅当 `raw_upper_bps + raw_lower_bps ≥ 2 × auto_floor_bps` 且双边 `≥ 1.0 bps` 时标为 `qualified = true`，不达标标的 `hist_daily_bps = 0`（空仓禁止开仓且优先轮换出录制池）。有仓期间锁定标的直至双腿归零。
+  - **单程全成本与硬淘汰**：按每标的实时盘口/报价、`tick_size` 与策略配置的「滑点保护」计算 `tick_bps = (tick_a/mid_a + tick_b/mid_b) × 10000`、`exec_cost_bps = max(leg_slippage_bps, tick_bps × 1.5)`、`auto_floor_bps = exec_cost_bps + 1.0`；仅当 `raw_upper_bps + raw_lower_bps ≥ 2 × auto_floor_bps` 且双边 `≥ 1.0 bps` 时标为 `qualified = true`，合格标的按 **24h 双向稳定往返闭环日化净收益** 优先、实时 `exec_net_bps` 次级排序；不达标标的 `hist_daily_bps = 0`（空仓禁止开仓且优先在 `keep_window` 内轮换出录制池）。有仓期间锁定标的直至双腿归零。
 - **前置校验（独立维护）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；成交后必须等到新盘口帧（`book.ts > last_trade_ts`）。
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
-- **信号、滑点封顶与薄腿优先串行执行**：
-  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓除叠加 `inv_add`（库存偏斜附加，平仓不加）外，还必须满足 `exec_net_bps ≥ auto_floor_bps`，且单腿开仓 IOC 滑点保护收紧为 `min(leg_slippage_bps, max(tick_leg_bps, exec_net_bps × 0.35))`（双腿最坏合计不超过预期净空间的 70%）；平仓保留完整 `leg_slippage_bps` 优先成交，并内置**时间衰减真实开仓价差保本护栏**（0–30 分钟要求往返净利 ≥ `+2.0 bps`，30–60 分钟放宽至保本 `0 bps`，超 60 分钟或重启后无内存开仓时间记录时放开按常规回归轨平仓，防中轴漂移倒亏且绝不卡仓）。
-  - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，结合 `VenueCapabilities::async_order_ack` 能力驱动调度（平仓自动带 `reduce_only`）：双边均同步终态按盘口深度/点差先发薄腿，单边异步时先发同步终态腿（薄腿未成或 0 成交直接零敞口跳过、不发厚腿且不计入连续失败；成交后按对齐数量对冲厚腿），双边均异步受理（如 Arcus + Lighter）自动回退双腿并发 IOC。
+- **信号、统一滑点与双腿并发执行**：
+  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓除叠加 `inv_add`（库存偏斜附加，平仓不加）外，还必须满足 `exec_net_bps ≥ auto_floor_bps`；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `8.0 bps`）发单，并内置**时间衰减真实开仓价差保本护栏**（0–30 分钟要求整轮往返扣费净利 ≥ `+2.0 bps`，30–60 分钟放宽至保本 `0 bps`，超 60 分钟或重启后无内存开仓时间记录时放开按常规回归轨平仓，防中轴漂移倒亏且绝不卡仓）。
+  - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`）。
 - **净敞口检查与全场景闭环**：
   - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
-  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`[base, 2.5×, 5×, 150 bps]`，默认 `20 → 50 → 100 → 150 bps`）补平，不自动停用策略。
+  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`[base, base+10, base+20, 80 bps]`，默认 `8 → 18 → 28 → 80 bps`）补平，不自动停用策略。
   - 支持 8 态运行状态展示（`录制中` / `监控中` / `持仓中` / `对账中` / `补平中` / `冷却中` / `已暂停` / `已停用`），`录制中`/`监控中` 每 60 秒输出 1 次心跳。
 
 | 参数（`SpreadParams`） | 默认值 | 说明 |

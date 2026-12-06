@@ -404,7 +404,7 @@ export default function StrategyEditor({
                       draft.params.autoPoolSize ?? "",
                       (v) => setParam("autoPoolSize", v),
                       "个",
-                      "默认 10",
+                      "默认10，填0按10",
                       true,
                     )}
                     {renderField(
@@ -414,7 +414,7 @@ export default function StrategyEditor({
                       draft.params.maxPriceDiffBps ?? "",
                       (v) => setParam("maxPriceDiffBps", v),
                       "bps",
-                      "默认 500",
+                      "默认500，填0按500",
                     )}
                   </>
                 )}
@@ -431,7 +431,7 @@ export default function StrategyEditor({
                     draft.params.autoPoolSize ?? "",
                     (v) => setParam("autoPoolSize", v),
                     "个",
-                    "默认 10",
+                    "默认10，填0按10",
                     true,
                   )
                 )}
@@ -442,7 +442,7 @@ export default function StrategyEditor({
                   draft.params.maxPriceDiffBps ?? "",
                   (v) => setParam("maxPriceDiffBps", v),
                   "bps",
-                  "默认 500",
+                  "默认500，填0按500",
                 )}
               </>
             )}
@@ -497,11 +497,11 @@ export default function StrategyEditor({
               {renderField(
                 "hedgeSlippageBps",
                 "对冲滑点",
-                "B 腿 IOC 对冲及孤腿平仓的起始保护滑点",
+                "B 腿对冲与孤腿追平（+10 / +20 / 80）",
                 draft.instantParams.hedgeSlippageBps ?? "",
                 (v) => setInstantParam("hedgeSlippageBps", v),
                 "bps",
-                "默认 20",
+                "默认20，填0按20",
               )}
               {renderField(
                 "longThresholdBps",
@@ -510,7 +510,7 @@ export default function StrategyEditor({
                 draft.instantParams.longThresholdBps ?? "",
                 (v) => setInstantParam("longThresholdBps", v),
                 "bps",
-                "默认 0",
+                "默认0，0沿用进场",
               )}
               {renderField(
                 "shortThresholdBps",
@@ -519,7 +519,7 @@ export default function StrategyEditor({
                 draft.instantParams.shortThresholdBps ?? "",
                 (v) => setInstantParam("shortThresholdBps", v),
                 "bps",
-                "默认 0",
+                "默认0，0沿用进场",
               )}
               {renderField(
                 "cooldownSec",
@@ -528,13 +528,13 @@ export default function StrategyEditor({
                 draft.instantParams.cooldownSec ?? "",
                 (v) => setInstantParam("cooldownSec", v),
                 "秒",
-                "默认 0",
+                "默认0，0不冷却",
               )}
             </div>
           ) : (
             <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于全成本保底线自动淘汰", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于费率+滑点保底线自动淘汰", "自动按 24h p90 计算", "info")
               ) : (
                 renderField(
                   "upperBps",
@@ -547,7 +547,7 @@ export default function StrategyEditor({
                 )
               )}
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于全成本保底线自动淘汰", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于费率+滑点保底线自动淘汰", "自动按 24h p90 计算", "info")
               ) : (
                 renderField(
                   "lowerBps",
@@ -579,25 +579,25 @@ export default function StrategyEditor({
                 draft.params.persistSec,
                 (v) => setParam("persistSec", v),
                 "秒",
-                "默认 0.3",
+                "默认0.3，0不等待",
               )}
               {renderField(
                 "legSlippageBps",
-                "开仓滑点",
-                "开仓受预期净空间 35%/腿封顶，平仓用全额",
+                "滑点保护",
+                "开仓/补仓/平仓双腿 IOC 最大滑点",
                 draft.params.legSlippageBps ?? "",
                 (v) => setParam("legSlippageBps", v),
                 "bps",
-                "默认 8",
+                "默认8，填0按8",
               )}
               {renderField(
                 "hedgeSlippageBps",
                 "对冲滑点",
-                "孤腿追平起始滑点，最高扩至 150",
+                "孤腿追平：起始值 → +10 → +20 → 80",
                 draft.params.hedgeSlippageBps ?? "",
                 (v) => setParam("hedgeSlippageBps", v),
                 "bps",
-                "默认 8",
+                "默认8，填0按8",
               )}
               {renderField(
                 "takeFraction",
@@ -615,7 +615,7 @@ export default function StrategyEditor({
                 draft.params.inventoryScaleBps ?? "",
                 (v) => setParam("inventoryScaleBps", v),
                 "bps",
-                "默认 10",
+                "默认10，0关闭",
               )}
               {renderField(
                 "inventoryFloorFrac",
@@ -633,7 +633,7 @@ export default function StrategyEditor({
                 draft.params.cooldownSec ?? "",
                 (v) => setParam("cooldownSec", v),
                 "秒",
-                "默认 0",
+                "默认0，0不冷却",
               )}
               {renderField(
                 "pairs",

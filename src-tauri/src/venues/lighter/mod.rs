@@ -309,7 +309,6 @@ impl Venue for LighterVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
-            async_order_ack: true,
         }
     }
 

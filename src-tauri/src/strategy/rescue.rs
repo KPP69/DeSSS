@@ -1,6 +1,6 @@
 //! Orphan-leg rescue:
 //! 1. `rescue_orphan`: flatten an unmatched fill excess on one leg with a
-//!    4-step escalating-slippage IOC ladder (`[20, 50, 100, 150]` bps,
+//!    4-step escalating-slippage IOC ladder (`[base, base+10, base+20, 80]` bps,
 //!    `reduce_only: true`), re-reading the latest live book each attempt.
 //! 2. `check_holding_orphan`: built-in holding-period 孤腿平仓 — detects a
 //!    naked single leg or same-direction double exposure during normal
@@ -21,8 +21,8 @@ use super::guard::{
 use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
-/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 150 bps).
-pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [20.0, 50.0, 100.0, 150.0];
+/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 80 bps).
+pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [8.0, 18.0, 28.0, 80.0];
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
 const ORPHAN_CONFIRM_DELAY_MS: u64 = 500;
 
@@ -235,7 +235,7 @@ pub async fn reconcile_pair_immediately(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -273,7 +273,7 @@ pub async fn reconcile_pair_immediately(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -300,8 +300,8 @@ pub async fn reconcile_pair_immediately(
             let side_a = if net_a > 0.0 { "buy" } else { "sell" };
             let side_b = if net_b > 0.0 { "buy" } else { "sell" };
             let (fa, fb) = tokio::join!(
-                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.hedge_slippage_bps),
-                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.hedge_slippage_bps),
+                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.effective_hedge_slippage_bps()),
+                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.effective_hedge_slippage_bps()),
             );
             match (fa, fb) {
                 (Ok(_), Ok(_)) => deps.exec.bus.log(
@@ -536,7 +536,7 @@ async fn check_holding_orphan_with_delay(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -592,7 +592,7 @@ async fn check_holding_orphan_with_delay(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -634,7 +634,7 @@ async fn check_holding_orphan_with_delay(
                     net_a2.abs(),
                     mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
                     &origin,
-                    inst.params.hedge_slippage_bps,
+                    inst.params.effective_hedge_slippage_bps(),
                 ),
                 rescue_orphan_with_base(
                     &deps.exec,
@@ -643,7 +643,7 @@ async fn check_holding_orphan_with_delay(
                     net_b2.abs(),
                     mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
                     &origin,
-                    inst.params.hedge_slippage_bps,
+                    inst.params.effective_hedge_slippage_bps(),
                 ),
             );
             adapter_a.wake_sync();

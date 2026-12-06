@@ -882,7 +882,7 @@ pub fn aggressive_flatten_price(
 }
 
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
-/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps). Relies on
+/// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
 /// duplicating order polling in upper layers.
 #[allow(clippy::too_many_arguments)]
@@ -905,15 +905,15 @@ pub async fn flatten_leg_ladder(
         .filter(|s| *s > 0.0)
         .unwrap_or(0.0);
     let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(150.0)
+        base_slippage_bps.min(80.0)
     } else {
-        20.0
+        8.0
     };
     let ladder = [
         base,
-        (base * 2.5).min(150.0),
-        (base * 5.0).min(150.0),
-        150.0,
+        (base + 10.0).min(80.0),
+        (base + 20.0).min(80.0),
+        80.0,
     ];
     let mut remaining = excess;
     let mut last_order: Option<OrderInfo> = None;

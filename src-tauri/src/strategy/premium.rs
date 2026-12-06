@@ -58,9 +58,16 @@ const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 
 /// Compute `(tick_bps, exec_cost_bps, auto_floor_bps)` for one pair:
 /// - `tick_bps` = combined one-tick cost across both legs in bps.
-/// - `exec_cost_bps` = `max(3.0, tick_bps * 1.5) + 1.0` (one-way execution slippage + rescue cushion).
-/// - `auto_floor_bps` = `exec_cost_bps + 1.0` (covers one-way full cost plus +1.0 bps profit).
-pub fn compute_auto_cost(tick_a: f64, mid_a: f64, tick_b: f64, mid_b: f64) -> (f64, f64, f64) {
+/// - `exec_cost_bps` = `max(eff_leg_slippage_bps, tick_bps * 1.5)` (directly tied to user's
+///   configured slippage protection, elevated automatically for coarse-tick symbols like ENA).
+/// - `auto_floor_bps` = `exec_cost_bps + 1.0` (covers one-way slippage/tick cost plus +1.0 bps profit).
+pub fn compute_auto_cost(
+    leg_slippage_bps: f64,
+    tick_a: f64,
+    mid_a: f64,
+    tick_b: f64,
+    mid_b: f64,
+) -> (f64, f64, f64) {
     let tick_a_bps = if tick_a > 0.0 && mid_a > 0.0 && tick_a.is_finite() && mid_a.is_finite() {
         tick_a / mid_a * 10_000.0
     } else {
@@ -72,7 +79,12 @@ pub fn compute_auto_cost(tick_a: f64, mid_a: f64, tick_b: f64, mid_b: f64) -> (f
         0.0
     };
     let tick_bps = tick_a_bps + tick_b_bps;
-    let exec_cost_bps = (3.0_f64).max(tick_bps * 1.5) + 1.0;
+    let eff_slip = if leg_slippage_bps.is_finite() && leg_slippage_bps > 0.0 {
+        leg_slippage_bps
+    } else {
+        8.0
+    };
+    let exec_cost_bps = eff_slip.max(tick_bps * 1.5);
     let auto_floor_bps = exec_cost_bps + 1.0;
     (tick_bps, exec_cost_bps, auto_floor_bps)
 }
@@ -679,17 +691,36 @@ pub fn rolling_profile(
                 && raw_lower_bps >= 1.0;
             let (triggers_per_day, hist_daily_bps) = if qualified {
                 let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
-                let up_thr = raw_upper_bps.max(auto_floor_bps);
-                let lo_thr = raw_lower_bps.max(auto_floor_bps);
-                let mut hits = 0usize;
+                let sell_open_thr = raw_upper_bps.max(auto_floor_bps);
+                let buy_open_thr = raw_lower_bps.max(auto_floor_bps);
+                let mut sell_open_hits = 0usize;
+                let mut buy_open_hits = 0usize;
+                let mut sell_close_hits = 0usize;
+                let mut buy_close_hits = 0usize;
                 for i in 0..valid_minutes {
-                    if sell_rooms[i] >= up_thr || buy_rooms[i] >= lo_thr {
-                        hits += 1;
+                    if sell_rooms[i] >= sell_open_thr {
+                        sell_open_hits += 1;
+                    }
+                    if buy_rooms[i] >= buy_open_thr {
+                        buy_open_hits += 1;
+                    }
+                    if sell_rooms[i] >= upper_bps {
+                        sell_close_hits += 1;
+                    }
+                    if buy_rooms[i] >= lower_bps {
+                        buy_close_hits += 1;
                     }
                 }
-                let tpd = hits as f64 / days;
-                let avg_net = ((raw_upper_bps + raw_lower_bps) * 0.5 - exec_cost).max(0.0);
-                (tpd, tpd * avg_net)
+                let rt_sell_open = sell_open_hits.min(buy_close_hits);
+                let rt_buy_open = buy_open_hits.min(sell_close_hits);
+                let rt_total = rt_sell_open + rt_buy_open;
+                let rt_per_day = (rt_total as f64 * 0.5) / days;
+                let net_per_rt = (raw_upper_bps + raw_lower_bps - 2.0 * exec_cost).max(0.0);
+                if rt_total > 0 {
+                    (rt_per_day, rt_per_day * net_per_rt)
+                } else {
+                    (0.0, 0.0)
+                }
             } else {
                 (0.0, 0.0)
             };
@@ -1001,17 +1032,64 @@ mod tests {
 
     #[test]
     fn compute_auto_cost_distinguishes_tight_and_coarse_tick_pairs() {
-        // SNDK-like: tick 0.01 @ 104.2 on both legs -> tick_bps ~ 1.92 -> exec_cost = 4.0, floor = 5.0
-        let (tick_sndk, cost_sndk, floor_sndk) = compute_auto_cost(0.01, 104.2, 0.01, 104.2);
+        // SNDK-like with 8 bps slippage protection: tick_bps ~ 1.92 -> exec_cost = 8.0, floor = 9.0
+        let (tick_sndk, cost_sndk, floor_sndk) = compute_auto_cost(8.0, 0.01, 104.2, 0.01, 104.2);
         assert!(tick_sndk > 1.8 && tick_sndk < 2.1, "got {tick_sndk}");
-        assert!((cost_sndk - 4.0).abs() < 1e-6, "got {cost_sndk}");
-        assert!((floor_sndk - 5.0).abs() < 1e-6, "got {floor_sndk}");
+        assert!((cost_sndk - 8.0).abs() < 1e-6, "got {cost_sndk}");
+        assert!((floor_sndk - 9.0).abs() < 1e-6, "got {floor_sndk}");
 
-        // ENA-like: tick_a 0.0001 @ 0.0887 (11.27 bps) + tick_b 0.000001 @ 0.0887 (0.11 bps)
-        let (tick_ena, cost_ena, floor_ena) = compute_auto_cost(0.0001, 0.0887, 0.000001, 0.0887);
+        // 0 slippage defaults to 8.0 bps
+        let (_, cost_zero, floor_zero) = compute_auto_cost(0.0, 0.01, 104.2, 0.01, 104.2);
+        assert!((cost_zero - 8.0).abs() < 1e-6);
+        assert!((floor_zero - 9.0).abs() < 1e-6);
+
+        // ENA-like: tick_a 0.0001 @ 0.0887 (11.27 bps) -> tick_bps * 1.5 ~ 17.08 > 8.0
+        let (tick_ena, cost_ena, floor_ena) = compute_auto_cost(8.0, 0.0001, 0.0887, 0.000001, 0.0887);
         assert!(tick_ena > 11.0 && tick_ena < 12.0, "got {tick_ena}");
-        assert!(cost_ena > 17.5 && cost_ena < 19.0, "got {cost_ena}");
+        assert!(cost_ena > 16.5 && cost_ena < 18.0, "got {cost_ena}");
         assert!((floor_ena - (cost_ena + 1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rolling_profile_ranks_symmetric_bidirectional_pair_above_one_sided_spike() {
+        let (db, root) = temp_db();
+        let now = now_ms() / 60_000 * 60_000;
+        let pk_sym = "arcus|SYM-USD|lighter|SYM";
+        let pk_one = "arcus|ONE-USD|lighter|ONE";
+        let conn = db.lock();
+        for i in 0..40 {
+            let ts = now - (40 - i) * 60_000;
+            // SYM: steady bidirectional 12 bps both ways every minute -> 40 round-trips
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 12.0, 30)",
+                rusqlite::params![pk_sym, ts],
+            )
+            .unwrap();
+            // ONE: sells spike to 22 bps only on 4 minutes, buys barely touch 2 bps on 4 minutes
+            let (s, b) = if i >= 36 { (22.0, 2.0) } else { (1.0, 0.0) };
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ?3, ?4, 30)",
+                rusqlite::params![pk_one, ts, s, b],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let p_sym = rolling_profile(&db, pk_sym, 24, 30, 0.0, 8.0).expect("sym");
+        let p_one = rolling_profile(&db, pk_one, 24, 30, 0.0, 8.0).expect("one");
+        assert!(p_sym.qualified);
+        assert!(
+            p_sym.hist_daily_bps > p_one.hist_daily_bps,
+            "steady bidirectional pair ({}) must outrank sparse/one-sided ({})",
+            p_sym.hist_daily_bps,
+            p_one.hist_daily_bps
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

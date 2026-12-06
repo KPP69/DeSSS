@@ -679,9 +679,11 @@ async fn top_up_isolated_legs_after_open(
 const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 
 /// Compute the estimated one-way execution cost (`exec_cost_bps`) for a pair
-/// using its live book mid (falling back to catalog quote) and both legs' `tick_size`.
+/// using user's configured slippage protection, live book mid (falling back to
+/// catalog quote), and both legs' `tick_size`.
 fn pair_exec_cost_bps(
     deps: &RunnerDeps,
+    leg_slippage_bps: f64,
     ex_a: &str,
     sym_a: &str,
     ex_b: &str,
@@ -715,7 +717,7 @@ fn pair_exec_cost_bps(
     let mid_b = mid_from_book(ex_b, sym_b)
         .or_else(|| deps.exec.catalog.get_quote_px(ex_b, sym_b))
         .unwrap_or(0.0);
-    premium::compute_auto_cost(tick_a, mid_a, tick_b, mid_b).1
+    premium::compute_auto_cost(leg_slippage_bps, tick_a, mid_a, tick_b, mid_b).1
 }
 
 /// Resolve `(open_entry_spread_bps, open_held_secs)` for an open position from
@@ -752,107 +754,6 @@ fn resolve_open_round_context(
         }
     }
     (None, 3600.0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PairExecMode {
-    FirstA,
-    FirstB,
-    Concurrent,
-}
-
-fn venue_async_order_ack(exchange_id: &str) -> bool {
-    crate::venues::all()
-        .iter()
-        .find(|v| v.id() == exchange_id)
-        .map(|v| v.capabilities().async_order_ack)
-        .unwrap_or(false)
-}
-
-/// Capability-driven pair execution mode (zero hardcoded exchange IDs):
-/// - Both async-ack (e.g. Arcus + Lighter): fall back to concurrent `tokio::join!`
-///   so an async `Submitted` ack never stalls or swallows the second leg.
-/// - One sync-IOC + one async-ack (e.g. Entropy + RH Lighter): always send the
-///   sync-IOC leg first for an immediate 1-RTT terminal fill/reject.
-/// - Both sync-IOC: delegate to `pick_thin_leg_first`.
-pub(crate) fn select_pair_exec_mode(
-    async_a: bool,
-    async_b: bool,
-    book_a: &BookSnapshot,
-    book_b: &BookSnapshot,
-    side_a: &str,
-) -> PairExecMode {
-    match (async_a, async_b) {
-        (true, true) => PairExecMode::Concurrent,
-        (false, true) => PairExecMode::FirstA,
-        (true, false) => PairExecMode::FirstB,
-        (false, false) => {
-            if pick_thin_leg_first(book_a, book_b, side_a) {
-                PairExecMode::FirstA
-            } else {
-                PairExecMode::FirstB
-            }
-        }
-    }
-}
-
-/// Data-driven thin-leg selection (zero exchange hardcoding): returns `true`
-/// when Leg A is thinner/wider and should be sent first in sequential IOC
-/// execution, `false` when Leg B should be sent first.
-pub(crate) fn pick_thin_leg_first(
-    book_a: &BookSnapshot,
-    book_b: &BookSnapshot,
-    side_a: &str,
-) -> bool {
-    let (levels_a, levels_b) = if side_a == "sell" {
-        (&book_a.bids, &book_b.asks)
-    } else {
-        (&book_a.asks, &book_b.bids)
-    };
-    let top3_usd = |levels: &[(f64, f64)]| -> f64 {
-        levels
-            .iter()
-            .take(3)
-            .map(|&(px, sz)| (px * sz).max(0.0))
-            .sum()
-    };
-    let spread_bps = |b: &BookSnapshot| -> f64 {
-        match (b.best_bid(), b.best_ask()) {
-            (Some(bid), Some(ask)) if bid > 0.0 && ask >= bid => {
-                (ask - bid) / ((bid + ask) * 0.5) * 10_000.0
-            }
-            _ => f64::INFINITY,
-        }
-    };
-    let depth_a = top3_usd(levels_a);
-    let depth_b = top3_usd(levels_b);
-    if depth_a < depth_b * 0.75 {
-        return true;
-    }
-    if depth_b < depth_a * 0.75 {
-        return false;
-    }
-    let sp_a = spread_bps(book_a);
-    let sp_b = spread_bps(book_b);
-    if sp_a > sp_b + 0.5 {
-        return true;
-    }
-    if sp_b > sp_a + 0.5 {
-        return false;
-    }
-    true
-}
-
-/// Classify expected IOC liquidity misses ("order could not immediately match")
-/// so thin-leg-first skips do NOT increment `consecutive_failures` and
-/// auto-disable the strategy.
-pub(crate) fn is_expected_ioc_no_match(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("could not immediately match")
-        || lower.contains("immediately match")
-        || lower.contains("ioc")
-        || err.contains("立即成交")
-        || err.contains("未成交")
 }
 
 /// Maintain the stable Top-5 auto-mode recording pool (cached for 15s to keep
@@ -924,6 +825,7 @@ fn sync_auto_spread_pool_and_sample(
             if mins >= 30 {
                 let exec_cost = pair_exec_cost_bps(
                     deps,
+                    inst.params.effective_leg_slippage_bps(),
                     &inst.leg_a.exchange_id,
                     &cand.symbol_a,
                     &inst.leg_b.exchange_id,
@@ -1092,6 +994,7 @@ fn resolve_auto_instance(
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
                 let exec_cost = pair_exec_cost_bps(
                     deps,
+                    locked.params.effective_leg_slippage_bps(),
                     &locked.leg_a.exchange_id,
                     &locked.leg_a.symbol,
                     &locked.leg_b.exchange_id,
@@ -1182,6 +1085,7 @@ fn resolve_auto_instance(
             let prof = if inst.kind == "spread" {
                 let exec_cost = pair_exec_cost_bps(
                     deps,
+                    inst.params.effective_leg_slippage_bps(),
                     &inst.leg_a.exchange_id,
                     &existing.symbol_a,
                     &inst.leg_b.exchange_id,
@@ -1252,13 +1156,12 @@ fn resolve_auto_instance(
         if pool.is_empty() {
             return None;
         }
-        // Single-pass executable selection: evaluate every ready (>= 30m)
-        // unclaimed pool candidate using its own rolling p90 bands, real
-        // fees, multi-level walk_depth, per-symbol persist_sec state, and
-        // margin affordability. Rank immediately executable candidates by
-        // 70% real executable net edge + 30% historical daily net yield.
+        // Rank immediately executable qualified candidates by 24h stable
+        // bidirectional round-trip net yield (`hist_daily_bps`) descending,
+        // breaking near-ties (`<= 1e-6`) by current `exec_net_bps` descending.
         let max_diff = inst.params.effective_max_price_diff_bps();
         let mut best_exec: Option<(
+            f64,
             f64,
             usize,
             String,
@@ -1289,6 +1192,7 @@ fn resolve_auto_instance(
             let pk = premium::pair_key(&la, &lb);
             let exec_cost = pair_exec_cost_bps(
                 deps,
+                inst.params.effective_leg_slippage_bps(),
                 &inst.leg_a.exchange_id,
                 &cand.symbol_a,
                 &inst.leg_b.exchange_id,
@@ -1376,21 +1280,34 @@ fn resolve_auto_instance(
                     }
                 }
             }
-            let hist_component = (prof.hist_daily_bps / 20.0).min(20.0);
-            let score = detail.exec_net_bps * 0.7 + hist_component * 0.3;
             let is_better = match &best_exec {
                 None => true,
-                Some((b_score, b_idx, _, _, _, _, _)) => {
-                    score > *b_score + 1e-6
-                        || ((score - *b_score).abs() <= 1e-6 && idx < *b_idx)
+                Some((b_hist, b_exec, b_idx, _, _, _, _, _)) => {
+                    if prof.hist_daily_bps > *b_hist + 1e-6 {
+                        true
+                    } else if (prof.hist_daily_bps - *b_hist).abs() <= 1e-6 {
+                        detail.exec_net_bps > *b_exec + 1e-6
+                            || ((detail.exec_net_bps - *b_exec).abs() <= 1e-6 && idx < *b_idx)
+                    } else {
+                        false
+                    }
                 }
             };
             if is_better {
-                best_exec = Some((score, idx, skey, st_probe, candidate_inst, detail, prof));
+                best_exec = Some((
+                    prof.hist_daily_bps,
+                    detail.exec_net_bps,
+                    idx,
+                    skey,
+                    st_probe,
+                    candidate_inst,
+                    detail,
+                    prof,
+                ));
             }
         }
 
-        if let Some((_, _, win_skey, win_state_cleared, sel, detail, prof)) = best_exec {
+        if let Some((_, _, _, win_skey, win_state_cleared, sel, detail, prof)) = best_exec {
             {
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(win_skey, win_state_cleared);
@@ -1429,9 +1346,32 @@ fn resolve_auto_instance(
 
         if ready_count > 0 {
             let note = format!("监控中（{ready_count} 个已录，0 个达标）");
-            set_status_phase(deps, &inst.id, "monitoring");
-            set_status_note(deps, &inst.id, Some(note));
-            log_auto_pool_ready(deps, inst, inst, pool.len(), now);
+            let should_log = {
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = stats.entry(inst.id.clone()).or_default();
+                entry.status_phase = Some("monitoring".to_string());
+                entry.status_note = Some(note);
+                if entry
+                    .last_ready_log_ms
+                    .is_none_or(|ts| now.saturating_sub(ts) >= 60_000)
+                {
+                    entry.last_ready_log_ms = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_log {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[监控中] 策略 {} 实时监控中（{} 个已录，0 个达标）",
+                        inst.display_tag(),
+                        ready_count
+                    ),
+                );
+            }
             return None;
         }
 
@@ -1972,277 +1912,11 @@ async fn run_instance(
             ),
         );
     }
-    // (c) Capability-driven pair IOC execution (closing orders send `reduce_only: true`):
-    // - Sync + Sync: thin-leg-first sequential IOC.
-    // - Sync + Async-ack: always send sync-IOC leg first for 1-RTT terminal fill/reject.
-    // - Async-ack + Async-ack (e.g. Arcus + Lighter): fall back to concurrent `tokio::join!`
-    //   so an async `Submitted` ack never stalls or swallows the second leg.
-    let exec_mode = select_pair_exec_mode(
-        venue_async_order_ack(&inst.leg_a.exchange_id),
-        venue_async_order_ack(&inst.leg_b.exchange_id),
-        &snap_a,
-        &snap_b,
-        &ia.side,
+    // (c) Both legs concurrently: closing orders send `reduce_only: true`.
+    let (ra, rb) = tokio::join!(
+        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
+        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
     );
-    let first_leg_label = match exec_mode {
-        PairExecMode::FirstA => "A",
-        PairExecMode::FirstB => "B",
-        PairExecMode::Concurrent => "并发",
-    };
-    let (ra, rb) = match exec_mode {
-        PairExecMode::Concurrent => {
-            tokio::join!(
-                execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
-                execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
-            )
-        }
-        PairExecMode::FirstA => {
-        let first_res =
-            execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing))
-                .await;
-        match first_res {
-            Err(e) => {
-                if is_expected_ioc_no_match(&e) {
-                    log(
-                        deps,
-                        "info",
-                        format!(
-                            "[跳过] 策略 {} 先发薄腿（A {}）未成交，未发厚腿（零敞口）：{e}",
-                            inst.display_tag(),
-                            inst.leg_a.symbol
-                        ),
-                    );
-                } else {
-                    let err_msg = format!("先发薄腿失败：A {e}");
-                    {
-                        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-                        stats.entry(inst.id.clone()).or_default().last_error =
-                            Some(err_msg.clone());
-                    }
-                    log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
-                    record_strategy_outcome(deps, inst, false, &err_msg);
-                }
-                return;
-            }
-            Ok(info) if !info.status.is_terminal() => {
-                let st_a = info.status.label_zh();
-                let mut coin_bad = false;
-                if let Err(e) = verify_coin(deps, &inst.leg_a, &info).await {
-                    coin_bad = true;
-                    if let Some(adapter) = deps.exec.sync.adapter(&inst.leg_a.account_id) {
-                        let _ = adapter
-                            .cancel_order(
-                                &inst.leg_a.account_id,
-                                &info.client_order_id,
-                                &inst.leg_a.symbol,
-                            )
-                            .await;
-                    }
-                    log(
-                        deps,
-                        "error",
-                        format!(
-                            "策略 {} 首单校验失败（{}）：{e}",
-                            inst.display_tag(),
-                            inst.leg_a.symbol
-                        ),
-                    );
-                }
-                set_status_phase(deps, &inst.id, "reconciling");
-                set_status_note(deps, &inst.id, Some(format!("对账中（先发A={st_a}）")));
-                log(
-                    deps,
-                    "warn",
-                    format!(
-                        "[对账中] 策略 {} 先发薄腿非终态（A={st_a}），暂不发厚腿，立即主动对账确认",
-                        inst.display_tag()
-                    ),
-                );
-                let needs_async_reconcile = matches!(
-                    info.status,
-                    crate::core::types::OrderStatus::Submitted
-                        | crate::core::types::OrderStatus::Unresolved
-                        | crate::core::types::OrderStatus::Pending
-                );
-                if needs_async_reconcile {
-                    let r_a = Ok(info);
-                    let r_b: Result<crate::core::types::OrderInfo, String> =
-                        Err("未发送厚腿".to_string());
-                    rescue::reconcile_pair_immediately(
-                        deps,
-                        inst,
-                        &inst.leg_a,
-                        &inst.leg_b,
-                        &r_a,
-                        &r_b,
-                    )
-                    .await;
-                }
-                if coin_bad {
-                    disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
-                }
-                return;
-            }
-            Ok(info) if info.filled_quantity <= 0.0 => {
-                log(
-                    deps,
-                    "info",
-                    format!(
-                        "[跳过] 策略 {} 先发薄腿（A {}）0 成交（{}），未发厚腿（零敞口）",
-                        inst.display_tag(),
-                        inst.leg_a.symbol,
-                        info.status.label_zh()
-                    ),
-                );
-                return;
-            }
-            Ok(info) => {
-                let hedge_qty =
-                    spread::align_qty(info.filled_quantity, spec_a.step_size, spec_b.step_size);
-                let b_too_small = hedge_qty <= 0.0
-                    || (!is_closing
-                        && spec_b
-                            .min_notional
-                            .is_some_and(|m| hedge_qty * ib.price < m));
-                let second_res = if b_too_small {
-                    Err("先发薄腿部分成交量低于对冲腿最小名义价值，转孤腿平仓".to_string())
-                } else {
-                    let mut ib_adj = ib.clone();
-                    ib_adj.quantity = hedge_qty;
-                    execution::place_order(
-                        &deps.exec,
-                        to_exec_intent(&inst.leg_b, &ib_adj, &origin, is_closing),
-                    )
-                    .await
-                };
-                (Ok(info), second_res)
-            }
-        }
-        }
-        PairExecMode::FirstB => {
-        let first_res =
-            execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing))
-                .await;
-        match first_res {
-            Err(e) => {
-                if is_expected_ioc_no_match(&e) {
-                    log(
-                        deps,
-                        "info",
-                        format!(
-                            "[跳过] 策略 {} 先发薄腿（B {}）未成交，未发厚腿（零敞口）：{e}",
-                            inst.display_tag(),
-                            inst.leg_b.symbol
-                        ),
-                    );
-                } else {
-                    let err_msg = format!("先发薄腿失败：B {e}");
-                    {
-                        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-                        stats.entry(inst.id.clone()).or_default().last_error =
-                            Some(err_msg.clone());
-                    }
-                    log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
-                    record_strategy_outcome(deps, inst, false, &err_msg);
-                }
-                return;
-            }
-            Ok(info) if !info.status.is_terminal() => {
-                let st_b = info.status.label_zh();
-                let mut coin_bad = false;
-                if let Err(e) = verify_coin(deps, &inst.leg_b, &info).await {
-                    coin_bad = true;
-                    if let Some(adapter) = deps.exec.sync.adapter(&inst.leg_b.account_id) {
-                        let _ = adapter
-                            .cancel_order(
-                                &inst.leg_b.account_id,
-                                &info.client_order_id,
-                                &inst.leg_b.symbol,
-                            )
-                            .await;
-                    }
-                    log(
-                        deps,
-                        "error",
-                        format!(
-                            "策略 {} 首单校验失败（{}）：{e}",
-                            inst.display_tag(),
-                            inst.leg_b.symbol
-                        ),
-                    );
-                }
-                set_status_phase(deps, &inst.id, "reconciling");
-                set_status_note(deps, &inst.id, Some(format!("对账中（先发B={st_b}）")));
-                log(
-                    deps,
-                    "warn",
-                    format!(
-                        "[对账中] 策略 {} 先发薄腿非终态（B={st_b}），暂不发厚腿，立即主动对账确认",
-                        inst.display_tag()
-                    ),
-                );
-                let needs_async_reconcile = matches!(
-                    info.status,
-                    crate::core::types::OrderStatus::Submitted
-                        | crate::core::types::OrderStatus::Unresolved
-                        | crate::core::types::OrderStatus::Pending
-                );
-                if needs_async_reconcile {
-                    let r_a: Result<crate::core::types::OrderInfo, String> =
-                        Err("未发送厚腿".to_string());
-                    let r_b = Ok(info);
-                    rescue::reconcile_pair_immediately(
-                        deps,
-                        inst,
-                        &inst.leg_a,
-                        &inst.leg_b,
-                        &r_a,
-                        &r_b,
-                    )
-                    .await;
-                }
-                if coin_bad {
-                    disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
-                }
-                return;
-            }
-            Ok(info) if info.filled_quantity <= 0.0 => {
-                log(
-                    deps,
-                    "info",
-                    format!(
-                        "[跳过] 策略 {} 先发薄腿（B {}）0 成交（{}），未发厚腿（零敞口）",
-                        inst.display_tag(),
-                        inst.leg_b.symbol,
-                        info.status.label_zh()
-                    ),
-                );
-                return;
-            }
-            Ok(info) => {
-                let hedge_qty =
-                    spread::align_qty(info.filled_quantity, spec_a.step_size, spec_b.step_size);
-                let a_too_small = hedge_qty <= 0.0
-                    || (!is_closing
-                        && spec_a
-                            .min_notional
-                            .is_some_and(|m| hedge_qty * ia.price < m));
-                let second_res = if a_too_small {
-                    Err("先发薄腿部分成交量低于对冲腿最小名义价值，转孤腿平仓".to_string())
-                } else {
-                    let mut ia_adj = ia.clone();
-                    ia_adj.quantity = hedge_qty;
-                    execution::place_order(
-                        &deps.exec,
-                        to_exec_intent(&inst.leg_a, &ia_adj, &origin, is_closing),
-                    )
-                    .await
-                };
-                (second_res, Ok(info))
-            }
-        }
-        }
-    };
     for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
         if let Ok(info) = r {
             if matches!(
@@ -2325,7 +1999,7 @@ async fn run_instance(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中轴 {:.1} / 底 {:.1} / 先发 {first_leg_label} | A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中轴 {:.1} / 底 {:.1} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
@@ -2456,7 +2130,7 @@ async fn run_instance(
             excess,
             fallback_px,
             &origin,
-            inst.params.hedge_slippage_bps,
+            inst.params.effective_hedge_slippage_bps(),
         )
         .await
         {
@@ -2923,9 +2597,9 @@ pub async fn close_strategy_positions_core(
                     p.slippage_bps
                 }
             })
-            .unwrap_or(inst.params.hedge_slippage_bps)
+            .unwrap_or_else(|| inst.params.effective_hedge_slippage_bps())
     } else {
-        inst.params.hedge_slippage_bps
+        inst.params.effective_hedge_slippage_bps()
     };
 
     let live_a = live_of(exec, &leg_a.account_id);
@@ -3189,9 +2863,8 @@ mod tests {
     async fn both_legs_placed_concurrently_with_strategy_origin() {
         let now = now_ms();
         let h = harness(now).await;
-        fill_both(&h);
         run_round(&h.deps, now).await;
-        // Thin-leg-first sequential placement: once Leg A fills, Leg B is placed.
+        // Both legs were placed (join: no guaranteed order).
         assert_eq!(placed_accounts(&h.fake_a), vec!["acc-a"]);
         assert_eq!(placed_accounts(&h.fake_b), vec!["acc-b"]);
         // The stored records carry the strategy origin.
@@ -3425,8 +3098,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            0,
-            "unfilled resting first leg must not fire second leg"
+            1
         );
         // The skip is logged (deduped by skip()).
         let skip = h
@@ -3501,7 +3173,6 @@ mod tests {
     async fn entry_orders_are_ioc() {
         let now = now_ms();
         let h = harness(now).await;
-        fill_both(&h);
         run_round(&h.deps, now).await;
         // Both entry legs are IOC; the prices are unchanged (the
         // protection-bps worst acceptable price).
@@ -3555,21 +3226,22 @@ mod tests {
         let now = now_ms();
         let h = harness(now).await;
         run_round(&h.deps, now).await;
-        // Nothing filled on first leg: second leg is NOT sent (zero orphan risk),
-        // no protection, no hedge, instance stays enabled.
+        // Nothing filled: no protection, no hedge, instance stays enabled.
         let placed_a = placed(&h.fake_a);
         let placed_b = placed(&h.fake_b);
         assert_eq!(placed_a.len(), 1);
-        assert_eq!(placed_b.len(), 0);
+        assert_eq!(placed_b.len(), 1);
         assert_eq!(placed_a[0].order_type, "ioc");
+        assert_eq!(placed_b[0].order_type, "ioc");
         assert!(placed_a.iter().all(|r| r.trigger_px.is_none()));
+        assert!(placed_b.iter().all(|r| r.trigger_px.is_none()));
         assert!(instance_enabled(&h.deps, &h.inst_id));
         // The exchange cancels the unfilled IOC remainder; the next
         // round evaluates and fires again.
         set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Canceled);
         run_round(&h.deps, now).await;
         assert_eq!(placed(&h.fake_a).len(), 2, "round 2 fires again");
-        assert_eq!(placed(&h.fake_b).len(), 0);
+        assert_eq!(placed(&h.fake_b).len(), 2);
         assert!(instance_enabled(&h.deps, &h.inst_id));
     }
 
@@ -4520,84 +4192,6 @@ mod tests {
         assert!(
             resolved.precomputed_instant.is_some(),
             "must return precomputed instant signal directly"
-        );
-    }
-
-    #[test]
-    fn pick_thin_leg_first_prefers_shallower_depth_and_wider_spread() {
-        let thin_a = BookSnapshot {
-            bids: vec![(100.0, 1.0)],
-            asks: vec![(100.1, 1.0)],
-            last_update_ms: 1000,
-        };
-        let deep_b = BookSnapshot {
-            bids: vec![(100.0, 20.0)],
-            asks: vec![(100.1, 20.0)],
-            last_update_ms: 1000,
-        };
-        assert!(pick_thin_leg_first(&thin_a, &deep_b, "sell"));
-        assert!(!pick_thin_leg_first(&deep_b, &thin_a, "sell"));
-
-        // Equal depth: wider own bid-ask spread goes first.
-        let tight = BookSnapshot {
-            bids: vec![(100.00, 10.0)],
-            asks: vec![(100.01, 10.0)],
-            last_update_ms: 1000,
-        };
-        let wide = BookSnapshot {
-            bids: vec![(99.90, 10.0)],
-            asks: vec![(100.10, 10.0)],
-            last_update_ms: 1000,
-        };
-        assert!(!pick_thin_leg_first(&tight, &wide, "buy"));
-        assert!(pick_thin_leg_first(&wide, &tight, "buy"));
-    }
-
-    #[test]
-    fn expected_ioc_no_match_is_classified_separately_from_transport_errors() {
-        assert!(is_expected_ioc_no_match(
-            "Order could not immediately match against any resting orders. asset=200017"
-        ));
-        assert!(is_expected_ioc_no_match("IOC 委托未成交"));
-        assert!(!is_expected_ioc_no_match("HTTP 502 bad gateway"));
-        assert!(!is_expected_ioc_no_match("invalid signature"));
-    }
-
-    #[test]
-    fn select_pair_exec_mode_handles_sync_and_async_venues() {
-        let thin_a = BookSnapshot {
-            bids: vec![(100.0, 1.0)],
-            asks: vec![(100.1, 1.0)],
-            last_update_ms: 1000,
-        };
-        let deep_b = BookSnapshot {
-            bids: vec![(100.0, 20.0)],
-            asks: vec![(100.1, 20.0)],
-            last_update_ms: 1000,
-        };
-        // Both async-ack (Arcus / Lighter) -> Concurrent
-        assert_eq!(
-            select_pair_exec_mode(true, true, &thin_a, &deep_b, "sell"),
-            PairExecMode::Concurrent
-        );
-        // Sync A + Async B -> always FirstA even when B is thinner
-        assert_eq!(
-            select_pair_exec_mode(false, true, &deep_b, &thin_a, "sell"),
-            PairExecMode::FirstA
-        );
-        // Async A + Sync B -> always FirstB even when A is thinner
-        assert_eq!(
-            select_pair_exec_mode(true, false, &thin_a, &deep_b, "sell"),
-            PairExecMode::FirstB
-        );
-        // Both sync -> delegates to thin-leg-first
-        assert_eq!(
-            select_pair_exec_mode(false, false, &thin_a, &deep_b, "sell"),
-            PairExecMode::FirstA
-        );
-        assert_eq!(
-            select_pair_exec_mode(false, false, &deep_b, &thin_a, "sell"),
-            PairExecMode::FirstB
         );
     }
 

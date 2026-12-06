@@ -184,6 +184,22 @@ impl SpreadParams {
             self.auto_pool_size.clamp(1, 100)
         }
     }
+
+    pub fn effective_leg_slippage_bps(&self) -> f64 {
+        if self.leg_slippage_bps.is_finite() && self.leg_slippage_bps > 0.0 {
+            self.leg_slippage_bps
+        } else {
+            default_leg_slippage_bps()
+        }
+    }
+
+    pub fn effective_hedge_slippage_bps(&self) -> f64 {
+        if self.hedge_slippage_bps.is_finite() && self.hedge_slippage_bps > 0.0 {
+            self.hedge_slippage_bps
+        } else {
+            default_hedge_slippage_bps()
+        }
+    }
 }
 
 /// One persisted strategy instance.
@@ -223,8 +239,12 @@ impl StrategyInstance {
             .as_deref()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                let s = self.leg_a.symbol.trim();
-                if s.is_empty() { None } else { Some(s) }
+                if self.mode == "auto" {
+                    None
+                } else {
+                    let s = self.leg_a.symbol.trim();
+                    if s.is_empty() { None } else { Some(s) }
+                }
             });
         let label = match sym {
             Some(s) => format!("{ex_a}/{ex_b} {s}"),
@@ -1146,5 +1166,33 @@ mod tests {
         p.leverage_b = 0.0;
         assert!(validate_params(&p, "auto").is_ok());
         assert!(validate_params(&p, "manual").is_err());
+    }
+
+    #[test]
+    fn auto_display_tag_hides_stale_leg_symbol_when_flat() {
+        let inst = StrategyInstance {
+            id: "ec436f42-0000-0000-0000-000000000000".to_string(),
+            kind: "spread".to_string(),
+            mode: "auto".to_string(),
+            active_symbol: None,
+            leg_a: LegRef {
+                account_id: "a".to_string(),
+                exchange_id: "arcus".to_string(),
+                symbol: "ZEC-USD".to_string(),
+            },
+            leg_b: LegRef {
+                account_id: "b".to_string(),
+                exchange_id: "lighter".to_string(),
+                symbol: "ZEC".to_string(),
+            },
+            params: testkit::params(),
+            instant_params: None,
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+        let tag = inst.display_tag();
+        assert!(!tag.contains("ZEC"), "flat auto tag must not leak stale symbol: {tag}");
+        assert!(tag.contains("Arcus/Lighter"), "got {tag}");
     }
 }

@@ -561,47 +561,23 @@ pub fn evaluate_detailed(
     }
     st.clear();
     // (f) limits: price off the deepest walked marginal level on each
-    // leg (not L1 only). Closing retains full `leg_slippage_bps` (fallback 50 bps)
-    // to prioritize fill; opening/adding caps each leg to
-    // `min(base, max(tick_leg_bps, exec_net_bps * 0.35))` so combined worst-case
-    // slippage stays within 70% of expected net edge.
-    let base_slip_bps = if p.leg_slippage_bps > 0.0 {
-        p.leg_slippage_bps
-    } else {
-        50.0
-    };
-    let (prot_a, prot_b) = if is_closing {
-        let prot = base_slip_bps / 10_000.0;
-        (prot, prot)
-    } else {
-        let tick_a_bps = if spec_a.tick_size > 0.0 && worst_px_a > 0.0 {
-            spec_a.tick_size / worst_px_a * 10_000.0
-        } else {
-            0.0
-        };
-        let tick_b_bps = if spec_b.tick_size > 0.0 && worst_px_b > 0.0 {
-            spec_b.tick_size / worst_px_b * 10_000.0
-        } else {
-            0.0
-        };
-        let cap_edge = exec_net_bps.max(0.0) * 0.35;
-        let slip_a = base_slip_bps.min(tick_a_bps.max(cap_edge));
-        let slip_b = base_slip_bps.min(tick_b_bps.max(cap_edge));
-        (slip_a / 10_000.0, slip_b / 10_000.0)
-    };
+    // leg (not L1 only) using full configured `leg_slippage_bps` (0 -> 8 bps)
+    // uniformly for opening, adding, and closing.
+    let slip_bps = p.effective_leg_slippage_bps();
+    let prot = slip_bps / 10_000.0;
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_a * (1.0 - prot_a),
+                price: worst_px_a * (1.0 - prot),
             },
             PlaceIntent {
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_b * (1.0 + prot_b),
+                price: worst_px_b * (1.0 + prot),
             },
         ),
         Dir::BuyA => (
@@ -609,13 +585,13 @@ pub fn evaluate_detailed(
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_a * (1.0 + prot_a),
+                price: worst_px_a * (1.0 + prot),
             },
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_b * (1.0 - prot_b),
+                price: worst_px_b * (1.0 - prot),
             },
         ),
     };
@@ -1070,34 +1046,23 @@ mod tests {
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_50() {
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_8() {
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 50 bps
-        // Closing retains full 50 bps fallback.
+        p.leg_slippage_bps = 0.0; // falls back to 8 bps uniformly
         let mut st_close = SpreadState::default();
         let close_intents =
             evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_close, 1.0, 1000)
                 .expect("closing fires");
-        assert!((close_intents[0].price - 91000.0 * 0.995).abs() < 1e-9);
-        assert!((close_intents[1].price - 90000.0 * 1.005).abs() < 1e-9);
+        assert!((close_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
+        assert!((close_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
 
-        // Opening caps each leg to min(50, max(tick_bps, exec_net_bps * 0.35)).
         let mut st_open = SpreadState::default();
-        let detail = evaluate_detailed(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st_open,
-            0.0,
-            1000,
-        )
-        .expect("opening fires");
-        let cap_prot = (detail.exec_net_bps * 0.35) / 10_000.0;
-        assert!((detail.intents[0].price - 91000.0 * (1.0 - cap_prot)).abs() < 1e-6);
-        assert!((detail.intents[1].price - 90000.0 * (1.0 + cap_prot)).abs() < 1e-6);
+        let open_intents =
+            evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_open, 0.0, 1000)
+                .expect("opening fires");
+        assert!((open_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
     }
 
     #[test]
@@ -1128,28 +1093,27 @@ mod tests {
     }
 
     #[test]
-    fn opening_slippage_cap_respects_70pct_budget_and_tick_floor() {
-        // SellA net edge = 6.0 bps -> 35% per leg = 2.1 bps (< base 8.0 bps)
-        let a = book(&[(100.06, 5.0)], &[(100.07, 5.0)], 1000);
+    fn opening_and_closing_honor_full_configured_slippage_without_truncation() {
+        // SellA net edge = 11.5 bps, configured leg_slippage_bps = 8.0 -> must NOT be truncated to 4.0 bps!
+        let a = book(&[(100.115, 5.0)], &[(100.125, 5.0)], 1000);
         let b = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
         let mut p = params();
         p.upper_bps = 1.0;
         p.fee_bps_a = 0.0;
         p.fee_bps_b = 0.0;
         p.leg_slippage_bps = 8.0;
+        p.min_open_net_bps = 9.0;
         p.margin_per_leg_usd = 500.0;
         p.leverage_a = 1.0;
         p.leverage_b = 1.0;
 
-        let sp_tight = MarketSpec { tick_size: 0.01, step_size: 0.01, min_notional: None }; // 1.0 bps tick
-        let sp_coarse = MarketSpec { tick_size: 0.04, step_size: 0.01, min_notional: None }; // 4.0 bps tick
+        let sp = MarketSpec { tick_size: 0.001, step_size: 0.01, min_notional: None };
         let mut st = SpreadState::default();
-        let d = evaluate_detailed(&a, &b, &sp_tight, &sp_coarse, &p, &mut st, 0.0, 1000)
-            .expect("fires");
-        let slip_a_bps = (1.0 - d.intents[0].price / 100.06) * 10_000.0;
+        let d = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).expect("fires");
+        let slip_a_bps = (1.0 - d.intents[0].price / 100.115) * 10_000.0;
         let slip_b_bps = (d.intents[1].price / 100.00 - 1.0) * 10_000.0;
-        assert!((slip_a_bps - d.exec_net_bps * 0.35).abs() < 1e-4, "tight leg capped at 35%: {slip_a_bps}");
-        assert!((slip_b_bps - 4.0).abs() < 1e-4, "coarse leg floored at 1 tick (4.0 bps): {slip_b_bps}");
+        assert!((slip_a_bps - 8.0).abs() < 1e-4, "expected full 8.0 bps on leg A, got {slip_a_bps}");
+        assert!((slip_b_bps - 8.0).abs() < 1e-4, "expected full 8.0 bps on leg B, got {slip_b_bps}");
     }
 
     #[test]

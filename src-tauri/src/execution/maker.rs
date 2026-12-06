@@ -197,7 +197,11 @@ async fn close_residual(
         return Ok(Decimal::ZERO);
     }
     let fallback_px = params.maker_price.to_f64().unwrap_or(0.0);
-    let base_slip = params.hedge_protection_bps.to_f64().unwrap_or(20.0);
+    let base_slip = params
+        .hedge_protection_bps
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(20.0);
     super::flatten_leg_ladder(
         deps,
         &params.maker.account_id,
