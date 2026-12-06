@@ -155,10 +155,11 @@ pub(crate) fn update_auto_recording_pool_with_quality(
             pool.push(s);
         }
     }
-    // Prefer fresh/unqualified-free ranked symbols before falling back to proven
-    // dead-water (`q <= 0`) ready symbols, so unqualified pairs rotate out for
-    // unrecorded candidates when available.
-    for s in ranked_bases {
+    // Prefer fresh/unqualified-free ranked symbols inside `top_window` before
+    // falling back to proven dead-water (`q <= 0`) ready symbols, so unqualified
+    // pairs rotate out for fresh top-window candidates without ever pulling a
+    // cold ready symbol outside `keep_window` into the pool (v5_props I6).
+    for s in ranked_bases.iter().take(keep_window) {
         if pool.len() >= max_len {
             break;
         }
@@ -175,6 +176,14 @@ pub(crate) fn update_auto_recording_pool_with_quality(
         }
         if !pool.contains(&s) {
             pool.push(s);
+        }
+    }
+    for s in ranked_bases {
+        if pool.len() >= max_len {
+            break;
+        }
+        if !pool.contains(s) {
+            pool.push(s.clone());
         }
     }
 }
