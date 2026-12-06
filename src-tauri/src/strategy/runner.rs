@@ -4053,9 +4053,9 @@ mod tests {
             // THIN: huge +25 bps L1 spike, but size 0.01 ($1 < min_notional $10).
             book("hyperliquid", "THIN", &[(100.25, 0.01)], &[(100.30, 5.0)], now),
             book("entropy", "io:THIN", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
-            // DEEP: real +12 bps edge with 5.0 depth ($500).
-            book("hyperliquid", "DEEP", &[(100.12, 5.0)], &[(100.15, 5.0)], now),
-            book("entropy", "io:DEEP", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
+            // DEEP: real +12 bps edge with 15.0 depth ($1500 >= $1000 single-order notional).
+            book("hyperliquid", "DEEP", &[(100.12, 15.0)], &[(100.15, 15.0)], now),
+            book("entropy", "io:DEEP", &[(99.95, 15.0)], &[(100.00, 15.0)], now),
         ] {
             h.deps
                 .exec

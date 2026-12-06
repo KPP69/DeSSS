@@ -28,11 +28,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     /// N1: Reconnecting a Hyperliquid WS session always resets session timestamps,
-    /// so a freshly dialed socket is never falsely zombie-killed within 59s.
+    /// so a freshly dialed socket is never falsely zombie-killed within 49s (50s silence threshold).
     #[test]
     fn p_n1_hl_ws_session_state_machine(
-        old_silence_s in 60u64..600,
-        new_age_s in 0u64..59,
+        old_silence_s in 50u64..600,
+        new_age_s in 0u64..49,
     ) {
         let mut st = WsState::default();
         let t0 = Instant::now();
@@ -42,10 +42,10 @@ proptest! {
         prop_assert!(st.is_zombie_at(t_zombie));
         st.on_disconnect();
         prop_assert!(!st.is_zombie_at(t_zombie));
-        // Fresh reconnect at t_zombie must get a full 60s grace window.
+        // Fresh reconnect at t_zombie must get a full 50s grace window.
         st.on_connect(t_zombie);
         prop_assert!(!st.is_zombie_at(t_zombie + Duration::from_secs(new_age_s)));
-        prop_assert!(st.is_zombie_at(t_zombie + Duration::from_secs(60)));
+        prop_assert!(st.is_zombie_at(t_zombie + Duration::from_secs(50)));
     }
 
     /// N2: After BookState::clear(), in-flight deltas arriving before a fresh

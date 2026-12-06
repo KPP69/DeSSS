@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn degraded_after_10s_of_silence_and_recovers_on_a_frame() {
+    fn degraded_after_30s_of_silence_and_recovers_on_a_frame() {
         let mut st = WsState::default();
         // Starts degraded: REST-only until the first frame.
         assert!(st.degraded);
@@ -942,9 +942,9 @@ mod tests {
         st.on_connect(now);
         st.on_frame(now);
         assert!(!st.is_degraded_at(now));
-        assert!(!st.is_degraded_at(now + Duration::from_secs(9)));
-        assert!(st.is_degraded_at(now + Duration::from_secs(10)));
-        assert!(st.is_degraded_at(now + Duration::from_secs(11)));
+        assert!(!st.is_degraded_at(now + Duration::from_secs(29)));
+        assert!(st.is_degraded_at(now + Duration::from_secs(30)));
+        assert!(st.is_degraded_at(now + Duration::from_secs(31)));
         st.on_disconnect();
         assert!(st.is_degraded_at(now));
     }
