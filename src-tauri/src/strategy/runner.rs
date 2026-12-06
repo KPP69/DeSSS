@@ -1160,16 +1160,17 @@ fn resolve_auto_instance(
         // bidirectional round-trip net yield (`hist_daily_bps`) descending,
         // breaking near-ties (`<= 1e-6`) by current `exec_net_bps` descending.
         let max_diff = inst.params.effective_max_price_diff_bps();
-        let mut best_exec: Option<(
-            f64,
-            f64,
-            usize,
-            String,
-            spread::SpreadState,
-            StrategyInstance,
-            spread::EvaluateDetail,
-            premium::RollingProfile,
-        )> = None;
+        struct BestExecCandidate {
+            hist_daily_bps: f64,
+            exec_net_bps: f64,
+            idx: usize,
+            skey: String,
+            state: spread::SpreadState,
+            inst: StrategyInstance,
+            detail: spread::EvaluateDetail,
+            prof: premium::RollingProfile,
+        }
+        let mut best_exec: Option<BestExecCandidate> = None;
         let mut best_idle: Option<(f64, usize, StrategyInstance)> = None;
         let mut ready_count: usize = 0;
 
@@ -1282,32 +1283,40 @@ fn resolve_auto_instance(
             }
             let is_better = match &best_exec {
                 None => true,
-                Some((b_hist, b_exec, b_idx, _, _, _, _, _)) => {
-                    if prof.hist_daily_bps > *b_hist + 1e-6 {
+                Some(b) => {
+                    if prof.hist_daily_bps > b.hist_daily_bps + 1e-6 {
                         true
-                    } else if (prof.hist_daily_bps - *b_hist).abs() <= 1e-6 {
-                        detail.exec_net_bps > *b_exec + 1e-6
-                            || ((detail.exec_net_bps - *b_exec).abs() <= 1e-6 && idx < *b_idx)
+                    } else if (prof.hist_daily_bps - b.hist_daily_bps).abs() <= 1e-6 {
+                        detail.exec_net_bps > b.exec_net_bps + 1e-6
+                            || ((detail.exec_net_bps - b.exec_net_bps).abs() <= 1e-6 && idx < b.idx)
                     } else {
                         false
                     }
                 }
             };
             if is_better {
-                best_exec = Some((
-                    prof.hist_daily_bps,
-                    detail.exec_net_bps,
+                best_exec = Some(BestExecCandidate {
+                    hist_daily_bps: prof.hist_daily_bps,
+                    exec_net_bps: detail.exec_net_bps,
                     idx,
                     skey,
-                    st_probe,
-                    candidate_inst,
+                    state: st_probe,
+                    inst: candidate_inst,
                     detail,
                     prof,
-                ));
+                });
             }
         }
 
-        if let Some((_, _, _, win_skey, win_state_cleared, sel, detail, prof)) = best_exec {
+        if let Some(BestExecCandidate {
+            skey: win_skey,
+            state: win_state_cleared,
+            inst: sel,
+            detail,
+            prof,
+            ..
+        }) = best_exec
+        {
             {
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(win_skey, win_state_cleared);
