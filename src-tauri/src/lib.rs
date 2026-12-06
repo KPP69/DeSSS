@@ -19,6 +19,8 @@ mod core_props;
 mod v4_props;
 #[cfg(test)]
 mod v5_props;
+#[cfg(test)]
+mod v6_props;
 
 use std::sync::Arc;
 use std::time::Duration;

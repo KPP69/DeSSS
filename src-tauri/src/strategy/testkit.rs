@@ -45,6 +45,7 @@ pub struct FakeStrategyAdapter {
     /// oid would make a close look like a replay of the entry.
     /// Real oids are unique per order; the fake is too.
     next_oid: Mutex<u64>,
+    pub rest_positions: Mutex<Option<Result<Vec<LivePosition>, String>>>,
 }
 
 impl FakeStrategyAdapter {
@@ -58,6 +59,7 @@ impl FakeStrategyAdapter {
             fill_fraction: Mutex::new(HashMap::new()),
             ioc_miss_canceled: std::sync::atomic::AtomicBool::new(false),
             next_oid: Mutex::new(1001),
+            rest_positions: Mutex::new(None),
         }
     }
 
@@ -271,6 +273,14 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             crate::core::error::UNKNOWN_OID.to_string(),
         ))
     }
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<LivePosition>>, String> {
+        match self.rest_positions.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(Ok(pos)) => Ok(Some(pos)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
 }
 
 /// A temp SQLite db for the strategy store tests (its own temp

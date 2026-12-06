@@ -39,7 +39,7 @@ use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 
 /// Milliseconds without a frame after which a streamed book counts as
 /// stale (the Data page then shows the 2s REST values instead).
-pub const STREAM_STALE_MS: i64 = 5_000;
+pub const STREAM_STALE_MS: i64 = 10_000;
 
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);
@@ -683,8 +683,9 @@ impl RealtimeEngine {
                         "warn",
                         "行情",
                         format!(
-                            "[公共 WS] {} 复用流断开：{err}，{}s 后重连",
+                            "[公共WS] {} [断线] {}，{}s 后重连",
                             crate::core::util::exchange_label(&exchange_id),
+                            crate::core::util::sanitize_error(&err),
                             wait.as_secs()
                         ),
                     );
@@ -821,10 +822,10 @@ impl RealtimeEngine {
         // - App-level JSON ping every 50s for Lighter (`{"type":"ping"}`) and
         //   Hyperliquid (`{"method":"ping"}`) per official docs (<2 min rule).
         // - Pending Lighter market_id retry every 2s until catalog loads.
-        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
         let mut ws_ping = tokio::time::interval(Duration::from_secs(5));
         ws_ping.tick().await;
-        let mut app_ping = tokio::time::interval(Duration::from_secs(50));
+        let mut app_ping = tokio::time::interval(Duration::from_secs(10));
         app_ping.tick().await;
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
@@ -834,7 +835,7 @@ impl RealtimeEngine {
             tokio::select! {
                 _ = ws_ping.tick() => {
                     if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                        return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
+                        return Err(("公共行情流 20 秒无收包（半开连接），主动重连".to_string(), false));
                     }
                     if write.send(Message::Ping(Default::default())).await.is_err() {
                         return Err(("心跳发送失败".to_string(), false));

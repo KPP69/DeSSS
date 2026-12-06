@@ -32,7 +32,9 @@ pub mod runner;
 mod sim_props;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub mod instant_engine;
 pub mod spread;
+pub mod spread_engine;
 
 /// One leg of a spread: which account, on which exchange, which
 /// symbol. The two legs carry their own account ids — Hyperliquid
@@ -263,7 +265,10 @@ pub struct StrategyStats {
     pub last_skip: Option<String>,
     pub profit_taken: bool,
     pub consecutive_failures: u32,
+    pub status_phase: Option<String>,
     pub status_note: Option<String>,
+    /// Last timestamp (ms) when `[监控中]` heartbeat log was emitted (60s cadence).
+    pub last_ready_log_ms: Option<i64>,
     /// Book timestamp of the last filled trade; the next round requires
     /// strictly newer books (`book.ts > last_trade_ts`).
     pub last_trade_ts: Option<i64>,
@@ -291,6 +296,7 @@ pub struct StrategyView {
     pub created_at: i64,
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub status_phase: String,
     pub status_note: Option<String>,
     pub orders_placed: usize,
 }
@@ -383,10 +389,10 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
             }
         }
     }
-    if p.upper_bps <= 0.0 {
+    if mode != "auto" && p.upper_bps <= 0.0 {
         return Err("upper_bps 必须大于 0".to_string());
     }
-    if p.lower_bps <= 0.0 {
+    if mode != "auto" && p.lower_bps <= 0.0 {
         return Err("lower_bps 必须大于 0".to_string());
     }
     if p.persist_sec < 0.0 {
@@ -802,6 +808,12 @@ pub fn list_strategy_views(
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
+                status_phase: if !s.enabled {
+                    "disabled".to_string()
+                } else {
+                    st.and_then(|x| x.status_phase.clone())
+                        .unwrap_or_else(|| "monitoring".to_string())
+                },
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
             }
@@ -1113,5 +1125,16 @@ mod tests {
         save_strategy(&db, &sync, testkit::input()).unwrap();
         let err = save_strategy(&db, &sync, testkit::instant_input()).unwrap_err();
         assert!(err.contains("标的冲突"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_mode_allows_zero_upper_and_lower_bands() {
+        let mut p = testkit::params();
+        p.upper_bps = 0.0;
+        p.lower_bps = 0.0;
+        p.leverage_a = 0.0;
+        p.leverage_b = 0.0;
+        assert!(validate_params(&p, "auto").is_ok());
+        assert!(validate_params(&p, "manual").is_err());
     }
 }

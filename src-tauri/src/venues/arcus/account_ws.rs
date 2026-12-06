@@ -6,6 +6,7 @@
 //! - REST polling drops to 60s reconciliation while healthy and falls back to
 //!   10s when degraded/disconnected.
 
+use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use crate::venues::common::{id_str, to_ms};
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Parse an Arcus WS `account` `contents` object into a `Snapshot`.
 /// Accepts both `accountEquity` (WS docs) and `equity` (REST shape).
@@ -144,7 +145,7 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 意外结束，{}s 后重连",
+                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{}s 后重连",
                             self.account_tag(),
                             wait.as_secs()
                         ),
@@ -154,8 +155,9 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 断开：{e}，{}s 后重连",
+                            "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
                             self.account_tag(),
+                            crate::core::util::sanitize_error(&e),
                             wait.as_secs()
                         ),
                     );
@@ -193,7 +195,7 @@ impl ArcusAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
+                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
@@ -294,11 +296,49 @@ impl ArcusAdapter {
     }
 
     fn on_account_frame(&self, contents: &Value, recv: Instant) {
-        let Some(snap) = parse_ws_account_contents(contents) else {
+        let Some(mut snap) = parse_ws_account_contents(contents) else {
             return;
         };
         self.note_ws_frame();
-        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+        {
+            let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let has_positions = contents
+                .get("positions")
+                .and_then(|v| v.as_object())
+                .is_some();
+            let is_snapshot = contents
+                .get("isSnapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !has_positions {
+                snap.positions = cur.positions.clone();
+            } else if !is_snapshot {
+                let mut merged = cur.positions.clone();
+                if let Some(map) = contents["positions"].as_object() {
+                    for p in map.values() {
+                        let sym = p["marketDisplayName"]
+                            .as_str()
+                            .or_else(|| p["market"].as_str())
+                            .unwrap_or("");
+                        if sym.is_empty() {
+                            continue;
+                        }
+                        if f64_from(&p["size"]).abs() == 0.0 {
+                            merged.retain(|x| x.symbol != sym);
+                        }
+                    }
+                }
+                for next in snap.positions {
+                    if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
+                        *slot = next;
+                    } else {
+                        merged.push(next);
+                    }
+                }
+                snap.positions = merged;
+            }
+            *cur = snap;
+        }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
         self.publish_live("ws");
@@ -391,51 +431,27 @@ impl ArcusAdapter {
         }
     }
 
-    fn mark_ws_disconnected(&self) {
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_disconnect();
-        }
-        self.set_ws_degraded("WS 已断开");
-    }
+}
 
-    fn set_ws_degraded(&self, reason: &str) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.degraded {
-            return;
-        }
-        st.degraded = true;
-        drop(st);
-        self.log(
-            "warn",
-            format!(
-                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_tag()
-            ),
-        );
-        self.publish_live("rest");
-    }
 
-    fn ws_health_tick(&self) {
-        let now = Instant::now();
-        let degraded_now = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
-        if degraded_now {
-            self.set_ws_degraded("WS 10 秒无帧");
-        } else {
-            self.touch_live_ts();
-        }
+impl crate::venues::common::AccountWsLifecycle for ArcusAdapter {
+    fn ws_state_lock(&self) -> &std::sync::Mutex<crate::venues::common::AccountWsState> {
+        &self.ws_state
     }
-
-    fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live.write() {
-            if let Some(entry) = map.get_mut(&self.account_id) {
-                entry.ts = now_ms();
-            }
-        }
+    fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
+        &self.live
+    }
+    fn ws_account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn ws_account_tag(&self) -> String {
+        self.account_tag()
+    }
+    fn ws_log(&self, level: &str, msg: String) {
+        self.log(level, msg);
+    }
+    fn ws_publish_live(&self, source: &'static str) {
+        self.publish_live(source);
     }
 }
 

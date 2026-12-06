@@ -332,6 +332,8 @@ export type StrategyInstance = {
 export type StrategyView = StrategyInstance & {
   lastEvalMs: number | null;
   lastError: string | null;
+  statusPhase?: string;
+  statusNote?: string | null;
   ordersPlaced: number;
 };
 

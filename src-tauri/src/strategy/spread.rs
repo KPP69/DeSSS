@@ -104,9 +104,18 @@ pub struct PlaceIntent {
     pub price: f64,
 }
 
+/// Full evaluation output including the volume-weighted post-fee executable
+/// net edge in bps for the aligned order quantity `intents[0].quantity`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluateDetail {
+    pub intents: Vec<PlaceIntent>,
+    pub exec_net_bps: f64,
+    pub exec_notional_usd: f64,
+}
+
 /// A book older than this is stale: the evaluator returns None and
 /// clears the armed state (spec 4a).
-pub const STALE_MS: i64 = 5_000;
+pub const STALE_MS: i64 = 10_000;
 
 
 
@@ -229,6 +238,32 @@ fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
     align_down(q, lcm).to_f64().unwrap_or(0.0)
 }
 
+/// Volume-weighted average execution price when sweeping `qty` across `levels`.
+fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    if !(qty > 0.0 && qty.is_finite()) {
+        return None;
+    }
+    let mut rem = qty;
+    let mut notional = 0.0;
+    let mut filled = 0.0;
+    for &(px, sz) in levels {
+        if rem <= 0.0 {
+            break;
+        }
+        let take = rem.min(sz.max(0.0));
+        if take > 0.0 {
+            notional += take * px;
+            filled += take;
+            rem -= take;
+        }
+    }
+    if filled > 0.0 {
+        Some(notional / filled)
+    } else {
+        None
+    }
+}
+
 /// Evaluate one spread instance. Returns the two leg intents
 /// `[A, B]` when a signal fires, else `None`.
 ///
@@ -257,6 +292,20 @@ pub fn evaluate(
     net_qty: f64,
     now_ms: i64,
 ) -> Option<Vec<PlaceIntent>> {
+    evaluate_detailed(a, b, spec_a, spec_b, p, st, net_qty, now_ms).map(|d| d.intents)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_detailed(
+    a: &BookSnapshot,
+    b: &BookSnapshot,
+    spec_a: &MarketSpec,
+    spec_b: &MarketSpec,
+    p: &SpreadParams,
+    st: &mut SpreadState,
+    net_qty: f64,
+    now_ms: i64,
+) -> Option<EvaluateDetail> {
     if now_ms - a.last_update_ms > STALE_MS || now_ms - b.last_update_ms > STALE_MS {
         st.clear();
         return None;
@@ -364,18 +413,11 @@ pub fn evaluate(
     if accum <= 0.0 {
         return None;
     }
-    let (buy_price, sell_price) = match dir {
-        Dir::SellA => (b.best_ask().unwrap(), a.best_bid().unwrap()),
-        Dir::BuyA => (a.best_ask().unwrap(), b.best_bid().unwrap()),
-    };
-    // Per-order notional cap (one pair) per leg: margin * leverage.
-    // price_a / price_b are the legs' own trade prices.
-    let (price_a, price_b) = match dir {
-        Dir::SellA => (sell_price, buy_price),
-        Dir::BuyA => (buy_price, sell_price),
-    };
-    let cap_a = p.per_order_notional(p.leverage_a) / price_a;
-    let cap_b = p.per_order_notional(p.leverage_b) / price_b;
+    // I-6: Price notional caps and min-notional checks off the actual deepest
+    // walked level (`worst_px_a` / `worst_px_b`) rather than L1 only, so
+    // multi-level sweeps can never exceed `margin * leverage`.
+    let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
+    let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
     let is_closing = !is_flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
@@ -385,30 +427,23 @@ pub fn evaluate(
         // venues like Lighter. Sub-step dust (< 1 step) is treated as flat
         // so it never crushes `align_qty` to 0.
         raw_qty = raw_qty.min(net_qty.abs());
+    } else if !is_closing && max_pos_usd > 0.0 {
+        // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
+        let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
+        let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
+        raw_qty = raw_qty.min(rem_a).min(rem_b);
     }
     let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {
         return None;
     }
     if let Some(min) = spec_a.min_notional {
-        let notional_a = qty
-            * if dir == Dir::SellA {
-                sell_price
-            } else {
-                buy_price
-            };
-        if notional_a < min {
+        if qty * worst_px_a < min {
             return None;
         }
     }
     if let Some(min) = spec_b.min_notional {
-        let notional_b = qty
-            * if dir == Dir::SellA {
-                buy_price
-            } else {
-                sell_price
-            };
-        if notional_b < min {
+        if qty * worst_px_b < min {
             return None;
         }
     }
@@ -451,7 +486,26 @@ pub fn evaluate(
             },
         ),
     };
-    Some(vec![intent_a, intent_b])
+    let (levels_a, levels_b) = match dir {
+        Dir::SellA => (&a.bids, &b.asks),
+        Dir::BuyA => (&a.asks, &b.bids),
+    };
+    let vwap_a = vwap_for_qty(levels_a, qty).unwrap_or(worst_px_a);
+    let vwap_b = vwap_for_qty(levels_b, qty).unwrap_or(worst_px_b);
+    let exec_net_bps = match dir {
+        Dir::SellA if vwap_b > 0.0 => {
+            ((vwap_a * (1.0 - fee_a)) / (vwap_b * (1.0 + fee_b)) - 1.0) * 10_000.0 - p.midline_bps
+        }
+        Dir::BuyA if vwap_a > 0.0 => {
+            ((vwap_b * (1.0 - fee_b)) / (vwap_a * (1.0 + fee_a)) - 1.0) * 10_000.0 + p.midline_bps
+        }
+        _ => 0.0,
+    };
+    Some(EvaluateDetail {
+        intents: vec![intent_a, intent_b],
+        exec_net_bps,
+        exec_notional_usd: qty * vwap_a,
+    })
 }
 
 #[cfg(test)]
@@ -653,7 +707,7 @@ mod tests {
         )
         .is_none());
         assert!(st.armed_side.is_some());
-        // B's book is 5.001s old: stale.
+        // B's book is STALE_MS + 1ms old: stale.
         let b_old = book(&[(89990.0, 1.0)], &[(90000.0, 1.0)], 1000);
         assert!(evaluate(
             &a,
@@ -663,7 +717,7 @@ mod tests {
             &p,
             &mut st,
             0.0,
-            6001
+            1000 + STALE_MS + 1
         )
         .is_none());
         assert!(st.armed_side.is_none());
@@ -935,5 +989,38 @@ mod tests {
         assert_eq!(intents[0].side, "buy");
         assert!((intents[0].quantity - 0.3413).abs() < 1e-9);
         assert!((intents[1].quantity - 0.3413).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluate_detailed_computes_vwap_net_bps_across_multiple_levels() {
+        let mut p = testkit::params();
+        p.midline_bps = 0.0;
+        p.upper_bps = 5.0;
+        p.lower_bps = 5.0;
+        p.fee_bps_a = 1.0;
+        p.fee_bps_b = 1.0;
+        p.persist_sec = 0.0;
+        p.take_fraction = 1.0;
+        p.margin_per_leg_usd = 10_000.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        // Leg A has 1.0 @ 100.20 (20 bps) and 1.0 @ 100.10 (10 bps); VWAP = 100.15 (15 bps)
+        // Minus 2 bps fees => ~13 bps net edge.
+        let a = book(&[(100.20, 1.0), (100.10, 1.0)], &[(100.25, 2.0)], 1000);
+        let b = book(&[(99.95, 2.0)], &[(100.00, 2.0)], 1000);
+        let spec = MarketSpec {
+            tick_size: 0.01,
+            step_size: 0.1,
+            min_notional: Some(10.0),
+        };
+        let mut st = SpreadState::default();
+        let detail = evaluate_detailed(&a, &b, &spec, &spec, &p, &mut st, 0.0, 1000)
+            .expect("should produce executable detail");
+        assert!((detail.intents[0].quantity - 2.0).abs() < 1e-6);
+        assert!(
+            detail.exec_net_bps > 12.0 && detail.exec_net_bps < 14.0,
+            "VWAP net bps should be ~13, got {}",
+            detail.exec_net_bps
+        );
     }
 }

@@ -35,6 +35,7 @@
 //! real-machine number on every (re)connect; see
 //! `on_clearinghouse_frame`.
 
+use crate::venues::common::AccountWsLifecycle;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -46,7 +47,7 @@ use super::rest::{merge_perp, merge_spot, parse_clearinghouse_state, SpotBalance
 use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::f64_from;
 use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT, WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
 
 /// Account-WS endpoint (same as the public market WS).
@@ -61,7 +62,7 @@ pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
 pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
 /// Application-level ping, mirroring the official SDK (every 50s).
-const PING_INTERVAL: Duration = Duration::from_secs(50);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Health tick: degradation check + `live.ts` touch while healthy.
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -79,87 +80,8 @@ pub(crate) struct WsLegs {
     pub(crate) open_io: Vec<Order>,
 }
 
-/// Per-connection session timestamps (N1). Replaced wholesale on every
-/// connect/disconnect so a previous dead socket's `last_frame` can never leak
-/// into a freshly dialed session.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SessionState {
-    /// When the current socket was dialed, for first-frame latency and zombie grace.
-    pub(crate) connected_at: Instant,
-    /// Last account data frame received (monotonic clock).
-    pub(crate) last_frame: Option<Instant>,
-    /// Dial → first position frame, logged once per connection.
-    pub(crate) first_frame_ms: Option<u128>,
-}
+pub(crate) type WsState = crate::venues::common::AccountWsState;
 
-/// Account-WS connection state. Starts degraded: before the first WS
-/// frame the account is REST-only, and the strategy must not open on
-/// REST-only data.
-pub(crate) struct WsState {
-    /// Active WS session (`None` while disconnected).
-    pub(crate) session: Option<SessionState>,
-    /// True while the account data is REST fallback.
-    pub(crate) degraded: bool,
-}
-
-impl Default for WsState {
-    fn default() -> Self {
-        Self {
-            session: None,
-            degraded: true,
-        }
-    }
-}
-
-impl WsState {
-    pub(crate) fn on_connect(&mut self, now: Instant) {
-        self.session = Some(SessionState {
-            connected_at: now,
-            last_frame: None,
-            first_frame_ms: None,
-        });
-    }
-
-    pub(crate) fn on_frame(&mut self, now: Instant) {
-        match &mut self.session {
-            Some(s) => s.last_frame = Some(now),
-            None => {
-                self.session = Some(SessionState {
-                    connected_at: now,
-                    last_frame: Some(now),
-                    first_frame_ms: None,
-                });
-            }
-        }
-    }
-
-    pub(crate) fn on_disconnect(&mut self) {
-        self.session = None;
-    }
-
-    /// Degraded at `now`: socket down, or no frame for 10s. Monotonic
-    /// clock only — wall-clock jumps never flip it. Pure, so tests can
-    /// drive it with constructed `Instant`s.
-    pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
-        let Some(s) = self.session else {
-            return true;
-        };
-        match s.last_frame {
-            Some(t) => now.saturating_duration_since(t) >= DEGRADED_AFTER,
-            None => true,
-        }
-    }
-
-    /// True when the socket has been silent for `>= SILENCE_DISCONNECT` (60s),
-    /// indicating a half-open / zombie connection that must be torn down.
-    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
-        let Some(s) = self.session else {
-            return false;
-        };
-        let anchor = s.last_frame.unwrap_or(s.connected_at);
-        now.saturating_duration_since(anchor) >= SILENCE_DISCONNECT
-    }
-}
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
 /// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
 pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
@@ -324,7 +246,7 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 意外结束，{}s 后重连",
+                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{}s 后重连",
                             self.account_tag(),
                             wait.as_secs()
                         ),
@@ -380,7 +302,7 @@ impl HyperliquidAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
+                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
@@ -658,63 +580,27 @@ impl HyperliquidAdapter {
         }
     }
 
-    /// Socket down: mark it and degrade at once (Phase 3.3 §8 — a
-    /// dead socket is degraded immediately, not after 10s).
-    fn mark_ws_disconnected(&self) {
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_disconnect();
-        }
-        self.set_ws_degraded("WS 已断开");
-    }
+}
 
-    /// Flip to degraded, logging + republishing exactly once per
-    /// transition. The republish carries source "rest" so the UI
-    /// shows the fallback line at once.
-    fn set_ws_degraded(&self, reason: &str) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.degraded {
-            return;
-        }
-        st.degraded = true;
-        drop(st);
-        self.log(
-            "warn",
-            format!(
-                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_tag()
-            ),
-        );
-        self.publish_live("rest");
-    }
 
-    /// 1s health tick: silence past 10s degrades; while healthy the
-    /// live timestamp is touched so the runner's 3s freshness rule
-    /// reads "the WS pipeline is alive" (the venue pushes every ~5s,
-    /// so a raw last-frame age would flap past 3s).
-    fn ws_health_tick(&self) {
-        let now = Instant::now();
-        let degraded_now = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
-        if degraded_now {
-            self.set_ws_degraded("WS 10 秒无帧");
-        } else {
-            self.touch_live_ts();
-        }
+impl crate::venues::common::AccountWsLifecycle for HyperliquidAdapter {
+    fn ws_state_lock(&self) -> &std::sync::Mutex<crate::venues::common::AccountWsState> {
+        &self.ws_state
     }
-
-    /// Refresh the backend live timestamp without a bus publish: the
-    /// runner reads it from the backend map, and the frontend never
-    /// uses `ts`.
-    fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live.write() {
-            if let Some(entry) = map.get_mut(&self.account_id) {
-                entry.ts = now_ms();
-            }
-        }
+    fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
+        &self.live
+    }
+    fn ws_account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn ws_account_tag(&self) -> String {
+        self.account_tag()
+    }
+    fn ws_log(&self, level: &str, msg: String) {
+        self.log(level, msg);
+    }
+    fn ws_publish_live(&self, source: &'static str) {
+        self.publish_live(source);
     }
 }
 
@@ -723,6 +609,7 @@ mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::types::OrderStatus;
+    use crate::core::util::now_ms;
     use crate::store::orders::OrderStore;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};

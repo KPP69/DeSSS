@@ -113,6 +113,9 @@ pub struct LighterAdapter {
     /// market id.
     symbols: Mutex<HashMap<u64, String>>,
     snapshot: Mutex<Snapshot>,
+    /// Flash-0 position stickiness: require 2 consecutive empty REST snapshots
+    /// before clearing a previously non-zero position list.
+    empty_pos_streak: Mutex<u8>,
     rest_ok: AtomicBool,
     last_error: Mutex<Option<String>>,
     last_rest_rtt: Mutex<Option<Duration>>,
@@ -175,6 +178,7 @@ impl LighterAdapter {
             running: Arc::new(AtomicBool::new(false)),
             symbols: Mutex::new(HashMap::new()),
             snapshot: Mutex::new(Snapshot::default()),
+            empty_pos_streak: Mutex::new(0),
             rest_ok: AtomicBool::new(false),
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),

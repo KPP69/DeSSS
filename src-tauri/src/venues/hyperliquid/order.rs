@@ -972,6 +972,10 @@ impl ExchangeAdapter for HyperliquidAdapter {
     fn wake_sync(&self) {
         self.wake.notify_one();
     }
+
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        self.fetch_account_state().await.map(|s| Some(s.positions))
+    }
 }
 
 #[cfg(test)]

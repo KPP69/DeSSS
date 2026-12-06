@@ -11,6 +11,7 @@
 //! - REST polling drops to 60s reconciliation while healthy and falls back to
 //!   10s when degraded/disconnected.
 
+use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -27,9 +28,92 @@ use crate::venues::common::{id_str, to_ms};
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
 /// WS protocol Ping every 25s (does not consume Lighter app rate limit).
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
 pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
+
+/// Merge a Lighter `account_all_positions` `positions` map/array into
+/// `existing`. Full `subscribed/` frames replace `existing`; incremental
+/// `update/` frames only upsert/remove the symbols explicitly carried in the
+/// frame (never wiping untouched positions on empty `{}` or other-market
+/// updates).
+pub(crate) fn merge_ws_positions(
+    existing: &mut Vec<LivePosition>,
+    positions_val: &Value,
+    symbol_for: &dyn Fn(u64) -> String,
+    is_snapshot: bool,
+) -> Option<f64> {
+    if is_snapshot {
+        let (positions, pnl) = parse_ws_positions(positions_val, symbol_for);
+        *existing = positions;
+        return pnl;
+    }
+    let entries: Vec<(Option<&str>, &Value)> = if let Some(map) = positions_val.as_object() {
+        map.iter().map(|(k, v)| (Some(k.as_str()), v)).collect()
+    } else if let Some(arr) = positions_val.as_array() {
+        arr.iter().map(|v| (None, v)).collect()
+    } else {
+        return Some(existing.iter().map(|p| p.unrealized_pnl).sum());
+    };
+    if entries.is_empty() {
+        return Some(existing.iter().map(|p| p.unrealized_pnl).sum());
+    }
+    for (key_opt, p) in entries {
+        let symbol = p["symbol"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                p.get("market_id")
+                    .or_else(|| p.get("market_index"))
+                    .and_then(|m| {
+                        m.as_u64()
+                            .or_else(|| m.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    })
+                    .or_else(|| key_opt.and_then(|k| k.parse::<u64>().ok()))
+                    .map(symbol_for)
+            })
+            .unwrap_or_default();
+        if symbol.is_empty() {
+            continue;
+        }
+        let qty_raw = f64_from(&p["position"]);
+        if qty_raw == 0.0 {
+            existing.retain(|pos| pos.symbol != symbol);
+            continue;
+        }
+        let sign = p["sign"]
+            .as_i64()
+            .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
+        let qty = qty_raw.abs();
+        let entry = f64_from(&p["avg_entry_price"]);
+        let value = f64_from(&p["position_value"]);
+        let mark = if qty > 0.0 && value != 0.0 {
+            value / qty
+        } else {
+            entry
+        };
+        let upnl = f64_from(&p["unrealized_pnl"]);
+        let next = LivePosition {
+            symbol: symbol.clone(),
+            side: if sign >= 0 {
+                "long".to_string()
+            } else {
+                "short".to_string()
+            },
+            qty,
+            entry_price: entry,
+            mark_price: mark,
+            unrealized_pnl: upnl,
+        };
+        if let Some(slot) = existing.iter_mut().find(|pos| pos.symbol == symbol) {
+            *slot = next;
+        } else {
+            existing.push(next);
+        }
+    }
+    Some(existing.iter().map(|p| p.unrealized_pnl).sum())
+}
 
 /// Parse a `user_stats` frame (`subscribed/user_stats` or `update/user_stats`)
 /// into `(equity, available)`.
@@ -178,8 +262,9 @@ impl LighterAdapter {
             self.log(
                 "warn",
                 format!(
-                    "[私有 WS] {} 断开：{reason}，{}s 后重连",
+                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
                     self.account_tag(),
+                    crate::core::util::sanitize_error(&reason),
                     wait.as_secs()
                 ),
             );
@@ -216,7 +301,7 @@ impl LighterAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有 WS] {} 已重连（第 {attempt} 次）", self.account_tag()),
+                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
@@ -314,7 +399,8 @@ impl LighterAdapter {
                 self.on_user_stats_frame(&v);
             }
             "subscribed/account_all_positions" | "update/account_all_positions" => {
-                self.on_positions_frame(&v, Instant::now());
+                let is_snap = msg_type.starts_with("subscribed/");
+                self.on_positions_frame(&v, Instant::now(), is_snap);
             }
             "subscribed/account_all_orders" | "update/account_all_orders" => {
                 let is_snap = msg_type.starts_with("subscribed/");
@@ -349,15 +435,19 @@ impl LighterAdapter {
         self.publish_live("ws");
     }
 
-    fn on_positions_frame(&self, v: &Value, recv: Instant) {
+    fn on_positions_frame(&self, v: &Value, recv: Instant, is_snapshot: bool) {
         let Some(pos_val) = v.get("positions") else {
             return;
         };
-        let (positions, pnl) = parse_ws_positions(pos_val, &|id| self.symbol_for(id));
         self.note_ws_frame();
         {
             let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.positions = positions;
+            let pnl = merge_ws_positions(
+                &mut snap.positions,
+                pos_val,
+                &|id| self.symbol_for(id),
+                is_snapshot,
+            );
             snap.pnl = pnl;
         }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -485,51 +575,27 @@ impl LighterAdapter {
         }
     }
 
-    fn mark_ws_disconnected(&self) {
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_disconnect();
-        }
-        self.set_ws_degraded("WS 已断开");
-    }
+}
 
-    fn set_ws_degraded(&self, reason: &str) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.degraded {
-            return;
-        }
-        st.degraded = true;
-        drop(st);
-        self.log(
-            "warn",
-            format!(
-                "[私有 WS] {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_tag()
-            ),
-        );
-        self.publish_live("rest");
-    }
 
-    fn ws_health_tick(&self) {
-        let now = Instant::now();
-        let degraded_now = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
-        if degraded_now {
-            self.set_ws_degraded("WS 45 秒无帧");
-        } else {
-            self.touch_live_ts();
-        }
+impl crate::venues::common::AccountWsLifecycle for LighterAdapter {
+    fn ws_state_lock(&self) -> &std::sync::Mutex<crate::venues::common::AccountWsState> {
+        &self.ws_state
     }
-
-    fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live.write() {
-            if let Some(entry) = map.get_mut(&self.account_id) {
-                entry.ts = now_ms();
-            }
-        }
+    fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
+        &self.live
+    }
+    fn ws_account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn ws_account_tag(&self) -> String {
+        self.account_tag()
+    }
+    fn ws_log(&self, level: &str, msg: String) {
+        self.log(level, msg);
+    }
+    fn ws_publish_live(&self, source: &'static str) {
+        self.publish_live(source);
     }
 }
 
@@ -584,5 +650,45 @@ mod tests {
         assert_eq!(positions[0].side, "long");
         assert!((positions[0].mark_price - 61000.0).abs() < 1e-6);
         assert_eq!(pnl, Some(250.0));
+    }
+
+    #[test]
+    fn merge_ws_positions_preserves_untouched_symbols_on_incremental_update() {
+        let mut existing = vec![LivePosition {
+            symbol: "SOXL".into(),
+            side: "short".into(),
+            qty: 4.46,
+            entry_price: 36.10,
+            mark_price: 36.05,
+            unrealized_pnl: 0.22,
+        }];
+        let sym_fn = |id: u64| match id {
+            1 => "BTC".to_string(),
+            2 => "SOXL".to_string(),
+            _ => format!("M{id}"),
+        };
+        merge_ws_positions(&mut existing, &serde_json::json!({}), &sym_fn, false);
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].symbol, "SOXL");
+
+        let other = serde_json::json!({
+            "1": {
+                "market_id": 1,
+                "position": "0.1",
+                "sign": 1,
+                "avg_entry_price": "90000",
+                "position_value": "9100",
+                "unrealized_pnl": "100"
+            }
+        });
+        merge_ws_positions(&mut existing, &other, &sym_fn, false);
+        assert_eq!(existing.len(), 2);
+        assert!(existing.iter().any(|p| p.symbol == "SOXL" && (p.qty - 4.46).abs() < 1e-9));
+        assert!(existing.iter().any(|p| p.symbol == "BTC" && (p.qty - 0.1).abs() < 1e-9));
+
+        let close_soxl = serde_json::json!({ "2": { "market_id": 2, "position": "0" } });
+        merge_ws_positions(&mut existing, &close_soxl, &sym_fn, false);
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].symbol, "BTC");
     }
 }

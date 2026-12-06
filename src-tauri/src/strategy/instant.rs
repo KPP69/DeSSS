@@ -76,6 +76,15 @@ pub enum InstantDir {
     Short,
 }
 
+/// Full instant-spread evaluation result including the volume-weighted
+/// post-fee net edge (bps) across the hedge-leg depth needed for `size_base`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstantEvalDetail {
+    pub dir: InstantDir,
+    pub maker_price: f64,
+    pub exec_net_bps: f64,
+}
+
 /// The signal, in bps net of fees, computed on the maker price
 /// (not the same-side best bid/ask): long buys at ask − tick, short
 /// sells at bid + tick — one tick inside the counterparty price, so
@@ -94,6 +103,31 @@ pub fn evaluate(
 /// Evaluate an instant maker-hedge opportunity using the actual order size
 /// `effective_size_base` (derived from `margin_per_leg_usd * leverage / px`
 /// when `p.size_base == 0.0`) so depth checks are never bypassed (N8).
+fn vwap_hedge(levels: &[(f64, f64)], target: f64, fallback: f64) -> f64 {
+    if !(target > 0.0 && target.is_finite()) {
+        return fallback;
+    }
+    let mut rem = target;
+    let mut notional = 0.0;
+    let mut filled = 0.0;
+    for &(px, q) in levels {
+        if rem <= 0.0 {
+            break;
+        }
+        let take = rem.min(q.max(0.0));
+        if take > 0.0 {
+            notional += take * px;
+            filled += take;
+            rem -= take;
+        }
+    }
+    if filled > 0.0 {
+        notional / filled
+    } else {
+        fallback
+    }
+}
+
 pub fn evaluate_with_size(
     maker: &BookSnapshot,
     market: &BookSnapshot,
@@ -101,6 +135,17 @@ pub fn evaluate_with_size(
     p: &InstantParams,
     effective_size_base: f64,
 ) -> Option<(InstantDir, f64)> {
+    evaluate_with_size_detailed(maker, market, tick, p, effective_size_base)
+        .map(|d| (d.dir, d.maker_price))
+}
+
+pub fn evaluate_with_size_detailed(
+    maker: &BookSnapshot,
+    market: &BookSnapshot,
+    tick: f64,
+    p: &InstantParams,
+    effective_size_base: f64,
+) -> Option<InstantEvalDetail> {
     let min_depth = if effective_size_base > 0.0 {
         effective_size_base
     } else {
@@ -138,7 +183,13 @@ pub fn evaluate_with_size(
                 .map(|&(_, q)| q)
                 .sum();
             if min_depth <= 0.0 || crossable >= min_depth {
-                return Some((InstantDir::Long, long_px));
+                let hedge_vwap = vwap_hedge(&market.bids, min_depth, market_bid);
+                let exec_net_bps = (hedge_vwap - long_px) / mid * 10_000.0 - fees;
+                return Some(InstantEvalDetail {
+                    dir: InstantDir::Long,
+                    maker_price: long_px,
+                    exec_net_bps,
+                });
             }
         }
     }
@@ -153,7 +204,13 @@ pub fn evaluate_with_size(
                 .map(|&(_, q)| q)
                 .sum();
             if min_depth <= 0.0 || crossable >= min_depth {
-                return Some((InstantDir::Short, short_px));
+                let hedge_vwap = vwap_hedge(&market.asks, min_depth, market_ask);
+                let exec_net_bps = (short_px - hedge_vwap) / mid * 10_000.0 - fees;
+                return Some(InstantEvalDetail {
+                    dir: InstantDir::Short,
+                    maker_price: short_px,
+                    exec_net_bps,
+                });
             }
         }
     }
@@ -286,6 +343,31 @@ mod tests {
         assert_eq!(
             evaluate(&maker_s, &book(9980.0, 9984.0), 1.0, &p),
             Some((InstantDir::Short, 9996.0))
+        );
+    }
+
+    #[test]
+    fn evaluate_with_size_detailed_computes_vwap_hedge_net_bps() {
+        let mut p = params();
+        p.size_base = 2.0;
+        p.enter_bps = 10.0;
+        p.fee_maker_bps = 0.0;
+        p.fee_taker_bps = 0.0;
+        // Maker ask=10000, tick=1 -> long_px = 9999.
+        // Market bids: 1.0 @ 10029 (+30 bps) + 1.0 @ 10019 (+20 bps) -> VWAP = 10024 (~25 bps).
+        let maker = book(9990.0, 10000.0);
+        let market = BookSnapshot {
+            bids: vec![(10029.0, 1.0), (10019.0, 1.0)],
+            asks: vec![(10035.0, 2.0)],
+            last_update_ms: 0,
+        };
+        let detail = evaluate_with_size_detailed(&maker, &market, 1.0, &p, 2.0)
+            .expect("should fire with 2.0 depth");
+        assert_eq!(detail.dir, InstantDir::Long);
+        assert!(
+            detail.exec_net_bps > 24.0 && detail.exec_net_bps < 26.0,
+            "VWAP hedge net bps should be ~25, got {}",
+            detail.exec_net_bps
         );
     }
 }

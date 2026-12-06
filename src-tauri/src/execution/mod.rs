@@ -264,7 +264,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             deps,
             "info",
             format!(
-                "{} {} {} 步长对齐：价格 {} → {}，数量 {} → {}",
+                "[对齐] {} {} {}：价 {} → {}，量 {} → {}",
                 deps.bus.account_tag_with_exchange(&intent.account_id, &exchange_id),
                 symbol,
                 if intent.side == "buy" { "买" } else { "卖" },
@@ -371,7 +371,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             .streams
             .is_stale(&(exchange_id.clone(), symbol.clone()))
     {
-        Some("行情已过期（超过 5 秒未更新），禁止下单".to_string())
+        Some("行情已过期（超过 10 秒未更新），禁止下单".to_string())
     } else if aligned_qty <= Decimal::ZERO || !is_aligned(aligned_qty, step) {
         Some(format!("数量 {aligned_qty} 未按步长 {step} 对齐"))
     } else if aligned_price <= Decimal::ZERO || !is_aligned(aligned_price, tick) {
@@ -424,7 +424,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "{transport} {} {} 下单成功：{} {} @ {}（{}，挂单中）",
+                            "{transport} {} {} [已挂单] {} {} @ {}（{}）",
                             deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
@@ -496,7 +496,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "{transport} {} {} 下单成交：{} {} @ {}（{}）",
+                            "{transport} {} {} [已成交] {} {} @ {}（{}）",
                             deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
@@ -566,6 +566,24 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             },
                         );
                     }
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "{transport} {} {} [部分成交] {} {}/{} @ {}（{}）",
+                            deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                            info.symbol,
+                            if info.side == "buy" { "买入" } else { "卖出" },
+                            info.filled_quantity,
+                            info.quantity,
+                            info.average_fill_price.or(info.price).unwrap_or(0.0),
+                            crate::core::util::short_id(if !info.order_id.is_empty() {
+                                info.order_id.as_str()
+                            } else {
+                                info.client_order_id.as_str()
+                            })
+                        ),
+                    );
                     Ok(info)
                 }
                 other => {
@@ -616,7 +634,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             deps,
                             "info",
                             format!(
-                                "{transport} {} {} 下单部分成交（余量已撤）：{} {} @ {}（{}）",
+                                "{transport} {} {} [部分成交已撤余量] {} {} @ {}（{}）",
                                 deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                                 info.symbol,
                                 if info.side == "buy" { "买入" } else { "卖出" },
@@ -635,7 +653,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             deps,
                             "info",
                             format!(
-                                "{transport} {} {} 下单未成交已撤：{} {}（{}）",
+                                "{transport} {} {} [未成交已撤] {} {}（{}）",
                                 deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                                 info.symbol,
                                 if info.side == "buy" { "买入" } else { "卖出" },
@@ -643,9 +661,35 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                                 crate::core::util::short_id(order_key)
                             ),
                         );
+                    } else if other == OrderStatus::Submitted {
+                        let order_key = if !order.order_id.is_empty() {
+                            order.order_id.as_str()
+                        } else {
+                            info.client_order_id.as_str()
+                        };
+                        log(
+                            deps,
+                            "info",
+                            format!(
+                                "{transport} {} {} [已受理] {} {} @ {}（{}，待对账）",
+                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                                info.symbol,
+                                if info.side == "buy" { "买入" } else { "卖出" },
+                                info.quantity,
+                                info.price.unwrap_or(0.0),
+                                crate::core::util::short_id(order_key)
+                            ),
+                        );
                     }
                     info.transition(other, now_ts).ok();
                     deps.orders.insert(info.clone());
+                    if other == OrderStatus::Submitted {
+                        let is_resting = matches!(
+                            intent.order_type.as_str(),
+                            "post_only" | "limit"
+                        );
+                        return Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await);
+                    }
                     Ok(info)
                 }
             }
@@ -661,13 +705,18 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} 下单结果未知（{msg}），订单 {} 已进入对账",
+                    "{transport} {} {} [结果未知] {}，立即对账（{}）",
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
+                    crate::core::util::sanitize_error(&msg),
                     crate::core::util::short_id(&info.client_order_id)
                 ),
             );
-            Ok(reconcile_order(deps, &adapter, &info).await)
+            let is_resting = matches!(
+                intent.order_type.as_str(),
+                "post_only" | "limit"
+            );
+            Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await)
         }
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
             // A definite exchange rejection.
@@ -679,7 +728,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} 下单被拒（{} {}）：{msg}",
+                    "{transport} {} {} [被拒] {} {}：{msg}",
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     if info.side == "buy" { "买入" } else { "卖出" },
@@ -781,6 +830,192 @@ fn apply_cum_fill_deduped(
     }
 }
 
+
+/// Pure settlement predicate for post-submit confirmation:
+/// - `ioc` / `market` orders settle only on a terminal status.
+/// - `post_only` / `limit` orders settle on `Open` OR any terminal status.
+pub fn order_is_settled(status: &OrderStatus, is_resting_order: bool) -> bool {
+    status.is_terminal() || (is_resting_order && *status == OrderStatus::Open)
+}
+
+/// Aggressive crossing price for `reduce_only` IOC flattening.
+pub fn aggressive_flatten_price(
+    book: Option<&crate::core::types::OrderBook>,
+    close_side: &str,
+    fallback_px: f64,
+    slippage_bps: f64,
+) -> f64 {
+    let slip = slippage_bps / 10_000.0;
+    if close_side == "buy" {
+        let base = book
+            .and_then(|b| b.asks.first().map(|l| l.0))
+            .unwrap_or(fallback_px);
+        base * (1.0 + slip)
+    } else {
+        let base = book
+            .and_then(|b| b.bids.first().map(|l| l.0))
+            .unwrap_or(fallback_px);
+        base * (1.0 - slip)
+    }
+}
+
+/// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
+/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps). Relies on
+/// `execution::place_order`'s built-in WS+REST short confirmation instead of
+/// duplicating order polling in upper layers.
+#[allow(clippy::too_many_arguments)]
+pub async fn flatten_leg_ladder(
+    exec: &ExecDeps,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    original_side: &str,
+    excess: f64,
+    fallback_px: f64,
+    origin: &str,
+    base_slippage_bps: f64,
+) -> Result<OrderInfo, String> {
+    let close_side = if original_side == "sell" { "buy" } else { "sell" };
+    let step_size = exec
+        .catalog
+        .get_exact(exchange_id, symbol)
+        .and_then(|i| i.step_size)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(0.0);
+    let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
+        base_slippage_bps.min(150.0)
+    } else {
+        20.0
+    };
+    let ladder = [
+        base,
+        (base * 2.5).min(150.0),
+        (base * 5.0).min(150.0),
+        150.0,
+    ];
+    let mut remaining = excess;
+    let mut last_order: Option<OrderInfo> = None;
+    let mut last_err: Option<String> = None;
+
+    for &slip_bps in &ladder {
+        if crate::core::precision::is_flat(remaining, step_size) {
+            break;
+        }
+        let latest_book = exec.bus.get_book(exchange_id, symbol);
+        let price = aggressive_flatten_price(latest_book.as_deref(), close_side, fallback_px, slip_bps);
+        match place_order(
+            exec,
+            PlaceIntent {
+                account_id: account_id.to_string(),
+                symbol: symbol.to_string(),
+                side: close_side.to_string(),
+                order_type: "ioc".to_string(),
+                quantity: remaining,
+                price,
+                reduce_only: true,
+                trigger_px: None,
+                tpsl: None,
+                is_market: None,
+                trigger_is_market: None,
+                origin: origin.to_string(),
+            },
+        )
+        .await
+        {
+            Ok(info) => {
+                if !info.status.is_terminal() {
+                    return Err(format!(
+                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                        slip_bps,
+                        info.status.label_zh(),
+                        crate::core::util::short_id(&info.client_order_id)
+                    ));
+                }
+                remaining = (remaining - info.filled_quantity).max(0.0);
+                last_order = Some(info);
+                if crate::core::precision::is_flat(remaining, step_size) {
+                    return Ok(last_order.unwrap());
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if crate::core::precision::is_flat(remaining, step_size) {
+        if let Some(info) = last_order {
+            return Ok(info);
+        }
+    }
+    Err(format!(
+        "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
+        last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
+    ))
+}
+
+/// Short active confirmation cadence after a non-terminal (`Submitted` /
+/// `Unresolved`) order placement (`0.3s → 0.5s → 0.8s → 1.2s`).
+async fn confirm_order_after_submit(
+    deps: &ExecDeps,
+    adapter: &Arc<dyn ExchangeAdapter>,
+    initial: OrderInfo,
+    is_resting_order: bool,
+) -> OrderInfo {
+    let cloid = initial.client_order_id.clone();
+    let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
+    if is_settled(&initial.status) {
+        return initial;
+    }
+
+    #[cfg(test)]
+    const DELAYS_MS: [u64; 4] = [20, 30, 40, 50];
+    #[cfg(not(test))]
+    const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
+
+    let notifier = deps.orders.notifier_for(&cloid);
+    let mut latest = initial;
+
+    for delay_ms in DELAYS_MS {
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Some(cur) = deps.orders.get(&cloid) {
+            latest = cur;
+            if is_settled(&latest.status) {
+                adapter.wake_sync();
+                return latest;
+            }
+        }
+
+        let woke_by_ws = tokio::select! {
+            _ = notified => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
+        };
+
+        if let Some(cur) = deps.orders.get(&cloid) {
+            latest = cur;
+            if is_settled(&latest.status) {
+                adapter.wake_sync();
+                return latest;
+            }
+        }
+
+        if woke_by_ws {
+            continue;
+        }
+
+        latest = reconcile_order(deps, adapter, &latest).await;
+        if is_settled(&latest.status) {
+            adapter.wake_sync();
+            return latest;
+        }
+    }
+    adapter.wake_sync();
+    latest
+}
+
 async fn reconcile_order(
     deps: &ExecDeps,
     adapter: &Arc<dyn ExchangeAdapter>,
@@ -852,13 +1087,28 @@ async fn reconcile_order(
                     deps,
                     "info",
                     format!(
-                        "[REST] {} {} 订单 {} 对账：成交 {}（均价 {}），状态 {}",
+                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
                         deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                         info.symbol,
-                        crate::core::util::short_id(&info.client_order_id),
+                        merged.status.label_zh(),
                         merged.filled_quantity,
-                        merged.average_fill_price.unwrap_or(0.0),
-                        merged.status.label_zh()
+                        merged.quantity,
+                        merged.average_fill_price.or(merged.price).unwrap_or(0.0),
+                        crate::core::util::short_id(&info.client_order_id),
+                    ),
+                );
+            } else if merged.status.is_terminal() && merged.status != info.status {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[REST] {} {} [对账完成] {} {}/{}（{}）",
+                        deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                        info.symbol,
+                        merged.status.label_zh(),
+                        merged.filled_quantity,
+                        merged.quantity,
+                        crate::core::util::short_id(&info.client_order_id),
                     ),
                 );
             }
@@ -1060,7 +1310,7 @@ async fn reconcile_unresolved(
         .filter(|o| {
             o.account_id == account_id
                 && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                && now - o.updated_at > 30_000
+                && now - o.updated_at > 3_000
         })
         .collect();
     for record in stale {
@@ -1104,6 +1354,20 @@ async fn reconcile_unresolved(
                         }
                     }
                 }
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
+                        deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
+                        record.symbol,
+                        merged.status.label_zh(),
+                        merged.filled_quantity,
+                        merged.quantity,
+                        merged.average_fill_price.or(merged.price).unwrap_or(0.0),
+                        crate::core::util::short_id(&record.client_order_id),
+                    ),
+                );
             }
             Ok(_) => {}
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
@@ -1113,6 +1377,16 @@ async fn reconcile_unresolved(
                     failed.error = Some("多次查询仍无此单，请人工核对".to_string());
                     deps.orders.insert(failed);
                     deps.orders.clear_unknown_oid(&record.client_order_id);
+                    log(
+                        deps,
+                        "warn",
+                        format!(
+                            "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
+                            deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
+                            record.symbol,
+                            crate::core::util::short_id(&record.client_order_id),
+                        ),
+                    );
                 }
             }
             Err(_) => {}

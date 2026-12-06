@@ -176,6 +176,27 @@ export default function StrategyEditor({
     </div>
   );
 
+  const renderReadonlyBadge = (
+    label: string,
+    unit: string | undefined,
+    hint: string,
+    badge: string,
+    tone: "info" | "neutral",
+  ) => (
+    <div className="flex flex-col justify-between">
+      <div>
+        <label className="block text-xs font-medium text-ds-text-1">
+          {label}
+          {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
+        </label>
+        <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
+      </div>
+      <div className="flex items-center h-8">
+        <Badge tone={tone} size="md">{badge}</Badge>
+      </div>
+    </div>
+  );
+
   return (
     <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card">
       {/* Header: strategy kind + manual/auto toggle + back to list */}
@@ -185,7 +206,7 @@ export default function StrategyEditor({
             {isInstant ? "即时价差套利" : "价差均值回归"}
           </div>
           <SegmentedControl
-            ariaLabel="选币模式"
+            ariaLabel="选标的模式"
             options={[
               { value: "manual", label: "手动" },
               { value: "auto", label: "自动" },
@@ -341,19 +362,7 @@ export default function StrategyEditor({
               "默认 10",
             )}
             {draft.mode === "auto" ? (
-              <div className="flex flex-col justify-between">
-                <div>
-                  <label className="block text-xs font-medium text-ds-text-1">
-                    两腿杠杆<span className="text-ds-text-3 font-normal ml-1">(x)</span>
-                  </label>
-                  <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                    自动同步两所共同最大杠杆
-                  </p>
-                </div>
-                <div className="flex items-center h-8">
-                  <Badge tone="info" size="md">自动匹配标的最大杠杆</Badge>
-                </div>
-              </div>
+              renderReadonlyBadge("两腿杠杆", "x", "自动同步两所共同最大杠杆", "自动匹配标的最大杠杆", "info")
             ) : (
               renderField(
                 "leverage",
@@ -386,28 +395,39 @@ export default function StrategyEditor({
                   "默认3，0关闭",
                   true,
                 )}
+                {draft.mode === "auto" && (
+                  <>
+                    {renderField(
+                      "autoPoolSize",
+                      "自动候选池上限",
+                      "自动模式同时监控的标的数量上限（1–100）",
+                      draft.params.autoPoolSize ?? "",
+                      (v) => setParam("autoPoolSize", v),
+                      "个",
+                      "默认 10",
+                      true,
+                    )}
+                    {renderField(
+                      "maxPriceDiffBps",
+                      "最大价差保护",
+                      "两所价差超此值拒绝开仓，防异常标的",
+                      draft.params.maxPriceDiffBps ?? "",
+                      (v) => setParam("maxPriceDiffBps", v),
+                      "bps",
+                      "默认 500",
+                    )}
+                  </>
+                )}
               </>
             ) : (
               <>
                 {draft.mode === "manual" ? (
-                  <div className="flex flex-col justify-between">
-                    <div>
-                      <label className="block text-xs font-medium text-ds-text-1">
-                        自动录制池上限<span className="text-ds-text-3 font-normal ml-1">(个)</span>
-                      </label>
-                      <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                        自动模式同时录制的币种上限（1–100）
-                      </p>
-                    </div>
-                    <div className="flex items-center h-8">
-                      <Badge tone="neutral" size="md">仅自动模式生效</Badge>
-                    </div>
-                  </div>
+                  renderReadonlyBadge("自动候选池上限", "个", "自动模式同时录制的标的数量上限（1–100）", "仅自动模式生效", "neutral")
                 ) : (
                   renderField(
                     "autoPoolSize",
-                    "自动录制池上限",
-                    "自动模式同时录制的币种上限（1–100）",
+                    "自动候选池上限",
+                    "自动模式同时录制的标的数量上限（1–100）",
                     draft.params.autoPoolSize ?? "",
                     (v) => setParam("autoPoolSize", v),
                     "个",
@@ -418,7 +438,7 @@ export default function StrategyEditor({
                 {renderField(
                   "maxPriceDiffBps",
                   "最大价差保护",
-                  "两所价差超此值拒绝开仓，防异常币",
+                  "两所价差超此值拒绝开仓，防异常标的",
                   draft.params.maxPriceDiffBps ?? "",
                   (v) => setParam("maxPriceDiffBps", v),
                   "bps",
@@ -513,38 +533,34 @@ export default function StrategyEditor({
             </div>
           ) : (
             <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
-              {renderField(
-                "upperBps",
-                "上轨",
-                "价差高于中线此值，卖 A 买 B",
-                draft.params.upperBps,
-                (v) => setParam("upperBps", v),
-                "bps",
-                "默认 10",
-              )}
-              {renderField(
-                "lowerBps",
-                "下轨",
-                "价差低于中线此值，买 A 卖 B",
-                draft.params.lowerBps,
-                (v) => setParam("lowerBps", v),
-                "bps",
-                "默认 10",
+              {draft.mode === "auto" ? (
+                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+              ) : (
+                renderField(
+                  "upperBps",
+                  "上轨",
+                  "价差高于中线此值，卖 A 买 B",
+                  draft.params.upperBps,
+                  (v) => setParam("upperBps", v),
+                  "bps",
+                  "默认 10",
+                )
               )}
               {draft.mode === "auto" ? (
-                <div className="flex flex-col justify-between">
-                  <div>
-                    <label className="block text-xs font-medium text-ds-text-1">
-                      中线<span className="text-ds-text-3 font-normal ml-1">(bps)</span>
-                    </label>
-                    <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">
-                      按 24h 滚动价差自动计算
-                    </p>
-                  </div>
-                  <div className="flex items-center h-8">
-                    <Badge tone="info" size="md">自动按 24h 价差计算</Badge>
-                  </div>
-                </div>
+                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+              ) : (
+                renderField(
+                  "lowerBps",
+                  "下轨",
+                  "价差低于中线此值，买 A 卖 B",
+                  draft.params.lowerBps,
+                  (v) => setParam("lowerBps", v),
+                  "bps",
+                  "默认 10",
+                )
+              )}
+              {draft.mode === "auto" ? (
+                renderReadonlyBadge("中线", "bps", "按 24h 滚动价差自动计算", "自动按 24h 价差计算", "info")
               ) : (
                 renderField(
                   "midlineBps",

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, Switch, SymbolLabel, Tooltip } from "../ui";
+import { Badge, Button, ConfirmDialog, DataTable, Switch, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtClock } from "../../lib/format";
@@ -11,20 +11,24 @@ const KIND_NAMES: Record<string, string> = {
 };
 const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 
-function legCell(
+function legRow(
+  tag: "A" | "B",
   leg: LegRef,
-  mode: "manual" | "auto" | undefined,
   names: Record<string, string>,
   accounts: { id: string; label: string }[],
 ) {
   const account = accounts.find((a) => a.id === leg.accountId);
   return (
-    <div className="min-w-0">
-      <div className="flex items-baseline gap-1.5 truncate">
-        <span className="truncate">{names[leg.exchangeId] ?? leg.exchangeId}</span>
-        {mode !== "auto" && <SymbolLabel symbol={leg.symbol} exchangeId={leg.exchangeId} />}
-      </div>
-      <div className="text-ds-text-2 text-xs truncate">{account?.label ?? leg.accountId}</div>
+    <div className="flex items-center gap-1.5 min-w-0">
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border border-ds-line bg-ds-hover text-[10px] font-semibold num text-ds-text-2">
+        {tag}
+      </span>
+      <span className="font-medium text-ds-text-1 whitespace-nowrap">
+        {names[leg.exchangeId] ?? leg.exchangeId}
+      </span>
+      <span className="text-xs text-ds-text-2 truncate">
+        {account?.label ?? leg.accountId}
+      </span>
     </div>
   );
 }
@@ -43,6 +47,31 @@ type StrategyListProps = {
   names: Record<string, string>;
   accounts: AccountView[];
 };
+
+function phaseMeta(v: StrategyView): {
+  label: string;
+  tone: "neutral" | "info" | "up" | "warn" | "down";
+} {
+  if (!v.enabled) return { label: "已停用", tone: "neutral" };
+  switch (v.statusPhase) {
+    case "recording":
+      return { label: "录制中", tone: "info" };
+    case "monitoring":
+      return { label: "监控中", tone: "info" };
+    case "holding":
+      return { label: "持仓中", tone: "up" };
+    case "trading":
+      return { label: "交易中", tone: "up" };
+    case "reconciling":
+      return { label: "对账中", tone: "warn" };
+    case "paused":
+      return { label: "暂停", tone: "warn" };
+    case "rescuing":
+      return { label: "风控补平", tone: "down" };
+    default:
+      return { label: "运行中", tone: "info" };
+  }
+}
 
 export default function StrategyList({
   data,
@@ -82,75 +111,128 @@ export default function StrategyList({
   return (
     <>
       <DataTable
-        headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
+        headers={["启用", "状态", "双腿通道", "策略与标的", "执行", "操作"]}
         minWidth={860}
-        colWidths={["6%", "15%", "15%", "22%", "9%", "11%", "7%", "15%"]}
-        colAligns={["left", "left", "left", "left", "right", "left", "right", "right"]}
-        rows={instances.map((v) => [
-          <Switch
-            key="sw"
-            checked={v.enabled}
-            disabled={togglingId === v.id}
-            label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
-            onChange={(next) => {
-              if (next) void onToggle(v, true);
-              else setPendingDisable(v);
-            }}
-          />,
-          legCell(v.legA, v.mode, names, accounts),
-          legCell(v.legB, v.mode, names, accounts),
-          <div key="sum" className="space-y-0.5">
-            <div className="flex items-center justify-start gap-1 flex-wrap">
-              <Badge tone="neutral">{kindName(v.kind)}</Badge>
-              {v.mode === "auto" && (
-                <Badge tone="info">
-                  {v.activeSymbol ? `自动 · ${displaySymbol(v.activeSymbol)}` : "自动选标的"}
-                </Badge>
+        colWidths={[56, "21%", "18%", "27%", "11%", "17%"]}
+        rows={instances.map((v) => {
+          const pm = phaseMeta(v);
+          const isAuto = v.mode === "auto";
+          const poolSize = v.params.autoPoolSize ?? 10;
+          const symbolLabel = isAuto
+            ? v.activeSymbol
+              ? displaySymbol(v.activeSymbol)
+              : `${poolSize} 标的池`
+            : displaySymbol(v.legA.symbol);
+          const isLockedSymbol = !isAuto || Boolean(v.activeSymbol);
+
+          const levText = isAuto
+            ? "自动杠杆"
+            : v.params.leverageA === v.params.leverageB
+              ? `${v.params.leverageA}x`
+              : `${v.params.leverageA}x/${v.params.leverageB}x`;
+          const ruleText =
+            v.kind === "spread_instant" && v.instantParams
+              ? `门槛 ${v.instantParams.enterBps} bps`
+              : isAuto
+                ? "自动 24h 中轴 / p90 轨"
+                : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`;
+          const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
+
+          const subError = v.lastError;
+          const subNote = v.enabled ? v.statusNote : null;
+          const dimCls = v.enabled ? "" : "opacity-60";
+
+          return [
+            <Switch
+              key="sw"
+              checked={v.enabled}
+              disabled={togglingId === v.id}
+              label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
+              onChange={(next) => {
+                if (next) void onToggle(v, true);
+                else setPendingDisable(v);
+              }}
+            />,
+            <div key="st" className={`space-y-1 min-w-0 ${dimCls}`}>
+              <Badge tone={pm.tone}>{pm.label}</Badge>
+              {subError ? (
+                <Tooltip content={subError}>
+                  <span className="block truncate text-xs text-ds-down">{subError}</span>
+                </Tooltip>
+              ) : subNote ? (
+                <Tooltip content={subNote}>
+                  <span className="block truncate text-xs text-ds-text-2">{subNote}</span>
+                </Tooltip>
+              ) : null}
+            </div>,
+            <div key="legs" className={`space-y-1 min-w-0 ${dimCls}`}>
+              {legRow("A", v.legA, names, accounts)}
+              {legRow("B", v.legB, names, accounts)}
+            </div>,
+            <div key="param" className={`space-y-1 min-w-0 ${dimCls}`}>
+              <div className="flex items-center gap-1.5 whitespace-nowrap min-w-0">
+                <span className="text-[13px] font-semibold text-ds-text-1">
+                  {kindName(v.kind)}
+                </span>
+                <Badge tone={isAuto ? "info" : "neutral"}>{isAuto ? "自动" : "手动"}</Badge>
+                <span
+                  className={
+                    isLockedSymbol
+                      ? "num text-xs font-semibold text-ds-brand truncate"
+                      : "text-xs font-medium text-ds-text-2 truncate"
+                  }
+                >
+                  {symbolLabel}
+                </span>
+                {v.recordOnly && <Badge tone="warn">试运行</Badge>}
+              </div>
+              <Tooltip content={fullParamText}>
+                <div className="truncate text-xs text-ds-text-2 num">
+                  <span className="font-medium text-ds-text-1">${v.params.marginPerLegUsd}</span>
+                  <span className="mx-1 text-ds-text-3">·</span>
+                  <span className={isAuto ? "" : "font-medium text-ds-text-1"}>{levText}</span>
+                  <span className="mx-1 text-ds-text-3">·</span>
+                  <span>{ruleText}</span>
+                </div>
+              </Tooltip>
+            </div>,
+            <div key="exec" className={`space-y-0.5 min-w-0 ${dimCls}`}>
+              <div
+                className={`num text-[13px] ${
+                  v.ordersPlaced > 0 ? "font-semibold text-ds-text-1" : "text-ds-text-3"
+                }`}
+              >
+                {v.ordersPlaced}
+              </div>
+              <div className="num text-[11px] text-ds-text-3 whitespace-nowrap">
+                {fmtClock(v.lastEvalMs)}
+              </div>
+            </div>,
+            <span key="ops" className="flex items-center justify-start gap-1 whitespace-nowrap">
+              {v.kind !== "spread_instant" && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void onAnalyze(v)}
+                  disabled={analyzingId === v.id}
+                >
+                  分析
+                </Button>
               )}
-              {v.recordOnly && <Badge tone="warn">试运行</Badge>}
-            </div>
-            <div className="num text-xs text-ds-text-2 whitespace-nowrap">
-              {(() => {
-                const lev =
-                  v.params.leverageA === v.params.leverageB
-                    ? `${v.params.leverageA}x`
-                    : `${v.params.leverageA}x/${v.params.leverageB}x`;
-                return v.kind === "spread_instant" && v.instantParams
-                  ? `$${v.params.marginPerLegUsd} · ${lev} · 门槛 ${v.instantParams.enterBps} bps`
-                  : `$${v.params.marginPerLegUsd} · ${lev} · 中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps}`;
-              })()}
-            </div>
-          </div>,
-          <span key="ev" className="num whitespace-nowrap">{fmtClock(v.lastEvalMs)}</span>,
-          v.lastError ? (
-            <Tooltip key="err" content={v.lastError}>
-              <span className="block truncate text-ds-down text-xs">
-                {v.lastError}
-              </span>
-            </Tooltip>
-          ) : (
-            <span className="text-ds-text-3">—</span>
-          ),
-          <span key="ord" className="num whitespace-nowrap">{v.ordersPlaced}</span>,
-          <span key="ops" className="flex items-center justify-end gap-1 whitespace-nowrap">
-            {v.kind !== "spread_instant" && (
+              <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
+                编辑
+              </Button>
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => void onAnalyze(v)}
-                disabled={analyzingId === v.id}
+                className="text-ds-down/80 hover:text-ds-down hover:bg-ds-down/10"
+                onClick={() => setPendingDelete(v)}
               >
-                分析
+                删除
               </Button>
-            )}
-            <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
-              编辑
-            </Button>
-            <Button size="sm" variant="danger" onClick={() => setPendingDelete(v)}>
-              删除
-            </Button>
-          </span>,
-        ])}
+            </span>,
+          ];
+        })}
       />
 
       <ConfirmDialog

@@ -45,7 +45,7 @@ export default function StrategyPage() {
         v.mode === "auto"
           ? v.activeSymbol
             ? displaySymbol(v.activeSymbol)
-            : "自动选币"
+            : "自动选标的"
           : `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
       openAnalyze({ id: v.id, legs, result });
     }
