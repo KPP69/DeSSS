@@ -45,6 +45,10 @@ pub struct MakerHedgeParams {
     pub hedge_protection_bps: f64,
     /// How long to wait for the maker fill before cancelling.
     pub fill_timeout: Duration,
+    /// H6: true when closing an existing position (passes `reduce_only` to both
+    /// maker and hedge orders so closing can never flip the position or fail on
+    /// zero idle isolated margin).
+    pub reduce_only: bool,
 }
 
 /// Where a run failed.
@@ -261,7 +265,7 @@ pub async fn place_maker_then_hedge(
             order_type: "post_only".to_string(),
             quantity: qty.to_f64().unwrap_or(0.0),
             price: params.maker_price.to_f64().unwrap_or(0.0),
-            reduce_only: false,
+            reduce_only: params.reduce_only,
             trigger_px: None,
             tpsl: None,
             is_market: None,
@@ -382,7 +386,7 @@ pub async fn place_maker_then_hedge(
             hedge_side,
             maker_filled,
             price,
-            false,
+            params.reduce_only,
             origin,
         )
         .await
@@ -421,7 +425,7 @@ pub async fn place_maker_then_hedge(
                 hedge_side,
                 remainder,
                 p,
-                false,
+                params.reduce_only,
                 origin,
             )
             .await
@@ -630,6 +634,7 @@ mod tests {
             maker_price: Decimal::new(91000, 0),
             hedge_protection_bps: 10.0,
             fill_timeout: Duration::from_millis(600),
+            reduce_only: false,
         }
     }
 

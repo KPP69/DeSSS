@@ -481,6 +481,17 @@ impl LighterAdapter {
             if let Some(arr) = list.as_array() {
                 for item in arr {
                     let mut info = self.parse_order_object(item, "");
+                    // H14: Lighter WS carries its 48-bit decimal `client_order_index`,
+                    // not DeSSS's 128-bit `0x...` `client_order_id`. Correlate back to
+                    // the tracked local record by `order_id` so WS updates update the
+                    // live strategy/manual order instead of spawning `"external"` dupes.
+                    if let Some(tracked) = (!info.order_id.is_empty())
+                        .then(|| self.orders.get_by_oid(&info.order_id))
+                        .flatten()
+                    {
+                        info.client_order_id = tracked.client_order_id;
+                        info.origin = tracked.origin;
+                    }
                     if info.origin.is_empty() {
                         info.origin = "external".to_string();
                     }

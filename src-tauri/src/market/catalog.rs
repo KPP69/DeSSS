@@ -187,6 +187,11 @@ pub struct MarketCatalog {
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Caps concurrent per-market enrichment requests (BBO / OI fills).
     enrich_sem: tokio::sync::Semaphore,
+    /// P3/P1: monotonic version bumped on every `self.data` mutation so
+    /// `rank_common_symbols` cache and `verify_coin` stay bit-for-bit fresh.
+    version: std::sync::atomic::AtomicU64,
+    /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
+    rank_cache: Mutex<HashMap<(String, String, u64), (u64, Arc<Vec<CommonSymbolRank>>)>>,
 }
 
 impl MarketCatalog {
@@ -205,7 +210,14 @@ impl MarketCatalog {
             last_success_at: Mutex::new(None),
             refresh_locks: Mutex::new(HashMap::new()),
             enrich_sem: tokio::sync::Semaphore::new(ENRICH_CONCURRENCY),
+            version: std::sync::atomic::AtomicU64::new(1),
+            rank_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic catalog version (bumps on every catalog / quote / BBO update).
+    pub fn catalog_version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The app's catalog: like [`MarketCatalog::new`] but with the
@@ -341,6 +353,8 @@ impl MarketCatalog {
                 data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
             }
         }
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if !added.is_empty() || !removed.is_empty() {
             tracing::info!(
                 "catalog venue={exchange_id} added=[{}] removed=[{}]",
@@ -543,6 +557,8 @@ impl MarketCatalog {
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = 0;
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         for u in updates {
             let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
                 continue;
@@ -835,6 +851,10 @@ impl MarketCatalog {
                 }
             }
         }
+        if changed {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         changed
     }
 
@@ -878,6 +898,14 @@ impl MarketCatalog {
             .map(|row| row.split().0)
     }
 
+    /// C9: O(1) latest catalog quote reference price (`mark_px -> mid_px -> index_px`).
+    pub fn get_quote_px(&self, exchange_id: &str, symbol: &str) -> Option<f64> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.get(&(exchange_id.to_string(), symbol.to_string()))
+            .and_then(|row| row.mark_px.or(row.mid_px).or(row.index_px))
+            .filter(|px| px.is_finite() && *px > 0.0)
+    }
+
     /// Match active instruments available on both `exchange_a` and `exchange_b`
     /// by normalized base symbol, compute cross-venue spread in bps, effective
     /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
@@ -918,6 +946,20 @@ impl MarketCatalog {
         _kind: &str,
         max_price_diff_bps: f64,
     ) -> Vec<CommonSymbolRank> {
+        // P3: version-keyed O(1) cache (invalidated on every catalog/quote write).
+        let ver = self.catalog_version();
+        let cache_key = (
+            exchange_a.to_string(),
+            exchange_b.to_string(),
+            max_price_diff_bps.to_bits(),
+        );
+        if let Ok(c) = self.rank_cache.lock() {
+            if let Some((cached_ver, rows)) = c.get(&cache_key) {
+                if *cached_ver == ver {
+                    return (**rows).clone();
+                }
+            }
+        }
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
         let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
@@ -1020,6 +1062,9 @@ impl MarketCatalog {
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
+        if let Ok(mut c) = self.rank_cache.lock() {
+            c.insert(cache_key, (ver, Arc::new(out.clone())));
+        }
         out
     }
 }

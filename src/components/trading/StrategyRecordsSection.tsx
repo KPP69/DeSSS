@@ -18,6 +18,7 @@ const REASON_LABEL: Record<string, string> = {
   profit_target: "收益目标",
   orphan_flatten: "孤腿平仓",
   manual: "手动平仓",
+  manual_strategy_close: "策略平仓",
 };
 
 function fmtDuration(openedAt: number, closedAt: number): string {

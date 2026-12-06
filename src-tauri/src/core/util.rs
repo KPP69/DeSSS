@@ -22,12 +22,18 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// A JSON number-or-numeric-string as f64; anything else reads as 0.
+/// A JSON number-or-numeric-string as f64; non-finite values ("NaN", "Infinity")
+/// and anything else read as 0.0 (H15).
 pub(crate) fn f64_from(v: &serde_json::Value) -> f64 {
-    match v {
-        serde_json::Value::String(s) => s.parse().unwrap_or(0.0),
+    let raw = match v {
+        serde_json::Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
         serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
         _ => 0.0,
+    };
+    if raw.is_finite() {
+        raw
+    } else {
+        0.0
     }
 }
 

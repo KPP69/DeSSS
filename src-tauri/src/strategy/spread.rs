@@ -225,7 +225,7 @@ fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
 
 /// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in
 /// `Decimal` (zero binary float drift such as `0.3 / 0.1 = 2.9999...`).
-fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
+pub(crate) fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
     let q = to_decimal(qty);
     let sa = to_decimal(step_a);
     let sb = to_decimal(step_b);

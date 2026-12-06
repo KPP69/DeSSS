@@ -367,9 +367,10 @@ proptest! {
                     let s = sum_delta.get(oid).copied().unwrap_or(0.0);
                     prop_assert!((s - m).abs() < 1e-9, "sum={s} vs max={m}");
                 }
+                // H2: `note_snapshot` clears per-fill IDs (`seen_ids`), but MUST
+                // preserve `applied_cum_fills` (`max_cum`/`sum_delta`) so partial fills
+                // spanning a snapshot never double-count pre-snapshot volume!
                 seen_ids.clear();
-                max_cum.clear();
-                sum_delta.clear();
                 continue;
             }
             let oid = format!("oid-{ord_idx}");
@@ -697,5 +698,25 @@ proptest! {
         rt.clear_exchange_state("lighter");
         prop_assert!(bus.get_book("lighter", &sym_b).is_none());
         prop_assert!(rt.last_update_at(&key_b).is_none());
+    }
+
+    /// H15: `core::util::f64_from` ALWAYS returns a finite number, rejecting
+    /// `"NaN"`, `"-NaN"`, `"Infinity"`, `"-Infinity"`, `"inf"` as `0.0`.
+    #[test]
+    fn p24_f64_from_always_finite(
+        raw in prop_oneof![
+            Just(serde_json::json!("NaN")),
+            Just(serde_json::json!("-NaN")),
+            Just(serde_json::json!("Infinity")),
+            Just(serde_json::json!("-Infinity")),
+            Just(serde_json::json!("inf")),
+            Just(serde_json::json!("-inf")),
+            Just(serde_json::Value::Null),
+            (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v)),
+            (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v.to_string())),
+        ],
+    ) {
+        let out = crate::core::util::f64_from(&raw);
+        prop_assert!(out.is_finite(), "f64_from({raw:?}) returned non-finite {out}");
     }
 }

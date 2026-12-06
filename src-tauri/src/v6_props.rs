@@ -525,4 +525,43 @@ proptest! {
         let sell2 = crate::execution::aggressive_flatten_price(Some(&book), "sell", bid, slip2);
         prop_assert!(sell1 <= bid && sell2 <= sell1);
     }
+
+    /// H12 (Batch 2): AsterDEX private WS `map_ws_order_status` must map all
+    /// terminal exchange statuses (`CANCELED`/`EXPIRED`/`EXPIRED_IN_MATCH`/`FILLED`/`REJECTED`)
+    /// to terminal `OrderStatus` even when `filled > 0.0`.
+    #[test]
+    fn prop_asterdex_ws_terminal_status_parity(
+        raw_status in prop_oneof![
+            Just("FILLED"),
+            Just("CANCELED"),
+            Just("EXPIRED"),
+            Just("EXPIRED_IN_MATCH"),
+            Just("REJECTED"),
+        ],
+        filled in 0.0f64..1000.0,
+    ) {
+        let st = crate::venues::asterdex::account_ws::map_ws_order_status(raw_status, filled);
+        prop_assert!(
+            st.is_terminal(),
+            "H12: AsterDEX WS {raw_status} with filled={filled} must be terminal, got {st:?}"
+        );
+    }
+
+    /// H5 (Batch 2): `spread::align_qty` (used by both `spread` and `spread_instant`)
+    /// produces exact Decimal multiples of BOTH `step_a` and `step_b` with zero float drift.
+    #[test]
+    fn prop_align_qty_decimal_aligned_both_legs(
+        raw in 0.001f64..500.0,
+        step_a in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+        step_b in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+    ) {
+        use crate::core::precision::{is_aligned, to_decimal};
+        let qty = crate::strategy::spread::align_qty(raw, step_a, step_b);
+        prop_assert!(qty <= raw + 1e-12);
+        if qty > 0.0 {
+            let qd = to_decimal(qty);
+            prop_assert!(is_aligned(qd, to_decimal(step_a)), "qty {qty} not aligned to step_a {step_a}");
+            prop_assert!(is_aligned(qd, to_decimal(step_b)), "qty {qty} not aligned to step_b {step_b}");
+        }
+    }
 }

@@ -44,12 +44,7 @@ pub(crate) fn fallback_px_for(
     {
         return px;
     }
-    if let Some(px) = exec
-        .catalog
-        .get_exact(exchange_id, sym)
-        .and_then(|r| r.mark_px.or(r.mid_px).or(r.index_px))
-        .filter(|px| px.is_finite() && *px > 0.0)
-    {
+    if let Some(px) = exec.catalog.get_quote_px(exchange_id, sym) {
         return px;
     }
     live.and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
@@ -204,9 +199,7 @@ pub async fn reconcile_pair_immediately(
             mark = deps
                 .exec
                 .catalog
-                .get_exact(exchange_id, sym)
-                .and_then(|r| r.mark_px.or(r.mid_px).or(r.index_px))
-                .filter(|px| px.is_finite() && *px > 0.0)
+                .get_quote_px(exchange_id, sym)
                 .unwrap_or(entry);
         }
         (net, mark)
@@ -425,22 +418,24 @@ async fn check_holding_orphan_with_delay(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            // H11: abort blind flatten (NaN-safe), but return `true` so the
+            // runner blocks new opening orders until REST confirms clean state.
+            return true;
         }
         Err(_) => {
             deps.exec.bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
     };
     let rest_pos_b = match res_b {
@@ -450,22 +445,22 @@ async fn check_holding_orphan_with_delay(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
         Err(_) => {
             deps.exec.bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
     };
 
@@ -1005,7 +1000,10 @@ mod tests {
 
         let handled =
             check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
-        assert!(!handled, "REST error must be treated as NaN and abort orphan flatten");
+        assert!(
+            handled,
+            "H11: REST error must block new opens while aborting blind flatten"
+        );
         assert!(fake_a.placed.lock().unwrap().is_empty());
         assert!(fake_b.placed.lock().unwrap().is_empty());
     }

@@ -175,7 +175,6 @@ export function useStrategies() {
     }
     if (parsed.pairs !== undefined && parsed.pairs < 1) errors.pairs = "配对数必须大于等于 1。";
     if (
-      !isInstant &&
       isAuto &&
       parsed.autoPoolSize !== undefined &&
       (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 1 || parsed.autoPoolSize > 100)

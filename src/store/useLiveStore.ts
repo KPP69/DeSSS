@@ -9,6 +9,16 @@ import type { AccountLive, OrderBook, OrderInfo } from "../lib/types";
  */
 const BOOK_FLUSH_MS = 250;
 const LIVE_FLUSH_MS = 100;
+/** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
+export const MAX_ORDER_QUEUE = 200;
+
+/** H16: match two OrderInfo records by either clientOrderId or orderId. */
+export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
+  return (
+    (Boolean(a.clientOrderId) && a.clientOrderId === b.clientOrderId) ||
+    (Boolean(a.orderId) && a.orderId === b.orderId)
+  );
+}
 
 /** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
 export function mergeBookUpdate(
@@ -29,14 +39,17 @@ export function mergeBookUpdate(
 type S = {
   live: Record<string, AccountLive>;
   books: Record<string, OrderBook>;
-  /** Lossless FIFO queue of pushed `order://update` events (N10: prevents React batching from dropping back-to-back updates). */
+  /** Bounded, coalesced FIFO queue of `order://update` events (N10 + H17/P11). */
   orderUpdateQueue: OrderInfo[];
+  /** Preserves fill-refresh signal even if queue coalesces/trims while off TradingPage. */
+  orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
   setLive: (a: AccountLive) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
   drainOrderUpdates: () => OrderInfo[];
+  consumeOrderFillFlag: () => boolean;
 };
 
 export const useLiveStore = create<S>((set) => {
@@ -75,6 +88,7 @@ export const useLiveStore = create<S>((set) => {
     books: {},
 
     orderUpdateQueue: [],
+    orderUpdateSawFill: false,
     orderUpdateSeq: 0,
     setLive: (a) => {
       pendingLive.set(a.accountId, a);
@@ -94,10 +108,25 @@ export const useLiveStore = create<S>((set) => {
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
     pushOrderUpdate: (o) =>
-      set((s) => ({
-        orderUpdateQueue: [...s.orderUpdateQueue, o],
-        orderUpdateSeq: s.orderUpdateSeq + 1,
-      })),
+      set((s) => {
+        const isFill = o.status === "filled" || o.status === "partially_filled";
+        const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
+        let next: OrderInfo[];
+        if (idx >= 0) {
+          next = [...s.orderUpdateQueue];
+          next[idx] = o;
+        } else {
+          next = [...s.orderUpdateQueue, o];
+          if (next.length > MAX_ORDER_QUEUE) {
+            next = next.slice(next.length - MAX_ORDER_QUEUE);
+          }
+        }
+        return {
+          orderUpdateQueue: next,
+          orderUpdateSawFill: s.orderUpdateSawFill || isFill,
+          orderUpdateSeq: s.orderUpdateSeq + 1,
+        };
+      }),
     drainOrderUpdates: () => {
       let drained: OrderInfo[] = [];
       set((s) => {
@@ -106,6 +135,15 @@ export const useLiveStore = create<S>((set) => {
         return { orderUpdateQueue: [] };
       });
       return drained;
+    },
+    consumeOrderFillFlag: () => {
+      let saw = false;
+      set((s) => {
+        if (!s.orderUpdateSawFill) return s;
+        saw = true;
+        return { orderUpdateSawFill: false };
+      });
+      return saw;
     },
   };
 });

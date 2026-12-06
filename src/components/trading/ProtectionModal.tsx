@@ -89,12 +89,13 @@ export default function ProtectionModal({
         await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
         cancelled++;
       }
+      let firstErr: string | null = null;
       for (const [px, qty, tpsl] of [
         [tpNum, tpQ.val, "tp"],
         [slNum, slQ.val, "sl"],
       ] as const) {
         if (px == null) continue;
-        await api.placeOrder({
+        const placed = await api.placeOrder({
           accountId,
           symbol,
           side: closeSide,
@@ -107,6 +108,21 @@ export default function ProtectionModal({
           isMarket,
           triggerIsMarket: isMarket,
         });
+        // H19: backend returns Ok(OrderInfo) with `error` set for `unresolved`
+        // trigger orders — surface it and keep the modal open instead of silently closing.
+        if (placed.error || placed.status === "unresolved" || placed.status === "rejected" || placed.status === "failed") {
+          firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+        }
+      }
+      if (firstErr) {
+        toast.error(firstErr);
+        onSaved();
+        if (cancelled > 0) {
+          setNote(`已撤 ${cancelled} 笔旧单，新保护单未确认：${firstErr}`);
+        } else {
+          setNote(firstErr);
+        }
+        return;
       }
       onSaved();
       onClose();

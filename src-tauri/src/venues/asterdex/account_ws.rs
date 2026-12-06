@@ -31,20 +31,17 @@ const MAX_CONN_LIFETIME: Duration = Duration::from_secs(23 * 3600);
 pub(crate) const ASTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
 pub(crate) const ASTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
 
-fn map_ws_order_status(status: &str, filled: f64) -> OrderStatus {
+pub(crate) fn map_ws_order_status(status: &str, _filled: f64) -> OrderStatus {
+    // H12: keep strict terminal parity with REST `asterdex/order.rs::map_order_status`.
+    // Partially-filled CANCELED/EXPIRED IOC orders are terminal, NEVER non-terminal `PartiallyFilled`.
     match status {
-        "NEW" => OrderStatus::Submitted,
+        "NEW" => OrderStatus::Open,
         "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
         "FILLED" => OrderStatus::Filled,
-        "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" => {
-            if filled > 0.0 {
-                OrderStatus::PartiallyFilled
-            } else {
-                OrderStatus::Canceled
-            }
-        }
+        "CANCELED" => OrderStatus::Canceled,
+        "EXPIRED" | "EXPIRED_IN_MATCH" => OrderStatus::Expired,
         "REJECTED" => OrderStatus::Rejected,
-        _ => OrderStatus::Pending,
+        _ => OrderStatus::Unresolved,
     }
 }
 

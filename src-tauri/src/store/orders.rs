@@ -37,8 +37,9 @@ pub struct OrderStore {
     /// C6: trade-id fill dedup per account: (order_id, trade_id).
     /// Cleared on `note_snapshot`.
     applied_fill_ids: std::sync::Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// C6: monotonic cumulative filled qty per (account_id, order_id)
-    /// for non-numeric order IDs and partial fills. Cleared on `note_snapshot`.
+    /// C6 / H2: monotonic cumulative filled qty per (account_id, order_id)
+    /// for non-numeric order IDs and partial fills. Preserved across `note_snapshot`
+    /// so partial fills spanning a snapshot never double-count pre-snapshot volume.
     applied_cum_fills: std::sync::Mutex<HashMap<(String, String), f64>>,
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
@@ -278,17 +279,16 @@ impl OrderStore {
         m.get(account_id).is_none_or(|&t| now > t)
     }
 
-    /// D10 §5: a snapshot replaces the base — forget applied fills
-    /// and stamp its local receipt time.
+    /// D10 §5: a snapshot replaces the base — forget per-fill dedup IDs and
+    /// stamp its local receipt time, while PRESERVING `applied_cum_fills`
+    /// watermarks (H2: clearing `applied_cum_fills` causes pre-snapshot partial
+    /// fills to be double-counted when a later partial fill reports cumulative qty).
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
         if let Ok(mut m) = self.applied_fills.lock() {
             m.remove(account_id);
         }
         if let Ok(mut m) = self.applied_fill_ids.lock() {
             m.remove(account_id);
-        }
-        if let Ok(mut m) = self.applied_cum_fills.lock() {
-            m.retain(|(acc, _), _| acc != account_id);
         }
         if let Ok(mut m) = self.last_snapshot_at.lock() {
             m.insert(account_id.to_string(), now);
@@ -394,12 +394,20 @@ impl OrderStore {
     }
 
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
-    /// Unresolved), newest first.
+    /// Unresolved), newest first (P7: filter under read lock before cloning).
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        self.list()
-            .into_iter()
-            .filter(|o| !o.status.is_terminal())
-            .collect()
+        let mut out: Vec<OrderInfo> = self
+            .orders
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|o| !o.status.is_terminal())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|o| -o.created_at);
+        out
     }
 
     /// All recorded fills, newest first.
@@ -509,8 +517,20 @@ impl OrderStore {
         for o in exchange {
             live_oids.insert(o.order_id.as_str());
             let mut unchanged = false;
-            let row = if let Some(mut stored) = self.get_by_oid(&o.order_id) {
+            // M2: match by `order_id` OR `client_order_id` so a local `Submitted`/`Unresolved`
+            // strategy order whose `order_id` was not yet assigned never has its
+            // `"strategy:<id>"` origin overwritten by `"manual"`.
+            let existing = self.get_by_oid(&o.order_id).or_else(|| {
+                (!o.client_order_id.is_empty())
+                    .then(|| self.get(&o.client_order_id))
+                    .flatten()
+            });
+            let row = if let Some(mut stored) = existing {
+                if stored.order_id.is_empty() && !o.order_id.is_empty() {
+                    stored.order_id = o.order_id.clone();
+                }
                 if stored.status == OrderStatus::Open
+                    && stored.order_id == o.order_id
                     && stored.price == o.price
                     && (stored.quantity - o.quantity).abs() < 1e-12
                 {
@@ -518,10 +538,13 @@ impl OrderStore {
                     stored
                 } else {
                     // The exchange says it is open; our record may be stale
-                    // (e.g. a cancel that raced). Trust the exchange.
-                    stored
-                        .transition(OrderStatus::Open, crate::core::util::now_ms())
-                        .ok();
+                    // (e.g. a cancel that raced). Trust the exchange without
+                    // regressing a newer `PartiallyFilled` state back to `Open`.
+                    if stored.status != OrderStatus::PartiallyFilled {
+                        stored
+                            .transition(OrderStatus::Open, crate::core::util::now_ms())
+                            .ok();
+                    }
                     stored.updated_at = crate::core::util::now_ms();
                     stored
                 }
@@ -646,6 +669,21 @@ impl OrderStore {
                     let mut merged = queried.clone();
                     if merged.quantity == 0.0 {
                         merged.quantity = stored.quantity;
+                    }
+                    // M3: enforce monotonic `filled_quantity` and never allow an
+                    // out-of-order REST `Open(0)` to regress a newer `PartiallyFilled`.
+                    if merged.filled_quantity < stored.filled_quantity {
+                        merged.filled_quantity = stored.filled_quantity;
+                        merged.remaining_quantity =
+                            (merged.quantity - merged.filled_quantity).max(0.0);
+                        if merged.average_fill_price.is_none() {
+                            merged.average_fill_price = stored.average_fill_price;
+                        }
+                    }
+                    if stored.status == OrderStatus::PartiallyFilled
+                        && matches!(merged.status, OrderStatus::Open | OrderStatus::Submitted)
+                    {
+                        merged.status = OrderStatus::PartiallyFilled;
                     }
                     // Origin is local bookkeeping, never exchange state:
                     // a query result must not overwrite it (a strategy
@@ -785,7 +823,11 @@ mod tests {
         assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.0) - 0.6).abs() < 1e-12);
         store.note_snapshot("acc-1", Instant::now());
         assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
-        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.2), 0.2);
+        // H2: `applied_cum_fills` watermark (1.0) survives `note_snapshot` so
+        // pre-snapshot volume is never double-counted, while post-snapshot
+        // fills only return their incremental delta.
+        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.2), 0.0);
+        assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.5) - 0.5).abs() < 1e-12);
 
         // Eviction also removes associated fills.
         let capped = OrderStore::new();
