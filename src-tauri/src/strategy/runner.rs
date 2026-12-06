@@ -691,16 +691,16 @@ fn pair_exec_cost_bps(
         .exec
         .catalog
         .get_exact(ex_a, sym_a)
-        .map(|r| r.tick_size)
+        .and_then(|r| r.tick_size)
         .unwrap_or(0.0);
     let tick_b = deps
         .exec
         .catalog
         .get_exact(ex_b, sym_b)
-        .map(|r| r.tick_size)
+        .and_then(|r| r.tick_size)
         .unwrap_or(0.0);
     let mid_from_book = |ex: &str, sym: &str| -> Option<f64> {
-        let b = deps.exec.streams.latest(ex, sym)?;
+        let b = deps.exec.bus.get_book(ex, sym)?;
         let bid = b.bids.first().map(|l| l.0)?;
         let ask = b.asks.first().map(|l| l.0)?;
         if bid > 0.0 && ask > 0.0 {
