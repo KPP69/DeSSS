@@ -78,6 +78,10 @@ pub(crate) use super::pool::update_auto_recording_pool;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::{fmt_num, record_round_close, record_round_open};
 
+type VerifiedCoinKey = (String, String, usize, u64);
+type AutoLeasePair = [(String, String); 2];
+type AutoLeaseMap = HashMap<String, AutoLeasePair>;
+
 pub struct RunnerDeps {
     pub exec: ExecDeps,
     pub db: Arc<DataEngine>,
@@ -105,11 +109,11 @@ pub struct RunnerDeps {
     /// C3/P1: `(account_id, symbol, adapter_ptr, catalog_version)` tuples that have
     /// already passed first-order coin verification on the current adapter connection
     /// and catalog version (auto-invalidates on account reconnect OR catalog refresh).
-    pub verified_coins: Arc<Mutex<HashSet<(String, String, usize, u64)>>>,
+    pub verified_coins: Arc<Mutex<HashSet<VerifiedCoinKey>>>,
     /// H10: in-memory RAII leases of `strategy_id -> [(acc_a, sym_a), (acc_b, sym_b)]`
     /// preventing two concurrent Auto strategies sharing an account from simultaneously
     /// selecting and entering the same symbol before `active_symbol` persists.
-    pub auto_leases: Arc<Mutex<HashMap<String, [(String, String); 2]>>>,
+    pub auto_leases: Arc<Mutex<AutoLeaseMap>>,
 }
 
 impl RunnerDeps {
@@ -134,7 +138,7 @@ impl RunnerDeps {
 }
 
 struct AutoLeaseGuard {
-    leases: Arc<Mutex<HashMap<String, [(String, String); 2]>>>,
+    leases: Arc<Mutex<AutoLeaseMap>>,
     id: String,
 }
 

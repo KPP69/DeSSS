@@ -142,9 +142,7 @@ pub(crate) fn apply_flash0_stickiness(
     new_snap: &mut Snapshot,
     empty_streak: &mut u8,
 ) {
-    if !new_snap.positions.is_empty() {
-        *empty_streak = 0;
-    } else if live_is_empty {
+    if !new_snap.positions.is_empty() || live_is_empty {
         *empty_streak = 0;
     } else if !prev_positions.is_empty() {
         *empty_streak = empty_streak.saturating_add(1);

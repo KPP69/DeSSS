@@ -151,6 +151,9 @@ pub struct CommonSymbolRank {
     pub volume_24h_usd: f64,
 }
 
+type RankCacheKey = (String, String, u64);
+type RankCacheMap = HashMap<RankCacheKey, (u64, Arc<Vec<CommonSymbolRank>>)>;
+
 pub struct MarketCatalog {
     bus: EventBus,
     /// SQLite handle for the `instruments` table. `None` in tests and
@@ -190,7 +193,7 @@ pub struct MarketCatalog {
     /// `rank_common_symbols` cache and `verify_coin` stay bit-for-bit fresh.
     version: std::sync::atomic::AtomicU64,
     /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
-    rank_cache: Mutex<HashMap<(String, String, u64), (u64, Arc<Vec<CommonSymbolRank>>)>>,
+    rank_cache: Mutex<RankCacheMap>,
 }
 
 impl MarketCatalog {
