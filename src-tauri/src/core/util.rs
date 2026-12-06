@@ -146,23 +146,30 @@ fn extract_exchange_code(s: &str) -> Option<String> {
 }
 
 fn collapse_and_trim_punctuation(s: &str) -> String {
-    let flat = s
+    let mut cleaned = s
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let mut cleaned = flat
-        .replace(": ,", "，")
-        .replace("：，", "，")
-        .replace(": ，", "，")
-        .replace("：,", "，")
-        .replace("()", "")
-        .replace("（）", "")
-        .replace("：：", "：")
-        .replace("::", ":");
-    cleaned = cleaned
-        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';'))
-        .to_string();
+    loop {
+        let next = cleaned
+            .replace(": ,", "，")
+            .replace("：，", "，")
+            .replace(": ，", "，")
+            .replace("：,", "，")
+            .replace("()", "")
+            .replace("（）", "")
+            .replace("：：", "：")
+            .replace("::", ":")
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';'))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if next == cleaned {
+            break;
+        }
+        cleaned = next;
+    }
     cleaned
 }
 
