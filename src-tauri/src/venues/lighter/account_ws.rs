@@ -287,8 +287,8 @@ impl LighterAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
         }
-        // Pull fresh REST snapshot before subscribing.
-        self.poll_account().await;
+        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
+        self.poll_account_force().await;
         for sub in self.ws_subscriptions() {
             ws.send(Message::Text(sub.into()))
                 .await

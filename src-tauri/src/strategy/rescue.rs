@@ -26,6 +26,38 @@ pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [20.0, 50.0, 100.0, 150.0];
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
 const ORPHAN_CONFIRM_DELAY_MS: u64 = 500;
 
+/// C9: Resolve the best non-book fallback reference price for a leg when its
+/// WS orderbook is absent/cleared:
+/// 1) `AccountLive` position `mark_price` (> 0)
+/// 2) `MarketCatalog` `mark_px` / `mid_px` / `index_px` (> 0)
+/// 3) `AccountLive` position `entry_price` (> 0, last resort only)
+pub(crate) fn fallback_px_for(
+    exec: &ExecDeps,
+    live: Option<&crate::core::types::AccountLive>,
+    exchange_id: &str,
+    sym: &str,
+) -> f64 {
+    if let Some(px) = live
+        .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+        .map(|p| p.mark_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+    {
+        return px;
+    }
+    if let Some(px) = exec
+        .catalog
+        .get_exact(exchange_id, sym)
+        .and_then(|r| r.mark_px.or(r.mid_px).or(r.index_px))
+        .filter(|px| px.is_finite() && *px > 0.0)
+    {
+        return px;
+    }
+    live.and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+        .map(|p| p.entry_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .unwrap_or(0.0)
+}
+
 /// Compute the aggressive crossing price for a rescue order:
 /// - Buying to close a short crosses the ask (`ask * (1 + bps)`).
 /// - Selling to close a long crosses the bid (`bid * (1 - bps)`).
@@ -155,19 +187,32 @@ pub async fn reconcile_pair_immediately(
         return;
     };
 
-    let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> (f64, f64) {
+    let signed_from_slice = |positions: &[crate::core::types::LivePosition], exchange_id: &str, sym: &str| -> (f64, f64) {
         let mut net = 0.0;
         let mut mark = 0.0;
+        let mut entry = 0.0;
         for p in positions.iter().filter(|p| p.symbol == sym) {
             net += if p.side == "long" { p.qty } else { -p.qty };
-            if p.mark_price > 0.0 {
+            if p.mark_price.is_finite() && p.mark_price > 0.0 {
                 mark = p.mark_price;
             }
+            if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                entry = p.entry_price;
+            }
+        }
+        if mark <= 0.0 {
+            mark = deps
+                .exec
+                .catalog
+                .get_exact(exchange_id, sym)
+                .and_then(|r| r.mark_px.or(r.mid_px).or(r.index_px))
+                .filter(|px| px.is_finite() && *px > 0.0)
+                .unwrap_or(entry);
         }
         (net, mark)
     };
-    let (net_a, mark_a) = signed_from_slice(&pos_a, &leg_a.symbol);
-    let (net_b, mark_b) = signed_from_slice(&pos_b, &leg_b.symbol);
+    let (net_a, mark_a) = signed_from_slice(&pos_a, &leg_a.exchange_id, &leg_a.symbol);
+    let (net_b, mark_b) = signed_from_slice(&pos_b, &leg_b.exchange_id, &leg_b.symbol);
 
     let Some(anomaly) = detect_anomaly(net_a, step_a, net_b, step_b) else {
         deps.exec.bus.log(
@@ -477,20 +522,16 @@ async fn check_holding_orphan_with_delay(
     };
 
     let origin = format!("strategy:{}", inst.id);
-    let mark_of = |live: &crate::core::types::AccountLive, sym: &str| {
-        live.positions
-            .iter()
-            .find(|p| p.symbol == sym)
-            .map(|p| p.mark_price)
-            .unwrap_or(0.0)
+    let mark_of = |live: &crate::core::types::AccountLive, exchange_id: &str, sym: &str| {
+        fallback_px_for(&deps.exec, Some(live), exchange_id, sym)
     };
 
     match anomaly2 {
         ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
             let (naked_leg, naked_qty, fallback_px) = if anomaly2 == ExposureAnomaly::AZeroBOpen {
-                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol))
             } else {
-                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol))
             };
             let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
             match rescue_orphan_with_base(
@@ -508,12 +549,12 @@ async fn check_holding_orphan_with_delay(
                     let exit_a = if anomaly2 == ExposureAnomaly::BZeroAOpen {
                         info.average_fill_price.or(info.price).unwrap_or(fallback_px)
                     } else {
-                        mark_of(&live_a2, &leg_a.symbol)
+                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol)
                     };
                     let exit_b = if anomaly2 == ExposureAnomaly::AZeroBOpen {
                         info.average_fill_price.or(info.price).unwrap_or(fallback_px)
                     } else {
-                        mark_of(&live_b2, &leg_b.symbol)
+                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol)
                     };
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     adapter_a.wake_sync();
@@ -544,9 +585,9 @@ async fn check_holding_orphan_with_delay(
         ExposureAnomaly::Imbalanced { a_heavier } => {
             let excess = (net_a2.abs() - net_b2.abs()).abs();
             let (heavy_leg, heavy_net, fallback_px) = if a_heavier {
-                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol))
             } else {
-                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol))
             };
             let original_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             match rescue_orphan_with_base(
@@ -596,7 +637,7 @@ async fn check_holding_orphan_with_delay(
                     leg_a,
                     side_a,
                     net_a2.abs(),
-                    mark_of(&live_a2, &leg_a.symbol),
+                    mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
                     &origin,
                     inst.params.hedge_slippage_bps,
                 ),
@@ -605,7 +646,7 @@ async fn check_holding_orphan_with_delay(
                     leg_b,
                     side_b,
                     net_b2.abs(),
-                    mark_of(&live_b2, &leg_b.symbol),
+                    mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
                     &origin,
                     inst.params.hedge_slippage_bps,
                 ),
@@ -617,11 +658,11 @@ async fn check_holding_orphan_with_delay(
                     let exit_a = ia
                         .average_fill_price
                         .or(ia.price)
-                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.symbol));
+                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol));
                     let exit_b = ib
                         .average_fill_price
                         .or(ib.price)
-                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
+                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol));
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     deps.exec.bus.log(
                         "warn",

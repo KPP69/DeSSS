@@ -17,7 +17,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::core::market::MarketInfo;
-use crate::core::precision::{align_down, is_flat, to_decimal};
+use crate::core::precision::{align_down, align_up, is_flat, to_decimal};
 use crate::core::types::OrderBook;
 
 use super::SpreadParams;
@@ -416,35 +416,86 @@ pub fn evaluate_detailed(
     // I-6: Price notional caps and min-notional checks off the actual deepest
     // walked level (`worst_px_a` / `worst_px_b`) rather than L1 only, so
     // multi-level sweeps can never exceed `margin * leverage`.
-    let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
-    let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
     let is_closing = !is_flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
-    let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
-    if is_closing && net_qty.abs() >= spec_a.step_size.max(spec_b.step_size) {
-        // Never overshoot the remaining open position on closing orders:
-        // oversizing forces reduce-only IOC partial fills (`Canceled`) on
-        // venues like Lighter. Sub-step dust (< 1 step) is treated as flat
-        // so it never crushes `align_qty` to 0.
-        raw_qty = raw_qty.min(net_qty.abs());
-    } else if !is_closing && max_pos_usd > 0.0 {
-        // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
-        let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
-        let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
-        raw_qty = raw_qty.min(rem_a).min(rem_b);
-    }
-    let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
+    let raw_qty = if is_closing {
+        // Closing orders are never truncated by `cap_a`/`cap_b` (whose base qty
+        // shrinks when price ticks up, slicing off an uncloseable dust tail),
+        // and always clamp unconditionally to `net_qty.abs()` (fixing M7).
+        (accum * p.take_fraction).min(net_qty.abs())
+    } else {
+        let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
+        let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
+        let mut q = (accum * p.take_fraction).min(cap_a).min(cap_b);
+        if max_pos_usd > 0.0 {
+            // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
+            let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
+            let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
+            q = q.min(rem_a).min(rem_b);
+        }
+        q
+    };
+    let mut qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {
         return None;
     }
-    if let Some(min) = spec_a.min_notional {
-        if qty * worst_px_a < min {
-            return None;
+    let full_close_qty = if is_closing {
+        align_qty(net_qty.abs(), spec_a.step_size, spec_b.step_size)
+    } else {
+        0.0
+    };
+    let mut is_full_close =
+        is_closing && full_close_qty > 0.0 && (full_close_qty - qty).abs() < 1e-12;
+    if is_closing && !is_full_close && full_close_qty > qty {
+        // Prevent a depth-limited partial close from leaving an uncloseable
+        // dust tail below either leg's `min_notional`. Use `align_up` to
+        // `lcm(step_a, step_b)` so the retained remainder is guaranteed >= min.
+        let rem_qty = full_close_qty - qty;
+        let rem_too_small_a = spec_a
+            .min_notional
+            .is_some_and(|min| rem_qty * worst_px_a < min);
+        let rem_too_small_b = spec_b
+            .min_notional
+            .is_some_and(|min| rem_qty * worst_px_b < min);
+        if rem_too_small_a || rem_too_small_b {
+            let lcm = lcm_decimal(to_decimal(spec_a.step_size), to_decimal(spec_b.step_size))?;
+            let min_rem_for = |min_opt: Option<f64>, px: f64| -> Decimal {
+                match min_opt {
+                    Some(min) if min > 0.0 && px > 0.0 => {
+                        let need = to_decimal(min)
+                            .checked_div(to_decimal(px))
+                            .unwrap_or(Decimal::ZERO);
+                        let mut aligned = align_up(need, lcm);
+                        if aligned.to_f64().unwrap_or(0.0) * px < min {
+                            aligned += lcm;
+                        }
+                        aligned
+                    }
+                    _ => Decimal::ZERO,
+                }
+            };
+            let min_rem = min_rem_for(spec_a.min_notional, worst_px_a)
+                .max(min_rem_for(spec_b.min_notional, worst_px_b));
+            let full_dec = to_decimal(full_close_qty);
+            let adj_dec = align_down((full_dec - min_rem).max(Decimal::ZERO), lcm);
+            let adj_qty = adj_dec.to_f64().unwrap_or(0.0);
+            if adj_qty <= 0.0 {
+                return None;
+            }
+            qty = adj_qty;
+            is_full_close = (full_close_qty - qty).abs() < 1e-12;
         }
     }
-    if let Some(min) = spec_b.min_notional {
-        if qty * worst_px_b < min {
-            return None;
+    if !is_full_close {
+        if let Some(min) = spec_a.min_notional {
+            if qty * worst_px_a < min {
+                return None;
+            }
+        }
+        if let Some(min) = spec_b.min_notional {
+            if qty * worst_px_b < min {
+                return None;
+            }
         }
     }
     st.clear();

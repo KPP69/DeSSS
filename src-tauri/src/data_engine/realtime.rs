@@ -404,9 +404,7 @@ impl RealtimeEngine {
                 "行情",
                 format!("[公共 WS] {} {} 实时流已断开", crate::core::util::exchange_label(&key.0), key.1),
             );
-            if let Ok(mut m) = self.last_update.write() {
-                m.remove(&key);
-            }
+            self.clear_stream_state(&key);
             by_ex_removed.entry(key.0).or_default().push(key.1);
         }
         if clearing && removed_count > 0 {
@@ -492,9 +490,7 @@ impl RealtimeEngine {
             if empty {
                 reg.pinned.remove(&key);
                 if !reg.ui.contains(&key) {
-                    if let Ok(mut m) = self.last_update.write() {
-                        m.remove(&key);
-                    }
+                    self.clear_stream_state(&key);
                     by_ex_removed.entry(key.0).or_default().push(key.1);
                 }
             }
@@ -538,9 +534,7 @@ impl RealtimeEngine {
             }
             reg.pinned.remove(key);
             if !reg.ui.contains(key) {
-                if let Ok(mut m) = self.last_update.write() {
-                    m.remove(key);
-                }
+                self.clear_stream_state(key);
                 by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
             }
             self.bus.log(
@@ -663,6 +657,9 @@ impl RealtimeEngine {
                 Ok(()) => return,
                 Err((err, fast_reconnect)) => {
                     backoff.maybe_reset(started.elapsed());
+                    // C9: drop cached books and primed timestamps for this exchange immediately
+                    // on disconnect so neither strategies nor `place_order` trade on a dead book.
+                    self.clear_exchange_state(&exchange_id);
                     if let Ok(mut d) = self.dropped_exchanges.lock() {
                         d.insert(exchange_id.clone());
                     }
@@ -957,6 +954,9 @@ impl RealtimeEngine {
                                 FrameAction::Publish(b) => self.publish(&key, b),
                                 FrameAction::Resubscribe => {
                                     book.clear();
+                                    // C9: clear primed state + cached book on nonce gap so
+                                    // `touch_alive_all` cannot keep a corrupted book "fresh".
+                                    self.clear_stream_state(&key);
                                     let mid = lighter_sym_to_id.get(&sym).copied();
                                     let id = req_id;
                                     req_id += 1;
@@ -986,10 +986,26 @@ impl RealtimeEngine {
         }
     }
 
+    /// C9: clear one stream's primed timestamp and cached EventBus book.
+    pub fn clear_stream_state(&self, key: &StreamKey) {
+        if let Ok(mut m) = self.last_update.write() {
+            m.remove(key);
+        }
+        self.bus.remove_book(&key.0, &key.1);
+    }
+
+    /// C9: clear all primed timestamps and cached EventBus books for an exchange.
+    pub fn clear_exchange_state(&self, exchange_id: &str) {
+        if let Ok(mut m) = self.last_update.write() {
+            m.retain(|(ex, _), _| ex != exchange_id);
+        }
+        self.bus.clear_exchange_books(exchange_id);
+    }
+
     /// Refresh connection `alive_ts` for all already-primed streams on this
     /// live multiplexed socket (a quiet orderbook is not stale while the
     /// underlying socket is alive).
-    fn touch_alive_all(&self, exchange_id: &str, subscribed: &HashSet<String>) {
+    pub(crate) fn touch_alive_all(&self, exchange_id: &str, subscribed: &HashSet<String>) {
         if let Ok(mut m) = self.last_update.write() {
             let now = now_ms();
             for sym in subscribed {

@@ -248,6 +248,7 @@ impl OrderInfo {
                         | OrderStatus::PartiallyFilled
                         | OrderStatus::Filled
                         | OrderStatus::Canceled
+                        | OrderStatus::Expired
                         | OrderStatus::Rejected
                         | OrderStatus::Failed
                 ),

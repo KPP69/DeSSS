@@ -116,6 +116,24 @@ impl EventBus {
         m.get(adapter_id)?.get(symbol).cloned()
     }
 
+    /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
+    /// resubscribe so stale/corrupted books are never served to execution).
+    pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            if let Some(by_sym) = m.get_mut(adapter_id) {
+                by_sym.remove(symbol);
+            }
+        }
+    }
+
+    /// C9: Clear every cached orderbook for an exchange (used on public WS
+    /// disconnect so strategies and `place_order` cannot trade on a dead book).
+    pub fn clear_exchange_books(&self, adapter_id: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            m.remove(adapter_id);
+        }
+    }
+
     /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
     pub fn register_account_label(&self, account_id: &str, label: String) {
         if let Ok(mut m) = self.account_labels.write() {

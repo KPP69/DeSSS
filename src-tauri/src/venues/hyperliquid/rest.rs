@@ -132,13 +132,19 @@ pub(crate) fn check_extra_agents_expiry(
 }
 
 /// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
-/// snapshots before clearing a previously non-zero position list.
+/// snapshots before clearing a previously non-zero position list — UNLESS
+/// `live_is_empty` is already true (C5: local `apply_fill` or private WS
+/// already cleared positions on an intentional close, so REST `[]` confirms
+/// flat immediately instead of resurrecting the closed position).
 pub(crate) fn apply_flash0_stickiness(
     prev_positions: &[LivePosition],
+    live_is_empty: bool,
     new_snap: &mut Snapshot,
     empty_streak: &mut u8,
 ) {
     if !new_snap.positions.is_empty() {
+        *empty_streak = 0;
+    } else if live_is_empty {
         *empty_streak = 0;
     } else if !prev_positions.is_empty() {
         *empty_streak = empty_streak.saturating_add(1);
@@ -412,24 +418,36 @@ impl HyperliquidAdapter {
     }
 
     pub(crate) async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
-        if self.reconcile.in_grace(&self.account_id) {
+        self.poll_account_inner(false).await;
+    }
+
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+
+    async fn poll_account_inner(&self, force: bool) {
+        // Post-fill grace (spec §3): a regular poll landing inside the window
+        // would return a pre-fill snapshot and overwrite the fresh local
+        // estimate — skip unless `force == true` (WS reconnect baseline, C6).
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
-        // Phase 3.3: the 60s healthy cadence counts from the last
-        // fetch that actually ran, not from a grace skip.
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(mut snap) => {
+                let live_is_empty = self
+                    .live
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                    .unwrap_or(false);
                 let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut streak = self
                     .empty_pos_streak
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                apply_flash0_stickiness(&guard.positions, &mut snap, &mut streak);
+                apply_flash0_stickiness(&guard.positions, live_is_empty, &mut snap, &mut streak);
                 *guard = snap;
                 drop(streak);
                 drop(guard);
@@ -445,52 +463,21 @@ impl HyperliquidAdapter {
         }
     }
 
-    /// REST poll loop (Phase 3.3 cadence): degraded → every 10s
-    /// (the REST fallback carries the account); healthy → every 60s
-    /// (pure reconciliation — the WS frames carry the live state).
-    /// A wake (post-fill reconcile, WS reconnect snapshot) always
-    /// polls at once. The first poll also fills the snapshot that
-    /// dex symbol resolution needs (current holdings' coins).
+    /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
+    /// degraded WS → 1s takeover, `wake_sync` coalesced across 5s post-fill grace.
     pub(crate) async fn rest_loop(&self) {
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-            };
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if woken || self.ws_degraded() || self.rest_poll_due() {
-                if woken {
-                    let wait = self
-                        .last_poll
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
-                    if let Some(d) = wait {
-                        tokio::time::sleep(d).await;
-                    }
-                }
-                self.poll_account().await;
-            }
-        }
-    }
-
-    /// True when the last REST fetch is 60s or older (healthy
-    /// cadence). The WS reconnect snapshot and post-fill wakes
-    /// bypass this — they poll at once.
-    fn rest_poll_due(&self) -> bool {
-        self.last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true)
+        crate::venues::common::run_rest_poll_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            || self.poll_account(),
+        )
+        .await;
     }
 
     /// Non-blocking `extraAgents` expiry preflight on `connect()`.
@@ -714,14 +701,22 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
-        apply_flash0_stickiness(&prev, &mut snap1, &mut streak);
+        apply_flash0_stickiness(&prev, false, &mut snap1, &mut streak);
         assert_eq!(streak, 1);
         assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
 
         let mut snap2 = Snapshot::default();
-        apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
+        apply_flash0_stickiness(&snap1.positions, false, &mut snap2, &mut streak);
         assert_eq!(streak, 2);
         assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
+
+        // C5: when local `AccountLive` is already flat (intentional close),
+        // single empty REST snapshot confirms flat immediately without resurrecting.
+        let mut streak3 = 0u8;
+        let mut snap3 = Snapshot::default();
+        apply_flash0_stickiness(&prev, true, &mut snap3, &mut streak3);
+        assert_eq!(streak3, 0);
+        assert!(snap3.positions.is_empty(), "intentional close must not be resurrected by flash-0");
     }
 
     #[test]

@@ -272,9 +272,8 @@ impl AsterdexAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
         }
-        // Pull fresh REST snapshot first, then mark WS live (AsterDEX user stream
-        // is event-driven and sends no frames while an account is idle).
-        self.poll_account().await;
+        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
+        self.poll_account_force().await;
         self.note_ws_frame();
         if attempt == 0 {
             self.log("info", format!("[私有 WS] {} 已连接", self.account_tag()));

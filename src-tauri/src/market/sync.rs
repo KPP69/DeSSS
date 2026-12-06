@@ -122,7 +122,12 @@ impl SyncManager {
         };
         let entry = live.get_mut(account_id)?;
         // Signed net quantity: buys add, sells subtract.
-        let signed = if side == "buy" { qty } else { -qty };
+        // C2: reject empty/unknown side instead of silently booking as sell.
+        let signed = match side {
+            "buy" => qty,
+            "sell" => -qty,
+            _ => return None,
+        };
         if signed.abs() < 1e-12 {
             return None;
         }

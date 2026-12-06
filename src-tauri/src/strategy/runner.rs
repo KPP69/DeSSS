@@ -102,6 +102,10 @@ pub struct RunnerDeps {
     /// I4: atomic per-account margin reservation pool preventing concurrent
     /// strategies from double-spending `available_usd`.
     pub margin_res: Arc<MarginReservations>,
+    /// C3/P1: `(account_id, symbol, adapter_ptr)` triples that have already passed
+    /// first-order coin verification on the current adapter connection (auto-invalidates
+    /// on account reconnect while keeping steady-state trades at 0 extra REST RTT).
+    pub verified_coins: Arc<Mutex<HashSet<(String, String, usize)>>>,
 }
 
 impl RunnerDeps {
@@ -119,6 +123,7 @@ impl RunnerDeps {
             auto_pools: Default::default(),
             auto_pool_cache: Default::default(),
             margin_res: Default::default(),
+            verified_coins: Default::default(),
         }
     }
 }
@@ -1413,22 +1418,37 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
 }
 
 
-/// First-order check (M1 follow-up): the order just placed must be
-/// found on the exchange, under its cloid, on the intended coin.
-/// The live open-orders list is tried first; a filled (or
-/// list-lagging) order falls back to a direct cloid query. Any
-/// mismatch — or any failure to verify — is an error: the caller
-/// cancels and disables.
+/// First-order check (C3/P1): verify that the first order for `(account_id, symbol)`
+/// landed on the intended coin, then cache the verified pair so steady-state trades
+/// pay 0 extra REST RTT before orphan rescue.
 async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Result<(), String> {
     let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
         return Err("账户未连接".to_string());
     };
+    let cache_key = (
+        leg.account_id.clone(),
+        leg.symbol.clone(),
+        Arc::as_ptr(&adapter) as *const () as usize,
+    );
+    if info.symbol == leg.symbol
+        && deps
+            .verified_coins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&cache_key)
+    {
+        return Ok(());
+    }
     if let Ok(orders) = adapter.get_open_orders(&leg.account_id).await {
         if let Some(o) = orders
             .iter()
             .find(|o| o.client_order_id == info.client_order_id)
         {
             if o.symbol == leg.symbol {
+                deps.verified_coins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key);
                 return Ok(());
             }
             return Err(format!(
@@ -1441,19 +1461,30 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
         .query_order_by_cloid(&leg.account_id, &info.client_order_id)
         .await
     {
-        Ok(q) if q.symbol == leg.symbol => Ok(()),
+        Ok(q) if q.symbol == leg.symbol => {
+            deps.verified_coins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key);
+            Ok(())
+        }
         Ok(q) => Err(format!(
             "订单 coin 不符：期望 {}，实际 {}",
             leg.symbol, q.symbol
         )),
         // IOC orders on REST-only venues (e.g. Arcus) vanish from open-orders
-        // immediately upon fill; if already confirmed Filled with matching
-        // symbol, treat `unknownOid` as verified instead of false-disabling.
+        // immediately upon fill/partial-fill; if already terminal with a fill and
+        // matching symbol, treat `unknownOid` as verified instead of false-disabling.
         Err(e)
-            if info.status == OrderStatus::Filled
+            if info.status.is_terminal()
+                && info.filled_quantity > 0.0
                 && info.symbol == leg.symbol
                 && e.to_string().contains("unknownOid") =>
         {
+            deps.verified_coins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key);
             Ok(())
         }
         Err(e) => Err(format!("首单校验查询失败：{e}")),
@@ -1712,12 +1743,26 @@ async fn run_instance(
             fmt_num(ib.price),
         ),
     );
-    // (d) first-order check first: never balance (or trust) an order
-    // that landed on the wrong coin.
+    // (d) first-order check concurrently on both legs (C3/P1): cancel any
+    // mismatched order immediately, but NEVER `return` before orphan rescue
+    // below flattens any single-leg exposure!
     let mut coin_bad = false;
-    for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
-        let Ok(info) = r else { continue };
-        if let Err(e) = verify_coin(deps, leg, info).await {
+    let (va, vb) = tokio::join!(
+        async {
+            match &ra {
+                Ok(info) => verify_coin(deps, &inst.leg_a, info).await.err(),
+                Err(_) => None,
+            }
+        },
+        async {
+            match &rb {
+                Ok(info) => verify_coin(deps, &inst.leg_b, info).await.err(),
+                Err(_) => None,
+            }
+        },
+    );
+    for (leg, r, verr) in [(&inst.leg_a, &ra, va), (&inst.leg_b, &rb, vb)] {
+        if let (Ok(info), Some(e)) = (r, verr) {
             coin_bad = true;
             if let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) {
                 let _ = adapter
@@ -1730,10 +1775,6 @@ async fn run_instance(
                 format!("策略 {} 首单校验失败（{}）：{e}", inst.display_tag(), leg.symbol),
             );
         }
-    }
-    if coin_bad {
-        disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
-        return;
     }
     // Never counter-flatten when either leg is still non-terminal
     // (Submitted / Pending / Open / Unresolved): async sequencers like Lighter
@@ -1776,6 +1817,9 @@ async fn run_instance(
         });
         if needs_async_reconcile {
             rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb).await;
+        }
+        if coin_bad {
+            disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
         }
         return;
     }
@@ -1855,6 +1899,11 @@ async fn run_instance(
                 return;
             }
         }
+    }
+    // C3: disable AFTER orphan rescue has flattened any single-leg exposure.
+    if coin_bad {
+        disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+        return;
     }
     // I-3: Record outcome (and trigger auto-disable + WS stream release if
     // consecutive failure threshold is reached) only AFTER orphan rescue has
@@ -2210,13 +2259,17 @@ async fn run_instant_instance(
             err,
         } => {
             let clean_err = crate::core::util::sanitize_error(&err);
-            let msg = format!("对冲/补平失败：{clean_err}（已触发双边 REST 复核补平残仓，策略保持启用）");
+            let msg = format!("对冲/补平失败：{clean_err}（已触发双边 REST 复核补平残仓）");
             log(deps, "error", format!("[敞口补平] {} {msg}", inst.display_tag()));
+            // C4: ALWAYS refresh `last_trade_ts` (enforces cooldown & new-book gate)
+            // and count consecutive failures AFTER orphan rescue so repeated hedge
+            // rejections can never trap the strategy in an infinite capital-bleed loop.
             {
-                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
+                let mut last = deps.last_success.lock().unwrap_or_else(|e| e.into_inner());
+                last.insert(inst.id.clone(), now);
             }
             let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b).await;
+            record_strategy_outcome(deps, inst, false, &msg);
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));
@@ -2280,14 +2333,17 @@ pub async fn close_strategy_positions_core(
         return Ok("当前无持仓需要平仓".to_string());
     }
 
-    let mark_and_pnl = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> (f64, f64) {
+    let pnl_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> f64 {
         live.as_ref()
             .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
-            .map(|p| (p.mark_price, p.unrealized_pnl))
-            .unwrap_or((0.0, 0.0))
+            .map(|p| p.unrealized_pnl)
+            .unwrap_or(0.0)
     };
-    let (mark_a, upnl_a) = mark_and_pnl(&live_a, &leg_a.symbol);
-    let (mark_b, upnl_b) = mark_and_pnl(&live_b, &leg_b.symbol);
+    // C9: prefer AccountLive mark_price -> MarketCatalog quote -> entry_price.
+    let mark_a = rescue::fallback_px_for(exec, live_a.as_ref(), &leg_a.exchange_id, &leg_a.symbol);
+    let mark_b = rescue::fallback_px_for(exec, live_b.as_ref(), &leg_b.exchange_id, &leg_b.symbol);
+    let upnl_a = pnl_of(&live_a, &leg_a.symbol);
+    let upnl_b = pnl_of(&live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {

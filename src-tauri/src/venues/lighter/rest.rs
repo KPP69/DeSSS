@@ -290,7 +290,15 @@ impl LighterAdapter {
     }
 
     pub(crate) async fn poll_account(&self) {
-        if self.reconcile.in_grace(&self.account_id) {
+        self.poll_account_inner(false).await;
+    }
+
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+
+    async fn poll_account_inner(&self, force: bool) {
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
@@ -300,10 +308,18 @@ impl LighterAdapter {
         let started = Instant::now();
         match self.fetch_account().await {
             Ok(mut snap) => {
+                // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
+                // cleared positions on intentional close), skip flash-0 stickiness.
+                let live_is_empty = self
+                    .live
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                    .unwrap_or(false);
                 {
                     let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     let mut streak = self.empty_pos_streak.lock().unwrap_or_else(|e| e.into_inner());
-                    if !snap.positions.is_empty() {
+                    if !snap.positions.is_empty() || live_is_empty {
                         *streak = 0;
                     } else if !cur.positions.is_empty() {
                         *streak = streak.saturating_add(1);
@@ -325,15 +341,9 @@ impl LighterAdapter {
             }
         }
     }
-    fn rest_poll_due(&self) -> bool {
-        self.last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true)
-    }
-    /// REST poll loop: 60s reconciliation while private WS is healthy,
-    /// 10s fallback while degraded, immediate on `wake_sync`.
+
+    /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
+    /// degraded WS → 1.05s takeover (rate-limit safe), `wake_sync` coalesced across 5s grace.
     async fn rest_loop(&self) {
         if let Err(e) = self.fetch_markets().await {
             self.log(
@@ -341,47 +351,33 @@ impl LighterAdapter {
                 format!("[REST] {} 市场列表读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
             );
         }
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-                _ = self.stop.notified() => break,
-            };
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if !woken && self.ws_healthy() && !self.rest_poll_due() {
-                continue;
-            }
-            if woken {
-                let wait = self
-                    .last_poll
+        crate::venues::common::run_rest_poll_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            || async {
+                if self
+                    .symbols
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
-                if let Some(d) = wait {
-                    tokio::time::sleep(d).await;
+                    .is_empty()
+                {
+                    if let Err(e) = self.fetch_markets().await {
+                        self.log(
+                            "warn",
+                            format!("[REST] {} 市场列表重试读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
+                        );
+                    }
                 }
-            }
-            if self
-                .symbols
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            {
-                if let Err(e) = self.fetch_markets().await {
-                    self.log(
-                        "warn",
-                        format!("[REST] {} 市场列表重试读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
-                    );
-                }
-            }
-            self.poll_account().await;
-        }
+                self.poll_account().await;
+            },
+        )
+        .await;
     }
     /// 429/5xx cool-down: order calls and account polling pause until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
