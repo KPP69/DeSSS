@@ -58,7 +58,7 @@ pub fn invalidate_strategy_cache(db: &DataEngine) {
     }
 }
 
-fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     if let Ok(map) = strategy_cache().read() {
         if let Some(list) = map.get(&db.paths.db_path) {
             return Ok(list.clone());
