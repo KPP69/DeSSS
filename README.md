@@ -24,10 +24,10 @@
 | --- | --- | :---: | :---: | :---: | :---: | --- |
 | `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 + `extraAgents` 到期预检 |
 | `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名（与 HL 共用主钱包资金池） |
-| `lighter` | Lighter（主网） | ✅ | ✅ | ❌ | ✅ | 需同级放置 `lighter-signer-windows-amd64.dll`（SL/TP + `SignUpdateLeverage`） |
-| `lighter_robinhood` | Lighter RH | ✅ | ✅ | ❌ | ✅ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
-| `asterdex` | AsterDEX | ✅ | ✅ | ❌ | ✅ | V3 EIP-712 Agent 钱包签名（`STOP`/`TAKE_PROFIT` + 设杠杆） |
-| `arcus` | Arcus | ✅ | ✅ | ❌ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` + Scheme 2 设杠杆 + `/v1/time` 预检） |
+| `lighter` | Lighter（主网） | ✅ | ✅ | ✅ | ✅ | 需同级放置 `lighter-signer-windows-amd64.dll`（SL/TP + `SignUpdateLeverage`） |
+| `lighter_robinhood` | Lighter RH | ✅ | ✅ | ✅ | ✅ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
+| `asterdex` | AsterDEX | ✅ | ✅ | ✅ | ✅ | V3 EIP-712 Agent 钱包签名（`STOP`/`TAKE_PROFIT` + 设杠杆） |
+| `arcus` | Arcus | ✅ | ✅ | ✅ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` + Scheme 2 设杠杆 + `/v1/time` 预检） |
 
 ### 3. 内置策略引擎
 
@@ -48,7 +48,7 @@ DeSSS/
   desss.exe
   lighter-signer-windows-amd64.dll   # 使用 Lighter / Lighter RH 下单时放置于此
   data/
-    desss.db                         # 账户元数据、品种目录、策略配置、订单历史、策略回合记录与溢价分钟数据（SQLite WAL，共 6 表）
+    desss.db                         # 账户元数据、品种目录、策略配置、订单历史、成交明细、策略回合记录与溢价分钟数据（SQLite WAL，共 7 表）
     vault.key                        # 本地加密密钥（迁移电脑需与 vault.enc 一同拷贝）
     vault.enc                        # AES-256-GCM 加密后的交易所凭证
     proxy.json                       # 自定义代理配置（可选）
@@ -77,14 +77,14 @@ npx tsc --noEmit                                                                
 npm run build                                                                          # 前端生产构建（tsc && vite build）
 npm test                                                                               # 前端 Vitest + fast-check 属性测试
 cargo check --manifest-path src-tauri/Cargo.toml --all-targets                         # Rust 后端编译检查
-cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -A clippy::all -D dead_code -D unused_imports  # 死代码/无用导入门禁
+cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings                 # 零警告静态门禁
 cargo test --manifest-path src-tauri/Cargo.toml                                        # Rust 后端单元测试（350+ 含 proptest）
 ```
 
 ### CI 便携版产物
 
 推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
-- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports` 与 `cargo test`（350+ 单元测试，含 21 族 `proptest`）。
+- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（350+ 单元测试，含 24+ 族 `proptest`）。
 - **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO`），上传 Artifact **`DeSSS-windows-portable`**。
 
 ---

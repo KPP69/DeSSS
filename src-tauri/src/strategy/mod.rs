@@ -255,15 +255,12 @@ pub struct SaveStrategyResult {
 
 /// Runtime stats for one instance (memory only, restart resets).
 /// `last_skip` is the last round-skip reason, kept so the runner logs
-/// a skip only when the reason changes; it is never sent to the
-/// frontend. `profit_taken` marks that this pair already fired its
-/// profit target once; it resets when the pair goes flat.
+/// a skip only when the reason changes; it is never sent to the frontend.
 #[derive(Clone, Debug, Default)]
 pub struct StrategyStats {
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_skip: Option<String>,
-    pub profit_taken: bool,
     pub consecutive_failures: u32,
     pub status_phase: Option<String>,
     pub status_note: Option<String>,
@@ -785,14 +782,15 @@ pub fn list_strategy_views(
     orders: &OrderStore,
     stats: &StrategyStatsMap,
 ) -> Result<Vec<StrategyView>, String> {
-    let list = load_strategies(db)?;
-    let all_orders = orders.list();
+    // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
+    let list = runner::cached_strategies(db)?;
+    let counts = orders.counts_by_origin();
     let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
     Ok(list
         .into_iter()
         .map(|s| {
             let origin = format!("strategy:{}", s.id);
-            let orders_placed = all_orders.iter().filter(|o| o.origin == origin).count();
+            let orders_placed = counts.get(&origin).copied().unwrap_or(0);
             let st = stats.get(&s.id);
             StrategyView {
                 id: s.id.clone(),

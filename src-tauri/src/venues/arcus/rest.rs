@@ -639,7 +639,7 @@ mod tests {
         let e = a.check_cool().unwrap_err();
         assert!(matches!(
             e,
-            VenueError::Rejected {
+            VenueError::RateLimited {
                 code: Some(429),
                 ..
             }

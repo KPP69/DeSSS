@@ -77,6 +77,11 @@ impl CoolDown {
                     Some(429) => format!("{venue_name} 触发限流，冷却中，请 2 分钟后再试"),
                     _ => format!("{venue_name} 服务异常，冷却中，请 2 分钟后再试"),
                 };
+                // M16: surface 418/429 cool-downs as `RateLimited` so C7 never fires a
+                // follow-up REST query during an active rate-limit window.
+                if matches!(code, Some(418) | Some(429)) {
+                    return Err(VenueError::RateLimited { code, msg });
+                }
                 return Err(VenueError::Rejected { code, msg });
             }
         }

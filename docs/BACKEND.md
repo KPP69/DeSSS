@@ -47,6 +47,7 @@
 | `accounts` | 账户元信息（凭证密文在 `vault.enc`） | 永久 |
 | `instruments` | 6 家交易所合约目录缓存 | 刷新覆写 |
 | `order_history` | 历史订单记录 | 90 天自动清理 |
+| `trade_fills` | 成交明细历史（停机前 `flush_order_history` 落盘） | 永久 / 随订单清理 |
 | `premium_minutes` | 价差分钟级快照（`INSERT OR REPLACE` 防时钟回拨冲突） | 90 天自动清理 |
 | `strategy_records` | 每轮策略完整平仓回合汇总（净收益/收益率/手续费/耗时/结束方式） | 90 天自动清理 |
 
@@ -56,7 +57,7 @@
 
 GitHub Actions `.github/workflows/build.yml` 每次推送自动执行：
 1. `cargo check --all-targets`（编译全部库与测试）；
-2. `cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports`（零死代码与零无用导入门禁）；
+2. `cargo clippy --locked --lib -- -D warnings`（零警告静态门禁）；
 3. `cargo test`（350+ 单元测试 + 21 族 `proptest` 属性测试 + 纯 Rust L2 撮合状态机 `strategy/sim_props.rs`）；
 4. `build-windows`（产出无安装器便携目录 `DeSSS-windows-portable`）。
 

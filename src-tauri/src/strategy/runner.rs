@@ -431,12 +431,8 @@ pub async fn run(deps: RunnerDeps) {
             if alive {
                 if let Some(tx) = actors.get(&inst.id) {
                     tx.send_if_modified(|cur| {
-                        let changed = cur
-                            .as_ref()
-                            .map(|prev| {
-                                serde_json::to_string(prev).ok() != serde_json::to_string(&inst).ok()
-                            })
-                            .unwrap_or(true);
+                        // P10: derived `PartialEq` avoids 500ms JSON serialization overhead.
+                        let changed = cur.as_ref().map(|prev| prev != &inst).unwrap_or(true);
                         if changed {
                             *cur = Some(inst);
                         }

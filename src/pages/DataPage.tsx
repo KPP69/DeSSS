@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   DataTable,
@@ -17,7 +17,6 @@ import {
 import PageState from "../components/PageState";
 import { useMarketSearch } from "../hooks/useMarketSearch";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
-import { displaySymbol } from "../lib/symbol";
 import { fmtClock, fmtPct, fmtPrice, fmtQty, fmtTime, fmtUsdCompact } from "../lib/format";
 import type { MarketInfo, OrderBook } from "../lib/types";
 import { useLiveStore } from "../store/useLiveStore";
@@ -279,7 +278,7 @@ export default function DataPage() {
   const search = useMarketSearch();
   const { schemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
-  const venueName = (id: string) => names[id] ?? id;
+  const venueName = useCallback((id: string) => names[id] ?? id, [names]);
 
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);

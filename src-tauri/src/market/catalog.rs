@@ -152,7 +152,6 @@ pub struct CommonSymbolRank {
 }
 
 pub struct MarketCatalog {
-    http: reqwest::Client,
     bus: EventBus,
     /// SQLite handle for the `instruments` table. `None` in tests and
     /// in any catalog built without a database (memory-only, no
@@ -197,7 +196,6 @@ pub struct MarketCatalog {
 impl MarketCatalog {
     pub fn new(bus: EventBus) -> Self {
         Self {
-            http: shared_http_client(),
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
@@ -470,7 +468,8 @@ impl MarketCatalog {
             let Some(v) = crate::venues::all().iter().find(|v| v.id() == exchange_id) else {
                 return false;
             };
-            self.apply(exchange_id, v.catalog(&self.http).await)
+            let http = shared_http_client();
+            self.apply(exchange_id, v.catalog(&http).await)
         };
         let ok = match tokio::time::timeout(REFRESH_TIMEOUT, fetched).await {
             Ok(ok) => ok,
@@ -690,7 +689,8 @@ impl MarketCatalog {
             };
         };
         let now = crate::core::util::now_ms();
-        match tokio::time::timeout(REFRESH_TIMEOUT, v.fetch_quotes(&self.http)).await {
+        let http = shared_http_client();
+        match tokio::time::timeout(REFRESH_TIMEOUT, v.fetch_quotes(&http)).await {
             Ok(Ok(updates)) => {
                 self.log_quote_ok(exchange_id);
                 let rows = self.apply_quotes(exchange_id, updates, now);
@@ -801,7 +801,8 @@ impl MarketCatalog {
                     .iter()
                     .find(|v| v.id() == row.exchange_id.as_str())
                 {
-                    if let Err(e) = v.enrich(&self.http, &mut row).await {
+                    let http = shared_http_client();
+                    if let Err(e) = v.enrich(&http, &mut row).await {
                         self.log_refresh_error(
                             &format!("bbo-{}", row.exchange_id),
                             format!("{} 真实盘口补拉失败：{e}", row.exchange_id),

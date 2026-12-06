@@ -18,24 +18,25 @@
 - **信号与执行**：
   - 实时计算溢价 $\text{premium\_bps} = (E_{\text{mid}} / H_{\text{mid}} - 1) \times 10000$；开仓/加仓阈值叠加 `inv_add`（库存偏斜附加，平仓方向不加），经 `walk_depth` 双指针深度校验扣费净利与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`）。
 - **净敞口检查与全场景闭环**：
-  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`10 → 25 → 50 → 100 bps`）补平，不自动停用策略。
+  - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
+  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`[base, 2.5×, 5×, 150 bps]`，默认 `20 → 50 → 100 → 150 bps`）补平，不自动停用策略。
   - 支持 8 态运行状态展示（`录制中` / `监控中` / `持仓中` / `对账中` / `补平中` / `冷却中` / `已暂停` / `已停用`），`录制中`/`监控中` 每 60 秒输出 1 次心跳。
 
 | 参数（`SpreadParams`） | 默认值 | 说明 |
 |---|---|---|
-| `marginPerLegUsd` | 必填 | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
+| `marginPerLegUsd` | `10.0` | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
 | `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动统一杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)` |
 | `pairs` | `1` | 最大同时持仓组数 |
-| `autoPoolSize` | `10` | 自动模式用户自定标的录制池上限 |
+| `autoPoolSize` | `10` | 自动模式用户自定标的录制池上限（`1..=100`） |
 | `midlineBps` | `0`（24h 自动） | 价差中轴（满 30 分钟自动滚动计算） |
-| `upperBps` / `lowerBps` | `4.0` / `4.0` | 上/下触发带宽（bps） |
+| `upperBps` / `lowerBps` | `10.0` / `10.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
-| `feeABps` / `feeBBps` | `0` / `0` | A/B 腿 Taker 手续费（bps） |
-| `tpBps` / `slBps` | `0` / `0` | 止盈 / 止损触发单距离（bps，`0` 关闭） |
-| `profitTargetPct` / `profitClosePct` | `0` / `100.0` | 软件侧收益率止盈目标（%）与平仓比例 `(0, 100]` |
+| `feeBpsA` / `feeBpsB` | `0` / `0` | A/B 腿 Taker 手续费（bps，兼容 `feeABps`/`feeBBps` 别名） |
 | `inventoryScaleBps` / `inventoryFloorFrac` | `10.0` / `0.5` | 库存偏斜附加斜坡（仅加仓方向生效） |
-| `legSlippageBps` / `hedgeSlippageBps` | `50.0` / `20.0` | 开平仓与补平保护滑点（bps） |
+| `legSlippageBps` / `hedgeSlippageBps` | `8.0` / `8.0` | 开平仓与补平起始保护滑点（bps） |
+| `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
+| `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps） |
 | `cooldownSec` | `0.0` | 成交后冷却秒数 |
 
 ---

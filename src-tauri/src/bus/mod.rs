@@ -39,7 +39,7 @@ type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
 #[derive(Clone)]
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
-    book_tx: broadcast::Sender<OrderBook>,
+    book_tx: broadcast::Sender<Arc<OrderBook>>,
     latest_books: Arc<RwLock<BookMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
@@ -64,18 +64,30 @@ impl EventBus {
 
     pub fn publish(&self, e: AppEvent) {
         if let AppEvent::Book(b) = e {
-            let arc_book = Arc::new(b.clone());
+            // P8: wrap once in Arc and avoid String allocations on cache hits.
+            let arc_book = Arc::new(b);
             if let Ok(mut m) = self.latest_books.write() {
-                m.entry(b.adapter_id.clone())
-                    .or_default()
-                    .insert(b.symbol.clone(), arc_book);
+                if let Some(by_sym) = m.get_mut(&arc_book.adapter_id) {
+                    if let Some(slot) = by_sym.get_mut(&arc_book.symbol) {
+                        *slot = Arc::clone(&arc_book);
+                    } else {
+                        by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    }
+                } else {
+                    let mut by_sym = HashMap::new();
+                    by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    m.insert(arc_book.adapter_id.clone(), by_sym);
+                }
             }
             if let Ok(n) = self.book_notifiers.read() {
-                if let Some(notify) = n.get(&b.adapter_id).and_then(|s| s.get(&b.symbol)) {
+                if let Some(notify) = n
+                    .get(&arc_book.adapter_id)
+                    .and_then(|s| s.get(&arc_book.symbol))
+                {
                     notify.notify_waiters();
                 }
             }
-            let _ = self.book_tx.send(b);
+            let _ = self.book_tx.send(arc_book);
             return;
         }
         let _ = self.control_tx.send(e);
@@ -87,7 +99,7 @@ impl EventBus {
     }
 
     /// Subscribe to orderbook frames (separate channel so book floods never lag control events).
-    pub fn subscribe_books(&self) -> broadcast::Receiver<OrderBook> {
+    pub fn subscribe_books(&self) -> broadcast::Receiver<Arc<OrderBook>> {
         self.book_tx.subscribe()
     }
 

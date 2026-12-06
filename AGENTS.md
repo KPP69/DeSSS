@@ -26,7 +26,7 @@ DeSSS/
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
     ├── execution/                # mod.rs（唯一写路径）/ maker.rs（Post-Only + IOC 对冲）
-    ├── strategy/                 # mod.rs（StrategyInstance / SpreadParams）/ guard.rs / rescue.rs / runner.rs / spread.rs / instant.rs / premium.rs
+    ├── strategy/                 # mod.rs / guard.rs / rescue.rs / runner.rs / spread.rs / spread_engine.rs / instant.rs / instant_engine.rs / premium.rs / pool.rs / round_tracker.rs
     └── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
 ```
 
@@ -42,7 +42,7 @@ npm test
 
 # 3. 后端编译检查、死代码/无用导入门禁与全量单元测试
 cargo check --manifest-path src-tauri/Cargo.toml --all-targets
-cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -A clippy::all -D dead_code -D unused_imports
+cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `cargo test`）。
@@ -68,10 +68,10 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
    - 异常补平必须先做双边 REST 权威查仓二次确认（失败/超时按 `NaN` 中止）；无论异常补平还是手动平仓均**绝不自动停用策略**。
    - **控制台日志必须过统一清洗器**（`core::util::sanitize_error` / `sanitize_console_message`），严禁打印原始 URL 或裸 Rust 堆栈；业务术语统一使用「标的」（禁止写「选币」）。
 7. **便携目录 `./data` 存储与非阻塞落盘规范**：
-   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 6 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
+   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 7 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘并在退出时 `flush_order_history`）、`trade_fills`（成交明细）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
 8. **IPC 对齐、运行时性能与静态门禁**：
    - 跨 IPC 的 Rust DTO 必须标注 `#[serde(rename_all = "camelCase")]`；订单状态更新由 `OrderStore` 经 `EventBus` 自动推送 `order://update` 至前端。
-   - 全局分配器使用 `mimalloc`，TLS 统一走 `ring` + `webpki-roots`（禁止混入重复 TLS provider）；所有提交必须通过 CI 的 `cargo clippy --lib -- -A clippy::all -D dead_code -D unused_imports` 零死代码门禁。
+   - 全局分配器使用 `mimalloc`，TLS 统一走 `ring` + `webpki-roots`（禁止混入重复 TLS provider）；所有提交必须通过 CI 的 `cargo clippy --lib -- -D warnings` 零警告门禁。
 
 ---
 

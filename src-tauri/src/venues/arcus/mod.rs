@@ -117,7 +117,8 @@ impl ArcusAdapter {
     ) -> Self {
         Self {
             id: id.to_string(),
-            address,
+            // M13: normalize address to lowercase so signed `ad` and HTTP body/query always match.
+            address: address.to_lowercase(),
             account_id,
             signer,
             http: crate::net::shared_http_client(),

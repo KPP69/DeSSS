@@ -20,6 +20,7 @@
 //!   `SyncManager::reconcile_exchange(&exchange_id)` once per exchange.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -305,8 +306,15 @@ pub struct RealtimeEngine {
     bus: EventBus,
     catalog: Arc<MarketCatalog>,
     registry: Mutex<StreamRegistry>,
-    /// Last accepted frame per key, in wall-clock ms.
+    /// Last accepted frame per key, in wall-clock ms (also acts as the per-symbol
+    /// `primed` set: absent until a valid snapshot/frame lands, removed on disconnect /
+    /// unsubscribe / Lighter nonce gap).
     last_update: RwLock<HashMap<StreamKey, i64>>,
+    /// P2: lock-free per-exchange WS socket heartbeat timestamp (ms). Updated on
+    /// every inbound frame with 0 locks and 0 heap allocations; reset to 0 on disconnect.
+    /// Combined with `last_update` (per-symbol primed) so a dead/gapped symbol can
+    /// NEVER appear fresh via another symbol's traffic.
+    exchange_alive: RwLock<HashMap<String, Arc<AtomicI64>>>,
     /// Position reconciliation hook (spec §3): when an exchange mux drops and
     /// later reconnects, the accounts of that exchange are reconciled once.
     sync: Option<Arc<SyncManager>>,
@@ -327,6 +335,7 @@ impl RealtimeEngine {
             catalog,
             registry: Mutex::new(StreamRegistry::default()),
             last_update: RwLock::new(HashMap::new()),
+            exchange_alive: RwLock::new(HashMap::new()),
             sync,
             dropped_exchanges: Mutex::new(HashSet::new()),
             last_failed: Mutex::new(HashMap::new()),
@@ -587,10 +596,32 @@ impl RealtimeEngine {
     }
 
     pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
-        self.last_update
+        // P2 + C9: return `None` unless this specific symbol is currently primed
+        // in `last_update`. Only primed symbols inherit the exchange socket heartbeat.
+        let book_ts = self.last_update.read().ok()?.get(key).copied()?;
+        let alive_ts = self
+            .exchange_alive
             .read()
             .ok()
-            .and_then(|m| m.get(key).copied())
+            .and_then(|m| m.get(&key.0).map(|a| a.load(Ordering::Relaxed)))
+            .unwrap_or(0);
+        Some(book_ts.max(alive_ts))
+    }
+
+    fn exchange_alive_handle(&self, exchange_id: &str) -> Arc<AtomicI64> {
+        if let Ok(r) = self.exchange_alive.read() {
+            if let Some(a) = r.get(exchange_id) {
+                return Arc::clone(a);
+            }
+        }
+        let mut w = self
+            .exchange_alive
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            w.entry(exchange_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicI64::new(0))),
+        )
     }
 
     /// Wait for the first frame of `key`, up to `timeout` (F6/B9:
@@ -735,6 +766,7 @@ impl RealtimeEngine {
         }
 
         let (mut write, mut read) = stream.split();
+        let alive_handle = self.exchange_alive_handle(exchange_id);
         let mut req_id: u64 = 1;
         let mut subscribed: HashSet<String> = HashSet::new();
         let mut pending_lighter: HashSet<String> = HashSet::new();
@@ -915,7 +947,7 @@ impl RealtimeEngine {
                     last_rx = std::time::Instant::now();
                     match msg {
                         Some(Ok(Message::Text(text))) => {
-                            self.touch_alive_all(exchange_id, &subscribed);
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
                             let v: serde_json::Value = match serde_json::from_str(text.as_str()) {
                                 Ok(v) => v,
                                 Err(_) => continue,
@@ -968,11 +1000,11 @@ impl RealtimeEngine {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            self.touch_alive_all(exchange_id, &subscribed);
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
                             let _ = write.send(Message::Pong(payload)).await;
                         }
                         Some(Ok(Message::Pong(_))) => {
-                            self.touch_alive_all(exchange_id, &subscribed);
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
                         }
                         Some(Ok(Message::Close(_))) => {
                             return Err(("服务器关闭连接".to_string(), false));
@@ -994,26 +1026,24 @@ impl RealtimeEngine {
         self.bus.remove_book(&key.0, &key.1);
     }
 
-    /// C9: clear all primed timestamps and cached EventBus books for an exchange.
+    /// C9 + P2: clear all primed timestamps, socket heartbeat, and cached EventBus books for an exchange.
     pub fn clear_exchange_state(&self, exchange_id: &str) {
+        if let Ok(r) = self.exchange_alive.read() {
+            if let Some(a) = r.get(exchange_id) {
+                a.store(0, Ordering::Release);
+            }
+        }
         if let Ok(mut m) = self.last_update.write() {
             m.retain(|(ex, _), _| ex != exchange_id);
         }
         self.bus.clear_exchange_books(exchange_id);
     }
 
-    /// Refresh connection `alive_ts` for all already-primed streams on this
-    /// live multiplexed socket (a quiet orderbook is not stale while the
-    /// underlying socket is alive).
-    pub(crate) fn touch_alive_all(&self, exchange_id: &str, subscribed: &HashSet<String>) {
-        if let Ok(mut m) = self.last_update.write() {
-            let now = now_ms();
-            for sym in subscribed {
-                if let Some(ts) = m.get_mut(&(exchange_id.to_string(), sym.clone())) {
-                    *ts = now;
-                }
-            }
-        }
+    /// P2: lock-free O(1) connection heartbeat refresh (only primed symbols inherit it).
+    #[cfg(test)]
+    pub(crate) fn touch_alive_all(&self, exchange_id: &str, _subscribed: &HashSet<String>) {
+        self.exchange_alive_handle(exchange_id)
+            .store(now_ms(), Ordering::Relaxed);
     }
 
     /// Log a dial failure once per `(exchange_id, error)`. A later success
@@ -1032,11 +1062,15 @@ impl RealtimeEngine {
     }
 
     fn publish(&self, key: &StreamKey, book: OrderBook) {
-        if let Ok(mut m) = self.last_update.write() {
-            m.insert(key.clone(), book.ts);
-        }
+        let was_unprimed = self
+            .last_update
+            .write()
+            .map(|mut m| m.insert(key.clone(), book.ts).is_none())
+            .unwrap_or(false);
         self.bus.publish(AppEvent::Book(book));
-        self.first_frame_notify.notify_waiters();
+        if was_unprimed {
+            self.first_frame_notify.notify_waiters();
+        }
     }
 
     /// Test helper: inject a book directly so strategy tests can feed

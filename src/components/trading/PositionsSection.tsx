@@ -78,7 +78,6 @@ export default function PositionsSection({
   openOrders: OrderInfo[];
   tradable: Set<string>;
   degraded: boolean;
-  labelOf?: (accountId: string) => string;
   venueName: (id: string) => string;
   strategyFor: (accountId: string, symbol: string) => StrategyView | null;
   expandedKey: string | null;

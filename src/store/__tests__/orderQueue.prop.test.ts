@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import fc from "fast-check";
 import { MAX_ORDER_QUEUE, useLiveStore } from "../useLiveStore";
 import { applyOrderUpdates } from "../../hooks/useTradingData";
-import type { OrderInfo } from "../../lib/types";
+import type { OrderInfo, OrderStatus } from "../../lib/types";
 
 function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
   return {
@@ -19,6 +19,8 @@ function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
     filledQuantity: 0,
     remainingQuantity: 0.1,
     averageFillPrice: null,
+    triggerPx: null,
+    tpsl: null,
     error: null,
     origin: "strategy:s1",
     createdAt: 1000,
@@ -32,10 +34,10 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     fc.assert(
       fc.property(
         fc.uniqueArray(fc.uuid(), { minLength: 1, maxLength: 30 }),
-        fc.array(fc.constantFrom("open", "filled", "canceled", "partially_filled"), {
-          minLength: 30,
-          maxLength: 30,
-        }),
+        fc.array(
+          fc.constantFrom<OrderStatus>("open", "filled", "canceled", "partially_filled"),
+          { minLength: 30, maxLength: 30 },
+        ),
         (ids, statuses) => {
           useLiveStore.getState().drainOrderUpdates();
           useLiveStore.getState().consumeOrderFillFlag();
@@ -66,10 +68,10 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     fc.assert(
       fc.property(
         fc.uniqueArray(fc.uuid(), { minLength: 1, maxLength: 20 }),
-        fc.array(fc.constantFrom("filled", "canceled", "expired", "rejected"), {
-          minLength: 20,
-          maxLength: 20,
-        }),
+        fc.array(
+          fc.constantFrom<OrderStatus>("filled", "canceled", "expired", "rejected"),
+          { minLength: 20, maxLength: 20 },
+        ),
         (cloids, terminalStatuses) => {
           // Phase 1: initial `submitted` events with empty `orderId: ""`
           const initialBatch = cloids.map((c) =>

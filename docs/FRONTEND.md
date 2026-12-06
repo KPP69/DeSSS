@@ -66,13 +66,15 @@
   - `ConsoleDrawer` 关闭即 `return null` 退订 `app://log`；
   - `useTradingData` 收到 `order://update` 原地 upsert 状态，仅在成交状态转移时 500ms 防抖刷新成交与策略记录；
   - `src/lib/format.ts` 缓存模块级 `Intl.NumberFormat`，`fmtClock` 整数补零零分配，且保证 `fmtUsd(-0.001) === "$0.00"`。
-- **前端属性测试（Vitest + `fast-check`，CI `npm test` 自动执行）**：
+- **前端属性测试（Vitest + `fast-check`，共 11 套，CI `npm test` 自动执行）**：
   1. `src/lib/__tests__/format.prop.test.ts`（`NaN`/`Infinity`/`-0`/`-$0.00`/超大超小数）
   2. `src/lib/__tests__/virtualWindow.prop.test.ts`（虚拟窗口高度守恒）
   3. `src/pages/__tests__/dataSortLock.prop.test.ts`（实时行情锁序不变性）
   4. `src/pages/__tests__/walletDedup.prop.test.ts`（钱包去重置换不变性）
   5. `src/hooks/__tests__/tradingHelpers.prop.test.ts`（止盈止损不等式与 20 bps 平仓保护价）
-  6. `src/hooks/__tests__/useMarketSearch.prop.test.ts`（并发乱序搜索 `requestId` 竞态）
+  6. `src/hooks/__tests__/useMarketSearch.prop.test.ts`（`streamSignature` 排序去重不变性）
+  7. `src/store/__tests__/orderQueue.prop.test.ts`（`order://update` 双键合并防幽灵单 + 队列有界 + `sawFill` 保全）
+  8. `src/components/ui/__tests__/floatingPosition.prop.test.ts`、`src/lib/__tests__/{escapeStack,strategyForm,v5_ui}.prop.test.ts`
 
 ---
 

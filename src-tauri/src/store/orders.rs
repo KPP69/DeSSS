@@ -410,6 +410,17 @@ impl OrderStore {
         out
     }
 
+    /// P7: zero-clone O(O) count of stored orders per `origin` for `list_strategy_views`.
+    pub fn counts_by_origin(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        if let Ok(m) = self.orders.read() {
+            for o in m.values() {
+                *counts.entry(o.origin.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     /// All recorded fills, newest first.
     pub fn list_fills(&self) -> Vec<TradeInfo> {
         let mut out: Vec<TradeInfo> = self
