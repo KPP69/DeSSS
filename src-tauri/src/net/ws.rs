@@ -33,21 +33,32 @@ pub type WsStream = WebSocketStream<Box<dyn WsIo>>;
 
 /// Shared WebSocket timing constants across public & private WS loops.
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const WS_DEGRADED_AFTER: Duration = Duration::from_secs(10);
-pub const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
+pub const WS_DEGRADED_AFTER: Duration = Duration::from_secs(30);
+pub const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
 pub const WS_HEALTHY_RESET_SECS: u64 = 60;
 
-/// Unified reconnect backoff ladder: `1s → 2s → 4s → 8s → 15s → 30s` with
-/// small positive jitter (`0..=min(10% of base, 500ms)`) to decorrelate
-/// simultaneous reconnects across venues while keeping log seconds exact.
+/// Unified reconnect backoff ladder: `0.5s → 1s → 2s → 4s → 10s` with
+/// small positive jitter (`0..=min(10% of base_ms, 500ms)`) to decorrelate
+/// simultaneous reconnects across venues.
 /// Sessions healthy for `>= WS_HEALTHY_RESET_SECS` (60s) reset to step 0.
 #[derive(Debug, Clone)]
 pub struct WsBackoff {
     step: usize,
 }
 
-const BACKOFF_LADDER_SECS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+const BACKOFF_LADDER_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 10_000];
 static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Format a reconnect delay cleanly for console logs (`0.5s` for sub-second,
+/// integer seconds like `2s` for `>= 1s`), never printing `"0s"`.
+pub fn format_delay(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1_000 {
+        format!("{:.1}s", (ms as f64) / 1_000.0)
+    } else {
+        format!("{}s", d.as_secs())
+    }
+}
 
 impl Default for WsBackoff {
     fn default() -> Self {
@@ -64,25 +75,25 @@ impl WsBackoff {
         self.step = 0;
     }
 
-    /// Reset backoff to `1s` when a session stayed healthy for `>= 60s`.
+    /// Reset backoff to `0.5s` when a session stayed healthy for `>= 60s`.
     pub fn maybe_reset(&mut self, session_elapsed: Duration) {
         if session_elapsed >= Duration::from_secs(WS_HEALTHY_RESET_SECS) {
             self.reset();
         }
     }
 
-    /// Current base delay in seconds (without advancing).
-    pub fn current_base_secs(&self) -> u64 {
-        BACKOFF_LADDER_SECS[self.step.min(BACKOFF_LADDER_SECS.len() - 1)]
+    /// Current base delay in milliseconds (without advancing).
+    pub fn current_base_ms(&self) -> u64 {
+        BACKOFF_LADDER_MS[self.step.min(BACKOFF_LADDER_MS.len() - 1)]
     }
 
     /// Return the next reconnect delay (base + small jitter) and advance the ladder.
     pub fn next_delay(&mut self) -> Duration {
-        let base_secs = self.current_base_secs();
-        if self.step + 1 < BACKOFF_LADDER_SECS.len() {
+        let base_ms = self.current_base_ms();
+        if self.step + 1 < BACKOFF_LADDER_MS.len() {
             self.step += 1;
         }
-        let max_jitter_ms = (base_secs * 100).min(500);
+        let max_jitter_ms = (base_ms / 10).min(500);
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as u64)
@@ -95,7 +106,7 @@ impl WsBackoff {
         } else {
             0
         };
-        Duration::from_millis(base_secs * 1000 + jitter_ms)
+        Duration::from_millis(base_ms + jitter_ms)
     }
 }
 
@@ -533,23 +544,26 @@ mod tests {
     #[test]
     fn ws_backoff_follows_ladder_with_jitter_and_resets_after_60s() {
         let mut b = WsBackoff::new();
-        let expected = [1u64, 2, 4, 8, 15, 30, 30];
+        let expected = [500u64, 1_000, 2_000, 4_000, 10_000, 10_000];
         for exp in expected {
-            assert_eq!(b.current_base_secs(), exp);
+            assert_eq!(b.current_base_ms(), exp);
             let d = b.next_delay();
-            let max_jitter = (exp * 100).min(500);
+            let max_jitter = (exp / 10).min(500);
             assert!(
-                d >= Duration::from_secs(exp)
-                    && d <= Duration::from_millis(exp * 1000 + max_jitter),
-                "unexpected delay {d:?} for base {exp}s"
+                d >= Duration::from_millis(exp)
+                    && d <= Duration::from_millis(exp + max_jitter),
+                "unexpected delay {d:?} for base {exp}ms"
             );
-            assert_eq!(d.as_secs(), exp);
         }
         // Short session (< 60s) must not reset.
         b.maybe_reset(Duration::from_secs(59));
-        assert_eq!(b.current_base_secs(), 30);
-        // Healthy session (>= 60s) resets back to 1s.
+        assert_eq!(b.current_base_ms(), 10_000);
+        // Healthy session (>= 60s) resets back to 0.5s.
         b.maybe_reset(Duration::from_secs(60));
-        assert_eq!(b.current_base_secs(), 1);
+        assert_eq!(b.current_base_ms(), 500);
+        // Decimal-second formatting never prints "0s".
+        assert_eq!(format_delay(Duration::from_millis(500)), "0.5s");
+        assert_eq!(format_delay(Duration::from_millis(1200)), "1s");
+        assert_eq!(format_delay(Duration::from_secs(10)), "10s");
     }
 }

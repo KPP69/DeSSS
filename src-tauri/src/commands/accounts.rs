@@ -90,6 +90,7 @@ async fn connect_account_inner(
         state.sync.reconcile_state(),
         state.orders.clone(),
         state.sync.clone(),
+        state.catalog.clone(),
     )?;
     let acct_tag = format!(
         "{} · {}",

@@ -678,86 +678,8 @@ async fn top_up_isolated_legs_after_open(
 
 const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 
-/// Compute the estimated one-way execution cost (`exec_cost_bps`) for a pair
-/// using user's configured slippage protection, live book mid (falling back to
-/// catalog quote), and both legs' `tick_size`.
-fn pair_exec_cost_bps(
-    deps: &RunnerDeps,
-    leg_slippage_bps: f64,
-    ex_a: &str,
-    sym_a: &str,
-    ex_b: &str,
-    sym_b: &str,
-) -> f64 {
-    let tick_a = deps
-        .exec
-        .catalog
-        .get_exact(ex_a, sym_a)
-        .and_then(|r| r.tick_size)
-        .unwrap_or(0.0);
-    let tick_b = deps
-        .exec
-        .catalog
-        .get_exact(ex_b, sym_b)
-        .and_then(|r| r.tick_size)
-        .unwrap_or(0.0);
-    let mid_from_book = |ex: &str, sym: &str| -> Option<f64> {
-        let b = deps.exec.bus.get_book(ex, sym)?;
-        let bid = b.bids.first().map(|l| l.0)?;
-        let ask = b.asks.first().map(|l| l.0)?;
-        if bid > 0.0 && ask > 0.0 {
-            Some((bid + ask) * 0.5)
-        } else {
-            None
-        }
-    };
-    let mid_a = mid_from_book(ex_a, sym_a)
-        .or_else(|| deps.exec.catalog.get_quote_px(ex_a, sym_a))
-        .unwrap_or(0.0);
-    let mid_b = mid_from_book(ex_b, sym_b)
-        .or_else(|| deps.exec.catalog.get_quote_px(ex_b, sym_b))
-        .unwrap_or(0.0);
-    premium::compute_auto_cost(leg_slippage_bps, tick_a, mid_a, tick_b, mid_b).1
-}
-
-/// Resolve `(open_entry_spread_bps, open_held_secs)` for an open position from
-/// `deps.open_rounds`. When `open_rounds` has no record (inherited position after
-/// an app restart with unknown open time), returns `(None, 3600.0)` so the
-/// time-decayed `+2.0 bps` profit guard is skipped and old positions close cleanly
-/// on their reversion band without ever jamming.
-fn resolve_open_round_context(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    net_a: f64,
-    now: i64,
-) -> (Option<f64>, f64) {
-    let spread_from_prices = |px_a: f64, px_b: f64| -> Option<f64> {
-        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
-            return None;
-        }
-        if net_a < 0.0 {
-            // Short A / Long B: entry captured A - B
-            Some((px_a / px_b - 1.0) * 10_000.0)
-        } else if net_a > 0.0 {
-            // Long A / Short B: entry captured B - A
-            Some((px_b / px_a - 1.0) * 10_000.0)
-        } else {
-            None
-        }
-    };
-    if let Ok(rounds) = deps.open_rounds.lock() {
-        if let Some(r) = rounds.get(&inst.id) {
-            if let Some(sp) = spread_from_prices(r.entry_px_a, r.entry_px_b) {
-                let held_secs = ((now - r.opened_at).max(0) as f64) / 1000.0;
-                return (Some(sp), held_secs);
-            }
-        }
-    }
-    (None, 3600.0)
-}
-
-/// Maintain the stable Top-5 auto-mode recording pool (cached for 15s to keep
-/// hot-path book ticks O(1) — I6), keep all Top-5 WS streams (plus an optional
+/// Maintain the permanent full-recording auto-mode pool (cached for 15s to keep
+/// hot-path book ticks O(1) — I6), keep all pooled WS streams (plus an optional
 /// locked holding pair) subscribed, and sample 1m premium history for every
 /// pair with fresh books.
 fn sync_auto_spread_pool_and_sample(
@@ -823,17 +745,7 @@ fn sync_auto_spread_pool_and_sample(
             let mins = premium::recent_minute_count(&deps.db, &pk, 24);
             progress_map.insert(cand.base_symbol.clone(), mins);
             if mins >= 30 {
-                let exec_cost = pair_exec_cost_bps(
-                    deps,
-                    inst.params.effective_leg_slippage_bps(),
-                    &inst.leg_a.exchange_id,
-                    &cand.symbol_a,
-                    &inst.leg_b.exchange_id,
-                    &cand.symbol_b,
-                );
-                if let Some(prof) =
-                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
-                {
+                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
                     quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
                 }
             }
@@ -992,30 +904,15 @@ fn resolve_auto_instance(
                     now,
                 );
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-                let exec_cost = pair_exec_cost_bps(
-                    deps,
-                    locked.params.effective_leg_slippage_bps(),
-                    &locked.leg_a.exchange_id,
-                    &locked.leg_a.symbol,
-                    &locked.leg_b.exchange_id,
-                    &locked.leg_b.symbol,
-                );
-                if let Some(prof) =
-                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
-                {
+                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
                     locked.params.midline_bps = prof.midline_bps;
                     locked.params.upper_bps = prof.upper_bps;
                     locked.params.lower_bps = prof.lower_bps;
-                    locked.params.min_open_net_bps = prof.auto_floor_bps;
+                    locked.params.min_open_net_bps = 0.0;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
-                    locked.params.min_open_net_bps = exec_cost + 1.0;
+                    locked.params.min_open_net_bps = 0.0;
                 }
-                let net_a = net_qty(&live_a, &locked.leg_a.symbol);
-                let (entry_sp, held_secs) =
-                    resolve_open_round_context(deps, &locked, net_a, now);
-                locked.params.open_entry_spread_bps = entry_sp;
-                locked.params.open_held_secs = held_secs;
             }
             set_status_note(
                 deps,
@@ -1060,7 +957,7 @@ fn resolve_auto_instance(
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
-            out.params.min_open_net_bps = prof.auto_floor_bps;
+            out.params.min_open_net_bps = 0.0;
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;
@@ -1083,26 +980,11 @@ fn resolve_auto_instance(
                 inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
             );
             let prof = if inst.kind == "spread" {
-                let exec_cost = pair_exec_cost_bps(
-                    deps,
-                    inst.params.effective_leg_slippage_bps(),
-                    &inst.leg_a.exchange_id,
-                    &existing.symbol_a,
-                    &inst.leg_b.exchange_id,
-                    &existing.symbol_b,
-                );
-                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps)
             } else {
                 None
             };
-            let mut locked = apply_candidate(inst, existing, prof);
-            if inst.kind == "spread" {
-                let net_a = net_qty(live_a, &locked.leg_a.symbol);
-                let (entry_sp, held_secs) =
-                    resolve_open_round_context(deps, &locked, net_a, now);
-                locked.params.open_entry_spread_bps = entry_sp;
-                locked.params.open_held_secs = held_secs;
-            }
+            let locked = apply_candidate(inst, existing, prof);
             let _ = update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -1156,25 +1038,55 @@ fn resolve_auto_instance(
         if pool.is_empty() {
             return None;
         }
-        // Rank immediately executable qualified candidates by 24h stable
-        // bidirectional round-trip net yield (`hist_daily_bps`) descending,
-        // breaking near-ties (`<= 1e-6`) by current `exec_net_bps` descending.
+        // 3-tier deterministic ranking for qualified candidates:
+        // 1) `hist_daily_bps` descending (24h bidirectional closed-loop expected daily net bps)
+        // 2) `live_net_bps` descending (depth-walked real-time executable net edge)
+        // 3) `rt_room_bps` (`raw_upper + raw_lower`) descending, then `base_symbol` ascending.
         let max_diff = inst.params.effective_max_price_diff_bps();
         struct BestExecCandidate {
             hist_daily_bps: f64,
             exec_net_bps: f64,
-            idx: usize,
+            rt_room_bps: f64,
+            base_symbol: String,
             skey: String,
             state: spread::SpreadState,
             inst: StrategyInstance,
             detail: spread::EvaluateDetail,
             prof: premium::RollingProfile,
         }
+        struct BestIdleCandidate {
+            hist_daily_bps: f64,
+            live_net_bps: f64,
+            rt_room_bps: f64,
+            base_symbol: String,
+            inst: StrategyInstance,
+        }
+        let rank_better = |h1: f64, l1: f64, r1: f64, s1: &str, h2: f64, l2: f64, r2: f64, s2: &str| -> bool {
+            if h1 > h2 + 1e-6 {
+                true
+            } else if (h1 - h2).abs() <= 1e-6 {
+                if l1 > l2 + 1e-6 {
+                    true
+                } else if (l1 - l2).abs() <= 1e-6 {
+                    if r1 > r2 + 1e-6 {
+                        true
+                    } else if (r1 - r2).abs() <= 1e-6 {
+                        s1 < s2
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
         let mut best_exec: Option<BestExecCandidate> = None;
-        let mut best_idle: Option<(f64, usize, StrategyInstance)> = None;
+        let mut best_idle: Option<BestIdleCandidate> = None;
         let mut ready_count: usize = 0;
 
-        for (idx, cand) in pool.iter().enumerate() {
+        for cand in &pool {
             if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
                 || claimed.contains(&(inst.leg_b.account_id.clone(), cand.symbol_b.clone()))
             {
@@ -1191,36 +1103,15 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            let exec_cost = pair_exec_cost_bps(
-                deps,
-                inst.params.effective_leg_slippage_bps(),
-                &inst.leg_a.exchange_id,
-                &cand.symbol_a,
-                &inst.leg_b.exchange_id,
-                &cand.symbol_b,
-            );
-            let Some(prof) =
-                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
-            else {
+            let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) else {
                 continue;
             };
             ready_count += 1;
-            // Hard qualification gate: unqualified pairs are excluded from BOTH
-            // `best_exec` AND `best_idle` so they can never sneak into `run_instance`.
+            // Qualification rules 1 & 2: raw_upper >= 1.0 && raw_lower >= 1.0 && sum >= 6.0.
             if !prof.qualified {
                 continue;
             }
             let candidate_inst = apply_candidate(inst, cand, Some(prof));
-            let idle_better = match &best_idle {
-                None => true,
-                Some((b_hist, b_idx, _)) => {
-                    prof.hist_daily_bps > *b_hist + 1e-6
-                        || ((prof.hist_daily_bps - *b_hist).abs() <= 1e-6 && idx < *b_idx)
-                }
-            };
-            if idle_better {
-                best_idle = Some((prof.hist_daily_bps, idx, candidate_inst.clone()));
-            }
 
             let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb))
             else {
@@ -1244,6 +1135,50 @@ fn resolve_auto_instance(
                     }
                 }
             }
+            // Qualification rule 3: live multi-level order books must have sufficient depth
+            // to absorb the strategy's single-order notional.
+            let eff_lev = candidate_inst
+                .params
+                .leverage_a
+                .min(candidate_inst.params.leverage_b)
+                .max(1.0);
+            let target_notional = candidate_inst.params.per_order_notional(eff_lev);
+            if !spread::has_live_depth_for_notional(&sa, &sb, target_notional) {
+                continue;
+            }
+            let live_net_bps = spread::live_depth_exec_net_bps(
+                &sa,
+                &sb,
+                candidate_inst.params.effective_fee_a(),
+                candidate_inst.params.effective_fee_b(),
+                prof.midline_bps,
+                target_notional,
+            );
+            let rt_room_bps = prof.raw_upper_bps + prof.raw_lower_bps;
+
+            let idle_better = match &best_idle {
+                None => true,
+                Some(b) => rank_better(
+                    prof.hist_daily_bps,
+                    live_net_bps,
+                    rt_room_bps,
+                    &cand.base_symbol,
+                    b.hist_daily_bps,
+                    b.live_net_bps,
+                    b.rt_room_bps,
+                    &b.base_symbol,
+                ),
+            };
+            if idle_better {
+                best_idle = Some(BestIdleCandidate {
+                    hist_daily_bps: prof.hist_daily_bps,
+                    live_net_bps,
+                    rt_room_bps,
+                    base_symbol: cand.base_symbol.clone(),
+                    inst: candidate_inst.clone(),
+                });
+            }
+
             let skey = spread_state_key(&inst.id, &pk);
             let mut st_probe = {
                 let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -1283,22 +1218,23 @@ fn resolve_auto_instance(
             }
             let is_better = match &best_exec {
                 None => true,
-                Some(b) => {
-                    if prof.hist_daily_bps > b.hist_daily_bps + 1e-6 {
-                        true
-                    } else if (prof.hist_daily_bps - b.hist_daily_bps).abs() <= 1e-6 {
-                        detail.exec_net_bps > b.exec_net_bps + 1e-6
-                            || ((detail.exec_net_bps - b.exec_net_bps).abs() <= 1e-6 && idx < b.idx)
-                    } else {
-                        false
-                    }
-                }
+                Some(b) => rank_better(
+                    prof.hist_daily_bps,
+                    detail.exec_net_bps,
+                    rt_room_bps,
+                    &cand.base_symbol,
+                    b.hist_daily_bps,
+                    b.exec_net_bps,
+                    b.rt_room_bps,
+                    &b.base_symbol,
+                ),
             };
             if is_better {
                 best_exec = Some(BestExecCandidate {
                     hist_daily_bps: prof.hist_daily_bps,
                     exec_net_bps: detail.exec_net_bps,
-                    idx,
+                    rt_room_bps,
+                    base_symbol: cand.base_symbol.clone(),
                     skey,
                     state: st_probe,
                     inst: candidate_inst,
@@ -1327,9 +1263,8 @@ fn resolve_auto_instance(
                 &inst.id,
                 sel.active_symbol.as_ref().map(|sym| {
                     format!(
-                        "自动执行：{sym}（净 {:.1}bps ≥ 底 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
+                        "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
                         detail.exec_net_bps,
-                        prof.auto_floor_bps,
                         prof.midline_bps,
                         prof.upper_bps,
                         prof.lower_bps,
@@ -1344,7 +1279,7 @@ fn resolve_auto_instance(
             });
         }
 
-        if let Some((_, _, sel)) = best_idle {
+        if let Some(BestIdleCandidate { inst: sel, .. }) = best_idle {
             log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
             return Some(ResolvedAuto {
                 inst: sel,
@@ -1411,7 +1346,6 @@ fn resolve_auto_instance(
             let entry = stats.entry(inst.id.clone()).or_default();
             entry.status_phase = Some("recording".to_string());
             entry.status_note = Some(note.clone());
-            entry.last_ready_log_ms = None;
         }
         skip(deps, inst, &note);
         return None;
@@ -1815,19 +1749,12 @@ async fn run_instance(
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.remove(&skey).unwrap_or_default()
         };
-        let mut eval_params = inst.params.clone();
-        if inst.mode != "auto" && !is_flat(net, spec_a.step_size) && eval_params.open_entry_spread_bps.is_none() {
-            let (entry_sp, held_secs) =
-                resolve_open_round_context(deps, inst, net, now);
-            eval_params.open_entry_spread_bps = entry_sp;
-            eval_params.open_held_secs = held_secs;
-        }
         let out = spread::evaluate(
             &snap_a,
             &snap_b,
             &spec_a,
             &spec_b,
-            &eval_params,
+            &inst.params,
             &mut state,
             net,
             now,
@@ -2390,16 +2317,29 @@ async fn run_instant_instance(
     // "所需 …，可用 …".
     let is_closing = !is_flat(pos_a, spec_a.step_size)
         && ((pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long));
-    // H6: clamp closing order quantity to `|pos_a|` aligned to both legs' steps
-    // so a closing signal can NEVER overshoot and flip the position.
-    let order_size = if is_closing {
-        let clamped = spread::align_qty(size_base.min(pos_a.abs()), spec_a.step_size, spec_b.step_size);
-        if clamped <= 0.0 {
+    // Full close by `pos_a.abs()` (eliminates uncloseable dust tails when price ticks up).
+    // When full-closing multi-pair holdings (`order_size > size_base`), re-evaluate
+    // hedge-leg depth VWAP with the full `order_size` so we never blow through a thin book.
+    let (order_size, maker_price) = if is_closing {
+        let full_qty = spread::align_qty(pos_a.abs(), spec_a.step_size, spec_b.step_size);
+        if full_qty <= 0.0 {
             return;
         }
-        clamped
+        if full_qty > size_base + 1e-12 {
+            let Some((re_dir, re_px)) =
+                instant::evaluate_with_size(&snap_a, &snap_b, spec_a.tick_size, p, full_qty)
+            else {
+                return skip(deps, inst, "全量平仓对冲腿深度不足或价差不再满足，暂缓平仓");
+            };
+            if re_dir != dir {
+                return;
+            }
+            (full_qty, re_px)
+        } else {
+            (full_qty, maker_price)
+        }
     } else {
-        size_base
+        (size_base, maker_price)
     };
     let hedge_price = if is_long {
         snap_b.best_bid().unwrap_or(maker_price)
@@ -4113,9 +4053,9 @@ mod tests {
             // THIN: huge +25 bps L1 spike, but size 0.01 ($1 < min_notional $10).
             book("hyperliquid", "THIN", &[(100.25, 0.01)], &[(100.30, 5.0)], now),
             book("entropy", "io:THIN", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
-            // DEEP: real +12 bps edge with 5.0 depth ($500).
-            book("hyperliquid", "DEEP", &[(100.12, 5.0)], &[(100.15, 5.0)], now),
-            book("entropy", "io:DEEP", &[(99.95, 5.0)], &[(100.00, 5.0)], now),
+            // DEEP: real +12 bps edge with 15.0 depth ($1500 >= $1000 single-order notional).
+            book("hyperliquid", "DEEP", &[(100.12, 15.0)], &[(100.15, 15.0)], now),
+            book("entropy", "io:DEEP", &[(99.95, 15.0)], &[(100.00, 15.0)], now),
         ] {
             h.deps
                 .exec
@@ -4204,43 +4144,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn resolve_open_round_context_releases_guard_after_restart() {
-        let now = now_ms();
-        let h = harness(now).await;
-        let inst = cached_strategies(&h.deps.db)
-            .unwrap()
-            .into_iter()
-            .find(|s| s.id == h.inst_id)
-            .unwrap();
-        // Empty `open_rounds` (post-restart inherited position): must return (None, 3600.0)
-        // so the +2.0 bps time lock never jams old positions.
-        let (sp_empty, held_empty) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
-        assert!(sp_empty.is_none());
-        assert!(held_empty >= 3600.0);
-
-        // Populated `open_rounds`: returns exact realized entry spread and elapsed seconds.
-        h.deps
-            .open_rounds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                inst.id.clone(),
-                OpenRound {
-                    opened_at: now - 600_000,
-                    symbol: "BTC".to_string(),
-                    exchange_a: inst.leg_a.exchange_id.clone(),
-                    exchange_b: inst.leg_b.exchange_id.clone(),
-                    entry_px_a: 100.0,
-                    entry_px_b: 100.1,
-                    qty: 1.0,
-                    side_a: "buy".to_string(),
-                    notional_usd: 100.05,
-                    entry_fee_usd: 0.0,
-                },
-            );
-        let (sp_live, held_live) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
-        assert!((sp_live.unwrap() - 10.0).abs() < 1e-4);
-        assert!((held_live - 600.0).abs() < 1e-6);
+    #[test]
+    fn live_depth_exec_net_bps_and_notional_depth_gate_work_together() {
+        let deep_a = BookSnapshot {
+            bids: vec![(100.12, 5.0)],
+            asks: vec![(100.14, 5.0)],
+            last_update_ms: 1000,
+        };
+        let deep_b = BookSnapshot {
+            bids: vec![(100.00, 5.0)],
+            asks: vec![(100.02, 5.0)],
+            last_update_ms: 1000,
+        };
+        assert!(spread::has_live_depth_for_notional(&deep_a, &deep_b, 500.0));
+        assert!(!spread::has_live_depth_for_notional(&deep_a, &deep_b, 600.0));
+        let edge = spread::live_depth_exec_net_bps(&deep_a, &deep_b, 1.0, 1.0, 0.0, 200.0);
+        // (100.12*(1-1e-4)/(100.02*(1+1e-4)) - 1)*10000 ≈ 8.0 bps
+        assert!(edge > 7.5 && edge < 8.5, "unexpected live depth edge: {edge}");
     }
 }

@@ -148,12 +148,30 @@ impl LighterAdapter {
         self.publish_live("rest");
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
+        if let Some(sym) = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.symbol_for_market_id(&self.id, market_id))
+        {
+            return sym;
+        }
         self.symbols
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&market_id)
             .cloned()
             .unwrap_or_else(|| format!("market-{market_id}"))
+    }
+
+    fn has_market_mapping(&self) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|c| c.has_rows_for(&self.id))
+            || !self
+                .symbols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
     /// Resolve BTC/ETH market ids from the public market list. Market ids
     /// differ between deployments and over time, so they are never hardcoded.
@@ -345,13 +363,15 @@ impl LighterAdapter {
     /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
     /// degraded WS → 1.05s takeover (rate-limit safe), `wake_sync` coalesced across 5s grace.
     async fn rest_loop(&self) {
-        if let Err(e) = self.fetch_markets().await {
-            self.log(
-                "warn",
-                format!("[REST] {} 市场列表读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
-            );
+        if !self.has_market_mapping() {
+            if let Err(e) = self.fetch_markets().await {
+                self.log(
+                    "warn",
+                    format!("[REST] {} 市场列表读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
+                );
+            }
         }
-        crate::venues::common::run_rest_poll_loop(
+        crate::reconcile::run_account_reconcile_loop(
             &self.account_id,
             POLL_INTERVAL,
             &self.running,
@@ -361,12 +381,7 @@ impl LighterAdapter {
             &self.reconcile,
             || self.ws_healthy(),
             || async {
-                if self
-                    .symbols
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
-                {
+                if !self.has_market_mapping() {
                     if let Err(e) = self.fetch_markets().await {
                         self.log(
                             "warn",
@@ -375,6 +390,19 @@ impl LighterAdapter {
                     }
                 }
                 self.poll_account().await;
+            },
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
             },
         )
         .await;
@@ -615,6 +643,10 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn run(&self) {
         tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn supports_ws_trading(&self) -> bool {
+        true
     }
 
     fn ws_healthy(&self) -> bool {

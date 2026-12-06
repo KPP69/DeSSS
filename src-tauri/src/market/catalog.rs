@@ -91,10 +91,9 @@ use crate::net::shared_http_client;
 /// cache with no request; older rows are refetched on demand.
 pub const CACHE_TTL: Duration = Duration::from_secs(30);
 /// One exchange's bulk fetch may take at most this long: a slow venue
-/// fails into backoff instead of holding a search hostage. The shared
-/// HTTP client's 20s timeout is untouched (a global bound, not a
-/// per-venue one).
-pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+/// fails into backoff instead of holding a search hostage. Startup bulk
+/// pull uses 10s timeout + 1 automatic retry for failed venues.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// After a failed refresh, automatic refreshes skip the exchange for
 /// this long (manual refresh bypasses it). One failure never retries
 /// on every keystroke.
@@ -908,6 +907,15 @@ impl MarketCatalog {
         data.get(&(exchange_id.to_string(), symbol.to_string()))
             .and_then(|row| row.mark_px.or(row.mid_px).or(row.index_px))
             .filter(|px| px.is_finite() && *px > 0.0)
+    }
+
+    /// Resolve a numeric `market_id` back to its canonical symbol for `exchange_id`
+    /// (used by Lighter account adapters to avoid redundant `/api/v1/orderBooks` calls).
+    pub fn symbol_for_market_id(&self, exchange_id: &str, market_id: u64) -> Option<String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.values()
+            .find(|row| row.exchange_id == exchange_id && row.market_id == Some(market_id))
+            .map(|row| row.symbol.clone())
     }
 
     /// Match active instruments available on both `exchange_a` and `exchange_b`

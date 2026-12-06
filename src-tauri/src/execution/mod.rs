@@ -32,8 +32,8 @@ use std::sync::Arc;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
-use crate::bus::{AppEvent, EventBus};
-use crate::core::error::{VenueError, UNKNOWN_OID};
+use crate::bus::EventBus;
+use crate::core::error::VenueError;
 use crate::core::precision::{
     align_down, align_price_for_order_type, align_price_for_side, is_aligned, to_decimal,
 };
@@ -136,7 +136,7 @@ const SL_SLIPPAGE_BPS: i64 = 300;
 /// definite failures (gateway rejection, validation, exchange
 /// rejection) are `Err` with the reason.
 fn write_transport_tag(adapter: &Arc<dyn ExchangeAdapter>) -> &'static str {
-    if adapter.ws_healthy() && adapter.id() != "asterdex" {
+    if adapter.ws_healthy() && adapter.supports_ws_trading() {
         "[私有 WS]"
     } else {
         "[REST]"
@@ -778,51 +778,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     }
 }
 
-/// Authoritative order state, by whatever id the record has: a cloid
-/// (`0x…`) goes to `query_order_by_cloid`, a numeric oid to
-/// `query_order_by_oid`. The two id forms must never be confused —
-/// the exchange rejects a decimal oid sent as a string, which used
-/// to make the post-cancel reconcile of an oid-only order silently
-/// keep the old state (real-machine incident 2026-11-26).
-async fn query_order_latest(
-    adapter: &Arc<dyn ExchangeAdapter>,
-    info: &OrderInfo,
-) -> Result<OrderInfo, VenueError> {
-    if !info.client_order_id.is_empty() && info.client_order_id.starts_with("0x") {
-        adapter
-            .query_order_by_cloid(&info.account_id, &info.client_order_id)
-            .await
-    } else if let Ok(oid) = info.order_id.parse::<u64>() {
-        adapter.query_order_by_oid(&info.account_id, oid).await
-    } else if let Ok(oid) = info.client_order_id.parse::<u64>() {
-        adapter.query_order_by_oid(&info.account_id, oid).await
-    } else if !info.client_order_id.is_empty() {
-        // Non-0x string client_order_id (e.g. Arcus website UUID clientId or
-        // 16-char hex orderId): delegate to adapter's cloid lookup.
-        adapter
-            .query_order_by_cloid(&info.account_id, &info.client_order_id)
-            .await
-    } else if !info.order_id.is_empty() {
-        adapter
-            .query_order_by_cloid(&info.account_id, &info.order_id)
-            .await
-    } else {
-        Err(VenueError::rejected(
-            "该订单没有可用的订单号，无法查询最新状态".to_string(),
-        ))
-    }
-}
-
-/// Reconcile one order against the exchange: query its authoritative
-/// state, apply it to the store (fills once, delta only) and update
-/// the local position estimate (published at once — D10 deleted the
-/// post-fire extra REST poll; the snapshot corrects within 5s).
-/// Returns the merged record; on any query failure the order stays
-/// exactly as it was (Unresolved is never guessed away).
-/// Single deduped fill-accounting entry point (N4): ensures every execution
-/// path (`place_order`, `reconcile_order`, `reconcile_unresolved_orders`)
-/// passes through `note_applied_cum_fill` + `fill_fresh` before mutating
-/// `SyncManager` positions.
+/// Single deduped fill-accounting entry point (delegated to `crate::reconcile`).
 #[allow(clippy::too_many_arguments)]
 fn apply_cum_fill_deduped(
     deps: &ExecDeps,
@@ -834,30 +790,23 @@ fn apply_cum_fill_deduped(
     fill_price: f64,
     fill_ts: std::time::Instant,
 ) {
-    let delta = deps.orders.note_applied_cum_fill(account_id, order_key, cum_qty);
-    if delta > 0.0 {
-        // Also register time-0 placeholder for numeric oids (Hyperliquid/Entropy)
-        // so the arriving WS `userFills` frame dedups cleanly instead of double-counting.
-        if let Ok(oid_num) = order_key.parse::<u64>() {
-            deps.orders.note_applied_fill(account_id, oid_num, delta, 0);
-        }
-        if deps.orders.fill_fresh(account_id, fill_ts) {
-            if let Some(live) = deps
-                .sync
-                .apply_fill(account_id, symbol, side, delta, fill_price)
-            {
-                deps.bus.publish(AppEvent::AccountLive(live));
-            }
-        }
-    }
+    crate::reconcile::apply_cum_fill_deduped(
+        &deps.orders,
+        Some(deps.sync.as_ref()),
+        &deps.bus,
+        account_id,
+        order_key,
+        symbol,
+        side,
+        cum_qty,
+        fill_price,
+        fill_ts,
+    );
 }
 
-
-/// Pure settlement predicate for post-submit confirmation:
-/// - `ioc` / `market` orders settle only on a terminal status.
-/// - `post_only` / `limit` orders settle on `Open` OR any terminal status.
+/// Pure settlement predicate for post-submit confirmation (delegated to `crate::reconcile`).
 pub fn order_is_settled(status: &OrderStatus, is_resting_order: bool) -> bool {
-    status.is_terminal() || (is_resting_order && *status == OrderStatus::Open)
+    crate::reconcile::order_is_settled(status, is_resting_order)
 }
 
 /// Aggressive crossing price for `reduce_only` IOC flattening.
@@ -984,65 +933,22 @@ pub async fn flatten_leg_ladder(
 }
 
 /// Short active confirmation cadence after a non-terminal (`Submitted` /
-/// `Unresolved`) order placement (`0.3s → 0.5s → 0.8s → 1.2s`).
+/// `Unresolved`) order placement — delegated to `crate::reconcile`.
 async fn confirm_order_after_submit(
     deps: &ExecDeps,
     adapter: &Arc<dyn ExchangeAdapter>,
     initial: OrderInfo,
     is_resting_order: bool,
 ) -> OrderInfo {
-    let cloid = initial.client_order_id.clone();
-    let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
-    if is_settled(&initial.status) {
-        return initial;
-    }
-
-    #[cfg(test)]
-    const DELAYS_MS: [u64; 4] = [20, 30, 40, 50];
-    #[cfg(not(test))]
-    const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
-
-    let notifier = deps.orders.notifier_for(&cloid);
-    let mut latest = initial;
-
-    for delay_ms in DELAYS_MS {
-        let notified = notifier.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        if let Some(cur) = deps.orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                return latest;
-            }
-        }
-
-        let woke_by_ws = tokio::select! {
-            _ = notified => true,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
-        };
-
-        if let Some(cur) = deps.orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                return latest;
-            }
-        }
-
-        if woke_by_ws {
-            continue;
-        }
-
-        latest = reconcile_order(deps, adapter, &latest).await;
-        if is_settled(&latest.status) {
-            adapter.wake_sync();
-            return latest;
-        }
-    }
-    adapter.wake_sync();
-    latest
+    crate::reconcile::confirm_order_after_submit(
+        adapter.as_ref(),
+        &deps.orders,
+        Some(deps.sync.as_ref()),
+        &deps.bus,
+        initial,
+        is_resting_order,
+    )
+    .await
 }
 
 async fn reconcile_order(
@@ -1050,141 +956,14 @@ async fn reconcile_order(
     adapter: &Arc<dyn ExchangeAdapter>,
     info: &OrderInfo,
 ) -> OrderInfo {
-    let prev_filled = deps
-        .orders
-        .get(&info.client_order_id)
-        .map(|o| o.filled_quantity)
-        .unwrap_or(0.0);
-    let query_at = std::time::Instant::now();
-    match query_order_latest(adapter, info).await {
-        Ok(queried) => {
-            let merged = deps.orders.apply_query(&queried);
-            let delta = (merged.filled_quantity - prev_filled).max(0.0);
-            if delta > 0.0 {
-                let mut recorded_real = false;
-                if let Ok(fills) = adapter
-                    .query_fills(&info.account_id, &info.client_order_id)
-                    .await
-                {
-                    if !fills.is_empty() {
-                        deps.orders.record_fills(&info.client_order_id, fills);
-                        recorded_real = true;
-                    }
-                }
-                // C2: prefer the exchange-queried side when available so a
-                // synthetic cancel record (side == "") never inverts BUY -> SELL.
-                let fill_side = if !merged.side.is_empty() {
-                    merged.side.as_str()
-                } else {
-                    info.side.as_str()
-                };
-                if !recorded_real && merged.filled_quantity > 0.0 {
-                    let order_key_f = if !merged.order_id.is_empty() {
-                        merged.order_id.as_str()
-                    } else {
-                        info.client_order_id.as_str()
-                    };
-                    deps.orders.record_synthetic_fill(
-                        &info.client_order_id,
-                        crate::core::types::TradeInfo {
-                            trade_id: format!("local:{order_key_f}"),
-                            exchange_id: info.exchange_id.clone(),
-                            order_id: merged.order_id.clone(),
-                            client_order_id: info.client_order_id.clone(),
-                            account_id: info.account_id.clone(),
-                            symbol: info.symbol.clone(),
-                            side: fill_side.to_string(),
-                            price: merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                            quantity: merged.filled_quantity,
-                            fee: None,
-                            fee_currency: None,
-                            timestamp: crate::core::util::now_ms(),
-                        },
-                    );
-                }
-                let order_key = if !merged.order_id.is_empty() {
-                    merged.order_id.as_str()
-                } else {
-                    info.client_order_id.as_str()
-                };
-                apply_cum_fill_deduped(
-                    deps,
-                    &info.account_id,
-                    order_key,
-                    &info.symbol,
-                    fill_side,
-                    merged.filled_quantity,
-                    merged
-                        .average_fill_price
-                        .unwrap_or(merged.price.unwrap_or(0.0)),
-                    query_at,
-                );
-                // C6: schedule post-grace authoritative REST sync.
-                adapter.wake_sync();
-                log(
-                    deps,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                        deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                        info.symbol,
-                        merged.status.label_zh(),
-                        merged.filled_quantity,
-                        merged.quantity,
-                        merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                        crate::core::util::short_id(&info.client_order_id),
-                    ),
-                );
-            } else if merged.status.is_terminal() && merged.status != info.status {
-                log(
-                    deps,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{}（{}）",
-                        deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                        info.symbol,
-                        merged.status.label_zh(),
-                        merged.filled_quantity,
-                        merged.quantity,
-                        crate::core::util::short_id(&info.client_order_id),
-                    ),
-                );
-            }
-            merged
-        }
-        Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
-            log(
-                deps,
-                "warn",
-                format!(
-                    "[REST] {} {} 订单 {} 在交易所暂无记录，保持{}",
-                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                    info.symbol,
-                    crate::core::util::short_id(&info.client_order_id),
-                    info.status.label_zh()
-                ),
-            );
-            deps.orders
-                .get(&info.client_order_id)
-                .unwrap_or_else(|| info.clone())
-        }
-        Err(e) => {
-            log(
-                deps,
-                "warn",
-                format!(
-                    "[REST] {} {} 订单 {} 对账查询失败（{e}），保持{}",
-                    deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                    info.symbol,
-                    crate::core::util::short_id(&info.client_order_id),
-                    info.status.label_zh()
-                ),
-            );
-            deps.orders
-                .get(&info.client_order_id)
-                .unwrap_or_else(|| info.clone())
-        }
-    }
+    crate::reconcile::reconcile_order(
+        adapter.as_ref(),
+        &deps.orders,
+        Some(deps.sync.as_ref()),
+        &deps.bus,
+        info,
+    )
+    .await
 }
 
 /// Cancel one order and wait for the result. `order_id` is the
@@ -1362,150 +1141,21 @@ pub async fn cancel_order(
     }
 }
 
-/// Re-query Unresolved records older than 30s (F4): the 10s
-/// open-orders task calls this after the list sync. A terminal
-/// answer updates the record; each `unknownOid` is one strike and
-/// the 5th turns the record Failed — the duplicate guard then
-/// releases the same-params order on its own. Any other query
-/// failure is ignored (retried next cycle, never counted).
-async fn reconcile_unresolved(
-    deps: &ExecDeps,
-    adapter: &Arc<dyn ExchangeAdapter>,
-    account_id: &str,
-) {
-    let now = crate::core::util::now_ms();
-    deps.orders.prune_unknown_oid_strikes(now);
-    let stale: Vec<OrderInfo> = deps
-        .orders
-        .list()
-        .into_iter()
-        .filter(|o| {
-            o.account_id == account_id
-                && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                && now - o.updated_at > 3_000
-        })
-        .collect();
-    for record in stale {
-        let prev_filled = record.filled_quantity;
-        match query_order_latest(adapter, &record).await {
-            Ok(queried)
-                if queried.status.is_terminal()
-                    || queried.status == OrderStatus::PartiallyFilled =>
-            {
-                let merged = deps.orders.apply_query(&queried);
-                if queried.status.is_terminal() {
-                    deps.orders.clear_unknown_oid(&record.client_order_id);
-                }
-                if merged.filled_quantity > prev_filled {
-                    let order_key = if !merged.order_id.is_empty() {
-                        merged.order_id.as_str()
-                    } else {
-                        record.client_order_id.as_str()
-                    };
-                    let delta = deps.orders.note_applied_cum_fill(
-                        &record.account_id,
-                        order_key,
-                        merged.filled_quantity,
-                    );
-                    if delta > 0.0
-                        && deps
-                            .orders
-                            .fill_fresh(&record.account_id, std::time::Instant::now())
-                    {
-                        let px = merged
-                            .average_fill_price
-                            .unwrap_or(merged.price.unwrap_or(0.0));
-                        if let Some(live) = deps.sync.apply_fill(
-                            &record.account_id,
-                            &record.symbol,
-                            &record.side,
-                            delta,
-                            px,
-                        ) {
-                            deps.bus.publish(AppEvent::AccountLive(live));
-                        }
-                    }
-                }
-                log(
-                    deps,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                        deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                        record.symbol,
-                        merged.status.label_zh(),
-                        merged.filled_quantity,
-                        merged.quantity,
-                        merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                        crate::core::util::short_id(&record.client_order_id),
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
-                if deps.orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
-                    let mut failed = record.clone();
-                    failed.transition(OrderStatus::Failed, now).ok();
-                    failed.error = Some("多次查询仍无此单，请人工核对".to_string());
-                    deps.orders.insert(failed);
-                    deps.orders.clear_unknown_oid(&record.client_order_id);
-                    log(
-                        deps,
-                        "warn",
-                        format!(
-                            "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
-                            deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                            record.symbol,
-                            crate::core::util::short_id(&record.client_order_id),
-                        ),
-                    );
-                }
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-/// Sync one account's open orders with the exchange (the periodic
-/// poll's job, and what the Trading page's refresh calls): the
-/// exchange's live list is the only source of truth. Local Open /
-/// Submitted / PartiallyFilled records that are gone from it are
-/// queried for their final state (Canceled / Filled / …) and
-/// updated; a failed query leaves the record untouched, never
-/// guessed. Website-placed orders are imported into the store by
-/// the merge, so they show up and can be cancelled.
+/// Sync one account's open orders and unresolved orders with the exchange
+/// (delegated to the unified `crate::reconcile` center).
 pub async fn sync_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<OrderInfo>, String> {
     let adapter = deps
         .sync
         .adapter(account_id)
         .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
-    let exchange = adapter
-        .get_open_orders(account_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (live, missing) = deps.orders.merge_open_orders(account_id, &exchange);
-    for record in missing {
-        // The exchange no longer lists this order: ask for its final
-        // state. `reconcile_order` keeps the record unchanged when
-        // the query fails (unknownOid / network), so this never
-        // deletes or guesses an order away.
-        let updated = reconcile_order(deps, &adapter, &record).await;
-        if updated.status != record.status {
-            log(
-                deps,
-                "info",
-                format!(
-                    "[REST] {} {} 订单 {} 已不在挂单中，状态更新为 {}",
-                    deps.bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                    record.symbol,
-                    crate::core::util::short_id(&record.client_order_id),
-                    updated.status.label_zh()
-                ),
-            );
-        }
-    }
-    reconcile_unresolved(deps, &adapter, account_id).await;
-    Ok(live)
+    crate::reconcile::sync_open_orders_for_adapter(
+        adapter.as_ref(),
+        &deps.orders,
+        Some(deps.sync.as_ref()),
+        &deps.bus,
+        account_id,
+    )
+    .await
 }
 
 /// Live open orders from the store only (F7): the 10s background
@@ -1530,7 +1180,7 @@ pub async fn list_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<O
 mod tests {
     use super::*;
     use crate::bus::EventBus;
-    use crate::core::error::VenueResult;
+    use crate::core::error::{VenueResult, UNKNOWN_OID};
     use crate::core::types::Order;
     use crate::data_engine::realtime::RealtimeEngine;
     use crate::market::catalog::MarketCatalog;

@@ -259,18 +259,18 @@ proptest! {
         prop_assert_eq!(is_fresh, sent_at > snap_at);
     }
 
-    /// P5 (11a34f0, da48de3): `effective_auto_pool_size` maps 0 -> 10, 1..=100 -> identity, >100 -> 100.
+    /// P5: `effective_auto_pool_size` maps 0 -> 200, 1..=200 -> identity, >200 -> 200.
     #[test]
     fn prop_effective_auto_pool_size_bounds(raw in 0usize..500) {
         let mut p = testkit::params();
         p.auto_pool_size = raw;
         let eff = p.effective_auto_pool_size();
         if raw == 0 {
-            prop_assert_eq!(eff, 10);
-        } else if raw <= 100 {
+            prop_assert_eq!(eff, 200);
+        } else if raw <= 200 {
             prop_assert_eq!(eff, raw);
         } else {
-            prop_assert_eq!(eff, 100);
+            prop_assert_eq!(eff, 200);
         }
     }
 
@@ -308,9 +308,11 @@ proptest! {
         let uniq1: HashSet<&String> = pool.iter().collect();
         prop_assert_eq!(uniq1.len(), pool.len());
 
-        // Mark one existing pool member as warming (15 min) and shrink/resize pool.
+        // Permanent full recording: existing valid symbols stay in order up to `max_len2`
+        // regardless of how `ranked` reorders.
         if !pool.is_empty() {
-            let chosen = pool[warming_idx % pool.len()].clone();
+            let idx = warming_idx % pool.len();
+            let chosen = pool[idx].clone();
             progress.insert(chosen.clone(), 15);
             let mut reversed = ranked.clone();
             reversed.reverse();
@@ -318,8 +320,8 @@ proptest! {
             prop_assert!(pool.len() <= max_len2);
             let uniq2: HashSet<&String> = pool.iter().collect();
             prop_assert_eq!(uniq2.len(), pool.len());
-            if max_len2 >= 1 {
-                prop_assert!(pool.contains(&chosen), "warming symbol must be protected");
+            if idx < max_len2 {
+                prop_assert!(pool.contains(&chosen), "existing pooled symbol within max_len must stay permanently");
             }
         }
     }

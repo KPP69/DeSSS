@@ -103,6 +103,8 @@ pub struct AsterdexAdapter {
     /// `query_order_by_cloid` / `query_order_by_oid` can resolve the
     /// symbol the V3 order endpoints require.
     orders: Arc<OrderStore>,
+    /// Shared sync manager for unified open-order/unresolved fill reconciliation.
+    sync: Option<Arc<crate::market::sync::SyncManager>>,
     /// Post-fill reconciliation grace (spec §3): polls skip their write
     /// while the account is inside the window.
     reconcile: Arc<ReconcileState>,
@@ -155,6 +157,7 @@ impl AsterdexAdapter {
             last_rest_rtt: Mutex::new(None),
             cool_down: crate::venues::common::CoolDown::new(),
             orders,
+            sync: None,
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: rest::signer_write_lock(&signer),
@@ -165,6 +168,11 @@ impl AsterdexAdapter {
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
+        self.sync = Some(sync);
+        self
     }
 }
 
@@ -214,6 +222,8 @@ impl Venue for AsterdexVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            ws_trading: false,
+            isolated_margin_only: false,
         }
     }
 
@@ -247,17 +257,20 @@ impl Venue for AsterdexVenue {
         let secret = sign::decode_agent_secret(secret_hex)?;
         // The agent (signer) address is derived from the key.
         let signer = sign::try_address_from_secret(&secret)?;
-        Ok(Arc::new(AsterdexAdapter::new_agent(
-            self.id(),
-            ctx.account_id.clone(),
-            user,
-            signer,
-            secret,
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.orders.clone(),
-            ctx.reconcile.clone(),
-        )))
+        Ok(Arc::new(
+            AsterdexAdapter::new_agent(
+                self.id(),
+                ctx.account_id.clone(),
+                user,
+                signer,
+                secret,
+                ctx.bus.clone(),
+                ctx.live.clone(),
+                ctx.orders.clone(),
+                ctx.reconcile.clone(),
+            )
+            .with_sync(ctx.sync.clone()),
+        ))
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {

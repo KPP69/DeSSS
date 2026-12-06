@@ -9,15 +9,15 @@
 
 ### 1. 策略 1：价差均值回归（`kind = "spread"`，独立前置模块 `spread_engine.rs`）
 
-- **标的模式与全成本自动淘汰**：
-  - 手动指定标的，或自动模式按用户自定 `autoPoolSize`（默认 10）维护共同标的录制池；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`（回归平仓轨下限保留 `1.0 bps` 防卡仓）。
-  - **单程全成本与硬淘汰**：按每标的实时盘口/报价、`tick_size` 与策略配置的「滑点保护」计算 `tick_bps = (tick_a/mid_a + tick_b/mid_b) × 10000`、`exec_cost_bps = max(leg_slippage_bps, tick_bps × 1.5)`、`auto_floor_bps = exec_cost_bps + 1.0`；仅当 `raw_upper_bps + raw_lower_bps ≥ 2 × auto_floor_bps` 且双边 `≥ 1.0 bps` 时标为 `qualified = true`，合格标的按 **24h 双向稳定往返闭环日化净收益** 优先、实时 `exec_net_bps` 次级排序；不达标标的 `hist_daily_bps = 0`（空仓禁止开仓且优先在 `keep_window` 内轮换出录制池）。有仓期间锁定标的直至双腿归零。
+- **永久全量录制、三条件门槛与三级排序**：
+  - 手动指定标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`，并自动回填 `upper_bps = (raw_upper_bps - 0.3).max(0.1)`、`lower_bps = (raw_lower_bps - 0.3).max(0.1)`。
+  - **三条件合格门控（与 IOC 滑点保护及单格跳动完全解耦）**：同时满足 ① 双边单程 `raw_upper_bps ≥ 1.0 && raw_lower_bps ≥ 1.0`；② 来回总空间 `raw_upper_bps + raw_lower_bps ≥ 6.0 bps`；③ 当前实时盘口多档深度吃得下单笔名义额（`has_live_depth_for_notional`），才标为合格。合格标的按 **① 24h 双向稳定闭环日化净收益（`hist_daily_bps = rt_per_day × (raw_upper + raw_lower)`）→ ② 实时盘口吃深扣费净空间（`live_exec_net_bps`）→ ③ `raw_upper + raw_lower`** 三级排序择优；空仓时仅允许对合格标的开仓，有仓期间锁定标的直至双腿归零。
 - **前置校验（独立维护）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；成交后必须等到新盘口帧（`book.ts > last_trade_ts`）。
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
 - **信号、统一滑点与双腿并发执行**：
-  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓除叠加 `inv_add`（库存偏斜附加，平仓不加）外，还必须满足 `exec_net_bps ≥ auto_floor_bps`；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `8.0 bps`）发单，并内置**时间衰减真实开仓价差保本护栏**（0–30 分钟要求整轮往返扣费净利 ≥ `+2.0 bps`，30–60 分钟放宽至保本 `0 bps`，超 60 分钟或重启后无内存开仓时间记录时放开按常规回归轨平仓，防中轴漂移倒亏且绝不卡仓）。
+  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓叠加 `inv_add`（库存偏斜附加，平仓不加），平仓达到回归轨即执行（已移除时间衰减平仓保本护栏）；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `8.0 bps`）发单。
   - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`）。
 - **净敞口检查与全场景闭环**：
   - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
@@ -29,7 +29,7 @@
 | `marginPerLegUsd` | `10.0` | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
 | `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动统一杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)` |
 | `pairs` | `1` | 最大同时持仓组数 |
-| `autoPoolSize` | `10` | 自动模式用户自定标的录制池上限（`1..=100`） |
+| `autoPoolSize` | `200` | 自动模式标的录制池上限（`1..=200`，填 `0` 按 `200` 全量永久录制不驱逐） |
 | `midlineBps` | `0`（24h 自动） | 价差中轴（满 30 分钟自动滚动计算） |
 | `upperBps` / `lowerBps` | `10.0` / `10.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
@@ -50,9 +50,9 @@
 - **前置校验（独立维护）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`，含 `execution/maker.rs` 同步统一为 10 秒），无 1.5 秒盘口时间差、无策略层 5 秒持仓陈旧拦截；双账户已连接、`!degraded` 且 `ts > 0`（已完成首轮权威同步）。
 - **信号与执行闭环**：
-  - 按真实挂单价计算净价差：做多 `long_px = maker_ask - tick`，做空 `short_px = maker_bid + tick`，扣减双边费率并校验对冲腿可吃深度 `>= size_base`。
+  - 按真实挂单价计算净价差：做多 `long_px = maker_ask - tick`，做空 `short_px = maker_bid + tick`，扣减双边费率并校验对冲腿可吃深度 `>= size_base`；平仓阶段按当前完整持仓 `pos_a.abs()` 对齐下单，多组持仓平仓时按整仓量重走对冲腿深度 VWAP 校验，避免分拆平仓遗留残仓。
   - 挂单后通过 `OrderStore::notifier_for(cloid)` 事件驱动等待成交，超时自动走第 2 层撤单并 REST 终态核实：0 成交直接放弃信号（绝不降级成市价单）；全成或部分成交按实际成交量对 B 腿发 IOC 对冲。
-  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即触发双边 REST 复核补平残仓，绝不遗漏。
+  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即触发 `reconcile::fetch_pair_positions_authoritative` 双边 REST 复核补平残仓，绝不遗漏。
 - **净敞口巡检**：
   - 常规每轮巡检沿用 `|pos_a + pos_b| > 2 × size_base` 触发双边 REST 复核与阶梯 `reduce_only` 补平；本轮明确对冲失败时不受 `2 × size_base` 限制直接复核补平；均不自动停用策略。
 

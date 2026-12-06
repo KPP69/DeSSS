@@ -37,6 +37,8 @@ export type VenueCapabilities = {
   triggerOrders: boolean;
   accountWs: boolean;
   setLeverage?: boolean;
+  wsTrading?: boolean;
+  isolatedMarginOnly?: boolean;
 };
 
 /** One venue's form definition from `get_venue_schemas`. */
@@ -44,6 +46,8 @@ export type VenueSchema = {
   id: string;
   name: string;
   note?: string;
+  /** Optional native wire symbol prefix declared by the backend venue registry. */
+  symbolPrefix?: string;
   /** Whether the venue can take orders (legacy flag; prefer `capabilities.trading`). */
   supportsTrading: boolean;
   capabilities?: VenueCapabilities;
@@ -243,7 +247,7 @@ export type SpreadParams = {
   cooldownSec?: number;
   /** Maximum cross-venue price deviation in bps (default 500 = 5%). */
   maxPriceDiffBps?: number;
-  /** Maximum common symbols recorded concurrently in Auto mode (default 10, 1–100). */
+  /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
   autoPoolSize?: number;
 };
 
@@ -286,7 +290,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   hedgeSlippageBps: 8,
   cooldownSec: 0,
   maxPriceDiffBps: 500,
-  autoPoolSize: 10,
+  autoPoolSize: 200,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -308,9 +312,18 @@ export const DEFAULT_INSTANT_PARAMS: InstantParams = {
 
 export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
 
-/** Native wire symbol for a display name (Entropy carries the io: prefix). */
-export const toNativeSymbol = (exchangeId: string, display: string) =>
-  exchangeId === "entropy" ? `io:${display}` : display;
+/** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
+export const toNativeSymbol = (
+  exchangeId: string,
+  display: string,
+  schemas?: VenueSchema[] | null,
+) => {
+  const prefix = schemas?.find((s) => s.id === exchangeId)?.symbolPrefix;
+  if (prefix && !display.startsWith(prefix)) {
+    return `${prefix}${display}`;
+  }
+  return display;
+};
 
 export type StrategyInstance = {
   id: string;

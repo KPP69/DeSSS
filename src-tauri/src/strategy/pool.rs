@@ -88,104 +88,53 @@ impl MarginReservations {
     }
 }
 
-/// Update the stable Top-N auto-mode recording pool with smart hysteresis:
-/// - Mid-recording symbols (`1..30` min) are protected so in-progress warmup is
-///   never discarded by transient rank jitter.
-/// - Ready symbols (`>= 30` min) stay while they remain inside the top `2 * max_len`
-///   of `ranked_bases`; once a ready symbol cools off and drops outside top `2 * max_len`,
-///   it is rotated out so fresher top-ranked symbols can enter the pool.
-/// - `0`-minute symbols (no book / no progress) do not block fresher top-ranked symbols.
+/// Permanent full-recording Auto pool maintenance (up to `max_len`, default 200):
+/// - All valid common symbols already in `pool` stay permanently (minute 0 through 24h),
+///   eliminating 15s eviction thrashing and batch pool wipes.
+/// - Any remaining slots up to `max_len` are filled from `ranked_bases` in order.
 #[cfg(test)]
 pub(crate) fn update_auto_recording_pool(
     pool: &mut Vec<String>,
     ranked_bases: &[String],
-    progress: &HashMap<String, usize>,
+    _progress: &HashMap<String, usize>,
     max_len: usize,
 ) {
     let empty_quality: HashMap<String, f64> = HashMap::new();
-    update_auto_recording_pool_with_quality(pool, ranked_bases, progress, &empty_quality, max_len);
+    update_auto_recording_pool_with_quality(pool, ranked_bases, _progress, &empty_quality, max_len);
 }
 
-/// Quality-aware auto-mode recording pool maintenance:
-/// - Symbols with `1..30` recorded minutes are protected so warm-up completes.
-/// - Ready symbols (`>= 30` minutes) are retained when they either have
-///   positive historical daily net yield (`quality > 0`) or remain within
-///   `top 2 * max_len`, ordered by descending historical quality so proven
-///   profitable pairs stay ahead of dead-water pairs.
-/// - Remaining slots are filled from `ranked_bases`.
+/// Permanent full-recording Auto pool maintenance (no eviction / no rotation thrashing):
+/// - Removes only symbols that disappeared from `ranked_bases`.
+/// - Keeps all remaining pooled symbols permanently (from minute 0 up to 24h),
+///   deduplicating and capping at `max_len`.
+/// - Appends any newly discovered symbols from `ranked_bases` up to `max_len`.
 pub(crate) fn update_auto_recording_pool_with_quality(
     pool: &mut Vec<String>,
     ranked_bases: &[String],
-    progress: &HashMap<String, usize>,
-    quality: &HashMap<String, f64>,
+    _progress: &HashMap<String, usize>,
+    _quality: &HashMap<String, f64>,
     max_len: usize,
 ) {
     let valid: HashSet<&str> = ranked_bases.iter().map(|s| s.as_str()).collect();
-    let keep_window = max_len.saturating_mul(2).max(max_len);
-    let top_window: HashSet<&str> = ranked_bases
-        .iter()
-        .take(keep_window)
-        .map(|s| s.as_str())
-        .collect();
-    pool.retain(|s| valid.contains(s.as_str()));
-
-    let mut protected_warming = Vec::new();
-    let mut kept_ready_hot = Vec::new();
-    let mut kept_ready_cold = Vec::new();
+    let mut kept = Vec::with_capacity(max_len.min(ranked_bases.len()));
+    let mut seen = HashSet::new();
     for s in pool.drain(..) {
-        let mins = progress.get(&s).copied().unwrap_or(0);
-        let q = quality.get(&s).copied().unwrap_or(0.0);
-        if (1..30).contains(&mins) {
-            protected_warming.push(s);
-        } else if mins >= 30 && q > 0.0 {
-            kept_ready_hot.push((s, q));
-        } else if mins >= 30 && top_window.contains(s.as_str()) {
-            kept_ready_cold.push(s);
-        }
-    }
-    kept_ready_hot.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    for s in protected_warming
-        .into_iter()
-        .chain(kept_ready_hot.into_iter().map(|(s, _)| s))
-    {
-        if pool.len() >= max_len {
+        if kept.len() >= max_len {
             break;
         }
-        if !pool.contains(&s) {
-            pool.push(s);
-        }
-    }
-    // Prefer fresh/unqualified-free ranked symbols inside `top_window` before
-    // falling back to proven dead-water (`q <= 0`) ready symbols, so unqualified
-    // pairs rotate out for fresh top-window candidates without ever pulling a
-    // cold ready symbol outside `keep_window` into the pool (v5_props I6).
-    for s in ranked_bases.iter().take(keep_window) {
-        if pool.len() >= max_len {
-            break;
-        }
-        if kept_ready_cold.contains(s) {
-            continue;
-        }
-        if !pool.contains(s) {
-            pool.push(s.clone());
-        }
-    }
-    for s in kept_ready_cold {
-        if pool.len() >= max_len {
-            break;
-        }
-        if !pool.contains(&s) {
-            pool.push(s);
+        if valid.contains(s.as_str()) && seen.insert(s.clone()) {
+            kept.push(s);
         }
     }
     for s in ranked_bases {
-        if pool.len() >= max_len {
+        if kept.len() >= max_len {
             break;
         }
-        if !pool.contains(s) {
-            pool.push(s.clone());
+        if seen.insert(s.clone()) {
+            kept.push(s.clone());
         }
     }
+    *pool = kept;
 }
 
 /// Pure isolated-margin top-up formula (N37):
@@ -231,69 +180,43 @@ mod tests {
     }
 
     #[test]
-    fn auto_pool_protects_warming_and_rotates_out_stale_or_cold_ready_symbols() {
+    fn auto_pool_permanently_retains_valid_symbols_from_minute_zero_without_eviction() {
         let mut pool = vec![
             "WARM".to_string(),
-            "COLD_READY".to_string(),
-            "ZERO_STUCK".to_string(),
+            "READY_SYMBOL".to_string(),
+            "ZERO_NEW".to_string(),
+            "DELISTED".to_string(),
         ];
-        // Build 12 ranked symbols where NEW1..NEW5 are top, WARM & COLD_READY fell to #11/#12.
         let ranked: Vec<String> = vec![
-            "NEW1", "NEW2", "NEW3", "NEW4", "NEW5", "M6", "M7", "M8", "M9", "M10", "WARM",
-            "COLD_READY", "ZERO_STUCK",
+            "NEW1", "NEW2", "NEW3", "WARM", "READY_SYMBOL", "ZERO_NEW",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         let mut progress = HashMap::new();
-        progress.insert("WARM".to_string(), 15); // 1..29 -> protected!
-        progress.insert("COLD_READY".to_string(), 60); // >= 30 & outside top 10 -> rotated out!
-        progress.insert("ZERO_STUCK".to_string(), 0); // 0 min -> rotated out!
+        progress.insert("WARM".to_string(), 15);
+        progress.insert("READY_SYMBOL".to_string(), 60);
+        progress.insert("ZERO_NEW".to_string(), 0);
 
-        update_auto_recording_pool(&mut pool, &ranked, &progress, 5);
-        assert_eq!(pool.len(), 5);
-        assert!(pool.contains(&"WARM".to_string()), "warming symbol must be protected");
-        assert!(!pool.contains(&"COLD_READY".to_string()), "cold ready symbol outside top-10 rotates out");
-        assert!(!pool.contains(&"ZERO_STUCK".to_string()), "0-min stagnant symbol rotates out");
+        update_auto_recording_pool(&mut pool, &ranked, &progress, 200);
+        assert_eq!(pool.len(), 6);
+        assert!(pool.contains(&"WARM".to_string()));
+        assert!(pool.contains(&"READY_SYMBOL".to_string()));
+        assert!(pool.contains(&"ZERO_NEW".to_string()), "0-min newcomer must never be evicted");
+        assert!(!pool.contains(&"DELISTED".to_string()), "delisted symbol is dropped");
         assert!(pool.contains(&"NEW1".to_string()));
     }
 
     #[test]
-    fn quality_aware_pool_prefers_profitable_ready_symbols_over_dead_water() {
-        let mut pool = vec!["DEAD".to_string(), "PROFIT".to_string()];
-        let ranked: Vec<String> = vec![
-            "NEW1".into(),
-            "NEW2".into(),
-            "DEAD".into(),
-            "PROFIT".into(),
-        ];
-        let mut progress = HashMap::new();
-        progress.insert("DEAD".into(), 60);
-        progress.insert("PROFIT".into(), 60);
-        let mut quality = HashMap::new();
-        quality.insert("DEAD".into(), 0.0);
-        quality.insert("PROFIT".into(), 180.0);
-        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 2);
-        assert_eq!(pool[0], "PROFIT", "profitable ready symbol must rank first");
-    }
-
-    #[test]
-    fn unqualified_ready_symbol_rotates_out_for_unrecorded_candidate() {
-        let mut pool = vec!["SNDK".to_string(), "SOXL".to_string()];
-        let ranked: Vec<String> = vec![
-            "SNDK".into(),
-            "SOXL".into(),
-            "FRESH".into(),
-        ];
-        let mut progress = HashMap::new();
-        progress.insert("SNDK".into(), 60);
-        progress.insert("SOXL".into(), 60);
-        let mut quality = HashMap::new();
-        quality.insert("SNDK".into(), 0.0); // unqualified
-        quality.insert("SOXL".into(), 220.0); // qualified
-        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 2);
-        assert_eq!(pool[0], "SOXL");
-        assert!(pool.contains(&"FRESH".to_string()), "unqualified SNDK must yield slot to FRESH: {pool:?}");
-        assert!(!pool.contains(&"SNDK".to_string()));
+    fn auto_pool_caps_at_max_len_and_deduplicates() {
+        let mut pool = vec!["A".to_string(), "A".to_string(), "B".to_string()];
+        let ranked: Vec<String> = vec!["A", "B", "C", "D"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let progress = HashMap::new();
+        let quality = HashMap::new();
+        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 3);
+        assert_eq!(pool, vec!["A".to_string(), "B".to_string(), "C".to_string()]);
     }
 }
