@@ -237,10 +237,22 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         } else {
             req.quantity * fraction
         };
+        let was_canceled = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _)| id == cloid || id == "1001");
         let status = if req.trigger_px.is_some() {
-            OrderStatus::Open
+            if was_canceled {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Open
+            }
         } else if fraction >= 1.0 {
             OrderStatus::Filled
+        } else if was_canceled {
+            OrderStatus::Canceled
         } else if fraction > 0.0 {
             OrderStatus::PartiallyFilled
         } else {

@@ -509,6 +509,13 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
                     _ = stop.notified() => return,
                 }
             }
+            // C6: drain any extra permit stored on `wake` while we waited out
+            // grace / min-gap so N fills during grace produce exactly 1 poll.
+            tokio::select! {
+                biased;
+                _ = wake.notified() => {}
+                _ = std::future::ready(()) => {}
+            }
         }
         if !running.load(Ordering::SeqCst) {
             break;
