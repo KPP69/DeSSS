@@ -77,8 +77,11 @@ fn default_max_price_diff_bps() -> f64 {
     crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
 }
 
+/// Hard safety cap for permanent full-recording Auto mode (no eviction/rotation).
+pub const MAX_AUTO_RECORDING_SYMBOLS: usize = 200;
+
 fn default_auto_pool_size() -> usize {
-    10
+    MAX_AUTO_RECORDING_SYMBOLS
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
@@ -138,21 +141,14 @@ pub struct SpreadParams {
     /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
     #[serde(default = "default_max_price_diff_bps")]
     pub max_price_diff_bps: f64,
-    /// Maximum common symbols recorded concurrently in Auto `spread` mode (default 10, clamped 1..=100).
+    /// Maximum common symbols recorded concurrently in Auto mode (default 200, clamped 1..=200).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
 
     /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
-    /// (`auto_floor_bps` in Auto mode; 0.0 = disabled in Manual mode).
+    /// (0.0 = disabled; Auto mode uses `raw - 0.3` bands directly without extra floor).
     #[serde(skip)]
     pub min_open_net_bps: f64,
-    /// Runtime-only realized opening spread (bps) for the currently held round, used
-    /// by the time-decayed closing profit guard.
-    #[serde(skip)]
-    pub open_entry_spread_bps: Option<f64>,
-    /// Runtime-only elapsed holding time (seconds) for the currently held round.
-    #[serde(skip)]
-    pub open_held_secs: f64,
 }
 
 impl SpreadParams {
@@ -179,9 +175,9 @@ impl SpreadParams {
 
     pub fn effective_auto_pool_size(&self) -> usize {
         if self.auto_pool_size == 0 {
-            10
+            MAX_AUTO_RECORDING_SYMBOLS
         } else {
-            self.auto_pool_size.clamp(1, 100)
+            self.auto_pool_size.clamp(1, MAX_AUTO_RECORDING_SYMBOLS)
         }
     }
 

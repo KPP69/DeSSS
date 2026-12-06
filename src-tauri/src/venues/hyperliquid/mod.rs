@@ -234,6 +234,15 @@ impl Venue for HyperliquidVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            ws_trading: true,
+            isolated_margin_only: self.dex.is_some(),
+        }
+    }
+
+    fn symbol_prefix(&self) -> Option<&'static str> {
+        match self.dex {
+            Some("io") => Some("io:"),
+            _ => None,
         }
     }
 

@@ -432,18 +432,17 @@ mod tests {
 }
 
 
-/// Healthy private-WS periodic REST reconciliation cadence (30s):
-/// keeps live state verified without burning 10s rate-limit budgets, while
-/// degraded / disconnected WS keeps 1s (Lighter 1.05s) takeover cadence.
-pub(crate) const HEALTHY_REST_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Healthy private-WS periodic REST reconciliation cadence (20s),
+/// delegated to the unified `crate::reconcile` center.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const HEALTHY_REST_POLL_INTERVAL: Duration =
+    crate::reconcile::HEALTHY_RECONCILE_INTERVAL;
 
-/// Shared REST account poll loop across all 4 venues (D2 + P5 + C6):
-/// - Healthy private WS: reconcile every `HEALTHY_REST_POLL_INTERVAL` (30s).
-/// - Degraded / disconnected private WS: poll every `poll_interval` (1s; Lighter 1.05s)
-///   so positions are never blind during WS drops.
-/// - `wake_sync` during 5s post-fill grace: coalesce inside the loop by waiting
-///   `grace_remaining_ms` (interruptible by `stop`) instead of dropping the wake
-///   or spawning per-fill timers — turning N fills inside 5s into 1 authoritative REST sync.
+/// Compatibility wrapper around `crate::reconcile::run_account_reconcile_loop`
+/// (kept for existing unit tests; production venue loops invoke
+/// `crate::reconcile::run_account_reconcile_loop` directly with both account
+/// polling and open-order/unresolved reconciliation).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
     account_id: &str,
@@ -454,74 +453,25 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
     last_poll: &Mutex<Option<Instant>>,
     reconcile: &crate::market::reconcile::ReconcileState,
     ws_healthy: H,
-    mut poll_once: F,
+    poll_once: F,
 ) where
     H: Fn() -> bool,
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    poll_once().await;
-    let mut tick = tokio::time::interval(poll_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
-    while running.load(Ordering::SeqCst) {
-        let woken = tokio::select! {
-            _ = tick.tick() => false,
-            _ = wake.notified() => true,
-            _ = stop.notified() => break,
-        };
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-        let due = last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= HEALTHY_REST_POLL_INTERVAL)
-            .unwrap_or(true);
-        if !woken && ws_healthy() && !due {
-            continue;
-        }
-        if woken {
-            // C6: wait out any active post-fill grace window inside the loop
-            // (re-checking in case another fill extended the window) so N fills
-            // within 5s coalesce into 1 post-grace authoritative REST sync.
-            loop {
-                let grace_ms = reconcile.grace_remaining_ms(account_id);
-                if grace_ms <= 0 {
-                    break;
-                }
-                let sleep_dur = Duration::from_millis(grace_ms as u64 + 5);
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_dur) => {}
-                    _ = stop.notified() => return,
-                }
-                if !running.load(Ordering::SeqCst) {
-                    return;
-                }
-            }
-            let wait = last_poll
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .and_then(|t| poll_interval.checked_sub(t.elapsed()));
-            if let Some(d) = wait {
-                tokio::select! {
-                    _ = tokio::time::sleep(d) => {}
-                    _ = stop.notified() => return,
-                }
-            }
-            // C6: drain any extra permit stored on `wake` while we waited out
-            // grace / min-gap so N fills during grace produce exactly 1 poll.
-            tokio::select! {
-                biased;
-                _ = wake.notified() => {}
-                _ = std::future::ready(()) => {}
-            }
-        }
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-        poll_once().await;
-    }
+    crate::reconcile::run_account_reconcile_loop(
+        account_id,
+        poll_interval,
+        running,
+        wake,
+        stop,
+        last_poll,
+        reconcile,
+        ws_healthy,
+        poll_once,
+        || async {},
+    )
+    .await;
 }
 
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
@@ -561,13 +511,12 @@ pub(crate) trait AccountWsLifecycle {
 
     fn ws_health_tick(&self) {
         let now = Instant::now();
-        let degraded_now = self
-            .ws_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
+        let (degraded_now, degraded_secs) = {
+            let st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_degraded_at(now), st.degraded_after.as_secs())
+        };
         if degraded_now {
-            self.set_ws_degraded("WS 10 秒无帧");
+            self.set_ws_degraded(&format!("WS {degraded_secs} 秒无帧"));
         } else {
             self.touch_live_ts();
         }

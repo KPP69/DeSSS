@@ -390,28 +390,18 @@ proptest! {
             prop_assert!(valid_set.contains(s.as_str()));
         }
 
-        // 3. Previously warming (1..29 min) symbols are protected up to max_len.
-        for s in prev_warming.iter().take(max_len) {
+        // 3. Previously pooled valid symbols are permanently retained up to max_len (zero eviction).
+        let mut prev_valid_unique: Vec<String> = Vec::new();
+        for s in prev_warming.iter() {
+            if !prev_valid_unique.contains(s) {
+                prev_valid_unique.push(s.clone());
+            }
+        }
+        for s in prev_valid_unique.iter().take(max_len) {
             prop_assert!(
                 pool.contains(s),
-                "warming symbol {s} should be protected in pool {pool:?}"
+                "pooled valid symbol {s} should be permanently retained in pool {pool:?}"
             );
-        }
-
-        // 4. No ready (>=30 min) symbol ranked outside Top-(2*max_len) stays in pool
-        //    when there are enough higher-ranked candidates.
-        let cold_cutoff = max_len.saturating_mul(2);
-        if ranked.len() >= cold_cutoff {
-            for s in &pool {
-                let rank = ranked.iter().position(|r| r == s).unwrap();
-                let m = progress.get(s).copied().unwrap_or(0);
-                if m >= 30 {
-                    prop_assert!(
-                        rank < cold_cutoff,
-                        "cold ready symbol {s} (rank {rank}) should not stay in pool {pool:?}"
-                    );
-                }
-            }
         }
     }
 

@@ -137,7 +137,7 @@ export function useStrategies() {
       hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 8,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
       maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
-      autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 10,
+      autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
     };
     const optionalInstantDefaults: Record<string, number> = {
       sizeBase: 0,
@@ -177,9 +177,9 @@ export function useStrategies() {
     if (
       isAuto &&
       parsed.autoPoolSize !== undefined &&
-      (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 1 || parsed.autoPoolSize > 100)
+      (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
     ) {
-      errors.autoPoolSize = "自动录制池上限必须为 1–100 的整数。";
+      errors.autoPoolSize = "自动录制池上限必须为 0–200 的整数（0 表示全量录制，上限 200）。";
     }
 
     if (isInstant) {
@@ -204,10 +204,10 @@ export function useStrategies() {
     const matched = ranked?.find((r) => r.baseSymbol === base);
     const symA = isAuto
       ? ""
-      : matched?.symbolA ?? toNativeSymbol(form.legA.exchangeId, base);
+      : matched?.symbolA ?? toNativeSymbol(form.legA.exchangeId, base, venueSchemas);
     const symB = isAuto
       ? ""
-      : matched?.symbolB ?? toNativeSymbol(form.legB.exchangeId, base);
+      : matched?.symbolB ?? toNativeSymbol(form.legB.exchangeId, base, venueSchemas);
 
     const input: SaveStrategyInput = {
       id: form.id,

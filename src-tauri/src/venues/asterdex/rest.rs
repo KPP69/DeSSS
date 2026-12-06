@@ -402,9 +402,16 @@ impl AsterdexAdapter {
         let v = self.signed_get_v3("/fapi/v3/account", "").await?;
         let (equity, available, pnl, currency) = parse_account_v3(&v)?;
         let mut positions = parse_positions(&v["positions"]);
-        match self.signed_get_v3("/fapi/v3/positionRisk", "").await {
-            Ok(pv) => positions = parse_positions(&pv),
-            Err(e) => self.log("warn", format!("[REST] {} 持仓接口读取失败，沿用账户持仓：{e}", self.account_tag())),
+        // Skip redundant `/fapi/v3/positionRisk` when flat (saves 50% REST weight);
+        // only fetch fresher mark prices when there is at least one open position.
+        if !positions.is_empty() {
+            match self.signed_get_v3("/fapi/v3/positionRisk", "").await {
+                Ok(pv) => positions = parse_positions(&pv),
+                Err(e) => self.log(
+                    "warn",
+                    format!("[REST] {} 持仓接口读取失败，沿用账户持仓：{e}", self.account_tag()),
+                ),
+            }
         }
         Ok(Snapshot {
             equity_usd: equity,
@@ -448,9 +455,10 @@ impl AsterdexAdapter {
             }
         }
     }
-    /// 统一 REST 轮询循环（D2 + P5 + C6）：私有 WS 健康时 30s 对账，降级时 1s 接管，wake_sync 宽限期内合并。
+    /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s full reconcile,
+    /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
     async fn rest_loop(&self) {
-        crate::venues::common::run_rest_poll_loop(
+        crate::reconcile::run_account_reconcile_loop(
             &self.account_id,
             POLL_INTERVAL,
             &self.running,
@@ -460,6 +468,19 @@ impl AsterdexAdapter {
             &self.reconcile,
             || self.ws_healthy(),
             || self.poll_account(),
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
         )
         .await;
     }
@@ -515,6 +536,10 @@ impl ExchangeAdapter for AsterdexAdapter {
 
     async fn run(&self) {
         tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn supports_ws_trading(&self) -> bool {
+        false
     }
 
     fn ws_healthy(&self) -> bool {

@@ -400,11 +400,11 @@ export default function StrategyEditor({
                     {renderField(
                       "autoPoolSize",
                       "自动候选池上限",
-                      "自动模式同时监控的标的数量上限（1–100）",
+                      "自动模式同时监控的标的数量上限（1–200）",
                       draft.params.autoPoolSize ?? "",
                       (v) => setParam("autoPoolSize", v),
                       "个",
-                      "默认10，填0按10",
+                      "默认200，填0全量录制(上限200)",
                       true,
                     )}
                     {renderField(
@@ -422,16 +422,16 @@ export default function StrategyEditor({
             ) : (
               <>
                 {draft.mode === "manual" ? (
-                  renderReadonlyBadge("自动候选池上限", "个", "自动模式同时录制的标的数量上限（1–100）", "仅自动模式生效", "neutral")
+                  renderReadonlyBadge("自动候选池上限", "个", "自动模式同时常驻录制的标的数量上限（1–200）", "仅自动模式生效", "neutral")
                 ) : (
                   renderField(
                     "autoPoolSize",
                     "自动候选池上限",
-                    "自动模式同时录制的标的数量上限（1–100）",
+                    "自动模式同时常驻录制的标的数量上限（1–200）",
                     draft.params.autoPoolSize ?? "",
                     (v) => setParam("autoPoolSize", v),
                     "个",
-                    "默认10，填0按10",
+                    "默认200，填0全量录制(上限200)",
                     true,
                   )
                 )}

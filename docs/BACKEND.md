@@ -17,7 +17,7 @@
    - `venues::common::format_f64_decimal` 杜绝科学计数法（`1e-7`）与浮点尾差。
 3. **单一写管道与下单/撤单终态核实（第 2 层）**：
    - 全部下单/撤单/补平经 `execution::*` 进入 `OrderStore`，绝不绕过；无全局 `risk/` 模块，不可配置的硬安全不变量（`reduce_only` 豁免陈旧盘口、对齐后 `min_notional`、60s `Unresolved` 重复单门控）内联在 `execution/mod.rs`。
-   - **下单立即短轮询确认**：`execution::place_order` 遇到 `Submitted` / `Unresolved` 时，内置 WS 事件唤醒 + REST 短轮询（`0.3s → 0.5s → 0.8s → 1.2s`）确认真实状态（IOC/市价单等到终态，`post_only`/限价单拿到 `Open` 或终态立刻返回），并由 3s 后台 `reconcile_unresolved` 兜底（5 次明确查无此单标 `Failed`，网络错误按 `NaN` 继续重试）。
+   - **下单立即短轮询确认**：`execution::place_order` 遇到 `Submitted` / `Unresolved` 时，交由 `reconcile::confirm_order_after_submit` 内置 WS 事件唤醒 + REST 短轮询（`0.3s → 0.5s → 0.8s → 1.2s`）确认真实状态（IOC/市价单等到终态，`post_only`/限价单拿到 `Open` 或终态立刻返回），并由账户统一对账循环兜底（5 次明确查无此单标 `Failed`，网络错误按 `NaN` 继续重试）。
    - **撤单强制 REST 终态核实**：调用 `cancel_order` 后一律走 REST 核实最终为 `Canceled` 或撤单瞬间已 `Filled`，并补齐成交记录。
 4. **零死锁与低延迟内存架构**：
    - 全局分配器使用 `mimalloc`；`[profile.release]` 启用 `opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`（保留 `panic = "unwind"` 以写出 `crash.log`）。
@@ -29,11 +29,12 @@
 
 | 模块 | 路径 | 职责与关键优化 |
 |---|---|---|
-| **网络层** | `src-tauri/src/net/` | `mod.rs`（HTTP/2 长连接池 + `send_write`/`send_read`）、`ws.rs`（`OnceLock` TLS 缓存）、`proxy.rs`（Windows 注册表 `ProxyServer` 解析 + 热切换）。 |
-| **实时盘口** | `src-tauri/src/data_engine/realtime.rs` & `core/book.rs` | `pinned` 为 Owner 集合 `HashMap<StreamKey, HashSet<String>>`（幂等 pin/unpin，零泄漏）；首帧 `wait_for_first_frame` 走 `Notify`（<1ms）；`BookState` 过滤 `NaN`/非正价量、`f64::total_cmp` 全序、`Side::replace` 预排序快路径与 `Side::apply` `binary_search_by` 增量更新。 |
+| **网络层** | `src-tauri/src/net/` | `mod.rs`（HTTP/2 长连接池 + `send_write`/`send_read`）、`ws.rs`（`OnceLock` TLS 缓存、`WS_DEGRADED_AFTER=30s` / `WS_SILENCE_DISCONNECT=50s`、`0.5s→1s→2s→4s→10s` 退避重连与 `format_delay`）、`proxy.rs`（Windows 注册表 `ProxyServer` 解析 + 热切换）。 |
+| **实时盘口** | `src-tauri/src/data_engine/realtime.rs` & `core/book.rs` | `pinned` 为 Owner 集合 `HashMap<StreamKey, HashSet<String>>`（幂等 pin/unpin，零泄漏）；单一 20s 心跳（HL JSON `ping`、Lighter/Arcus/AsterDEX 协议 `Ping`，零 Lighter 主动 JSON ping）+ 45s 读静默断线；AsterDEX 30 流打包订阅与 HL/Lighter/Arcus 15 标的/批平滑订阅；首帧 `wait_for_first_frame` 走 `Notify`（<1ms）；`BookState` 过滤 `NaN`/非正价量、`f64::total_cmp` 全序、`Side::replace` 预排序快路径与 `Side::apply` `binary_search_by` 增量更新。 |
 | **事件总线** | `src-tauri/src/bus/mod.rs` & `commands/system.rs` | `latest_books` 采用 `RwLock<HashMap<(String, String), Arc<OrderBook>>>`，`get_book()` O(1) 零全表克隆；`spawn_bus_forwarder` 对 `market://book` 做 **33ms（30fps）Latest-Wins 合并**推前端，`order://update` / `account://live` / `app://log` / `catalog://updated` 即时推送。 |
 | **订单存储** | `src-tauri/src/store/orders.rs` | 写锁内强制 `OrderInfo::transition()` 保证终态不可逆；`oid_to_cloid` O(1) 索引、`has_active_for_origin` O(1) 在途检查（排除触发保护单与 `Unresolved`）、`order_notifiers` 按 `cloid` `Notify` 唤醒（使 Maker→Hedge 延迟 <0.1ms）；终态上限 500 条并同步驱逐 `self.fills`；D10 成交去重支持字符串 `(order_id, trade_id)` 与单调累计量 `note_applied_cum_fill`。 |
-| **市场与同步** | `src-tauri/src/market/` | `catalog.rs`（`get_exact` O(1) 查找、`rank_common_symbols`、10s 报价预热）、`sync.rs`（`get_live` O(1) 单账户读取、TOCTOU 互斥连接）、`reconcile.rs`（成交后 5s 宽限期防幽灵对冲）。 |
+| **统一对账中心** | `src-tauri/src/reconcile/mod.rs` | 全仓唯一对账中心（已删除 `lib.rs` 独立 60s/10s 后台任务，`market/reconcile.rs` 仅作兼容重导出）：① `run_account_reconcile_loop`（健康 20s 全量对账账户+挂单，降级 1s/Lighter 1.05s 账户轮询 + 每 5 轮约 5s 同步挂单，合并 5s 宽限期唤醒）；② `confirm_order_after_submit`（下单后短轮询）；③ `reconcile_order` / `sync_open_orders_for_adapter`（单笔与活跃挂单对账）；④ `fetch_pair_positions_authoritative`（`0ms+400ms` 双边权威查仓，超时/异常按 `NaN` 中止）。 |
+| **市场与同步** | `src-tauri/src/market/` | `catalog.rs`（`get_exact` O(1) 查找、`symbol_for_market_id` 查表、`rank_common_symbols`、10s 刷新超时 + 启动失败即时重试 1 次）、`sync.rs`（`get_live` O(1) 单账户读取、TOCTOU 互斥连接）。 |
 | **优雅退出** | `src-tauri/src/core/types.rs` & `lib.rs` | `ShutdownBarrier` + RAII `InflightGuard`：`RunEvent::Exit` 先停新策略轮次、等待在途双腿/抢救协程排空（上限 7s）后再断开适配器与落盘。 |
 | **持久化与保险库** | `src-tauri/src/data_engine/mod.rs` & `vault/mod.rs` | SQLite WAL + `busy_timeout=5000` + `synchronous=NORMAL` + `foreign_keys=ON`；独立后台线程 `desss-order-history` 非阻塞落盘订单历史（`load_order_history` 带 `Flush` 屏障）；启动期 90 天清理异步执行。`VaultStore` 用 AES-256-GCM + 独立 `.tmp` 原子写入 + `Drop` 内存零化 + 损坏绝不覆盖原文件。 |
 
@@ -71,6 +72,6 @@ GitHub Actions `.github/workflows/build.yml` 每次推送自动执行：
    - 清洗顺序：先剥离全部 `http(s)://` / `ws(s)://` 网址 → 提取 HTTP 状态码或交易所 `code` → 映射高频错误为简明中文 + 短错误码 → 未知错误去冗余 IO 前缀后截断至 ≤ 80 字符。
    - 高频映射：`close_notify` / `unexpected-eof` / `Connection reset` → `对端主动断开（EOF）`；`timed out` → `请求超时`；`429` → `触发限频（429）`；`401/403` → `鉴权失败（401/403）`；`5xx` → `交易所服务异常（5xx）`；`badAloPx` / `post only` → `挂单穿盘被拒`；`insufficient margin` → `保证金不足`。
 2. **三层统一格式**：
-   - **第 1 层（连接与同步）**：`[公共WS|私有WS|REST] 对象 [已连接|断线|已恢复|降级|限频|熔断] 简明说明`（正常 10s Ping 与 10s 同步不刷屏）。
+   - **第 1 层（连接与同步）**：`[公共WS|私有WS|REST] 对象 [已连接|断线|已恢复|降级|限频|熔断] 简明说明`（正常 20s 心跳与 20s 周期对账不刷屏）。
    - **第 2 层（订单全链路零静默断点）**：`[WS|REST] 账户 标的 [委托|已受理|已挂单|已成交|部分成交|未成交已撤|撤单|拒单|结果未知|对账完成|对账失败] 方向 数量 @ 价格（#短单号，属性）`。
    - **第 3 层（策略独立运行与救腿）**：`[录制中|监控中|暂停|已恢复|开仓信号|加仓信号|平仓信号|对账中|敞口补平|对账完成|手动平仓] 策略名（标的） 核心数据`（`录制中`/`监控中` 60s 心跳节流，异常救腿必带双腿真实持仓 `A/B` 与净敞口 `net`）。

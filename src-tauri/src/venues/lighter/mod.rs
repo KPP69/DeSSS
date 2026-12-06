@@ -109,9 +109,12 @@ pub struct LighterAdapter {
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
-    /// market_id -> symbol, for naming positions that carry only a
-    /// market id.
+    /// market_id -> symbol fallback cache (used only if global catalog has not loaded yet).
     symbols: Mutex<HashMap<u64, String>>,
+    /// Global market catalog (primary `market_id -> symbol` lookup to avoid redundant `/orderBooks`).
+    catalog: Option<Arc<crate::market::catalog::MarketCatalog>>,
+    /// Shared sync manager for unified open-order/unresolved fill reconciliation.
+    sync: Option<Arc<crate::market::sync::SyncManager>>,
     snapshot: Mutex<Snapshot>,
     /// Flash-0 position stickiness: require 2 consecutive empty REST snapshots
     /// before clearing a previously non-zero position list.
@@ -177,6 +180,8 @@ impl LighterAdapter {
             live,
             running: Arc::new(AtomicBool::new(false)),
             symbols: Mutex::new(HashMap::new()),
+            catalog: None,
+            sync: None,
             snapshot: Mutex::new(Snapshot::default()),
             empty_pos_streak: Mutex::new(0),
             rest_ok: AtomicBool::new(false),
@@ -198,6 +203,18 @@ impl LighterAdapter {
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Attach the shared global market catalog so `symbol_for` reads it first
+    /// without firing a redundant `/api/v1/orderBooks` request on connect.
+    pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
+        self.sync = Some(sync);
+        self
     }
 }
 
@@ -309,6 +326,8 @@ impl Venue for LighterVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            ws_trading: true,
+            isolated_margin_only: false,
         }
     }
 
@@ -384,18 +403,22 @@ impl Venue for LighterVenue {
             index as i64,
             api_key,
         ));
-        Ok(Arc::new(LighterAdapter::new(
-            self.id,
-            self.network,
-            index,
-            api_key_index,
-            signer,
-            ctx.account_id.clone(),
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.orders.clone(),
-            ctx.reconcile.clone(),
-        )))
+        Ok(Arc::new(
+            LighterAdapter::new(
+                self.id,
+                self.network,
+                index,
+                api_key_index,
+                signer,
+                ctx.account_id.clone(),
+                ctx.bus.clone(),
+                ctx.live.clone(),
+                ctx.orders.clone(),
+                ctx.reconcile.clone(),
+            )
+            .with_catalog(ctx.catalog.clone())
+            .with_sync(ctx.sync.clone()),
+        ))
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {

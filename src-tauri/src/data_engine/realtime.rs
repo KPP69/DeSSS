@@ -11,11 +11,11 @@
 //! - **Single-lock atomic registry (`Mutex<StreamRegistry>`)**: `ui`,
 //!   owner-scoped `pinned`, and `mux` handles live under one lock, eliminating
 //!   cross-lock races (N6).
-//! - **Application-level keepalive**: Responds immediately to Lighter's
+//! - **Unified 20s keepalive**: Responds passively to Lighter / Arcus
 //!   `{"type":"ping"}` with `{"type":"pong"}`, handles `{"type":"shutdown"}`
-//!   with instant reconnect, sends periodic app-level pings (Lighter /
-//!   Hyperliquid) + WS `Ping` frames, and detects half-open sockets via a 45s
-//!   read silence timeout.
+//!   with instant reconnect, sends a single 20s heartbeat (Hyperliquid JSON
+//!   `{"method":"ping"}`; Lighter / Arcus / AsterDEX protocol `Ping`), and
+//!   detects half-open sockets via a 45s read silence timeout.
 //! - **Single reconnect reconciliation**: On reconnect after a drop, triggers
 //!   `SyncManager::reconcile_exchange(&exchange_id)` once per exchange.
 
@@ -156,6 +156,34 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
         "arcus" => Some((StreamKind::Arcus, "wss://api.arcus.xyz/v1/ws")),
         "asterdex" => Some((StreamKind::Asterdex, "wss://fstream.asterdex.com/ws")),
         _ => None,
+    }
+}
+
+/// Build a batched AsterDEX `SUBSCRIBE` payload (up to 30 streams per frame)
+/// so initial multi-symbol subscription never triggers inbound WS rate limits.
+pub(crate) fn build_asterdex_batch_subscribe(symbols: &[String], req_id: u64) -> String {
+    let params: Vec<String> = symbols
+        .iter()
+        .map(|s| format!("{}@bookTicker", s.to_lowercase()))
+        .collect();
+    serde_json::json!({
+        "method": "SUBSCRIBE",
+        "params": params,
+        "id": req_id
+    })
+    .to_string()
+}
+
+/// Build the per-venue 20s public WS heartbeat frame:
+/// - Hyperliquid/Entropy: JSON `{"method":"ping"}` (official app-level keepalive).
+/// - Lighter/RH Lighter, Arcus, AsterDEX: WS protocol `Message::Ping` (0 rate-limit cost;
+///   Lighter server sends `{"type":"ping"}` and client passively replies `{"type":"pong"}`).
+pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
+    match kind {
+        StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
+        StreamKind::Lighter | StreamKind::Arcus | StreamKind::Asterdex => {
+            Message::Ping(Default::default())
+        }
     }
 }
 
@@ -703,7 +731,7 @@ impl RealtimeEngine {
                         return;
                     }
                     let wait = if fast_reconnect {
-                        Duration::from_secs(1)
+                        Duration::from_millis(500)
                     } else {
                         backoff.next_delay()
                     };
@@ -711,10 +739,10 @@ impl RealtimeEngine {
                         "warn",
                         "行情",
                         format!(
-                            "[公共WS] {} [断线] {}，{}s 后重连",
+                            "[公共WS] {} [断线] {}，{} 后重连",
                             crate::core::util::exchange_label(&exchange_id),
                             crate::core::util::sanitize_error(&err),
-                            wait.as_secs()
+                            crate::net::ws::format_delay(wait)
                         ),
                     );
                     // Drain queued commands while sleeping so channel doesn't grow unbounded
@@ -815,21 +843,50 @@ impl RealtimeEngine {
             build_subscribe_msg(kind, sym, market_id, id)
         };
 
-        for sym in &initial_syms {
-            if let Some(msg) = subscribe_sym(
-                sym,
-                &self.catalog,
-                &mut req_id,
-                &mut lighter_id_to_sym,
-                &mut lighter_sym_to_id,
-                &mut aster_lower_to_sym,
-                &mut pending_lighter,
-            ) {
+        if kind == StreamKind::Asterdex {
+            // Pack up to 30 streams per SUBSCRIBE frame to respect Binance-style WS inbound rate limits.
+            for (batch_idx, chunk) in initial_syms.chunks(30).enumerate() {
+                if batch_idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                for sym in chunk {
+                    aster_lower_to_sym.insert(sym.to_lowercase(), sym.clone());
+                }
+                let id = req_id;
+                req_id += 1;
+                let msg = build_asterdex_batch_subscribe(chunk, id);
                 write
                     .send(Message::Text(msg.into()))
                     .await
-                    .map_err(|e| (format!("订阅发送失败：{e}"), false))?;
-                subscribed.insert(sym.clone());
+                    .map_err(|e| (format!("批量订阅发送失败：{e}"), false))?;
+                for sym in chunk {
+                    subscribed.insert(sym.clone());
+                }
+            }
+        } else {
+            // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
+            let mut sent_in_chunk = 0usize;
+            for sym in &initial_syms {
+                if let Some(msg) = subscribe_sym(
+                    sym,
+                    &self.catalog,
+                    &mut req_id,
+                    &mut lighter_id_to_sym,
+                    &mut lighter_sym_to_id,
+                    &mut aster_lower_to_sym,
+                    &mut pending_lighter,
+                ) {
+                    if sent_in_chunk >= 15 {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        sent_in_chunk = 0;
+                    }
+                    write
+                        .send(Message::Text(msg.into()))
+                        .await
+                        .map_err(|e| (format!("订阅发送失败：{e}"), false))?;
+                    subscribed.insert(sym.clone());
+                    sent_in_chunk += 1;
+                }
             }
         }
 
@@ -846,40 +903,28 @@ impl RealtimeEngine {
             last.remove(exchange_id);
         }
 
-        // Keepalive & silence guard:
-        // - WS Ping every 5s (refreshes `alive_ts` on Pong for quiet markets).
-        // - App-level JSON ping every 50s for Lighter (`{"type":"ping"}`) and
-        //   Hyperliquid (`{"method":"ping"}`) per official docs (<2 min rule).
+        // Keepalive & silence guard (unified 20s heartbeat / 45s silence):
+        // - Hyperliquid/Entropy: 20s JSON `{"method":"ping"}` (no redundant 5s Ping).
+        // - Lighter/RH Lighter, Arcus, AsterDEX: 20s WS protocol Ping (0 rate-limit cost;
+        //   Lighter never receives client-initiated JSON ping, only passive `{"type":"pong"}`).
+        // - 45s silence guard (2×20s + 5s buffer against transient proxy jitter).
         // - Pending Lighter market_id retry every 2s until catalog loads.
-        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
-        let mut ws_ping = tokio::time::interval(Duration::from_secs(5));
-        ws_ping.tick().await;
-        let mut app_ping = tokio::time::interval(Duration::from_secs(10));
-        app_ping.tick().await;
+        const PUBLIC_WS_HEARTBEAT: Duration = Duration::from_secs(20);
+        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+        let mut heartbeat_tick = tokio::time::interval(PUBLIC_WS_HEARTBEAT);
+        heartbeat_tick.tick().await;
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
         let mut last_rx = std::time::Instant::now();
 
         loop {
             tokio::select! {
-                _ = ws_ping.tick() => {
+                _ = heartbeat_tick.tick() => {
                     if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                        return Err(("公共行情流 20 秒无收包（半开连接），主动重连".to_string(), false));
+                        return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
                     }
-                    if write.send(Message::Ping(Default::default())).await.is_err() {
+                    if write.send(public_heartbeat_frame(kind)).await.is_err() {
                         return Err(("心跳发送失败".to_string(), false));
-                    }
-                }
-                _ = app_ping.tick() => {
-                    let payload = match kind {
-                        StreamKind::Lighter => Some(r#"{"type":"ping"}"#),
-                        StreamKind::Hyperliquid => Some(r#"{"method":"ping"}"#),
-                        _ => None,
-                    };
-                    if let Some(p) = payload {
-                        if write.send(Message::Text(p.into())).await.is_err() {
-                            return Err(("应用层心跳发送失败".to_string(), false));
-                        }
                     }
                 }
                 _ = pending_tick.tick(), if !pending_lighter.is_empty() => {
@@ -1588,5 +1633,46 @@ mod tests {
         let plan = engine.plan(&key).expect("plan");
         assert_eq!(plan.kind, StreamKind::Lighter);
         assert!(plan.subscribe.as_deref().unwrap().contains("order_book/1"));
+    }
+
+    #[test]
+    fn public_heartbeat_matches_venue_contracts_without_lighter_json_ping() {
+        match public_heartbeat_frame(StreamKind::Hyperliquid) {
+            Message::Text(txt) => assert_eq!(txt.as_str(), r#"{"method":"ping"}"#),
+            other => panic!("Hyperliquid must send JSON ping, got {other:?}"),
+        }
+        for kind in [StreamKind::Lighter, StreamKind::Arcus, StreamKind::Asterdex] {
+            assert!(
+                matches!(public_heartbeat_frame(kind), Message::Ping(_)),
+                "{kind:?} must use WS protocol Ping, never JSON ping"
+            );
+        }
+        let batch = build_asterdex_batch_subscribe(
+            &["BTCUSDT".to_string(), "ETHUSDT".to_string()],
+            7,
+        );
+        let v: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        assert_eq!(v["method"], "SUBSCRIBE");
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["params"], serde_json::json!(["btcusdt@bookTicker", "ethusdt@bookTicker"]));
+    }
+
+    #[test]
+    fn lighter_nonce_gap_triggers_resubscribe() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let key: StreamKey = ("lighter".to_string(), "BTC".to_string());
+        let mut book = BookState::default();
+        let snap = r#"{"type":"subscribed/order_book","channel":"order_book:1","order_book":{"asks":[{"price":"101","size":"1"}],"bids":[{"price":"100","size":"1"}],"nonce":10}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, snap),
+            FrameAction::Publish(_)
+        ));
+        let gap = r#"{"type":"update/order_book","channel":"order_book:1","order_book":{"asks":[],"bids":[{"price":"100","size":"2"}],"begin_nonce":12,"nonce":13}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, gap),
+            FrameAction::Resubscribe
+        ));
     }
 }

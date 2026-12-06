@@ -150,27 +150,12 @@ pub async fn reconcile_pair_immediately(
     let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
     let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
 
-    let mut final_pos_a: Option<Vec<crate::core::types::LivePosition>> = None;
-    let mut final_pos_b: Option<Vec<crate::core::types::LivePosition>> = None;
-    for delay in [0u64, 400] {
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        let (pa, pb) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(3), adapter_a.fetch_positions_rest()),
-            tokio::time::timeout(Duration::from_secs(3), adapter_b.fetch_positions_rest()),
-        );
-        if let (Ok(Ok(Some(va))), Ok(Ok(Some(vb)))) = (pa, pb) {
-            final_pos_a = Some(va);
-            final_pos_b = Some(vb);
-            break;
-        }
-    }
+    let fetched = crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await;
 
     adapter_a.wake_sync();
     adapter_b.wake_sync();
 
-    let (Some(pos_a), Some(pos_b)) = (final_pos_a, final_pos_b) else {
+    let Some((pos_a, pos_b)) = fetched else {
         deps.exec.bus.log(
             "warn",
             "策略",

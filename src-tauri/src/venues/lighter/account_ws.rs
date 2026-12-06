@@ -6,10 +6,11 @@
 //! - Also multiplexes outbound `jsonapi/sendtx` RPC frames over the same socket
 //!   via `WsRpcHub`.
 //! - Keepalive: responds to `{"type":"ping"}` with `{"type":"pong"}`, sends WS
-//!   protocol `Message::Ping` every 25s (does NOT count against Lighter's rate
-//!   limit), and reconnects immediately on `{"type":"shutdown"}`.
-//! - REST polling drops to 60s reconciliation while healthy and falls back to
-//!   10s when degraded/disconnected.
+//!   protocol `Message::Ping` every 20s (does NOT count against Lighter's rate
+//!   limit), rotates proactively every 6h to renew the 7h DLL auth token, and
+//!   reconnects immediately on `{"type":"shutdown"}`.
+//! - Unified REST reconciliation runs every 20s while healthy and switches to
+//!   1.05s takeover when degraded/disconnected (30s degraded / 50s disconnect).
 
 use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
@@ -27,10 +28,12 @@ use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 use crate::venues::common::{id_str, to_ms};
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-/// WS protocol Ping every 25s (does not consume Lighter app rate limit).
-const PING_INTERVAL: Duration = Duration::from_secs(10);
-pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
-pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
+/// WS protocol Ping every 20s (does not consume Lighter app rate limit).
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Proactively reconnect every 6h to renew the 7h DLL auth token seamlessly.
+const AUTH_REFRESH_LIFETIME: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(30);
+pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
 
 /// Merge a Lighter `account_all_positions` `positions` map/array into
 /// `existing`. Full `subscribed/` frames replace `existing`; incremental
@@ -255,17 +258,17 @@ impl LighterAdapter {
                 Err((e, fast)) => (e, fast),
             };
             let wait = if fast_reconnect {
-                Duration::from_secs(1)
+                Duration::from_millis(500)
             } else {
                 backoff.next_delay()
             };
             self.log(
                 "warn",
                 format!(
-                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
+                    "[私有WS] {} [断线] {}，切换 1.05s REST 接管，{} 后重连",
                     self.account_tag(),
                     crate::core::util::sanitize_error(&reason),
-                    wait.as_secs()
+                    crate::net::ws::format_delay(wait)
                 ),
             );
             self.mark_ws_disconnected();
@@ -308,6 +311,8 @@ impl LighterAdapter {
         health_tick.tick().await;
         let mut ping_tick = tokio::time::interval(PING_INTERVAL);
         ping_tick.tick().await;
+        let mut auth_refresh = tokio::time::interval(AUTH_REFRESH_LIFETIME);
+        auth_refresh.tick().await;
         loop {
             tokio::select! {
                 msg = ws.next() => {
@@ -344,6 +349,10 @@ impl LighterAdapter {
                         return Err((format!("账户 WS 心跳发送失败：{e}"), false));
                     }
                 }
+                _ = auth_refresh.tick() => {
+                    let _ = ws.close(None).await;
+                    return Err(("认证令牌满 6 小时，主动无缝重连续签".to_string(), true));
+                }
                 _ = health_tick.tick() => {
                     self.ws_health_tick();
                     let zombie = self
@@ -353,7 +362,7 @@ impl LighterAdapter {
                         .is_zombie_at(Instant::now());
                     if zombie {
                         let _ = ws.close(None).await;
-                        return Err(("账户 WS 90 秒无帧，主动重连".to_string(), false));
+                        return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
                     }
                 }
                 _ = self.stop.notified() => {

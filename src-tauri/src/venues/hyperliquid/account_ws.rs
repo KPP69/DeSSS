@@ -1,8 +1,8 @@
 //! Hyperliquid / Entropy account WebSocket (Phase 3.3): one socket
 //! per connected account, carrying positions + equity + available +
 //! open orders + order updates + fills in real time. REST polling
-//! drops to a 60s reconciliation while the socket is healthy and
-//! returns to 10s when it degrades.
+//! runs unified 20s reconciliation while the socket is healthy and
+//! switches to 1s takeover when it degrades (30s degraded / 50s disconnect).
 //!
 //! Channel survey (live probes 2026-11-27, frames archived under the
 //! goal workspace `evidence/phase33/`). `webData2` — the channel the
@@ -61,8 +61,8 @@ pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
 /// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
 pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
-/// Application-level ping, mirroring the official SDK (every 50s).
-const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// Application-level JSON ping every 20s (`{"method":"ping"}`).
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Health tick: degradation check + `live.ts` touch while healthy.
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -246,9 +246,9 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{}s 后重连",
+                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
                             self.account_tag(),
-                            wait.as_secs()
+                            crate::net::ws::format_delay(wait)
                         ),
                     );
                 }
@@ -256,9 +256,9 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 断开：{e}，{}s 后重连",
+                            "[私有 WS] {} 断开：{e}，{} 后重连",
                             self.account_tag(),
-                            wait.as_secs()
+                            crate::net::ws::format_delay(wait)
                         ),
                     );
                 }
@@ -315,7 +315,11 @@ impl HyperliquidAdapter {
                     match msg {
                         Some(Ok(Message::Text(text))) => self.on_ws_text(&text),
                         Some(Ok(Message::Ping(payload))) => {
+                            self.note_ws_frame();
                             let _ = ws.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            self.note_ws_frame();
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
@@ -338,7 +342,7 @@ impl HyperliquidAdapter {
                         .is_zombie_at(Instant::now());
                     if zombie {
                         let _ = ws.close(None).await;
-                        return Err("账户 WS 60 秒无帧，主动重连".to_string());
+                        return Err("账户 WS 50 秒无帧，主动重连".to_string());
                     }
                 }
                 _ = ping_tick.tick() => {
@@ -377,6 +381,9 @@ impl HyperliquidAdapter {
                 if !rid.is_empty() {
                     self.ws_rpc.resolve(&rid, data.clone());
                 }
+            }
+            "pong" => {
+                self.note_ws_frame();
             }
             "error" => {
                 self.log(

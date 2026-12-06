@@ -264,19 +264,64 @@ fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     }
 }
 
-/// Time-decayed minimum round-trip net profit (bps, after all 4 legs' fees)
-/// required for automatic closing when entry spread is known:
-/// - `0..30m`: `+2.0 bps` (prevents midline-drift loss closes)
-/// - `30..60m`: `0.0 bps` (relaxes to break-even)
-/// - `>= 60m`: `None` (releases to standard reversion band so positions never jam)
-pub(crate) fn min_close_round_profit_bps(held_secs: f64) -> Option<f64> {
-    if !held_secs.is_finite() || held_secs < 1800.0 {
-        Some(2.0)
-    } else if held_secs < 3600.0 {
-        Some(0.0)
-    } else {
-        None
+/// Check whether both legs' live multi-level order books have enough depth on
+/// both sides to absorb a single order of `target_notional_usd`.
+pub fn has_live_depth_for_notional(
+    a: &BookSnapshot,
+    b: &BookSnapshot,
+    target_notional_usd: f64,
+) -> bool {
+    if !(target_notional_usd > 0.0 && target_notional_usd.is_finite()) {
+        return a.best_bid().is_some()
+            && a.best_ask().is_some()
+            && b.best_bid().is_some()
+            && b.best_ask().is_some();
     }
+    let side_notional = |levels: &[(f64, f64)]| -> f64 {
+        levels
+            .iter()
+            .map(|&(px, sz)| if px > 0.0 && sz > 0.0 { px * sz } else { 0.0 })
+            .sum()
+    };
+    side_notional(&a.bids) >= target_notional_usd
+        && side_notional(&a.asks) >= target_notional_usd
+        && side_notional(&b.bids) >= target_notional_usd
+        && side_notional(&b.asks) >= target_notional_usd
+}
+
+/// Depth-walked live executable net edge (bps, max of Sell-A and Buy-A directions)
+/// for a single order of `target_notional_usd`, net of both legs' fees and midline.
+pub fn live_depth_exec_net_bps(
+    a: &BookSnapshot,
+    b: &BookSnapshot,
+    fee_a_bps: f64,
+    fee_b_bps: f64,
+    midline_bps: f64,
+    target_notional_usd: f64,
+) -> f64 {
+    let Some(mid_a) = a.mid().filter(|m| *m > 0.0) else {
+        return f64::NEG_INFINITY;
+    };
+    let qty = if target_notional_usd > 0.0 && target_notional_usd.is_finite() {
+        target_notional_usd / mid_a
+    } else {
+        1.0
+    };
+    let fee_a = fee_a_bps / 10_000.0;
+    let fee_b = fee_b_bps / 10_000.0;
+    let sell_edge = match (vwap_for_qty(&a.bids, qty), vwap_for_qty(&b.asks, qty)) {
+        (Some(va), Some(vb)) if vb > 0.0 => {
+            ((va * (1.0 - fee_a)) / (vb * (1.0 + fee_b)) - 1.0) * 10_000.0 - midline_bps
+        }
+        _ => f64::NEG_INFINITY,
+    };
+    let buy_edge = match (vwap_for_qty(&a.asks, qty), vwap_for_qty(&b.bids, qty)) {
+        (Some(va), Some(vb)) if va > 0.0 => {
+            ((vb * (1.0 - fee_b)) / (va * (1.0 + fee_a)) - 1.0) * 10_000.0 + midline_bps
+        }
+        _ => f64::NEG_INFINITY,
+    };
+    sell_edge.max(buy_edge)
 }
 
 /// Evaluate one spread instance. Returns the two leg intents
@@ -540,24 +585,8 @@ pub fn evaluate_detailed(
         }
         _ => 0.0,
     };
-    if !is_closing {
-        if open_floor > 0.0 && exec_net_bps < open_floor {
-            return None;
-        }
-    } else if let Some(entry_spread_bps) = p.open_entry_spread_bps {
-        if entry_spread_bps.is_finite() {
-            let close_raw_bps = match dir {
-                Dir::SellA if vwap_b > 0.0 => (vwap_a / vwap_b - 1.0) * 10_000.0,
-                Dir::BuyA if vwap_a > 0.0 => (vwap_b / vwap_a - 1.0) * 10_000.0,
-                _ => 0.0,
-            };
-            let round_trip_net_bps = entry_spread_bps + close_raw_bps - 2.0 * fees_bps;
-            if let Some(min_rt) = min_close_round_profit_bps(p.open_held_secs) {
-                if round_trip_net_bps < min_rt {
-                    return None;
-                }
-            }
-        }
+    if !is_closing && open_floor > 0.0 && exec_net_bps < open_floor {
+        return None;
     }
     st.clear();
     // (f) limits: price off the deepest walked marginal level on each
@@ -1117,10 +1146,8 @@ mod tests {
     }
 
     #[test]
-    fn closing_entry_spread_profit_guard_decays_over_time() {
-        // Holding Long A / Short B (+1.0), closing via SellA.
-        // Current close raw spread = (100.00 / 100.05 - 1)*10000 = -5.0 bps (midline drifted to -10 bps).
-        // Entry spread = +4.0 bps, fees = 0 -> round_trip = -1.0 bps (loss!).
+    fn closing_triggers_cleanly_on_reversion_band_without_time_decay_guard() {
+        // Holding Long A / Short B (+1.0), closing via SellA directly on the reversion band.
         let a = book(&[(100.00, 5.0)], &[(100.02, 5.0)], 1000);
         let b = book(&[(100.03, 5.0)], &[(100.05, 5.0)], 1000);
         let mut p = params();
@@ -1131,26 +1158,11 @@ mod tests {
         p.margin_per_leg_usd = 500.0;
         p.leverage_a = 1.0;
         p.leverage_b = 1.0;
-        p.open_entry_spread_bps = Some(4.0);
 
-        // 0..30m: requires >= +2.0 bps -> -1.0 bps blocked!
-        p.open_held_secs = 600.0;
-        let mut st1 = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st1, 1.0, 1000).is_none());
-
-        // 30..60m: requires >= 0.0 bps -> -1.0 bps still blocked, +0.5 bps allowed!
-        p.open_held_secs = 2400.0;
-        let mut st2 = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st2, 1.0, 1000).is_none());
-        p.open_entry_spread_bps = Some(5.5); // 5.5 + (-5.0) = +0.5 >= 0.0
-        let mut st3 = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st3, 1.0, 1000).is_some());
-
-        // >= 60m: guard released so position never jams even at -1.0 bps
-        p.open_entry_spread_bps = Some(4.0);
-        p.open_held_secs = 3700.0;
-        let mut st4 = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st4, 1.0, 1000).is_some());
+        let mut st = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st, 1.0, 1000).is_some());
+        assert!(has_live_depth_for_notional(&a, &b, 500.0));
+        assert!(!has_live_depth_for_notional(&a, &b, 600.0));
     }
 
     #[test]

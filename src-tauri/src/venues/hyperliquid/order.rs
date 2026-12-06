@@ -969,12 +969,18 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .degraded
     }
 
+    fn supports_ws_trading(&self) -> bool {
+        true
+    }
+
     fn wake_sync(&self) {
         self.wake.notify_one();
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
-        self.fetch_account_state().await.map(|s| Some(s.positions))
+        self.fetch_account_state_with_force(true)
+            .await
+            .map(|s| Some(s.positions))
     }
 }
 

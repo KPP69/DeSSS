@@ -21,7 +21,8 @@ DeSSS/
     ├── core/                     # 交易所无关基础层：types / precision / book / error / signing / market / symbol / stream_kind / util
     ├── net/                      # HTTP 客户端（send_read / send_write / read_json，ring TLS）、代理（proxy.rs）、WS（ws.rs）
     ├── venues/                   # 交易所适配层：mod.rs / common.rs / {hyperliquid, lighter, asterdex, arcus}/
-    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs
+    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs（兼容重导出）
+    ├── reconcile/                # mod.rs（统一对账中心：20s 健康全量对账 / 1s 断线接管 / 下单短轮询 / 双边权威查仓）
     ├── data_engine/              # mod.rs（SQLite WAL + desss-order-history 后台写线程）/ realtime.rs（公共 WS 聚合）
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
@@ -59,7 +60,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 3. **单一写路径（`src-tauri/src/execution/mod.rs`）**：
    - 所有下单、撤单、孤腿平仓都必须经过 `execution::place_order` / `execution::cancel_order` / `execution::ensure_leverage`，严禁任何模块绕过 `OrderStore` 直接调用 `adapter.place_order` 或 `adapter.cancel_order`。
 4. **能力驱动，禁止硬编码交易所**：
-   - 一律通过 `VenueCapabilities`（`venues/mod.rs`，如 `trading`、`set_leverage`、`trigger_orders` 等）判断能力，严禁在业务层写 `exchange_id == "hyperliquid"` 等特判。
+   - 一律通过 `VenueCapabilities`（`venues/mod.rs`，含 `trading`、`trigger_orders`、`account_ws`、`set_leverage`、`ws_trading`、`isolated_margin_only`）与 `VenueSchema.symbol_prefix` 判断能力与前缀，严禁在业务层写 `exchange_id == "hyperliquid"`、`adapter.id() != "asterdex"`、`exchangeId === "entropy"` 等特判。
 5. **无全局 `risk/` 模块**：
    - 已彻底移除全局 `risk/` 与风控页。不可配置的底层硬安全不变量（账户已连接、非 reduce-only 盘口未过期、正数且 Decimal 对齐、`min_notional`、未确认重复单拦截）直接内联在 `execution/mod.rs`；业务级限额（保证金、杠杆、配对数、连续失败自动停用）归各策略实例自有（`strategy/`）。
 6. **策略完全独立与净敞口补平红线**：

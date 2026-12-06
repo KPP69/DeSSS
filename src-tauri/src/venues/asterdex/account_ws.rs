@@ -5,8 +5,8 @@
 //!   immediately on `listenKeyExpired`.
 //! - Handles `ACCOUNT_UPDATE` (position & balance deltas) and
 //!   `ORDER_TRADE_UPDATE` (order status + trade fills).
-//! - REST polling drops to 60s reconciliation while healthy and falls back to
-//!   10s when degraded/disconnected.
+//! - Keepalive: 20s protocol Ping; 30s degraded / 50s silence disconnect;
+//!   unified 20s healthy REST / 1s degraded takeover.
 //! - Note: AsterDEX V3 has no WS order placement API; orders stay on REST.
 
 use crate::venues::common::AccountWsLifecycle;
@@ -25,11 +25,11 @@ use crate::venues::common::id_str;
 
 const ASTER_WS_BASE: &str = "wss://fstream.asterdex.com/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 const LISTEN_KEY_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
 const MAX_CONN_LIFETIME: Duration = Duration::from_secs(23 * 3600);
-pub(crate) const ASTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
-pub(crate) const ASTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
+pub(crate) const ASTER_DEGRADED_AFTER: Duration = Duration::from_secs(30);
+pub(crate) const ASTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
 
 pub(crate) fn map_ws_order_status(status: &str, _filled: f64) -> OrderStatus {
     // H12: keep strict terminal parity with REST `asterdex/order.rs::map_order_status`.
@@ -230,17 +230,17 @@ impl AsterdexAdapter {
                 Err((e, fast)) => (e, fast),
             };
             let wait = if fast_reconnect {
-                Duration::from_secs(1)
+                Duration::from_millis(500)
             } else {
                 backoff.next_delay()
             };
             self.log(
                 "warn",
                 format!(
-                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
+                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
                     self.account_tag(),
                     crate::core::util::sanitize_error(&reason),
-                    wait.as_secs()
+                    crate::net::ws::format_delay(wait)
                 ),
             );
             self.mark_ws_disconnected();
@@ -337,7 +337,7 @@ impl AsterdexAdapter {
                         .is_zombie_at(Instant::now());
                     if zombie {
                         let _ = ws.close(None).await;
-                        return Err(("账户 WS 90 秒无帧，主动重连".to_string(), false));
+                        return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
                     }
                 }
                 _ = self.stop.notified() => {

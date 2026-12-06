@@ -317,6 +317,7 @@ pub(crate) fn valid_address(credentials: &Value, key: &str, label: &str) -> Resu
 /// AsterDEX still fails fast on stored API Key-mode credentials
 /// (retired with V1: migration error) — that check lives in the
 /// venue's own build.
+#[allow(clippy::too_many_arguments)]
 pub fn build_adapter(
     row: &AccountRow,
     credentials: &Value,
@@ -325,6 +326,7 @@ pub fn build_adapter(
     reconcile: Arc<ReconcileState>,
     orders: Arc<crate::store::orders::OrderStore>,
     sync: Arc<SyncManager>,
+    catalog: Arc<crate::market::catalog::MarketCatalog>,
 ) -> Result<Arc<dyn ExchangeAdapter>, String> {
     let account_id = row.id.clone();
     let Some(v) = crate::venues::all()
@@ -342,6 +344,7 @@ pub fn build_adapter(
             reconcile: Arc::clone(&reconcile),
             orders,
             sync,
+            catalog,
         },
     )
 }
@@ -411,14 +414,16 @@ mod tests {
         let api_creds = serde_json::json!({
             "mode": "api", "api_key": "key", "api_secret": "secret"
         });
+        let bus1 = EventBus::new(16);
         let err = match build_adapter(
             &row,
             &api_creds,
-            EventBus::new(16),
+            bus1.clone(),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(ReconcileState::new()),
             Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(SyncManager::new()),
+            Arc::new(crate::market::catalog::MarketCatalog::new(bus1)),
         ) {
             Ok(_) => panic!("api-mode build must fail"),
             Err(e) => e,
@@ -429,14 +434,16 @@ mod tests {
         );
         assert!(!err.contains("已停用"), "{err}");
         let agent_creds = serde_json::json!({"mode": "agent"});
+        let bus2 = EventBus::new(16);
         let err = match build_adapter(
             &row,
             &agent_creds,
-            EventBus::new(16),
+            bus2.clone(),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(ReconcileState::new()),
             Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(SyncManager::new()),
+            Arc::new(crate::market::catalog::MarketCatalog::new(bus2)),
         ) {
             Ok(_) => panic!("agent-mode build without fields must fail"),
             Err(e) => e,

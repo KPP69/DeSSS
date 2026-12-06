@@ -199,10 +199,10 @@ impl ArcusAdapter {
             }
         }
     }
-    /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
-    /// degraded WS → 1s takeover, `wake_sync` coalesced across 5s post-fill grace.
+    /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s full reconcile,
+    /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
     async fn rest_loop(&self) {
-        crate::venues::common::run_rest_poll_loop(
+        crate::reconcile::run_account_reconcile_loop(
             &self.account_id,
             POLL_INTERVAL,
             &self.running,
@@ -212,6 +212,19 @@ impl ArcusAdapter {
             &self.reconcile,
             || self.ws_healthy(),
             || self.poll_account(),
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
         )
         .await;
     }
@@ -545,6 +558,10 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn run(&self) {
         tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn supports_ws_trading(&self) -> bool {
+        true
     }
 
     fn ws_healthy(&self) -> bool {

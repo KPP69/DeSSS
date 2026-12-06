@@ -30,6 +30,10 @@ pub struct VenueCapabilities {
     pub trigger_orders: bool,
     pub account_ws: bool,
     pub set_leverage: bool,
+    /// True when the venue supports submitting orders/cancels over private WS RPC.
+    pub ws_trading: bool,
+    /// True when the venue only operates in isolated margin mode (e.g. Entropy HIP-3).
+    pub isolated_margin_only: bool,
 }
 
 /// One credential field, shared by the frontend form and the backend
@@ -111,8 +115,10 @@ pub struct VenueCtx {
     pub orders: Arc<crate::store::orders::OrderStore>,
     /// D10: the account WS applies fills through the sync manager
     /// (one position writer — the adapter never mutates positions
-    /// itself). Only Hyperliquid uses it today.
+    /// itself).
     pub sync: Arc<crate::market::sync::SyncManager>,
+    /// Shared market catalog (avoids redundant per-adapter `/orderBooks` fetches).
+    pub catalog: Arc<crate::market::catalog::MarketCatalog>,
 }
 
 /// A market stream's dial plan for one symbol: where to connect, what
@@ -141,6 +147,10 @@ pub trait Venue: Send + Sync {
     }
     /// One-line note shown under the exchange selector, if any.
     fn note(&self) -> Option<&'static str> {
+        None
+    }
+    /// Optional wire symbol prefix for native symbol resolution (e.g. `"io:"` for Entropy).
+    fn symbol_prefix(&self) -> Option<&'static str> {
         None
     }
     /// Credential fields (frontend form and backend check share them).
@@ -273,6 +283,12 @@ pub trait ExchangeAdapter: Send + Sync {
     /// adapters override it. The caller spawns it once after connect().
     async fn run(&self) {}
 
+    /// True when this adapter supports sending order/cancel writes over its
+    /// private WebSocket RPC channel (driven by `VenueCapabilities::ws_trading`).
+    fn supports_ws_trading(&self) -> bool {
+        false
+    }
+
     /// True while this adapter's account WS is live (socket up and
     /// frames flowing): the execution layer must NOT apply local fill
     /// estimates to positions then — the WS full snapshot carries
@@ -351,6 +367,8 @@ pub struct VenueSchema {
     pub name: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_prefix: Option<&'static str>,
     pub supports_trading: bool,
     pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
@@ -367,6 +385,7 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             id: v.id(),
             name: v.display_name(),
             note: v.note(),
+            symbol_prefix: v.symbol_prefix(),
             supports_trading: v.supports_trading(),
             capabilities: v.capabilities(),
             fields: v

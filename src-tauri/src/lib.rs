@@ -8,6 +8,7 @@ pub mod logging;
 pub mod market;
 pub mod net;
 pub mod portable;
+pub mod reconcile;
 pub mod store;
 pub mod strategy;
 pub mod vault;
@@ -104,7 +105,6 @@ pub fn run() {
         open_rounds,
     });
     let s2 = state.clone();
-    let sync_state = state.clone();
     let catalog_state = state.clone();
     let strategy_state = state.clone();
     tauri::Builder::default()
@@ -124,52 +124,9 @@ pub fn run() {
                     .await;
                 });
             }
-            // Open-orders sync: reconcile each connected trading venue's
-            // open orders with the exchange (see `execution::sync_open_orders`).
-            // Cadence: healthy private WS → every 60s reconciliation;
-            // degraded or no private WS → every 10s REST fallback.
-            {
-                let state = sync_state.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(10));
-                    let mut last_sync: std::collections::HashMap<String, std::time::Instant> =
-                        std::collections::HashMap::new();
-                    loop {
-                        tick.tick().await;
-                        let deps = crate::execution::ExecDeps {
-                            orders: state.orders.clone(),
-                            sync: state.sync.clone(),
-                            streams: state.streams.clone(),
-                            catalog: state.catalog.clone(),
-                            bus: state.bus.clone(),
-                        };
-                        for (account_id, exchange_id) in state.sync.connected_accounts() {
-                            let trading = crate::venues::all()
-                                .iter()
-                                .find(|v| v.id() == exchange_id.as_str())
-                                .map(|v| v.capabilities().trading)
-                                .unwrap_or(false);
-                            if !trading {
-                                continue;
-                            }
-                            let ws_healthy = state
-                                .sync
-                                .adapter(&account_id)
-                                .map(|a| a.ws_healthy())
-                                .unwrap_or(false);
-                            let due = last_sync
-                                .get(&account_id)
-                                .map(|t| t.elapsed() >= Duration::from_secs(60))
-                                .unwrap_or(true);
-                            if ws_healthy && !due {
-                                continue;
-                            }
-                            let _ = crate::execution::sync_open_orders(&deps, &account_id).await;
-                            last_sync.insert(account_id, std::time::Instant::now());
-                        }
-                    }
-                });
-            }
+            // Note: per-account balance/positions/open-orders/unresolved reconciliation
+            // now runs inside the unified `reconcile::run_account_reconcile_loop` per
+            // connected account (20s healthy / 1s or 1.05s degraded + orders every 5 ticks).
             // Portable WebView2 cache: the main window is created here (not
             // from the static `windows` array in tauri.conf.json) so its
             // user-data directory can be forced to exe-adjacent
@@ -187,7 +144,8 @@ pub fn run() {
             let handle = app.handle().clone();
             commands::spawn_bus_forwarder(handle, s2.clone());
             // Market catalog & metadata refresh: one async REST pull at
-            // startup, then every 6h (catalog / funding / 24h volume).
+            // startup (10s timeout + 1 automatic retry for any failed venue),
+            // then every 6h (catalog / funding / 24h volume).
             // Live orderbook & prices flow strictly through on-demand
             // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
@@ -198,6 +156,14 @@ pub fn run() {
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
+                    let failed: Vec<String> = ids
+                        .iter()
+                        .filter(|id| state.catalog.last_refresh_error(id).is_some())
+                        .cloned()
+                        .collect();
+                    if !failed.is_empty() {
+                        state.catalog.refresh_exchanges(&failed, true).await;
+                    }
                     loop {
                         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
                         state.catalog.refresh_exchanges(&ids, false).await;

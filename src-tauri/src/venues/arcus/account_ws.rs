@@ -3,8 +3,8 @@
 //!   using public address auth (`id: "<eth_address>"`).
 //! - Also multiplexes outbound signed RPC writes (`placeOrder`, `cancelOrder`,
 //!   `setLeverage`) over the same socket via `WsRpcHub`.
-//! - REST polling drops to 60s reconciliation while healthy and falls back to
-//!   10s when degraded/disconnected.
+//! - Keepalive: 20s WS protocol Ping + passive `{"type":"pong"}` reply;
+//!   30s degraded / 50s silence disconnect; 20s healthy REST / 1s degraded takeover.
 
 use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
@@ -24,7 +24,7 @@ use crate::venues::common::{id_str, to_ms};
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Parse an Arcus WS `account` `contents` object into a `Snapshot`.
 /// Accepts both `accountEquity` (WS docs) and `equity` (REST shape).
@@ -145,9 +145,9 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{}s 后重连",
+                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
                             self.account_tag(),
-                            wait.as_secs()
+                            crate::net::ws::format_delay(wait)
                         ),
                     );
                 }
@@ -155,10 +155,10 @@ impl ArcusAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有WS] {} [断线] {}，切换 1s REST 接管，{}s 后重连",
+                            "[私有WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
                             self.account_tag(),
                             crate::core::util::sanitize_error(&e),
-                            wait.as_secs()
+                            crate::net::ws::format_delay(wait)
                         ),
                     );
                 }
@@ -206,8 +206,13 @@ impl ArcusAdapter {
             tokio::select! {
                 msg = ws.next() => {
                     match msg {
-                        Some(Ok(Message::Text(text))) => self.on_ws_text(&text),
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(reply) = self.on_ws_text(&text) {
+                                let _ = ws.send(Message::Text(reply.into())).await;
+                            }
+                        }
                         Some(Ok(Message::Ping(payload))) => {
+                            self.note_ws_frame();
                             let _ = ws.send(Message::Pong(payload)).await;
                         }
                         Some(Ok(Message::Pong(_))) => {
@@ -239,7 +244,7 @@ impl ArcusAdapter {
                         .is_zombie_at(Instant::now());
                     if zombie {
                         let _ = ws.close(None).await;
-                        return Err("账户 WS 60 秒无帧，主动重连".to_string());
+                        return Err("账户 WS 50 秒无帧，主动重连".to_string());
                     }
                 }
                 _ = self.stop.notified() => {
@@ -254,22 +259,31 @@ impl ArcusAdapter {
         }
     }
 
-    fn on_ws_text(&self, text: &str) {
+    fn on_ws_text(&self, text: &str) -> Option<String> {
         let Ok(v) = serde_json::from_str::<Value>(text) else {
-            return;
+            return None;
         };
         // Correlate RPC responses (`{method, id, status, result/error}`).
         if v.get("method").is_some() || (v.get("status").is_some() && v.get("id").is_some()) {
             let rid = id_str(&v["id"]);
             if !rid.is_empty() && self.ws_rpc.resolve(&rid, v.clone()) {
-                return;
+                self.note_ws_frame();
+                return None;
             }
         }
         let msg_type = v["type"].as_str().unwrap_or("");
+        if msg_type == "ping" {
+            self.note_ws_frame();
+            return Some(r#"{"type":"pong"}"#.to_string());
+        }
+        if msg_type == "pong" {
+            self.note_ws_frame();
+            return None;
+        }
         if msg_type == "error" {
             let rid = id_str(&v["id"]);
             if !rid.is_empty() && self.ws_rpc.resolve(&rid, v.clone()) {
-                return;
+                return None;
             }
             self.log(
                 "error",
@@ -279,10 +293,10 @@ impl ArcusAdapter {
                     v["message"].as_str().unwrap_or(&v.to_string())
                 ),
             );
-            return;
+            return None;
         }
         if msg_type != "subscribed" && msg_type != "channel_data" {
-            return;
+            return None;
         }
         let channel = v["channel"].as_str().unwrap_or("");
         let contents = &v["contents"];
@@ -293,6 +307,7 @@ impl ArcusAdapter {
             "userFills" => self.on_fills_frame(contents),
             _ => {}
         }
+        None
     }
 
     fn on_account_frame(&self, contents: &Value, recv: Instant) {

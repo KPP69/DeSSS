@@ -9,12 +9,12 @@ function sanitizeIntegerInput(raw: string): string {
 
 /** Mirrors backend SpreadParams::effective_auto_pool_size & frontend validation bounds. */
 function effectiveAutoPoolSize(n: number): number {
-  if (!Number.isFinite(n) || n <= 0) return 10;
-  return Math.min(100, Math.max(1, Math.trunc(n)));
+  if (!Number.isFinite(n) || n <= 0) return 200;
+  return Math.min(200, Math.max(1, Math.trunc(n)));
 }
 
 function isValidAutoPoolSize(n: number): boolean {
-  return Number.isInteger(n) && n >= 1 && n <= 100;
+  return Number.isInteger(n) && n >= 0 && n <= 200;
 }
 
 describe("Stage 1 strategy form property tests (P10)", () => {
@@ -32,13 +32,13 @@ describe("Stage 1 strategy form property tests (P10)", () => {
 
   it("valid autoPoolSize values match backend effective_auto_pool_size identically", () => {
     fc.assert(
-      fc.property(fc.integer({ min: -50, max: 250 }), (n) => {
+      fc.property(fc.integer({ min: -50, max: 350 }), (n) => {
         if (isValidAutoPoolSize(n)) {
-          expect(effectiveAutoPoolSize(n)).toBe(n);
+          expect(effectiveAutoPoolSize(n)).toBe(n === 0 ? 200 : n);
         } else {
           const eff = effectiveAutoPoolSize(n);
           expect(eff).toBeGreaterThanOrEqual(1);
-          expect(eff).toBeLessThanOrEqual(100);
+          expect(eff).toBeLessThanOrEqual(200);
         }
       }),
       { numRuns: 300 },
@@ -47,7 +47,7 @@ describe("Stage 1 strategy form property tests (P10)", () => {
 
   it("DEFAULT_PARAMS reflects updated Stage 1 defaults", () => {
     expect(DEFAULT_PARAMS.marginPerLegUsd).toBe(10);
-    expect(DEFAULT_PARAMS.autoPoolSize).toBe(10);
+    expect(DEFAULT_PARAMS.autoPoolSize).toBe(200);
     expect(DEFAULT_PARAMS.upperBps).toBe(10);
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
     expect(DEFAULT_PARAMS.legSlippageBps).toBe(8);

@@ -259,18 +259,18 @@ proptest! {
         prop_assert_eq!(is_fresh, sent_at > snap_at);
     }
 
-    /// P5 (11a34f0, da48de3): `effective_auto_pool_size` maps 0 -> 10, 1..=100 -> identity, >100 -> 100.
+    /// P5: `effective_auto_pool_size` maps 0 -> 200, 1..=200 -> identity, >200 -> 200.
     #[test]
     fn prop_effective_auto_pool_size_bounds(raw in 0usize..500) {
         let mut p = testkit::params();
         p.auto_pool_size = raw;
         let eff = p.effective_auto_pool_size();
         if raw == 0 {
-            prop_assert_eq!(eff, 10);
-        } else if raw <= 100 {
+            prop_assert_eq!(eff, 200);
+        } else if raw <= 200 {
             prop_assert_eq!(eff, raw);
         } else {
-            prop_assert_eq!(eff, 100);
+            prop_assert_eq!(eff, 200);
         }
     }
 

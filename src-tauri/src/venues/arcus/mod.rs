@@ -80,6 +80,8 @@ pub struct ArcusAdapter {
     /// The order store: a cloid's oid lives here, so
     /// `query_order_by_cloid` / `query_fills` can resolve it.
     orders: Arc<OrderStore>,
+    /// Shared sync manager for unified open-order/unresolved fill reconciliation.
+    sync: Option<Arc<crate::market::sync::SyncManager>>,
     /// Market precision cache (60s TTL): one public fetch per
     /// symbol, for the place path's tick tiers and fresh mark price.
     markets: Mutex<HashMap<String, (Arc<MarketRow>, Instant)>>,
@@ -131,6 +133,7 @@ impl ArcusAdapter {
             last_rest_rtt: Mutex::new(None),
             cool_down: crate::venues::common::CoolDown::new(),
             orders,
+            sync: None,
             markets: Mutex::new(HashMap::new()),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -144,6 +147,11 @@ impl ArcusAdapter {
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
+        self.sync = Some(sync);
+        self
     }
 }
 
@@ -195,6 +203,8 @@ impl Venue for ArcusVenue {
             trigger_orders: true,
             account_ws: true,
             set_leverage: true,
+            ws_trading: true,
+            isolated_margin_only: false,
         }
     }
 
@@ -224,16 +234,19 @@ impl Venue for ArcusVenue {
             .ok_or_else(|| "保存的凭证缺少 API 签名私钥".to_string())?;
         let seed = sign::decode_seed(key_hex)?;
         let signer = Arc::new(ArcusSigner::from_seed(&seed)?);
-        Ok(Arc::new(ArcusAdapter::new(
-            self.id(),
-            address,
-            ctx.account_id.clone(),
-            signer,
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.orders.clone(),
-            ctx.reconcile.clone(),
-        )))
+        Ok(Arc::new(
+            ArcusAdapter::new(
+                self.id(),
+                address,
+                ctx.account_id.clone(),
+                signer,
+                ctx.bus.clone(),
+                ctx.live.clone(),
+                ctx.orders.clone(),
+                ctx.reconcile.clone(),
+            )
+            .with_sync(ctx.sync.clone()),
+        ))
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {
