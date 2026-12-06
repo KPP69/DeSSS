@@ -287,6 +287,9 @@ pub fn run() {
                         }
                         state.sync.remove_live(&account_id);
                     }
+                    // H3: flush queued terminal orders & trade fills to SQLite
+                    // before process exit so drained final-round orders are never lost.
+                    state.db.flush_order_history();
                 }
             }
         });

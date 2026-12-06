@@ -271,16 +271,40 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
 }
 
 /// The canonical order type from an order object's `type` +
-/// `timeInForce`. FOK has no canonical kind — it reads as ioc.
+/// `timeInForce` + trigger fields. FOK has no canonical kind — it reads as ioc.
 fn order_type_of(v: &Value) -> String {
-    match (
-        v["type"].as_str().unwrap_or(""),
-        v["timeInForce"].as_str().unwrap_or(""),
-    ) {
+    let raw_type = v["type"].as_str().unwrap_or("");
+    let trigger_px = f64_from(&v["triggerPrice"]);
+    let has_trigger = trigger_px > 0.0
+        || v["triggerType"].as_str().is_some_and(|s| !s.is_empty())
+        || matches!(
+            raw_type,
+            "STOP" | "STOP_MARKET" | "TAKE_PROFIT" | "TAKE_PROFIT_MARKET" | "TPSL" | "TRIGGER"
+        );
+    if has_trigger {
+        return "trigger".to_string();
+    }
+    match (raw_type, v["timeInForce"].as_str().unwrap_or("")) {
         ("LIMIT", "IOC") | ("LIMIT", "FOK") => "ioc".to_string(),
         ("LIMIT", "ALO") => "post_only".to_string(),
         ("MARKET", _) => "market".to_string(),
         _ => "limit".to_string(),
+    }
+}
+
+fn parse_arcus_tpsl(v: &Value) -> Option<String> {
+    let tt = v["triggerType"]
+        .as_str()
+        .or_else(|| v["tpsl"].as_str())
+        .or_else(|| v["type"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if tt == "tp" || tt.contains("take_profit") || tt.contains("takeprofit") {
+        Some("tp".to_string())
+    } else if tt == "sl" || tt.contains("stop") {
+        Some("sl".to_string())
+    } else {
+        None
     }
 }
 
@@ -714,6 +738,19 @@ impl ArcusAdapter {
         let filled = f64_from(&v["filledSize"]);
         let qty = f64_from(&v["originalSize"]);
         let price = f64_from(&v["price"]);
+        let avg_px = {
+            let a = f64_from(&v["averageFillPrice"]);
+            if a > 0.0 {
+                a
+            } else {
+                f64_from(&v["avgPrice"])
+            }
+        };
+        let trigger_px = {
+            let tp = f64_from(&v["triggerPrice"]);
+            if tp > 0.0 { Some(tp) } else { None }
+        };
+        let tpsl = parse_arcus_tpsl(v);
         OrderInfo {
             order_id: id_str(&v["orderId"]),
             client_order_id: v["clientId"].as_str().unwrap_or("").to_string(),
@@ -727,13 +764,19 @@ impl ArcusAdapter {
             quantity: qty,
             filled_quantity: filled,
             remaining_quantity: f64_from(&v["remainingSize"]).max(0.0),
-            average_fill_price: if filled > 0.0 && price > 0.0 {
-                Some(price)
+            average_fill_price: if filled > 0.0 {
+                if avg_px > 0.0 {
+                    Some(avg_px)
+                } else if price > 0.0 {
+                    Some(price)
+                } else {
+                    None
+                }
             } else {
                 None
             },
-            trigger_px: None,
-            tpsl: None,
+            trigger_px,
+            tpsl,
             error: None,
             origin: String::new(),
             created_at: to_ms(v["createdAt"].as_i64().unwrap_or(0)),

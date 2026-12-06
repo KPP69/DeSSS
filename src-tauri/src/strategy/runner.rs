@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::core::precision::{is_flat, to_decimal};
-use crate::core::types::{OrderInfo, OrderStatus, ShutdownBarrier};
+use crate::core::types::{OrderInfo, ShutdownBarrier};
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::maker::{self, MakerHedgeOutcome, MakerHedgeParams};
@@ -58,7 +58,7 @@ pub fn invalidate_strategy_cache(db: &DataEngine) {
     }
 }
 
-fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     if let Ok(map) = strategy_cache().read() {
         if let Some(list) = map.get(&db.paths.db_path) {
             return Ok(list.clone());
@@ -77,6 +77,10 @@ pub(crate) use super::pool::{isolated_margin_top_up_usd, update_auto_recording_p
 pub(crate) use super::pool::update_auto_recording_pool;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::{fmt_num, record_round_close, record_round_open};
+
+type VerifiedCoinKey = (String, String, usize, u64);
+type AutoLeasePair = [(String, String); 2];
+type AutoLeaseMap = HashMap<String, AutoLeasePair>;
 
 pub struct RunnerDeps {
     pub exec: ExecDeps,
@@ -102,6 +106,14 @@ pub struct RunnerDeps {
     /// I4: atomic per-account margin reservation pool preventing concurrent
     /// strategies from double-spending `available_usd`.
     pub margin_res: Arc<MarginReservations>,
+    /// C3/P1: `(account_id, symbol, adapter_ptr, catalog_version)` tuples that have
+    /// already passed first-order coin verification on the current adapter connection
+    /// and catalog version (auto-invalidates on account reconnect OR catalog refresh).
+    pub verified_coins: Arc<Mutex<HashSet<VerifiedCoinKey>>>,
+    /// H10: in-memory RAII leases of `strategy_id -> [(acc_a, sym_a), (acc_b, sym_b)]`
+    /// preventing two concurrent Auto strategies sharing an account from simultaneously
+    /// selecting and entering the same symbol before `active_symbol` persists.
+    pub auto_leases: Arc<Mutex<AutoLeaseMap>>,
 }
 
 impl RunnerDeps {
@@ -119,8 +131,42 @@ impl RunnerDeps {
             auto_pools: Default::default(),
             auto_pool_cache: Default::default(),
             margin_res: Default::default(),
+            verified_coins: Default::default(),
+            auto_leases: Default::default(),
         }
     }
+}
+
+struct AutoLeaseGuard {
+    leases: Arc<Mutex<AutoLeaseMap>>,
+    id: String,
+}
+
+impl Drop for AutoLeaseGuard {
+    fn drop(&mut self) {
+        let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.id);
+    }
+}
+
+fn try_acquire_auto_lease(deps: &RunnerDeps, inst: &StrategyInstance) -> Option<AutoLeaseGuard> {
+    let pair = [
+        (inst.leg_a.account_id.clone(), inst.leg_a.symbol.clone()),
+        (inst.leg_b.account_id.clone(), inst.leg_b.symbol.clone()),
+    ];
+    let mut map = deps.auto_leases.lock().unwrap_or_else(|e| e.into_inner());
+    let conflict = map.iter().any(|(other_id, other_pair)| {
+        other_id != &inst.id
+            && (other_pair.contains(&pair[0]) || other_pair.contains(&pair[1]))
+    });
+    if conflict {
+        return None;
+    }
+    map.insert(inst.id.clone(), pair);
+    Some(AutoLeaseGuard {
+        leases: deps.auto_leases.clone(),
+        id: inst.id.clone(),
+    })
 }
 
 struct ActiveInstantGuard {
@@ -247,6 +293,17 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
         return;
     };
     let effective = resolved.inst;
+    // H10: acquire atomic in-memory symbol lease for Auto strategies before
+    // opening so two concurrent Auto actors sharing an account never race on
+    // the same symbol prior to `active_symbol` persistence.
+    let _auto_lease = if effective.mode == "auto" && effective.active_symbol.is_none() {
+        match try_acquire_auto_lease(deps, &effective) {
+            Some(g) => Some(g),
+            None => return,
+        }
+    } else {
+        None
+    };
     prewarm_leverage(deps, &effective, now);
     if rescue::check_holding_orphan(deps, &effective, &effective.leg_a, &effective.leg_b).await {
         return;
@@ -371,19 +428,21 @@ pub async fn run(deps: RunnerDeps) {
                 continue;
             }
             active_ids.insert(inst.id.clone());
-            if let Some(tx) = actors.get(&inst.id) {
-                tx.send_if_modified(|cur| {
-                    let changed = cur
-                        .as_ref()
-                        .map(|prev| {
-                            serde_json::to_string(prev).ok() != serde_json::to_string(&inst).ok()
-                        })
-                        .unwrap_or(true);
-                    if changed {
-                        *cur = Some(inst);
-                    }
-                    changed
-                });
+            // H9: check `!tx.is_closed()` so an actor that exited (self-disable
+            // or panic) and was re-enabled within 500ms is cleanly respawned
+            // instead of silently sending updates into a dead watch channel.
+            let alive = actors.get(&inst.id).is_some_and(|tx| !tx.is_closed());
+            if alive {
+                if let Some(tx) = actors.get(&inst.id) {
+                    tx.send_if_modified(|cur| {
+                        // P10: derived `PartialEq` avoids 500ms JSON serialization overhead.
+                        let changed = cur.as_ref().map(|prev| prev != &inst).unwrap_or(true);
+                        if changed {
+                            *cur = Some(inst);
+                        }
+                        changed
+                    });
+                }
             } else {
                 let id = inst.id.clone();
                 let (tx, rx) = tokio::sync::watch::channel(Some(inst));
@@ -619,6 +678,84 @@ async fn top_up_isolated_legs_after_open(
 
 const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 
+/// Compute the estimated one-way execution cost (`exec_cost_bps`) for a pair
+/// using user's configured slippage protection, live book mid (falling back to
+/// catalog quote), and both legs' `tick_size`.
+fn pair_exec_cost_bps(
+    deps: &RunnerDeps,
+    leg_slippage_bps: f64,
+    ex_a: &str,
+    sym_a: &str,
+    ex_b: &str,
+    sym_b: &str,
+) -> f64 {
+    let tick_a = deps
+        .exec
+        .catalog
+        .get_exact(ex_a, sym_a)
+        .and_then(|r| r.tick_size)
+        .unwrap_or(0.0);
+    let tick_b = deps
+        .exec
+        .catalog
+        .get_exact(ex_b, sym_b)
+        .and_then(|r| r.tick_size)
+        .unwrap_or(0.0);
+    let mid_from_book = |ex: &str, sym: &str| -> Option<f64> {
+        let b = deps.exec.bus.get_book(ex, sym)?;
+        let bid = b.bids.first().map(|l| l.0)?;
+        let ask = b.asks.first().map(|l| l.0)?;
+        if bid > 0.0 && ask > 0.0 {
+            Some((bid + ask) * 0.5)
+        } else {
+            None
+        }
+    };
+    let mid_a = mid_from_book(ex_a, sym_a)
+        .or_else(|| deps.exec.catalog.get_quote_px(ex_a, sym_a))
+        .unwrap_or(0.0);
+    let mid_b = mid_from_book(ex_b, sym_b)
+        .or_else(|| deps.exec.catalog.get_quote_px(ex_b, sym_b))
+        .unwrap_or(0.0);
+    premium::compute_auto_cost(leg_slippage_bps, tick_a, mid_a, tick_b, mid_b).1
+}
+
+/// Resolve `(open_entry_spread_bps, open_held_secs)` for an open position from
+/// `deps.open_rounds`. When `open_rounds` has no record (inherited position after
+/// an app restart with unknown open time), returns `(None, 3600.0)` so the
+/// time-decayed `+2.0 bps` profit guard is skipped and old positions close cleanly
+/// on their reversion band without ever jamming.
+fn resolve_open_round_context(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    net_a: f64,
+    now: i64,
+) -> (Option<f64>, f64) {
+    let spread_from_prices = |px_a: f64, px_b: f64| -> Option<f64> {
+        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+            return None;
+        }
+        if net_a < 0.0 {
+            // Short A / Long B: entry captured A - B
+            Some((px_a / px_b - 1.0) * 10_000.0)
+        } else if net_a > 0.0 {
+            // Long A / Short B: entry captured B - A
+            Some((px_b / px_a - 1.0) * 10_000.0)
+        } else {
+            None
+        }
+    };
+    if let Ok(rounds) = deps.open_rounds.lock() {
+        if let Some(r) = rounds.get(&inst.id) {
+            if let Some(sp) = spread_from_prices(r.entry_px_a, r.entry_px_b) {
+                let held_secs = ((now - r.opened_at).max(0) as f64) / 1000.0;
+                return (Some(sp), held_secs);
+            }
+        }
+    }
+    (None, 3600.0)
+}
+
 /// Maintain the stable Top-5 auto-mode recording pool (cached for 15s to keep
 /// hot-path book ticks O(1) — I6), keep all Top-5 WS streams (plus an optional
 /// locked holding pair) subscribed, and sample 1m premium history for every
@@ -686,7 +823,17 @@ fn sync_auto_spread_pool_and_sample(
             let mins = premium::recent_minute_count(&deps.db, &pk, 24);
             progress_map.insert(cand.base_symbol.clone(), mins);
             if mins >= 30 {
-                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    inst.params.effective_leg_slippage_bps(),
+                    &inst.leg_a.exchange_id,
+                    &cand.symbol_a,
+                    &inst.leg_b.exchange_id,
+                    &cand.symbol_b,
+                );
+                if let Some(prof) =
+                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+                {
                     quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
                 }
             }
@@ -845,13 +992,30 @@ fn resolve_auto_instance(
                     now,
                 );
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    locked.params.effective_leg_slippage_bps(),
+                    &locked.leg_a.exchange_id,
+                    &locked.leg_a.symbol,
+                    &locked.leg_b.exchange_id,
+                    &locked.leg_b.symbol,
+                );
+                if let Some(prof) =
+                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+                {
                     locked.params.midline_bps = prof.midline_bps;
                     locked.params.upper_bps = prof.upper_bps;
                     locked.params.lower_bps = prof.lower_bps;
+                    locked.params.min_open_net_bps = prof.auto_floor_bps;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
+                    locked.params.min_open_net_bps = exec_cost + 1.0;
                 }
+                let net_a = net_qty(&live_a, &locked.leg_a.symbol);
+                let (entry_sp, held_secs) =
+                    resolve_open_round_context(deps, &locked, net_a, now);
+                locked.params.open_entry_spread_bps = entry_sp;
+                locked.params.open_held_secs = held_secs;
             }
             set_status_note(
                 deps,
@@ -896,6 +1060,7 @@ fn resolve_auto_instance(
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
+            out.params.min_open_net_bps = prof.auto_floor_bps;
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;
@@ -918,11 +1083,26 @@ fn resolve_auto_instance(
                 inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
             );
             let prof = if inst.kind == "spread" {
-                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps)
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    inst.params.effective_leg_slippage_bps(),
+                    &inst.leg_a.exchange_id,
+                    &existing.symbol_a,
+                    &inst.leg_b.exchange_id,
+                    &existing.symbol_b,
+                );
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
             } else {
                 None
             };
-            let locked = apply_candidate(inst, existing, prof);
+            let mut locked = apply_candidate(inst, existing, prof);
+            if inst.kind == "spread" {
+                let net_a = net_qty(live_a, &locked.leg_a.symbol);
+                let (entry_sp, held_secs) =
+                    resolve_open_round_context(deps, &locked, net_a, now);
+                locked.params.open_entry_spread_bps = entry_sp;
+                locked.params.open_held_secs = held_secs;
+            }
             let _ = update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -945,10 +1125,9 @@ fn resolve_auto_instance(
         }
     }
 
-    // I4: exclude `(account_id, symbol)` pairs already claimed by other
-    // enabled strategies so concurrent strategies sharing an account never
-    // collide on the same symbol.
-    let claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
+    // I4 / H10: exclude `(account_id, symbol)` pairs already claimed by other
+    // enabled strategies (both persisted and in-flight Auto leases).
+    let mut claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| {
@@ -963,28 +1142,37 @@ fn resolve_auto_instance(
             ]
         })
         .collect();
+    if let Ok(leases) = deps.auto_leases.lock() {
+        for (other_id, pair) in leases.iter() {
+            if other_id != &inst.id {
+                claimed.insert(pair[0].clone());
+                claimed.insert(pair[1].clone());
+            }
+        }
+    }
 
     if inst.kind == "spread" {
         let pool = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
         if pool.is_empty() {
             return None;
         }
-        // Single-pass executable selection: evaluate every ready (>= 30m)
-        // unclaimed pool candidate using its own rolling p90 bands, real
-        // fees, multi-level walk_depth, per-symbol persist_sec state, and
-        // margin affordability. Rank immediately executable candidates by
-        // 70% real executable net edge + 30% historical daily net yield.
+        // Rank immediately executable qualified candidates by 24h stable
+        // bidirectional round-trip net yield (`hist_daily_bps`) descending,
+        // breaking near-ties (`<= 1e-6`) by current `exec_net_bps` descending.
         let max_diff = inst.params.effective_max_price_diff_bps();
-        let mut best_exec: Option<(
-            f64,
-            usize,
-            String,
-            spread::SpreadState,
-            StrategyInstance,
-            spread::EvaluateDetail,
-            premium::RollingProfile,
-        )> = None;
+        struct BestExecCandidate {
+            hist_daily_bps: f64,
+            exec_net_bps: f64,
+            idx: usize,
+            skey: String,
+            state: spread::SpreadState,
+            inst: StrategyInstance,
+            detail: spread::EvaluateDetail,
+            prof: premium::RollingProfile,
+        }
+        let mut best_exec: Option<BestExecCandidate> = None;
         let mut best_idle: Option<(f64, usize, StrategyInstance)> = None;
+        let mut ready_count: usize = 0;
 
         for (idx, cand) in pool.iter().enumerate() {
             if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
@@ -1003,9 +1191,25 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) else {
+            let exec_cost = pair_exec_cost_bps(
+                deps,
+                inst.params.effective_leg_slippage_bps(),
+                &inst.leg_a.exchange_id,
+                &cand.symbol_a,
+                &inst.leg_b.exchange_id,
+                &cand.symbol_b,
+            );
+            let Some(prof) =
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+            else {
                 continue;
             };
+            ready_count += 1;
+            // Hard qualification gate: unqualified pairs are excluded from BOTH
+            // `best_exec` AND `best_idle` so they can never sneak into `run_instance`.
+            if !prof.qualified {
+                continue;
+            }
             let candidate_inst = apply_candidate(inst, cand, Some(prof));
             let idle_better = match &best_idle {
                 None => true,
@@ -1077,21 +1281,42 @@ fn resolve_auto_instance(
                     }
                 }
             }
-            let hist_component = (prof.hist_daily_bps / 20.0).min(20.0);
-            let score = detail.exec_net_bps * 0.7 + hist_component * 0.3;
             let is_better = match &best_exec {
                 None => true,
-                Some((b_score, b_idx, _, _, _, _, _)) => {
-                    score > *b_score + 1e-6
-                        || ((score - *b_score).abs() <= 1e-6 && idx < *b_idx)
+                Some(b) => {
+                    if prof.hist_daily_bps > b.hist_daily_bps + 1e-6 {
+                        true
+                    } else if (prof.hist_daily_bps - b.hist_daily_bps).abs() <= 1e-6 {
+                        detail.exec_net_bps > b.exec_net_bps + 1e-6
+                            || ((detail.exec_net_bps - b.exec_net_bps).abs() <= 1e-6 && idx < b.idx)
+                    } else {
+                        false
+                    }
                 }
             };
             if is_better {
-                best_exec = Some((score, idx, skey, st_probe, candidate_inst, detail, prof));
+                best_exec = Some(BestExecCandidate {
+                    hist_daily_bps: prof.hist_daily_bps,
+                    exec_net_bps: detail.exec_net_bps,
+                    idx,
+                    skey,
+                    state: st_probe,
+                    inst: candidate_inst,
+                    detail,
+                    prof,
+                });
             }
         }
 
-        if let Some((_, _, win_skey, win_state_cleared, sel, detail, prof)) = best_exec {
+        if let Some(BestExecCandidate {
+            skey: win_skey,
+            state: win_state_cleared,
+            inst: sel,
+            detail,
+            prof,
+            ..
+        }) = best_exec
+        {
             {
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(win_skey, win_state_cleared);
@@ -1102,8 +1327,9 @@ fn resolve_auto_instance(
                 &inst.id,
                 sel.active_symbol.as_ref().map(|sym| {
                     format!(
-                        "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
+                        "自动执行：{sym}（净 {:.1}bps ≥ 底 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
                         detail.exec_net_bps,
+                        prof.auto_floor_bps,
                         prof.midline_bps,
                         prof.upper_bps,
                         prof.lower_bps,
@@ -1125,6 +1351,37 @@ fn resolve_auto_instance(
                 precomputed_spread: None,
                 precomputed_instant: None,
             });
+        }
+
+        if ready_count > 0 {
+            let note = format!("监控中（{ready_count} 个已录，0 个达标）");
+            let should_log = {
+                let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = stats.entry(inst.id.clone()).or_default();
+                entry.status_phase = Some("monitoring".to_string());
+                entry.status_note = Some(note);
+                if entry
+                    .last_ready_log_ms
+                    .is_none_or(|ts| now.saturating_sub(ts) >= 60_000)
+                {
+                    entry.last_ready_log_ms = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_log {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[监控中] 策略 {} 实时监控中（{} 个已录，0 个达标）",
+                        inst.display_tag(),
+                        ready_count
+                    ),
+                );
+            }
+            return None;
         }
 
         // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
@@ -1211,23 +1468,29 @@ fn resolve_auto_instance(
             {
                 continue;
             }
-            let Some(spec_a) = spec_for(&deps.exec, &la) else {
+            let (Some(spec_a), Some(spec_b)) = (
+                spec_for(&deps.exec, &la),
+                spec_for(&deps.exec, &lb),
+            ) else {
                 continue;
             };
             let candidate_inst = apply_candidate(inst, cand, None);
             let sa = BookSnapshot::from_order_book(&ba);
             let sb = BookSnapshot::from_order_book(&bb);
             let ref_px = sa.best_bid().or_else(|| sa.best_ask()).unwrap_or(0.0);
+            let eff_lev = candidate_inst
+                .params
+                .leverage_a
+                .min(candidate_inst.params.leverage_b);
             let size_base = if ip.size_base > 0.0 {
-                ip.size_base
+                spread::align_qty(ip.size_base, spec_a.step_size, spec_b.step_size)
             } else if ref_px > 0.0
-                && candidate_inst.params.leverage_a > 0.0
+                && eff_lev > 0.0
                 && spec_a.step_size > 0.0
+                && spec_b.step_size > 0.0
             {
-                let raw = candidate_inst.params.margin_per_leg_usd
-                    * candidate_inst.params.leverage_a
-                    / ref_px;
-                (raw / spec_a.step_size).floor() * spec_a.step_size
+                let raw = candidate_inst.params.margin_per_leg_usd * eff_lev / ref_px;
+                spread::align_qty(raw, spec_a.step_size, spec_b.step_size)
             } else {
                 0.0
             };
@@ -1413,22 +1676,38 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
 }
 
 
-/// First-order check (M1 follow-up): the order just placed must be
-/// found on the exchange, under its cloid, on the intended coin.
-/// The live open-orders list is tried first; a filled (or
-/// list-lagging) order falls back to a direct cloid query. Any
-/// mismatch — or any failure to verify — is an error: the caller
-/// cancels and disables.
+/// First-order check (C3/P1): verify that the first order for `(account_id, symbol)`
+/// landed on the intended coin, then cache the verified pair so steady-state trades
+/// pay 0 extra REST RTT before orphan rescue.
 async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Result<(), String> {
     let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
         return Err("账户未连接".to_string());
     };
+    let cache_key = (
+        leg.account_id.clone(),
+        leg.symbol.clone(),
+        Arc::as_ptr(&adapter) as *const () as usize,
+        deps.exec.catalog.catalog_version(),
+    );
+    if info.symbol == leg.symbol
+        && deps
+            .verified_coins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&cache_key)
+    {
+        return Ok(());
+    }
     if let Ok(orders) = adapter.get_open_orders(&leg.account_id).await {
         if let Some(o) = orders
             .iter()
             .find(|o| o.client_order_id == info.client_order_id)
         {
             if o.symbol == leg.symbol {
+                deps.verified_coins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key);
                 return Ok(());
             }
             return Err(format!(
@@ -1441,19 +1720,30 @@ async fn verify_coin(deps: &RunnerDeps, leg: &LegRef, info: &OrderInfo) -> Resul
         .query_order_by_cloid(&leg.account_id, &info.client_order_id)
         .await
     {
-        Ok(q) if q.symbol == leg.symbol => Ok(()),
+        Ok(q) if q.symbol == leg.symbol => {
+            deps.verified_coins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key);
+            Ok(())
+        }
         Ok(q) => Err(format!(
             "订单 coin 不符：期望 {}，实际 {}",
             leg.symbol, q.symbol
         )),
         // IOC orders on REST-only venues (e.g. Arcus) vanish from open-orders
-        // immediately upon fill; if already confirmed Filled with matching
-        // symbol, treat `unknownOid` as verified instead of false-disabling.
+        // immediately upon fill/partial-fill; if already terminal with a fill and
+        // matching symbol, treat `unknownOid` as verified instead of false-disabling.
         Err(e)
-            if info.status == OrderStatus::Filled
+            if info.status.is_terminal()
+                && info.filled_quantity > 0.0
                 && info.symbol == leg.symbol
                 && e.to_string().contains("unknownOid") =>
         {
+            deps.verified_coins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key);
             Ok(())
         }
         Err(e) => Err(format!("首单校验查询失败：{e}")),
@@ -1525,12 +1815,19 @@ async fn run_instance(
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.remove(&skey).unwrap_or_default()
         };
+        let mut eval_params = inst.params.clone();
+        if inst.mode != "auto" && !is_flat(net, spec_a.step_size) && eval_params.open_entry_spread_bps.is_none() {
+            let (entry_sp, held_secs) =
+                resolve_open_round_context(deps, inst, net, now);
+            eval_params.open_entry_spread_bps = entry_sp;
+            eval_params.open_held_secs = held_secs;
+        }
         let out = spread::evaluate(
             &snap_a,
             &snap_b,
             &spec_a,
             &spec_b,
-            &inst.params,
+            &eval_params,
             &mut state,
             net,
             now,
@@ -1624,7 +1921,7 @@ async fn run_instance(
             ),
         );
     }
-    // (c) both legs concurrently: closing orders send `reduce_only: true`.
+    // (c) Both legs concurrently: closing orders send `reduce_only: true`.
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
@@ -1701,23 +1998,45 @@ async fn run_instance(
             crate::core::util::short_id(k)
         })
         .unwrap_or_else(|_| "ERR".to_string());
+    let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+    let net_edge_l1 = if ia.side == "sell" {
+        prem - inst.params.midline_bps - fees_bps
+    } else {
+        prem + inst.params.midline_bps - fees_bps
+    };
     log(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中轴 {:.1} / 底 {:.1} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
+            inst.params.midline_bps,
+            inst.params.min_open_net_bps,
         ),
     );
-    // (d) first-order check first: never balance (or trust) an order
-    // that landed on the wrong coin.
+    // (d) first-order check concurrently on both legs (C3/P1): cancel any
+    // mismatched order immediately, but NEVER `return` before orphan rescue
+    // below flattens any single-leg exposure!
     let mut coin_bad = false;
-    for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
-        let Ok(info) = r else { continue };
-        if let Err(e) = verify_coin(deps, leg, info).await {
+    let (va, vb) = tokio::join!(
+        async {
+            match &ra {
+                Ok(info) => verify_coin(deps, &inst.leg_a, info).await.err(),
+                Err(_) => None,
+            }
+        },
+        async {
+            match &rb {
+                Ok(info) => verify_coin(deps, &inst.leg_b, info).await.err(),
+                Err(_) => None,
+            }
+        },
+    );
+    for (leg, r, verr) in [(&inst.leg_a, &ra, va), (&inst.leg_b, &rb, vb)] {
+        if let (Ok(info), Some(e)) = (r, verr) {
             coin_bad = true;
             if let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) {
                 let _ = adapter
@@ -1730,10 +2049,6 @@ async fn run_instance(
                 format!("策略 {} 首单校验失败（{}）：{e}", inst.display_tag(), leg.symbol),
             );
         }
-    }
-    if coin_bad {
-        disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
-        return;
     }
     // Never counter-flatten when either leg is still non-terminal
     // (Submitted / Pending / Open / Unresolved): async sequencers like Lighter
@@ -1776,6 +2091,9 @@ async fn run_instance(
         });
         if needs_async_reconcile {
             rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb).await;
+        }
+        if coin_bad {
+            disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
         }
         return;
     }
@@ -1821,7 +2139,7 @@ async fn run_instance(
             excess,
             fallback_px,
             &origin,
-            inst.params.hedge_slippage_bps,
+            inst.params.effective_hedge_slippage_bps(),
         )
         .await
         {
@@ -1855,6 +2173,11 @@ async fn run_instance(
                 return;
             }
         }
+    }
+    // C3: disable AFTER orphan rescue has flattened any single-leg exposure.
+    if coin_bad {
+        disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+        return;
     }
     // I-3: Record outcome (and trigger auto-disable + WS stream release if
     // consecutive failure threshold is reached) only AFTER orphan rescue has
@@ -1981,7 +2304,7 @@ async fn run_instant_instance(
         live_a,
         live_b,
         spec_a,
-        spec_b: _,
+        spec_b,
     } = match instant_engine::check_ready(&deps.exec, inst, now, last_trade_ts) {
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
@@ -2000,11 +2323,15 @@ async fn run_instant_instance(
         .best_bid()
         .or_else(|| snap_a.best_ask())
         .unwrap_or(0.0);
+    // H5: derive `size_base` in Decimal aligned to `lcm(step_a, step_b)` using
+    // the tighter of both legs' leverages (`min(lev_a, lev_b)`), eliminating
+    // IEEE-754 float drift (`3.0 * 0.1 = 0.30000000000000004`) and unhedgeable B-leg dust.
+    let eff_lev = inst.params.leverage_a.min(inst.params.leverage_b);
     let size_base = if p.size_base > 0.0 {
-        p.size_base
-    } else if ref_px > 0.0 && inst.params.leverage_a > 0.0 && spec_a.step_size > 0.0 {
-        let raw = inst.params.margin_per_leg_usd * inst.params.leverage_a / ref_px;
-        (raw / spec_a.step_size).floor() * spec_a.step_size
+        spread::align_qty(p.size_base, spec_a.step_size, spec_b.step_size)
+    } else if ref_px > 0.0 && eff_lev > 0.0 && spec_a.step_size > 0.0 && spec_b.step_size > 0.0 {
+        let raw = inst.params.margin_per_leg_usd * eff_lev / ref_px;
+        spread::align_qty(raw, spec_a.step_size, spec_b.step_size)
     } else {
         0.0
     };
@@ -2063,43 +2390,62 @@ async fn run_instant_instance(
     // "所需 …，可用 …".
     let is_closing = !is_flat(pos_a, spec_a.step_size)
         && ((pos_a > 0.0 && !is_long) || (pos_a < 0.0 && is_long));
+    // H6: clamp closing order quantity to `|pos_a|` aligned to both legs' steps
+    // so a closing signal can NEVER overshoot and flip the position.
+    let order_size = if is_closing {
+        let clamped = spread::align_qty(size_base.min(pos_a.abs()), spec_a.step_size, spec_b.step_size);
+        if clamped <= 0.0 {
+            return;
+        }
+        clamped
+    } else {
+        size_base
+    };
     let hedge_price = if is_long {
         snap_b.best_bid().unwrap_or(maker_price)
     } else {
         snap_b.best_ask().unwrap_or(maker_price)
     };
-    if !is_closing {
+    // H7: acquire atomic `MarginReservations` guard for opening orders so
+    // concurrent strategies sharing an account cannot double-spend `available_usd`
+    // across the 1.5s maker wait window.
+    let _margin_guard = if !is_closing {
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
         }
-        let maker_margin = size_base * maker_price / inst.params.leverage_a;
-        match live_a.available_usd {
-            None => {
-                return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
-            }
-            Some(avail) if maker_margin > avail => {
-                return skip(
-                    deps,
-                    inst,
-                    &format!("挂单腿所需保证金 {maker_margin:.2}，可用 {avail:.2}"),
-                );
-            }
-            _ => {}
+        let maker_margin = order_size * maker_price / inst.params.leverage_a;
+        let Some(avail_a) = live_a.available_usd else {
+            return skip(deps, inst, "无法获取挂单腿可用保证金，请确认账户已连接");
+        };
+        if maker_margin > avail_a {
+            return skip(
+                deps,
+                inst,
+                &format!("挂单腿所需保证金 {maker_margin:.2}，可用 {avail_a:.2}"),
+            );
         }
-        let hedge_margin = size_base * hedge_price / inst.params.leverage_b;
-        match live_b.available_usd {
-            None => {
-                return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
-            }
-            Some(avail) if hedge_margin > avail => {
-                return skip(
-                    deps,
-                    inst,
-                    &format!("市价腿所需保证金 {hedge_margin:.2}，可用 {avail:.2}"),
-                );
-            }
-            _ => {}
+        let hedge_margin = order_size * hedge_price / inst.params.leverage_b;
+        let Some(avail_b) = live_b.available_usd else {
+            return skip(deps, inst, "无法获取市价腿可用保证金，请确认账户已连接");
+        };
+        if hedge_margin > avail_b {
+            return skip(
+                deps,
+                inst,
+                &format!("市价腿所需保证金 {hedge_margin:.2}，可用 {avail_b:.2}"),
+            );
         }
+        let guard = match deps.margin_res.try_reserve_pair(
+            &inst.leg_a.account_id,
+            maker_margin,
+            avail_a,
+            &inst.leg_b.account_id,
+            hedge_margin,
+            avail_b,
+        ) {
+            Ok(g) => g,
+            Err(reason) => return skip(deps, inst, &reason),
+        };
         tokio::join!(
             execution::ensure_leverage(
                 &deps.exec,
@@ -2114,8 +2460,11 @@ async fn run_instant_instance(
                 inst.params.leverage_b.round().max(1.0) as u32,
             ),
         );
-    }
-    let qty = if is_long { size_base } else { -size_base };
+        Some(guard)
+    } else {
+        None
+    };
+    let qty = if is_long { order_size } else { -order_size };
     let origin = format!("strategy:{}", inst.id);
     let hedge_prot_bps = if p.hedge_slippage_bps > 0.0 {
         p.hedge_slippage_bps
@@ -2131,6 +2480,7 @@ async fn run_instant_instance(
             maker_price: to_decimal(maker_price),
             hedge_protection_bps: hedge_prot_bps,
             fill_timeout: Duration::from_millis(p.fill_timeout_ms as u64),
+            reduce_only: is_closing,
         },
         &origin,
     )
@@ -2210,13 +2560,18 @@ async fn run_instant_instance(
             err,
         } => {
             let clean_err = crate::core::util::sanitize_error(&err);
-            let msg = format!("对冲/补平失败：{clean_err}（已触发双边 REST 复核补平残仓，策略保持启用）");
+            let msg = format!("对冲/补平失败：{clean_err}（已触发双边 REST 复核补平残仓）");
             log(deps, "error", format!("[敞口补平] {} {msg}", inst.display_tag()));
+            // C4: ALWAYS refresh `stats.last_trade_ts` (enforces cooldown & new-book gate)
+            // and count consecutive failures AFTER orphan rescue so repeated hedge
+            // rejections can never trap the strategy in an infinite capital-bleed loop.
             {
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
+                stats.entry(inst.id.clone()).or_default().last_trade_ts =
+                    Some(book_a.ts.max(book_b.ts).max(now));
             }
             let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b).await;
+            record_strategy_outcome(deps, inst, false, &msg);
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {
             skip(deps, inst, &format!("执行失败：{err}"));
@@ -2251,9 +2606,9 @@ pub async fn close_strategy_positions_core(
                     p.slippage_bps
                 }
             })
-            .unwrap_or(inst.params.hedge_slippage_bps)
+            .unwrap_or_else(|| inst.params.effective_hedge_slippage_bps())
     } else {
-        inst.params.hedge_slippage_bps
+        inst.params.effective_hedge_slippage_bps()
     };
 
     let live_a = live_of(exec, &leg_a.account_id);
@@ -2280,14 +2635,17 @@ pub async fn close_strategy_positions_core(
         return Ok("当前无持仓需要平仓".to_string());
     }
 
-    let mark_and_pnl = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> (f64, f64) {
+    let pnl_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> f64 {
         live.as_ref()
             .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
-            .map(|p| (p.mark_price, p.unrealized_pnl))
-            .unwrap_or((0.0, 0.0))
+            .map(|p| p.unrealized_pnl)
+            .unwrap_or(0.0)
     };
-    let (mark_a, upnl_a) = mark_and_pnl(&live_a, &leg_a.symbol);
-    let (mark_b, upnl_b) = mark_and_pnl(&live_b, &leg_b.symbol);
+    // C9: prefer AccountLive mark_price -> MarketCatalog quote -> entry_price.
+    let mark_a = rescue::fallback_px_for(exec, live_a.as_ref(), &leg_a.exchange_id, &leg_a.symbol);
+    let mark_b = rescue::fallback_px_for(exec, live_b.as_ref(), &leg_b.exchange_id, &leg_b.symbol);
+    let upnl_a = pnl_of(&live_a, &leg_a.symbol);
+    let upnl_b = pnl_of(&live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {
@@ -3743,7 +4101,7 @@ mod tests {
                         "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                            premium_open, premium_high, premium_low, premium_close, premium_mean,
                            premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-                         VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 30)",
+                         VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 30)",
                         rusqlite::params![pk, ts],
                     )
                     .unwrap();
@@ -3844,5 +4202,45 @@ mod tests {
             resolved.precomputed_instant.is_some(),
             "must return precomputed instant signal directly"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_open_round_context_releases_guard_after_restart() {
+        let now = now_ms();
+        let h = harness(now).await;
+        let inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        // Empty `open_rounds` (post-restart inherited position): must return (None, 3600.0)
+        // so the +2.0 bps time lock never jams old positions.
+        let (sp_empty, held_empty) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
+        assert!(sp_empty.is_none());
+        assert!(held_empty >= 3600.0);
+
+        // Populated `open_rounds`: returns exact realized entry spread and elapsed seconds.
+        h.deps
+            .open_rounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                inst.id.clone(),
+                OpenRound {
+                    opened_at: now - 600_000,
+                    symbol: "BTC".to_string(),
+                    exchange_a: inst.leg_a.exchange_id.clone(),
+                    exchange_b: inst.leg_b.exchange_id.clone(),
+                    entry_px_a: 100.0,
+                    entry_px_b: 100.1,
+                    qty: 1.0,
+                    side_a: "buy".to_string(),
+                    notional_usd: 100.05,
+                    entry_fee_usd: 0.0,
+                },
+            );
+        let (sp_live, held_live) = resolve_open_round_context(&h.deps, &inst, 1.0, now);
+        assert!((sp_live.unwrap() - 10.0).abs() < 1e-4);
+        assert!((held_live - 600.0).abs() < 1e-6);
     }
 }

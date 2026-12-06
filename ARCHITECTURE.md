@@ -20,10 +20,10 @@
 | 层级 | 源码路径 | 核心职责 |
 | --- | --- | --- |
 | **前端展示层** | `src/pages/{DataPage, AccountPage, TradingPage, StrategyPage, SystemPage}.tsx`、`src/store/*`、`src/components/ui/*` | 5 个业务页面、Zustand 状态管理、全站左对齐 `DataTable` + `<SplitPair>`、订阅 5 个后端事件与调用 32 个 IPC 命令；详阅 [docs/FRONTEND.md](./docs/FRONTEND.md)。 |
-| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, instant, premium}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动标的、24h 内存环形中轴缓存、内置孤腿平仓（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
+| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, spread_engine, instant, instant_engine, premium, pool, round_tracker}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动标的、24h 内存环形中轴缓存、平仓防残仓尾差、内置孤腿平仓（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
 | **执行路由层** | `src-tauri/src/execution/{mod, maker}.rs` | 统一收口手动与策略下单：`place_order` / `cancel_order` / `sync_open_orders` / `ensure_leverage` 及 `maker::place_maker_then_hedge`（`OrderStore` `Notify` <0.1ms 唤醒）；内联执行硬安全不变量与 Taker/Maker 方向精度对齐。 |
 | **交易所插件层** | `src-tauri/src/venues/{mod, common, hyperliquid, lighter, asterdex, arcus}` | 统一 `Venue` 与 `ExchangeAdapter` trait 注册表（`venues::all()`），6 家交易所全面支持开平仓、原生止盈止损触发单与调杠杆；详阅 [docs/VENUES.md](./docs/VENUES.md)。 |
-| **基础设施与存储层** | `core/`、`net/`、`bus/`、`data_engine/`、`market/`、`store/`、`vault/`、`accounts/`、`portable.rs`、`logging.rs` | `mimalloc` + `ring` TLS + HTTP/2 保活、Owner 集合幂等 WS 引擎、O(1) `EventBus`/`OrderStore`/`MarketCatalog`/`SyncManager`、SQLite WAL（6 表 + 异步订单历史写线程）、`VaultStore` 与 `ShutdownBarrier`；详阅 [docs/BACKEND.md](./docs/BACKEND.md)。 |
+| **基础设施与存储层** | `core/`、`net/`、`bus/`、`data_engine/`、`market/`、`store/`、`vault/`、`accounts/`、`portable.rs`、`logging.rs` | `mimalloc` + `ring` TLS + HTTP/2 保活、Owner 集合幂等 WS 引擎、O(1) `EventBus`/`OrderStore`/`MarketCatalog`/`SyncManager`、SQLite WAL（7 表 + 异步订单/成交历史写线程 + 停机 Flush）、`VaultStore` 与 `ShutdownBarrier`；详阅 [docs/BACKEND.md](./docs/BACKEND.md)。 |
 
 ---
 
@@ -37,15 +37,14 @@
   <img alt="DeSSS 行情与盘口双通道数据流图" src="./docs/assets/dataflow.svg">
 </picture>
 
-- **10 秒后台批量报价预热**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，派生 10s 定时循环调用 `catalog.refresh_quotes`（每所独立互斥 + 30s 失败退避，不写 SQLite），确保 6 所标记价、资金费率、24h 成交量常驻热内存。
+- **6 小时后台目录与元信息刷新**：`src-tauri/src/lib.rs` 启动时完成首轮 `catalog.refresh_exchanges` 后，每 6 小时后台刷新一次合约规格、资金费率与 24h 成交量；实时盘口与买卖价全程走按需复用公共 WS（`RealtimeEngine`，零 10s REST 轮询），`rank_common_symbols` 按目录版本号 O(1) 缓存。
 - **Owner 集合幂等 WS 流**：`RealtimeEngine`（`data_engine/realtime.rs`）将订阅集合拆分为 `ui: HashSet<StreamKey>` 与 `pinned: HashMap<StreamKey, HashSet<String>>`（按策略/订单所有者去重，杜绝引用计数泄漏）；`wait_for_first_frame` 走 `Notify`（<1ms 唤醒）；`EventBus` 转发前端时按 33ms（30fps）Latest-Wins 合并，策略内核零延迟直读。
 
-### 2.2 账户数据流（10s WS Ping / 10s 健康同步 / 1s 断线接管）
+### 2.2 账户数据流（10s WS Ping / 30s 健康对账 / 1s 断线接管）
 
 1. **连接与防并发竞态**：`commands/accounts.rs::connect_account` 通过 RAII `ConnectGuard` 防止同一账户并发重复连接；读取 SQLite `accounts` 元数据与 `VaultStore` 凭证，经 `market::sync::build_adapter` 构造适配器，执行 `adapter.connect().await` 后在 `SyncManager` 中注册并启动 `adapter.run()`。
-2. **WS / REST 同步**：
-   - **Hyperliquid / Entropy**：`venues/hyperliquid/account_ws.rs` 维护 6 频道账户 WS（实时推送成交通知、挂单与仓位快照），降级时由 REST 轮询兜底。
-   - **Lighter / Lighter RH / AsterDEX / Arcus**：`venues/*/rest.rs` 按 10s 周期（支持 `wake_sync()` 立即唤醒）轮询账户权益与持仓。
+2. **WS / REST 同步（统一 `RestPollLoop`）**：
+   - **全部 6 所（Hyperliquid / Entropy / Lighter / Lighter RH / AsterDEX / Arcus）**均已接入私有账户 WS 实时推单/推成交/推持仓，并由 `venues/common.rs::run_rest_poll_loop` 统一执行 **WS 健康 30s 对账 / WS 断线降级 1s（Lighter 1.05s）接管**；WS 重连基线带 `force: true` 绕过 5s 宽限期，成交后 `wake_sync()` 在轮询器内自然合并为宽限期满后 1 次权威 REST 同步。
 3. **5 秒成交宽限期与权益去重**：成交后 `SyncManager::apply_fill` 立即做本地持仓估算并启动 5s `ReconcileState`（`market/reconcile.rs`）宽限期，避免尚未结算的 REST 轮询覆盖最新成交；`SyncManager::total_equity` 通过 `wallet_key` 去重（Hyperliquid 主网与 Entropy 共用同一主钱包资金池，不重复计入）。每次状态更新通过 `AppEvent::AccountLive` → **`account://live`** 推送至前端。
 
 ### 2.3 订单与成交流
@@ -76,10 +75,10 @@ pub struct VenueCapabilities {
 | --- | :---: | :---: | :---: | :---: | --- |
 | `hyperliquid` | ✅ | ✅ | ✅ | ✅ | Agent EIP-712（主网全仓 `isCross: true`）+ 连接前 `extraAgents` 到期预检 |
 | `entropy` | ✅ | ✅ | ✅ | ✅ | HIP-3 `io` DEX，复用 HL Agent EIP-712（逐仓 `isCross: false`） |
-| `lighter` | ✅ | ✅ | 否 | ✅ | 需同级 Windows Go 签名 DLL（`SignCreateOrder` SL/TP + `SignUpdateLeverage`） |
-| `lighter_robinhood` | ✅ | ✅ | 否 | ✅ | Robinhood Chain（禁用保留 `api_key_index = 157`），同上 |
-| `asterdex` | ✅ | ✅ | 否 | ✅ | V3 Agent 钱包 EIP-712（`STOP`/`TAKE_PROFIT` 触发单 + `/fapi/v3/leverage`） |
-| `arcus` | ✅ | ✅ | 否 | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` 触发单 + Scheme 2 `/v1/setLeverage` + `/v1/time` 时钟偏差预检） |
+| `lighter` | ✅ | ✅ | ✅ | ✅ | 需同级 Windows Go 签名 DLL（`SignCreateOrder` SL/TP + `SignUpdateLeverage`） |
+| `lighter_robinhood` | ✅ | ✅ | ✅ | ✅ | Robinhood Chain（禁用保留 `api_key_index = 157`），同上 |
+| `asterdex` | ✅ | ✅ | ✅ | ✅ | V3 Agent 钱包 EIP-712（`STOP`/`TAKE_PROFIT` 触发单 + `/fapi/v3/leverage`） |
+| `arcus` | ✅ | ✅ | ✅ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` 触发单 + Scheme 2 `/v1/setLeverage` + `/v1/time` 时钟偏差预检） |
 
 ### 3.2 策略插件（`StrategyInstance` + 策略完全独立 + `statusPhase` 8 态展示）
 
@@ -90,10 +89,10 @@ pub struct VenueCapabilities {
   - `mode = "manual"`：交易用户指定的 `leg_a` / `leg_b` 合约。
   - `mode = "auto"`：调用 `MarketCatalog::rank_common_symbols(exchange_a, exchange_b, kind)` 按 `normalize_base_symbol` 匹配双所共有品种、计算跨所价差 `spread_bps` 与有效最大杠杆 `min(max_leverage_a, max_leverage_b)`（杠杆填 `0`/`None` 时自动采用有效最大杠杆）。
   - **持仓锁币**：一旦在某品种开仓，`active_symbol` 锁定该品种直至双腿平仓归零，防止持仓期间切币。
-  - **24h 滚动窗口录制与内存环形缓存**：`spread` 自动模式自动固定 Top-5 候选品种的 WS 并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），仅当 `rolling_midline(..., 24, 30)` 满 **≥ 30 分钟** 有效样本后才允许开仓（不足时状态显示录制进度）。
+  - **24h 滚动窗口录制、全成本淘汰与稳定闭环排序**：`spread` 自动模式按 `autoPoolSize`（默认 10，可配 1–100）固定候选品种 WS 并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），满 **≥ 30 分钟** 后按 `max(滑点保护, tick_bps × 1.5) + 1.0` 计算 `auto_floor_bps` 淘汰负期望标的，合格标的按 24h 双向稳定往返闭环日化净收益优先排序，开/补/平统一按配置滑点双腿并发 IOC 执行，并带时间衰减平仓保本护栏。
 - **内置安全与孤腿平仓**：
   - **单策略连续失败停用（`strategy/runner.rs::record_strategy_outcome`）**：每策略独立配置 `max_consecutive_failures`（默认 3，0 为关闭），达阈值仅自动停用该策略，不影响其他策略。
-  - **内置孤腿平仓（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan`）或持仓巡检发现单腿残留/同向双倍裸仓（`check_holding_orphan`，`net_a * net_b > 0`），按 **4 档滑点阶梯（`base → 2.5× → 5× → 150 bps`）** IOC 减仓平掉孤腿，杜绝裸露单边风险。
+  - **内置孤腿平仓（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan`）或持仓巡检发现单腿残留/同向双倍裸仓（`check_holding_orphan`，`net_a * net_b > 0`），按 **4 档滑点阶梯（`base → +10 → +20 → 80 bps`）** IOC 减仓平掉孤腿，杜绝裸露单边风险。
   - **一键急停**：`disable_all_strategies` 停用所有策略实例、释放全部策略 WS 固定计数并撤掉全部 `strategy:*` 挂单（不强制平掉现有持仓）。
 
 ---
@@ -119,6 +118,7 @@ PRAGMA foreign_keys=ON;
 | `instruments` | `(exchange_id, symbol) PK` | 6 所静态合约规格（tick/step/min_notional/max_leverage/market_id），支持离线冷启动搜索。 |
 | `premium_minutes` | `(pair_key, minute_ts) PK` | 跨所价差分钟级 OHLC 与边缘统计，启动时自动清理 90 天前数据（`premium::prune_old`）。 |
 | `order_history` | `id PK`、`idx_order_history_updated(updated_at DESC)` | 终态订单 JSON 历史，启动时后台异步清理 90 天前数据（`db.prune_order_history(90)`）并回填最近 500 条至 `OrderStore`。 |
+| `trade_fills` | `trade_id PK`、`idx_trade_fills_ts(ts DESC)` | 成交明细历史（真实成交自动替换 `local:*` 合成记录），停机时经 `flush_order_history()` 同步落盘。 |
 | `strategy_records` | `id PK`、`idx_strategy_records_closed(closed_at DESC)` | 策略平仓归零后的回合盈亏明细（名义额、手续费、净盈亏、收益率、平仓原因），供交易页「策略记录」Tab 展示，保留 90 天。 |
 
 > **重启后丢失的内存态**：实时盘口（`latest_books`）、实时报价（`Quote`）、控制台最近 300 条日志（`recent_logs`）、策略运行计数（`strategy_stats`）与账户连接态（重启后默认未连接，重连后自动从交易所同步持仓与挂单）。
@@ -135,7 +135,7 @@ PRAGMA foreign_keys=ON;
 
 ## 5. 完整 IPC 契约表
 
-### 5.1 Tauri `invoke` 命令（共 32 个，注册于 `src-tauri/src/lib.rs:229-262`）
+### 5.1 Tauri `invoke` 命令（共 32 个，注册于 `src-tauri/src/lib.rs:231-264`）
 
 | 模块 | 命令名 | 类型 | 参数（前端 camelCase） | 返回类型 | 说明 |
 | --- | --- | :---: | --- | --- | --- |

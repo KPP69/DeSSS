@@ -254,9 +254,14 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     if aligned_qty <= Decimal::ZERO {
         return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
     }
-    if let Some(min) = min_notional {
-        if aligned_price * aligned_qty < min {
-            return Err(format!("订单名义价值低于该品种最小值 ${min}", min = min));
+    // 2.2 / H4: only open/add orders are gated by local `min_notional`;
+    // `reduce_only` closes (manual close, rescue ladder, full dust clear, SL/TP)
+    // always pass through to the exchange.
+    if !intent.reduce_only {
+        if let Some(min) = min_notional {
+            if aligned_price * aligned_qty < min {
+                return Err(format!("订单名义价值低于该品种最小值 ${min}", min = min));
+            }
         }
     }
     if aligned_price != price_dec || aligned_qty != qty_dec {
@@ -467,6 +472,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         fill_px.unwrap_or(0.0),
                         sent_at,
                     );
+                    // C6: schedule post-grace authoritative REST sync (coalesced inside RestPollLoop).
+                    adapter.wake_sync();
                     let now_ts = crate::core::util::now_ms();
                     info.filled_quantity = fill_qty;
                     info.average_fill_price = fill_px;
@@ -535,6 +542,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             fill_px.unwrap_or(0.0),
                             sent_at,
                         );
+                        // C6: schedule post-grace authoritative REST sync.
+                        adapter.wake_sync();
                         info.filled_quantity = filled;
                         info.average_fill_price = fill_px;
                         info.remaining_quantity = (info.quantity - filled).max(0.0);
@@ -610,6 +619,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             fill_px.unwrap_or(0.0),
                             sent_at,
                         );
+                        // C6: schedule post-grace authoritative REST sync.
+                        adapter.wake_sync();
                         info.filled_quantity = filled;
                         info.average_fill_price = fill_px;
                         info.remaining_quantity = 0.0;
@@ -681,7 +692,18 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             ),
                         );
                     }
-                    info.transition(other, now_ts).ok();
+                    if let Err(err) = info.transition(other, now_ts) {
+                        log(
+                            deps,
+                            "warn",
+                            format!(
+                                "{transport} {} {} 订单状态迁移被拒（{}）：{err}",
+                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                                info.symbol,
+                                crate::core::util::short_id(&info.client_order_id)
+                            ),
+                        );
+                    }
                     deps.orders.insert(info.clone());
                     if other == OrderStatus::Submitted {
                         let is_resting = matches!(
@@ -860,7 +882,7 @@ pub fn aggressive_flatten_price(
 }
 
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
-/// ladder `[base, base*2.5, base*5.0, 150.0]` (capped at 150 bps). Relies on
+/// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
 /// duplicating order polling in upper layers.
 #[allow(clippy::too_many_arguments)]
@@ -883,15 +905,15 @@ pub async fn flatten_leg_ladder(
         .filter(|s| *s > 0.0)
         .unwrap_or(0.0);
     let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(150.0)
+        base_slippage_bps.min(80.0)
     } else {
-        20.0
+        8.0
     };
     let ladder = [
         base,
-        (base * 2.5).min(150.0),
-        (base * 5.0).min(150.0),
-        150.0,
+        (base + 10.0).min(80.0),
+        (base + 20.0).min(80.0),
+        80.0,
     ];
     let mut remaining = excess;
     let mut last_order: Option<OrderInfo> = None;
@@ -901,7 +923,14 @@ pub async fn flatten_leg_ladder(
         if crate::core::precision::is_flat(remaining, step_size) {
             break;
         }
-        let latest_book = exec.bus.get_book(exchange_id, symbol);
+        // C9: only use the cached WS book if it is actually fresh; otherwise
+        // fall back cleanly to `fallback_px` (mark_price / catalog quote).
+        let book_key = (exchange_id.to_string(), symbol.to_string());
+        let now_ms = crate::core::util::now_ms();
+        let alive = exec.streams.last_update_at(&book_key).unwrap_or(0);
+        let latest_book = exec.bus.get_book(exchange_id, symbol).filter(|b| {
+            now_ms - b.ts.max(alive) <= crate::data_engine::realtime::STREAM_STALE_MS
+        });
         let price = aggressive_flatten_price(latest_book.as_deref(), close_side, fallback_px, slip_bps);
         match place_order(
             exec,
@@ -1042,6 +1071,13 @@ async fn reconcile_order(
                         recorded_real = true;
                     }
                 }
+                // C2: prefer the exchange-queried side when available so a
+                // synthetic cancel record (side == "") never inverts BUY -> SELL.
+                let fill_side = if !merged.side.is_empty() {
+                    merged.side.as_str()
+                } else {
+                    info.side.as_str()
+                };
                 if !recorded_real && merged.filled_quantity > 0.0 {
                     let order_key_f = if !merged.order_id.is_empty() {
                         merged.order_id.as_str()
@@ -1057,7 +1093,7 @@ async fn reconcile_order(
                             client_order_id: info.client_order_id.clone(),
                             account_id: info.account_id.clone(),
                             symbol: info.symbol.clone(),
-                            side: info.side.clone(),
+                            side: fill_side.to_string(),
                             price: merged.average_fill_price.or(merged.price).unwrap_or(0.0),
                             quantity: merged.filled_quantity,
                             fee: None,
@@ -1076,13 +1112,15 @@ async fn reconcile_order(
                     &info.account_id,
                     order_key,
                     &info.symbol,
-                    &info.side,
+                    fill_side,
                     merged.filled_quantity,
                     merged
                         .average_fill_price
                         .unwrap_or(merged.price.unwrap_or(0.0)),
                     query_at,
                 );
+                // C6: schedule post-grace authoritative REST sync.
+                adapter.wake_sync();
                 log(
                     deps,
                     "info",
@@ -1175,11 +1213,16 @@ pub async fn cancel_order(
     }
 
     // Prefer the cloid when we know the order: cancelByCloid is the
-    // stable path for an order we track; the open-orders list only
-    // has the oid.
-    let (cancel_id, info) = match deps.orders.get_by_oid(order_id) {
-        Some(stored) => (stored.client_order_id.clone(), stored),
+    // stable path for an order we track; fall back to `get(order_id)`
+    // when callers pass a `cloid` directly (C2).
+    let (found_in_store, cancel_id, info) = match deps
+        .orders
+        .get_by_oid(order_id)
+        .or_else(|| deps.orders.get(order_id))
+    {
+        Some(stored) => (true, stored.client_order_id.clone(), stored),
         None => (
+            false,
             order_id.to_string(),
             OrderInfo {
                 order_id: order_id.to_string(),
@@ -1269,11 +1312,40 @@ pub async fn cancel_order(
             );
             Ok(updated)
         }
-        Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
+        Err(VenueError::Rejected { msg, .. }) => {
+            // C7: a rejected cancel ("already filled / unknown order") does NOT
+            // mean the order stayed unfilled. Query REST to resolve cancel-vs-fill
+            // races before surfacing an error.
+            if found_in_store {
+                let updated = reconcile_order(deps, &adapter, &info).await;
+                if updated.status.is_terminal() || updated.filled_quantity > 0.0 {
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "{transport} {} {} 撤单被拒后对账确认（{}）：{}",
+                            deps.bus.account_tag_with_exchange(account_id, adapter.id()),
+                            symbol,
+                            crate::core::util::short_id(&cancel_id),
+                            updated.status.label_zh()
+                        ),
+                    );
+                    return Ok(updated);
+                }
+            }
             log(
                 deps,
                 "warn",
                 format!("{transport} {} {} 撤单被拒（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
+            );
+            Err(msg)
+        }
+        Err(VenueError::RateLimited { msg, .. }) => {
+            // C7: never follow a 429 rate-limit with an immediate REST query.
+            log(
+                deps,
+                "warn",
+                format!("{transport} {} {} 撤单触发限频（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
             );
             Err(msg)
         }

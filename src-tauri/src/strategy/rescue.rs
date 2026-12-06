@@ -1,6 +1,6 @@
 //! Orphan-leg rescue:
 //! 1. `rescue_orphan`: flatten an unmatched fill excess on one leg with a
-//!    4-step escalating-slippage IOC ladder (`[20, 50, 100, 150]` bps,
+//!    4-step escalating-slippage IOC ladder (`[base, base+10, base+20, 80]` bps,
 //!    `reduce_only: true`), re-reading the latest live book each attempt.
 //! 2. `check_holding_orphan`: built-in holding-period 孤腿平仓 — detects a
 //!    naked single leg or same-direction double exposure during normal
@@ -21,10 +21,37 @@ use super::guard::{
 use super::runner::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
-/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 150 bps).
-pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [20.0, 50.0, 100.0, 150.0];
+/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 80 bps).
+pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [8.0, 18.0, 28.0, 80.0];
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
 const ORPHAN_CONFIRM_DELAY_MS: u64 = 500;
+
+/// C9: Resolve the best non-book fallback reference price for a leg when its
+/// WS orderbook is absent/cleared:
+/// 1) `AccountLive` position `mark_price` (> 0)
+/// 2) `MarketCatalog` `mark_px` / `mid_px` / `index_px` (> 0)
+/// 3) `AccountLive` position `entry_price` (> 0, last resort only)
+pub(crate) fn fallback_px_for(
+    exec: &ExecDeps,
+    live: Option<&crate::core::types::AccountLive>,
+    exchange_id: &str,
+    sym: &str,
+) -> f64 {
+    if let Some(px) = live
+        .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+        .map(|p| p.mark_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+    {
+        return px;
+    }
+    if let Some(px) = exec.catalog.get_quote_px(exchange_id, sym) {
+        return px;
+    }
+    live.and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+        .map(|p| p.entry_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .unwrap_or(0.0)
+}
 
 /// Compute the aggressive crossing price for a rescue order:
 /// - Buying to close a short crosses the ask (`ask * (1 + bps)`).
@@ -155,19 +182,30 @@ pub async fn reconcile_pair_immediately(
         return;
     };
 
-    let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> (f64, f64) {
+    let signed_from_slice = |positions: &[crate::core::types::LivePosition], exchange_id: &str, sym: &str| -> (f64, f64) {
         let mut net = 0.0;
         let mut mark = 0.0;
+        let mut entry = 0.0;
         for p in positions.iter().filter(|p| p.symbol == sym) {
             net += if p.side == "long" { p.qty } else { -p.qty };
-            if p.mark_price > 0.0 {
+            if p.mark_price.is_finite() && p.mark_price > 0.0 {
                 mark = p.mark_price;
             }
+            if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                entry = p.entry_price;
+            }
+        }
+        if mark <= 0.0 {
+            mark = deps
+                .exec
+                .catalog
+                .get_quote_px(exchange_id, sym)
+                .unwrap_or(entry);
         }
         (net, mark)
     };
-    let (net_a, mark_a) = signed_from_slice(&pos_a, &leg_a.symbol);
-    let (net_b, mark_b) = signed_from_slice(&pos_b, &leg_b.symbol);
+    let (net_a, mark_a) = signed_from_slice(&pos_a, &leg_a.exchange_id, &leg_a.symbol);
+    let (net_b, mark_b) = signed_from_slice(&pos_b, &leg_b.exchange_id, &leg_b.symbol);
 
     let Some(anomaly) = detect_anomaly(net_a, step_a, net_b, step_b) else {
         deps.exec.bus.log(
@@ -197,7 +235,7 @@ pub async fn reconcile_pair_immediately(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -235,7 +273,7 @@ pub async fn reconcile_pair_immediately(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -262,8 +300,8 @@ pub async fn reconcile_pair_immediately(
             let side_a = if net_a > 0.0 { "buy" } else { "sell" };
             let side_b = if net_b > 0.0 { "buy" } else { "sell" };
             let (fa, fb) = tokio::join!(
-                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.hedge_slippage_bps),
-                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.hedge_slippage_bps),
+                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.effective_hedge_slippage_bps()),
+                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.effective_hedge_slippage_bps()),
             );
             match (fa, fb) {
                 (Ok(_), Ok(_)) => deps.exec.bus.log(
@@ -380,22 +418,24 @@ async fn check_holding_orphan_with_delay(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            // H11: abort blind flatten (NaN-safe), but return `true` so the
+            // runner blocks new opening orders until REST confirms clean state.
+            return true;
         }
         Err(_) => {
             deps.exec.bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
     };
     let rest_pos_b = match res_b {
@@ -405,22 +445,22 @@ async fn check_holding_orphan_with_delay(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
         Err(_) => {
             deps.exec.bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止防误平",
+                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
                     inst.display_tag()
                 ),
             );
-            return false;
+            return true;
         }
     };
 
@@ -477,20 +517,16 @@ async fn check_holding_orphan_with_delay(
     };
 
     let origin = format!("strategy:{}", inst.id);
-    let mark_of = |live: &crate::core::types::AccountLive, sym: &str| {
-        live.positions
-            .iter()
-            .find(|p| p.symbol == sym)
-            .map(|p| p.mark_price)
-            .unwrap_or(0.0)
+    let mark_of = |live: &crate::core::types::AccountLive, exchange_id: &str, sym: &str| {
+        fallback_px_for(&deps.exec, Some(live), exchange_id, sym)
     };
 
     match anomaly2 {
         ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
             let (naked_leg, naked_qty, fallback_px) = if anomaly2 == ExposureAnomaly::AZeroBOpen {
-                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol))
             } else {
-                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol))
             };
             let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
             match rescue_orphan_with_base(
@@ -500,7 +536,7 @@ async fn check_holding_orphan_with_delay(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -508,12 +544,12 @@ async fn check_holding_orphan_with_delay(
                     let exit_a = if anomaly2 == ExposureAnomaly::BZeroAOpen {
                         info.average_fill_price.or(info.price).unwrap_or(fallback_px)
                     } else {
-                        mark_of(&live_a2, &leg_a.symbol)
+                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol)
                     };
                     let exit_b = if anomaly2 == ExposureAnomaly::AZeroBOpen {
                         info.average_fill_price.or(info.price).unwrap_or(fallback_px)
                     } else {
-                        mark_of(&live_b2, &leg_b.symbol)
+                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol)
                     };
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     adapter_a.wake_sync();
@@ -544,9 +580,9 @@ async fn check_holding_orphan_with_delay(
         ExposureAnomaly::Imbalanced { a_heavier } => {
             let excess = (net_a2.abs() - net_b2.abs()).abs();
             let (heavy_leg, heavy_net, fallback_px) = if a_heavier {
-                (leg_a, net_a2, mark_of(&live_a2, &leg_a.symbol))
+                (leg_a, net_a2, mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol))
             } else {
-                (leg_b, net_b2, mark_of(&live_b2, &leg_b.symbol))
+                (leg_b, net_b2, mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol))
             };
             let original_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             match rescue_orphan_with_base(
@@ -556,7 +592,7 @@ async fn check_holding_orphan_with_delay(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.hedge_slippage_bps,
+                inst.params.effective_hedge_slippage_bps(),
             )
             .await
             {
@@ -596,18 +632,18 @@ async fn check_holding_orphan_with_delay(
                     leg_a,
                     side_a,
                     net_a2.abs(),
-                    mark_of(&live_a2, &leg_a.symbol),
+                    mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
                     &origin,
-                    inst.params.hedge_slippage_bps,
+                    inst.params.effective_hedge_slippage_bps(),
                 ),
                 rescue_orphan_with_base(
                     &deps.exec,
                     leg_b,
                     side_b,
                     net_b2.abs(),
-                    mark_of(&live_b2, &leg_b.symbol),
+                    mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
                     &origin,
-                    inst.params.hedge_slippage_bps,
+                    inst.params.effective_hedge_slippage_bps(),
                 ),
             );
             adapter_a.wake_sync();
@@ -617,11 +653,11 @@ async fn check_holding_orphan_with_delay(
                     let exit_a = ia
                         .average_fill_price
                         .or(ia.price)
-                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.symbol));
+                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol));
                     let exit_b = ib
                         .average_fill_price
                         .or(ib.price)
-                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.symbol));
+                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol));
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
                     deps.exec.bus.log(
                         "warn",
@@ -964,7 +1000,10 @@ mod tests {
 
         let handled =
             check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
-        assert!(!handled, "REST error must be treated as NaN and abort orphan flatten");
+        assert!(
+            handled,
+            "H11: REST error must block new opens while aborting blind flatten"
+        );
         assert!(fake_a.placed.lock().unwrap().is_empty());
         assert!(fake_b.placed.lock().unwrap().is_empty());
     }

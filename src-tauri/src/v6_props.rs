@@ -102,11 +102,18 @@ proptest! {
         p.persist_sec = 0.0;
         p.take_fraction = 1.0;
 
-        // Closing long (`net_qty > 0` with Sell-A signal): qty must be <= net_qty.
+        // Closing long (`net_qty > 0` with Sell-A signal): qty must be <= net_qty
+        // (and 2.2: closing is no longer truncated by `cap_a`/`cap_b`).
         let mut st = SpreadState::default();
         if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000) {
             let qty = intents[0].quantity;
             prop_assert!(qty <= net_qty + 1e-9, "closing qty {qty} exceeded net_qty {net_qty}");
+        }
+
+        // Opening from flat: notional at `ask_b1` must never exceed `margin * lev`.
+        let mut st_open = SpreadState::default();
+        if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_open, 0.0, 10_000) {
+            let qty = intents[0].quantity;
             prop_assert!(qty * ask_b1 <= margin * lev + 1e-6);
         }
 
@@ -114,6 +121,112 @@ proptest! {
         let mut st_dust = SpreadState::default();
         let dust_res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_dust, 0.004, 10_000);
         prop_assert!(dust_res.is_some(), "sub-step dust must not suppress opening order");
+    }
+
+    /// 2.2 (Batch 1): Closing orders:
+    /// 1) Are NEVER truncated by `cap_a`/`cap_b` when price rises slightly (no tail chopping).
+    /// 2) When depth-limited to a partial close, NEVER leave a remainder `< min_notional`.
+    /// 3) Allow full close of an existing `< min_notional` dust position.
+    #[test]
+    fn prop_spread_close_no_tail_dust_and_full_dust_clear(
+        base_px in 50.0f64..300.0,
+        min_notional in 5.0f64..25.0,
+        pos_steps in 1u32..80,
+        depth_steps in 1u32..100,
+    ) {
+        let step = 0.01;
+        let spec_a = MarketSpec {
+            tick_size: 0.01,
+            step_size: step,
+            min_notional: Some(min_notional),
+        };
+        let spec_b = MarketSpec {
+            tick_size: 0.01,
+            step_size: step,
+            min_notional: Some(min_notional),
+        };
+        let net_qty = (pos_steps as f64) * step;
+        let depth = (depth_steps as f64) * step;
+        let ask_b = base_px;
+        let bid_a = base_px * 1.005;
+        let book_a = BookSnapshot {
+            bids: vec![(bid_a, depth)],
+            asks: vec![(bid_a * 1.0002, depth)],
+            last_update_ms: 10_000,
+        };
+        let book_b = BookSnapshot {
+            bids: vec![(ask_b * 0.9998, depth)],
+            asks: vec![(ask_b, depth)],
+            last_update_ms: 10_000,
+        };
+        let mut p = testkit::params();
+        // Deliberately set tiny `margin_per_leg_usd` so `cap` would truncate if applied to close.
+        p.margin_per_leg_usd = 5.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        p.pairs = 2.0;
+        p.upper_bps = 10.0;
+        p.lower_bps = 10.0;
+        p.midline_bps = 0.0;
+        p.persist_sec = 0.0;
+        p.take_fraction = 1.0;
+
+        let mut st = SpreadState::default();
+        let res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000);
+        if depth + 1e-12 >= net_qty {
+            // Enough depth for full close: MUST close 100% (even if < min_notional dust OR > cap).
+            let intents = res.expect("full close with sufficient depth must fire");
+            prop_assert!(
+                (intents[0].quantity - net_qty).abs() < 1e-9,
+                "full close must equal net_qty {net_qty}, got {}",
+                intents[0].quantity
+            );
+        } else if let Some(intents) = res {
+            // Depth-limited partial close: remainder MUST stay >= min_notional on both legs,
+            // and the partial close itself MUST be >= min_notional on both legs.
+            let qty = intents[0].quantity;
+            let rem = net_qty - qty;
+            prop_assert!(qty <= depth + 1e-9);
+            prop_assert!(qty * ask_b + 1e-6 >= min_notional);
+            prop_assert!(qty * bid_a + 1e-6 >= min_notional);
+            prop_assert!(
+                rem < 1e-9 || (rem * ask_b + 1e-6 >= min_notional && rem * bid_a + 1e-6 >= min_notional),
+                "partial close left dust remainder rem={rem} at px={ask_b} < min={min_notional}"
+            );
+        }
+    }
+
+    /// C5 (Batch 1): `apply_flash0_stickiness` never resurrects an intentionally
+    /// closed position (`live_is_empty == true`), while still protecting open
+    /// positions (`live_is_empty == false`) against a single transient empty REST glitch.
+    #[test]
+    fn prop_flash0_never_resurrects_intentional_close(
+        qty in 0.01f64..100.0,
+        px in 1.0f64..100_000.0,
+        live_is_empty in any::<bool>(),
+    ) {
+        use crate::core::types::LivePosition;
+        use crate::venues::hyperliquid::rest::apply_flash0_stickiness;
+        use crate::venues::hyperliquid::Snapshot;
+
+        let prev = vec![LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty,
+            entry_price: px,
+            mark_price: px,
+            unrealized_pnl: 0.0,
+        }];
+        let mut streak = 0u8;
+        let mut snap = Snapshot::default();
+        apply_flash0_stickiness(&prev, live_is_empty, &mut snap, &mut streak);
+        if live_is_empty {
+            prop_assert!(snap.positions.is_empty(), "C5: intentional close must stay flat");
+            prop_assert_eq!(streak, 0);
+        } else {
+            prop_assert_eq!(snap.positions.len(), 1, "single REST glitch must keep open position");
+            prop_assert_eq!(streak, 1);
+        }
     }
 
     /// P4 & I-7 (ba5f95f): `note_applied_cum_fill` is strictly monotonic/idempotent
@@ -411,5 +524,44 @@ proptest! {
         let sell1 = crate::execution::aggressive_flatten_price(Some(&book), "sell", bid, slip1);
         let sell2 = crate::execution::aggressive_flatten_price(Some(&book), "sell", bid, slip2);
         prop_assert!(sell1 <= bid && sell2 <= sell1);
+    }
+
+    /// H12 (Batch 2): AsterDEX private WS `map_ws_order_status` must map all
+    /// terminal exchange statuses (`CANCELED`/`EXPIRED`/`EXPIRED_IN_MATCH`/`FILLED`/`REJECTED`)
+    /// to terminal `OrderStatus` even when `filled > 0.0`.
+    #[test]
+    fn prop_asterdex_ws_terminal_status_parity(
+        raw_status in prop_oneof![
+            Just("FILLED"),
+            Just("CANCELED"),
+            Just("EXPIRED"),
+            Just("EXPIRED_IN_MATCH"),
+            Just("REJECTED"),
+        ],
+        filled in 0.0f64..1000.0,
+    ) {
+        let st = crate::venues::asterdex::account_ws::map_ws_order_status(raw_status, filled);
+        prop_assert!(
+            st.is_terminal(),
+            "H12: AsterDEX WS {raw_status} with filled={filled} must be terminal, got {st:?}"
+        );
+    }
+
+    /// H5 (Batch 2): `spread::align_qty` (used by both `spread` and `spread_instant`)
+    /// produces exact Decimal multiples of BOTH `step_a` and `step_b` with zero float drift.
+    #[test]
+    fn prop_align_qty_decimal_aligned_both_legs(
+        raw in 0.001f64..500.0,
+        step_a in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+        step_b in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+    ) {
+        use crate::core::precision::{is_aligned, to_decimal};
+        let qty = crate::strategy::spread::align_qty(raw, step_a, step_b);
+        prop_assert!(qty <= raw + 1e-12);
+        if qty > 0.0 {
+            let qd = to_decimal(qty);
+            prop_assert!(is_aligned(qd, to_decimal(step_a)), "qty {qty} not aligned to step_a {step_a}");
+            prop_assert!(is_aligned(qd, to_decimal(step_b)), "qty {qty} not aligned to step_b {step_b}");
+        }
     }
 }

@@ -1,14 +1,43 @@
 import { displaySymbol } from "../lib/symbol";
 import { fmtPrice, fmtQty } from "../lib/format";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
 import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
-import { useLiveStore } from "../store/useLiveStore";
+import { sameOrder, useLiveStore } from "../store/useLiveStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
+
+const isActiveOrderStatus = (st: string) =>
+  st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
+
+/**
+ * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer.
+ * Prevents ghost duplicate records and stuck open orders when an order
+ * transitions from `orderId: ""` (initial submitted) to a venue-assigned `orderId`.
+ */
+export function applyOrderUpdates(
+  prevRecords: OrderInfo[],
+  prevOpenOrders: OrderInfo[],
+  batch: OrderInfo[],
+): { records: OrderInfo[]; openOrders: OrderInfo[] } {
+  let records = prevRecords;
+  let openOrders = prevOpenOrders;
+  for (const o of batch) {
+    const recIdx = records.findIndex((x) => sameOrder(x, o));
+    if (recIdx >= 0) {
+      if (records === prevRecords) records = [...prevRecords];
+      records[recIdx] = o;
+    } else {
+      records = [o, ...records];
+    }
+    const filtered = openOrders.filter((x) => !sameOrder(x, o));
+    openOrders = isActiveOrderStatus(o.status) ? [o, ...filtered] : filtered;
+  }
+  return { records, openOrders };
+}
 
 /**
  * Trading data (F4): everything the trading page's sections share —
@@ -240,37 +269,17 @@ export function useTradingData() {
   // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const batch = useLiveStore.getState().drainOrderUpdates();
-    if (batch.length === 0) return;
-    const keyOf = (x: OrderInfo) => x.orderId || x.clientOrderId;
-    const isActiveStatus = (st: string) =>
-      st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
+    const state = useLiveStore.getState();
+    const batch = state.drainOrderUpdates();
+    const sawFill = state.consumeOrderFillFlag();
+    if (batch.length === 0 && !sawFill) return;
 
-    setRecords((prev) => {
-      let next = prev;
-      for (const o of batch) {
-        const k = keyOf(o);
-        const idx = next.findIndex((x) => keyOf(x) === k);
-        if (idx >= 0) {
-          if (next === prev) next = [...prev];
-          next[idx] = o;
-        } else {
-          next = [o, ...next];
-        }
-      }
-      return next;
-    });
-    setOpenOrders((prev) => {
-      let next = prev;
-      for (const o of batch) {
-        const k = keyOf(o);
-        const filtered = next.filter((x) => keyOf(x) !== k);
-        next = isActiveStatus(o.status) ? [o, ...filtered] : filtered;
-      }
-      return next;
-    });
+    if (batch.length > 0) {
+      setRecords((prev) => applyOrderUpdates(prev, [], batch).records);
+      setOpenOrders((prev) => applyOrderUpdates([], prev, batch).openOrders);
+    }
 
-    if (batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
+    if (sawFill || batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
@@ -318,15 +327,31 @@ export function useTradingData() {
     }
   }, [manualRefreshing, lists.loading]);
 
-  // Strategy instances (F4.1): a position shows the strategy whose leg
-  // it is (matched by account + native symbol), or 手动 when none.
+  // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
+  // strategies and preserving a stable `strategyFor` reference for memoized children.
   const strategies = useInvoke(() => api.listStrategies(), []);
-  const strategyFor = (accountId: string, symbol: string): StrategyView | null =>
-    (strategies.data ?? []).find(
-      (v) =>
-        (v.legA.accountId === accountId && v.legA.symbol === symbol) ||
-        (v.legB.accountId === accountId && v.legB.symbol === symbol),
-    ) ?? null;
+  const strategyByLeg = useMemo(() => {
+    const map = new Map<string, StrategyView>();
+    const list = strategies.data ?? [];
+    // Insert disabled first, enabled second so enabled strategies take precedence.
+    for (const pass of [false, true]) {
+      for (const v of list) {
+        if (Boolean(v.enabled) !== pass) continue;
+        if (v.legA.accountId && v.legA.symbol) {
+          map.set(`${v.legA.accountId}:${v.legA.symbol}`, v);
+        }
+        if (v.legB.accountId && v.legB.symbol) {
+          map.set(`${v.legB.accountId}:${v.legB.symbol}`, v);
+        }
+      }
+    }
+    return map;
+  }, [strategies.data]);
+  const strategyFor = useCallback(
+    (accountId: string, symbol: string): StrategyView | null =>
+      strategyByLeg.get(`${accountId}:${symbol}`) ?? null,
+    [strategyByLeg],
+  );
 
   useEffect(() => {
     const t = setInterval(() => {

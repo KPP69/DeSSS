@@ -421,7 +421,13 @@ impl AsterdexAdapter {
         self.fetch_account_state_v3().await
     }
     pub(crate) async fn poll_account(&self) {
-        if self.reconcile.in_grace(&self.account_id) {
+        self.poll_account_inner(false).await;
+    }
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+    async fn poll_account_inner(&self, force: bool) {
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
@@ -442,42 +448,20 @@ impl AsterdexAdapter {
             }
         }
     }
-    fn rest_poll_due(&self) -> bool {
-        self.last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true)
-    }
-    /// REST 轮询循环：私有 WS 健康时 60s 对账一次，降级时 10s 兜底，wake_sync 立即触发。
+    /// 统一 REST 轮询循环（D2 + P5 + C6）：私有 WS 健康时 30s 对账，降级时 1s 接管，wake_sync 宽限期内合并。
     async fn rest_loop(&self) {
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-                _ = self.stop.notified() => break,
-            };
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if woken || !self.ws_healthy() || self.rest_poll_due() {
-                if woken {
-                    let wait = self
-                        .last_poll
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
-                    if let Some(d) = wait {
-                        tokio::time::sleep(d).await;
-                    }
-                }
-                self.poll_account().await;
-            }
-        }
+        crate::venues::common::run_rest_poll_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            || self.poll_account(),
+        )
+        .await;
     }
 }
 

@@ -237,10 +237,22 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         } else {
             req.quantity * fraction
         };
+        let was_canceled = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _)| id == cloid || id == "1001");
         let status = if req.trigger_px.is_some() {
-            OrderStatus::Open
+            if was_canceled {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Open
+            }
         } else if fraction >= 1.0 {
             OrderStatus::Filled
+        } else if was_canceled {
+            OrderStatus::Canceled
         } else if fraction > 0.0 {
             OrderStatus::PartiallyFilled
         } else {
@@ -342,6 +354,9 @@ pub fn params() -> SpreadParams {
         cooldown_sec: 0.0,
         max_price_diff_bps: crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS,
         auto_pool_size: 20,
+        min_open_net_bps: 0.0,
+        open_entry_spread_bps: None,
+        open_held_secs: 0.0,
     }
 }
 

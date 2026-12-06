@@ -45,6 +45,10 @@ pub struct MakerHedgeParams {
     pub hedge_protection_bps: f64,
     /// How long to wait for the maker fill before cancelling.
     pub fill_timeout: Duration,
+    /// H6: true when closing an existing position (passes `reduce_only` to both
+    /// maker and hedge orders so closing can never flip the position or fail on
+    /// zero idle isolated margin).
+    pub reduce_only: bool,
 }
 
 /// Where a run failed.
@@ -113,7 +117,11 @@ fn counter_price(
 ) -> Option<Decimal> {
     let now = crate::core::util::now_ms();
     let book = find_book(deps, leg)?;
-    if now - book.ts > BOOK_STALE_MS {
+    let alive = deps
+        .streams
+        .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
+        .unwrap_or(0);
+    if now - book.ts.max(alive) > BOOK_STALE_MS {
         return None;
     }
     let prot = to_decimal(protection_bps) / Decimal::new(10_000, 0);
@@ -127,9 +135,15 @@ fn counter_price(
     }
 }
 
-/// One IOC attempt on a leg. Returns the filled quantity (0 when it
-/// rested / was rejected outright); the store record is the authority,
-/// so a fill reported by the WS after the return is still counted.
+struct IocOutcome {
+    filled: Decimal,
+    settled: bool,
+    status: OrderStatus,
+}
+
+/// One IOC attempt on a leg. Returns the filled quantity and whether the
+/// order reached a terminal state (C8: non-terminal `Submitted`/`Unresolved`
+/// must never trigger a blind retry or `close_residual`).
 async fn place_ioc(
     deps: &ExecDeps,
     leg: &LegRef,
@@ -138,7 +152,7 @@ async fn place_ioc(
     price: Decimal,
     reduce_only: bool,
     origin: &str,
-) -> Result<Decimal, String> {
+) -> Result<IocOutcome, String> {
     let info = place_order(
         deps,
         PlaceIntent {
@@ -158,11 +172,12 @@ async fn place_ioc(
     )
     .await?;
     let cloid = info.client_order_id.clone();
-    Ok(deps
-        .orders
-        .get(&cloid)
-        .map(|r| to_decimal(r.filled_quantity))
-        .unwrap_or_else(|| to_decimal(info.filled_quantity)))
+    let latest = deps.orders.get(&cloid).unwrap_or(info);
+    Ok(IocOutcome {
+        filled: to_decimal(latest.filled_quantity),
+        settled: latest.status.is_terminal(),
+        status: latest.status,
+    })
 }
 
 /// Close the unhedged remainder on the maker leg with a reduce-only
@@ -182,7 +197,11 @@ async fn close_residual(
         return Ok(Decimal::ZERO);
     }
     let fallback_px = params.maker_price.to_f64().unwrap_or(0.0);
-    let base_slip = params.hedge_protection_bps.to_f64().unwrap_or(20.0);
+    let base_slip = params
+        .hedge_protection_bps
+        .to_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(20.0);
     super::flatten_leg_ladder(
         deps,
         &params.maker.account_id,
@@ -250,7 +269,7 @@ pub async fn place_maker_then_hedge(
             order_type: "post_only".to_string(),
             quantity: qty.to_f64().unwrap_or(0.0),
             price: params.maker_price.to_f64().unwrap_or(0.0),
-            reduce_only: false,
+            reduce_only: params.reduce_only,
             trigger_px: None,
             tpsl: None,
             is_market: None,
@@ -324,6 +343,17 @@ pub async fn place_maker_then_hedge(
         match cancel_order(deps, &params.maker.account_id, &oid, &params.maker.symbol).await {
             Ok(info) => {
                 maker_filled = to_decimal(info.filled_quantity);
+                if !info.status.is_terminal() && maker_filled <= qty_eps() {
+                    // H1: unconfirmed non-terminal cancel (`Open`/`Submitted`/`Unresolved`)
+                    // must NEVER be reported as `CanceledNoFill`.
+                    return failed(
+                        Stage::Cancel,
+                        format!(
+                            "撤单结果未确认（当前状态：{}），禁止按无成交跳过",
+                            info.status.label_zh()
+                        ),
+                    );
+                }
             }
             Err(e) => {
                 // N11: even if cancel failed, inspect the latest order state so
@@ -354,18 +384,30 @@ pub async fn place_maker_then_hedge(
         params.hedge_protection_bps,
         0,
     ) {
-        if let Ok(f) = place_ioc(
+        if let Ok(out) = place_ioc(
             deps,
             &params.hedge,
             hedge_side,
             maker_filled,
             price,
-            false,
+            params.reduce_only,
             origin,
         )
         .await
         {
-            hedge_filled += f;
+            if !out.settled {
+                // C8: never blind-retry a full hedge or dump the maker leg while
+                // the first hedge IOC is still non-terminal (`Submitted`/`Unresolved`).
+                return failed(
+                    Stage::Hedge,
+                    format!(
+                        "首次对冲 IOC 仍处于非终态（{}，已成交 {}），禁止盲补与砸盘，转双边 REST 复核",
+                        out.status.label_zh(),
+                        out.filled
+                    ),
+                );
+            }
+            hedge_filled += out.filled;
         }
     }
 
@@ -381,18 +423,29 @@ pub async fn place_maker_then_hedge(
             1,
         );
         if let Some(p) = widened {
-            if let Ok(f) = place_ioc(
+            if let Ok(out) = place_ioc(
                 deps,
                 &params.hedge,
                 hedge_side,
                 remainder,
                 p,
-                false,
+                params.reduce_only,
                 origin,
             )
             .await
             {
-                hedge_filled += f;
+                if !out.settled {
+                    // C8: do not fire `close_residual` while widened hedge IOC is unsettled.
+                    return failed(
+                        Stage::Hedge,
+                        format!(
+                            "加宽对冲 IOC 仍处于非终态（{}，已成交 {}），禁止砸盘，转双边 REST 复核",
+                            out.status.label_zh(),
+                            out.filled
+                        ),
+                    );
+                }
+                hedge_filled += out.filled;
             }
         }
         if hedge_filled + qty_eps() < maker_filled {
@@ -585,6 +638,7 @@ mod tests {
             maker_price: Decimal::new(91000, 0),
             hedge_protection_bps: 10.0,
             fill_timeout: Duration::from_millis(600),
+            reduce_only: false,
         }
     }
 

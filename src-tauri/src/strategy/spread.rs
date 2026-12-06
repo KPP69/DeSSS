@@ -17,7 +17,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::core::market::MarketInfo;
-use crate::core::precision::{align_down, is_flat, to_decimal};
+use crate::core::precision::{align_down, align_up, is_flat, to_decimal};
 use crate::core::types::OrderBook;
 
 use super::SpreadParams;
@@ -225,7 +225,7 @@ fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
 
 /// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in
 /// `Decimal` (zero binary float drift such as `0.3 / 0.1 = 2.9999...`).
-fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
+pub(crate) fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
     let q = to_decimal(qty);
     let sa = to_decimal(step_a);
     let sb = to_decimal(step_b);
@@ -259,6 +259,21 @@ fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     }
     if filled > 0.0 {
         Some(notional / filled)
+    } else {
+        None
+    }
+}
+
+/// Time-decayed minimum round-trip net profit (bps, after all 4 legs' fees)
+/// required for automatic closing when entry spread is known:
+/// - `0..30m`: `+2.0 bps` (prevents midline-drift loss closes)
+/// - `30..60m`: `0.0 bps` (relaxes to break-even)
+/// - `>= 60m`: `None` (releases to standard reversion band so positions never jam)
+pub(crate) fn min_close_round_profit_bps(held_secs: f64) -> Option<f64> {
+    if !held_secs.is_finite() || held_secs < 1800.0 {
+        Some(2.0)
+    } else if held_secs < 3600.0 {
+        Some(0.0)
     } else {
         None
     }
@@ -346,23 +361,35 @@ pub fn evaluate_detailed(
     };
     // Inventory skew applies ONLY to the opening/adding direction;
     // closing direction always receives 0.0 inventory penalty.
-    let is_flat_pos = is_flat(net_qty, spec_a.step_size);
-    let skew_sell_a = if !is_flat_pos && net_qty > 0.0 {
-        0.0
+    // Sub-1-step dust (`|net_qty| < max(step_a, step_b)`) cannot be closed by
+    // even a single step and counts as flat (prevents M7 full-size reduce_only).
+    let is_flat_pos =
+        is_flat(net_qty, spec_a.step_size) || net_qty.abs() < spec_a.step_size.max(spec_b.step_size);
+    let sell_is_closing = !is_flat_pos && net_qty > 0.0;
+    let buy_is_closing = !is_flat_pos && net_qty < 0.0;
+    let open_floor = if p.min_open_net_bps.is_finite() {
+        p.min_open_net_bps.max(0.0)
     } else {
-        inv_ramp
-    };
-    let skew_buy_a = if !is_flat_pos && net_qty < 0.0 {
         0.0
-    } else {
-        inv_ramp
     };
+    let eff_upper = if sell_is_closing {
+        p.upper_bps
+    } else {
+        p.upper_bps.max(open_floor)
+    };
+    let eff_lower = if buy_is_closing {
+        p.lower_bps
+    } else {
+        p.lower_bps.max(open_floor)
+    };
+    let skew_sell_a = if sell_is_closing { 0.0 } else { inv_ramp };
+    let skew_buy_a = if buy_is_closing { 0.0 } else { inv_ramp };
     let dir = prem_sell
-        .filter(|prem| *prem > p.midline_bps + p.upper_bps + fees_bps + skew_sell_a)
+        .filter(|prem| *prem > p.midline_bps + eff_upper + fees_bps + skew_sell_a)
         .map(|_| Dir::SellA)
         .or_else(|| {
             prem_buy
-                .filter(|prem| *prem > p.lower_bps - p.midline_bps + fees_bps + skew_buy_a)
+                .filter(|prem| *prem > eff_lower - p.midline_bps + fees_bps + skew_buy_a)
                 .map(|_| Dir::BuyA)
         });
     let Some(dir) = dir else {
@@ -403,8 +430,8 @@ pub fn evaluate_detailed(
     // skips do not wipe the `persist_sec` arming timer.
     // N16b: include inventory skew in the multi-level depth threshold.
     let required_band = match dir {
-        Dir::SellA => (p.midline_bps + p.upper_bps + skew_sell_a) / 10_000.0,
-        Dir::BuyA => (p.lower_bps - p.midline_bps + skew_buy_a) / 10_000.0,
+        Dir::SellA => (p.midline_bps + eff_upper + skew_sell_a) / 10_000.0,
+        Dir::BuyA => (eff_lower - p.midline_bps + skew_buy_a) / 10_000.0,
     };
     let fee_a = p.effective_fee_a() / 10_000.0;
     let fee_b = p.effective_fee_b() / 10_000.0;
@@ -416,45 +443,127 @@ pub fn evaluate_detailed(
     // I-6: Price notional caps and min-notional checks off the actual deepest
     // walked level (`worst_px_a` / `worst_px_b`) rather than L1 only, so
     // multi-level sweeps can never exceed `margin * leverage`.
-    let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
-    let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
     let is_closing = !is_flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
-    let mut raw_qty = (accum * p.take_fraction).min(cap_a).min(cap_b);
-    if is_closing && net_qty.abs() >= spec_a.step_size.max(spec_b.step_size) {
-        // Never overshoot the remaining open position on closing orders:
-        // oversizing forces reduce-only IOC partial fills (`Canceled`) on
-        // venues like Lighter. Sub-step dust (< 1 step) is treated as flat
-        // so it never crushes `align_qty` to 0.
-        raw_qty = raw_qty.min(net_qty.abs());
-    } else if !is_closing && max_pos_usd > 0.0 {
-        // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
-        let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
-        let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
-        raw_qty = raw_qty.min(rem_a).min(rem_b);
-    }
-    let qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
+    let raw_qty = if is_closing {
+        // Closing orders are never truncated by `cap_a`/`cap_b` (whose base qty
+        // shrinks when price ticks up, slicing off an uncloseable dust tail),
+        // and always clamp unconditionally to `net_qty.abs()` (fixing M7).
+        (accum * p.take_fraction).min(net_qty.abs())
+    } else {
+        let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
+        let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
+        let mut q = (accum * p.take_fraction).min(cap_a).min(cap_b);
+        if max_pos_usd > 0.0 {
+            // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
+            let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
+            let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
+            q = q.min(rem_a).min(rem_b);
+        }
+        q
+    };
+    let mut qty = align_qty(raw_qty, spec_a.step_size, spec_b.step_size);
     if qty <= 0.0 {
         return None;
     }
-    if let Some(min) = spec_a.min_notional {
-        if qty * worst_px_a < min {
-            return None;
+    let full_close_qty = if is_closing {
+        align_qty(net_qty.abs(), spec_a.step_size, spec_b.step_size)
+    } else {
+        0.0
+    };
+    let mut is_full_close =
+        is_closing && full_close_qty > 0.0 && (full_close_qty - qty).abs() < 1e-12;
+    if is_closing && !is_full_close && full_close_qty > qty {
+        // Prevent a depth-limited partial close from leaving an uncloseable
+        // dust tail below either leg's `min_notional`. Use `align_up` to
+        // `lcm(step_a, step_b)` so the retained remainder is guaranteed >= min.
+        let rem_qty = full_close_qty - qty;
+        let rem_too_small_a = spec_a
+            .min_notional
+            .is_some_and(|min| rem_qty * worst_px_a < min);
+        let rem_too_small_b = spec_b
+            .min_notional
+            .is_some_and(|min| rem_qty * worst_px_b < min);
+        if rem_too_small_a || rem_too_small_b {
+            let lcm = lcm_decimal(to_decimal(spec_a.step_size), to_decimal(spec_b.step_size))?;
+            let min_rem_for = |min_opt: Option<f64>, px: f64| -> Decimal {
+                match min_opt {
+                    Some(min) if min > 0.0 && px > 0.0 => {
+                        let need = to_decimal(min)
+                            .checked_div(to_decimal(px))
+                            .unwrap_or(Decimal::ZERO);
+                        let mut aligned = align_up(need, lcm);
+                        if aligned.to_f64().unwrap_or(0.0) * px < min {
+                            aligned += lcm;
+                        }
+                        aligned
+                    }
+                    _ => Decimal::ZERO,
+                }
+            };
+            let min_rem = min_rem_for(spec_a.min_notional, worst_px_a)
+                .max(min_rem_for(spec_b.min_notional, worst_px_b));
+            let full_dec = to_decimal(full_close_qty);
+            let adj_dec = align_down((full_dec - min_rem).max(Decimal::ZERO), lcm);
+            let adj_qty = adj_dec.to_f64().unwrap_or(0.0);
+            if adj_qty <= 0.0 {
+                return None;
+            }
+            qty = adj_qty;
+            is_full_close = (full_close_qty - qty).abs() < 1e-12;
         }
     }
-    if let Some(min) = spec_b.min_notional {
-        if qty * worst_px_b < min {
+    if !is_full_close {
+        if let Some(min) = spec_a.min_notional {
+            if qty * worst_px_a < min {
+                return None;
+            }
+        }
+        if let Some(min) = spec_b.min_notional {
+            if qty * worst_px_b < min {
+                return None;
+            }
+        }
+    }
+    let (levels_a, levels_b) = match dir {
+        Dir::SellA => (&a.bids, &b.asks),
+        Dir::BuyA => (&a.asks, &b.bids),
+    };
+    let vwap_a = vwap_for_qty(levels_a, qty).unwrap_or(worst_px_a);
+    let vwap_b = vwap_for_qty(levels_b, qty).unwrap_or(worst_px_b);
+    let exec_net_bps = match dir {
+        Dir::SellA if vwap_b > 0.0 => {
+            ((vwap_a * (1.0 - fee_a)) / (vwap_b * (1.0 + fee_b)) - 1.0) * 10_000.0 - p.midline_bps
+        }
+        Dir::BuyA if vwap_a > 0.0 => {
+            ((vwap_b * (1.0 - fee_b)) / (vwap_a * (1.0 + fee_a)) - 1.0) * 10_000.0 + p.midline_bps
+        }
+        _ => 0.0,
+    };
+    if !is_closing {
+        if open_floor > 0.0 && exec_net_bps < open_floor {
             return None;
+        }
+    } else if let Some(entry_spread_bps) = p.open_entry_spread_bps {
+        if entry_spread_bps.is_finite() {
+            let close_raw_bps = match dir {
+                Dir::SellA if vwap_b > 0.0 => (vwap_a / vwap_b - 1.0) * 10_000.0,
+                Dir::BuyA if vwap_a > 0.0 => (vwap_b / vwap_a - 1.0) * 10_000.0,
+                _ => 0.0,
+            };
+            let round_trip_net_bps = entry_spread_bps + close_raw_bps - 2.0 * fees_bps;
+            if let Some(min_rt) = min_close_round_profit_bps(p.open_held_secs) {
+                if round_trip_net_bps < min_rt {
+                    return None;
+                }
+            }
         }
     }
     st.clear();
     // (f) limits: price off the deepest walked marginal level on each
-    // leg (not L1 only) using `p.leg_slippage_bps` (fallback 50 bps).
-    let slip_bps = if p.leg_slippage_bps > 0.0 {
-        p.leg_slippage_bps
-    } else {
-        50.0
-    };
+    // leg (not L1 only) using full configured `leg_slippage_bps` (0 -> 8 bps)
+    // uniformly for opening, adding, and closing.
+    let slip_bps = p.effective_leg_slippage_bps();
     let prot = slip_bps / 10_000.0;
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (
@@ -485,21 +594,6 @@ pub fn evaluate_detailed(
                 price: worst_px_b * (1.0 - prot),
             },
         ),
-    };
-    let (levels_a, levels_b) = match dir {
-        Dir::SellA => (&a.bids, &b.asks),
-        Dir::BuyA => (&a.asks, &b.bids),
-    };
-    let vwap_a = vwap_for_qty(levels_a, qty).unwrap_or(worst_px_a);
-    let vwap_b = vwap_for_qty(levels_b, qty).unwrap_or(worst_px_b);
-    let exec_net_bps = match dir {
-        Dir::SellA if vwap_b > 0.0 => {
-            ((vwap_a * (1.0 - fee_a)) / (vwap_b * (1.0 + fee_b)) - 1.0) * 10_000.0 - p.midline_bps
-        }
-        Dir::BuyA if vwap_a > 0.0 => {
-            ((vwap_b * (1.0 - fee_b)) / (vwap_a * (1.0 + fee_a)) - 1.0) * 10_000.0 + p.midline_bps
-        }
-        _ => 0.0,
     };
     Some(EvaluateDetail {
         intents: vec![intent_a, intent_b],
@@ -952,15 +1046,111 @@ mod tests {
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_50() {
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_8() {
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 50 bps
+        p.leg_slippage_bps = 0.0; // falls back to 8 bps uniformly
+        let mut st_close = SpreadState::default();
+        let close_intents =
+            evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_close, 1.0, 1000)
+                .expect("closing fires");
+        assert!((close_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
+        assert!((close_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
+
+        let mut st_open = SpreadState::default();
+        let open_intents =
+            evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_open, 0.0, 1000)
+                .expect("opening fires");
+        assert!((open_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_floor_blocks_weak_open_and_add_but_allows_close() {
+        // SellA premium = (100.03 / 100.00 - 1)*10000 = 3.0 bps; fees = 0; min_open_net_bps = 5.0
+        let a = book(&[(100.03, 5.0)], &[(100.05, 5.0)], 1000);
+        let b = book(&[(99.98, 5.0)], &[(100.00, 5.0)], 1000);
+        let mut p = params();
+        p.upper_bps = 1.0;
+        p.lower_bps = 1.0;
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
+        p.min_open_net_bps = 5.0;
+        p.margin_per_leg_usd = 500.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        p.pairs = 2.0;
+
+        // Opening from flat: 3.0 < 5.0 -> blocked
+        let mut st_open = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_open, 0.0, 1000).is_none());
+        // Adding short A (-1.0): 3.0 < 5.0 -> blocked
+        let mut st_add = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_add, -1.0, 1000).is_none());
+        // Closing long A (+1.0): closing bypasses min_open_net_bps -> allowed!
+        let mut st_close = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_close, 1.0, 1000).is_some());
+    }
+
+    #[test]
+    fn opening_and_closing_honor_full_configured_slippage_without_truncation() {
+        // SellA net edge = 11.5 bps, configured leg_slippage_bps = 8.0 -> must NOT be truncated to 4.0 bps!
+        let a = book(&[(100.115, 5.0)], &[(100.125, 5.0)], 1000);
+        let b = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
+        let mut p = params();
+        p.upper_bps = 1.0;
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
+        p.leg_slippage_bps = 8.0;
+        p.min_open_net_bps = 9.0;
+        p.margin_per_leg_usd = 500.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+
+        let sp = MarketSpec { tick_size: 0.001, step_size: 0.01, min_notional: None };
         let mut st = SpreadState::default();
-        let intents = evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st, 0.0, 1000)
-            .expect("fires");
-        assert!((intents[0].price - 91000.0 * 0.995).abs() < 1e-9);
-        assert!((intents[1].price - 90000.0 * 1.005).abs() < 1e-9);
+        let d = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).expect("fires");
+        let slip_a_bps = (1.0 - d.intents[0].price / 100.115) * 10_000.0;
+        let slip_b_bps = (d.intents[1].price / 100.00 - 1.0) * 10_000.0;
+        assert!((slip_a_bps - 8.0).abs() < 1e-4, "expected full 8.0 bps on leg A, got {slip_a_bps}");
+        assert!((slip_b_bps - 8.0).abs() < 1e-4, "expected full 8.0 bps on leg B, got {slip_b_bps}");
+    }
+
+    #[test]
+    fn closing_entry_spread_profit_guard_decays_over_time() {
+        // Holding Long A / Short B (+1.0), closing via SellA.
+        // Current close raw spread = (100.00 / 100.05 - 1)*10000 = -5.0 bps (midline drifted to -10 bps).
+        // Entry spread = +4.0 bps, fees = 0 -> round_trip = -1.0 bps (loss!).
+        let a = book(&[(100.00, 5.0)], &[(100.02, 5.0)], 1000);
+        let b = book(&[(100.03, 5.0)], &[(100.05, 5.0)], 1000);
+        let mut p = params();
+        p.midline_bps = -10.0;
+        p.upper_bps = 1.0;
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
+        p.margin_per_leg_usd = 500.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        p.open_entry_spread_bps = Some(4.0);
+
+        // 0..30m: requires >= +2.0 bps -> -1.0 bps blocked!
+        p.open_held_secs = 600.0;
+        let mut st1 = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st1, 1.0, 1000).is_none());
+
+        // 30..60m: requires >= 0.0 bps -> -1.0 bps still blocked, +0.5 bps allowed!
+        p.open_held_secs = 2400.0;
+        let mut st2 = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st2, 1.0, 1000).is_none());
+        p.open_entry_spread_bps = Some(5.5); // 5.5 + (-5.0) = +0.5 >= 0.0
+        let mut st3 = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st3, 1.0, 1000).is_some());
+
+        // >= 60m: guard released so position never jams even at -1.0 bps
+        p.open_entry_spread_bps = Some(4.0);
+        p.open_held_secs = 3700.0;
+        let mut st4 = SpreadState::default();
+        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st4, 1.0, 1000).is_some());
     }
 
     #[test]

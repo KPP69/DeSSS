@@ -1,6 +1,7 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,11 @@ impl CoolDown {
                     Some(429) => format!("{venue_name} 触发限流，冷却中，请 2 分钟后再试"),
                     _ => format!("{venue_name} 服务异常，冷却中，请 2 分钟后再试"),
                 };
+                // M16: surface 418/429 cool-downs as `RateLimited` so C7 never fires a
+                // follow-up REST query during an active rate-limit window.
+                if matches!(code, Some(418) | Some(429)) {
+                    return Err(VenueError::RateLimited { code, msg });
+                }
                 return Err(VenueError::Rejected { code, msg });
             }
         }
@@ -353,8 +359,170 @@ mod tests {
         hub.detach("closed");
         assert!(!hub.is_connected());
     }
+
+    /// C6 / D2 / P5: verify `run_rest_poll_loop` runs an initial poll, coalesces
+    /// wakes arriving during post-fill grace into 1 poll after grace ends, and
+    /// aborts immediately on `stop.notify_waiters()`.
+    #[tokio::test]
+    async fn rest_poll_loop_coalesces_wakes_and_stops_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let last_poll = Arc::new(Mutex::new(None));
+        let reconcile = Arc::new(crate::market::reconcile::ReconcileState::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        // Put `acc-1` near the end of its 5s grace (4.92s ago => ~80ms left).
+        reconcile.note_fill_at("acc-1", Instant::now() - Duration::from_millis(4920));
+
+        let r2 = Arc::clone(&running);
+        let w2 = Arc::clone(&wake);
+        let s2 = Arc::clone(&stop);
+        let lp2 = Arc::clone(&last_poll);
+        let rec2 = Arc::clone(&reconcile);
+        let p2 = Arc::clone(&polls);
+        let handle = tokio::spawn(async move {
+            run_rest_poll_loop(
+                "acc-1",
+                Duration::from_millis(20),
+                &r2,
+                &w2,
+                &s2,
+                &lp2,
+                &rec2,
+                || true, // healthy WS: 30s cadence won't fire on its own
+                || {
+                    let lp = Arc::clone(&lp2);
+                    let p = Arc::clone(&p2);
+                    async move {
+                        *lp.lock().unwrap() = Some(Instant::now());
+                        p.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Wait for initial poll, then fire multiple wakes inside grace.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        wake.notify_one();
+
+        // Wait past the ~80ms remaining grace + 20ms min-gap.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "multiple wakes during grace must coalesce into exactly 1 post-grace poll"
+        );
+
+        // Stop must exit the loop promptly.
+        running.store(false, Ordering::SeqCst);
+        stop.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(200), handle)
+            .await
+            .expect("loop exits promptly on stop")
+            .expect("task clean");
+    }
 }
 
+
+/// Healthy private-WS periodic REST reconciliation cadence (30s):
+/// keeps live state verified without burning 10s rate-limit budgets, while
+/// degraded / disconnected WS keeps 1s (Lighter 1.05s) takeover cadence.
+pub(crate) const HEALTHY_REST_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Shared REST account poll loop across all 4 venues (D2 + P5 + C6):
+/// - Healthy private WS: reconcile every `HEALTHY_REST_POLL_INTERVAL` (30s).
+/// - Degraded / disconnected private WS: poll every `poll_interval` (1s; Lighter 1.05s)
+///   so positions are never blind during WS drops.
+/// - `wake_sync` during 5s post-fill grace: coalesce inside the loop by waiting
+///   `grace_remaining_ms` (interruptible by `stop`) instead of dropping the wake
+///   or spawning per-fill timers — turning N fills inside 5s into 1 authoritative REST sync.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
+    account_id: &str,
+    poll_interval: Duration,
+    running: &AtomicBool,
+    wake: &tokio::sync::Notify,
+    stop: &tokio::sync::Notify,
+    last_poll: &Mutex<Option<Instant>>,
+    reconcile: &crate::market::reconcile::ReconcileState,
+    ws_healthy: H,
+    mut poll_once: F,
+) where
+    H: Fn() -> bool,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    poll_once().await;
+    let mut tick = tokio::time::interval(poll_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    while running.load(Ordering::SeqCst) {
+        let woken = tokio::select! {
+            _ = tick.tick() => false,
+            _ = wake.notified() => true,
+            _ = stop.notified() => break,
+        };
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        let due = last_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed() >= HEALTHY_REST_POLL_INTERVAL)
+            .unwrap_or(true);
+        if !woken && ws_healthy() && !due {
+            continue;
+        }
+        if woken {
+            // C6: wait out any active post-fill grace window inside the loop
+            // (re-checking in case another fill extended the window) so N fills
+            // within 5s coalesce into 1 post-grace authoritative REST sync.
+            loop {
+                let grace_ms = reconcile.grace_remaining_ms(account_id);
+                if grace_ms <= 0 {
+                    break;
+                }
+                let sleep_dur = Duration::from_millis(grace_ms as u64 + 5);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = stop.notified() => return,
+                }
+                if !running.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            let wait = last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .and_then(|t| poll_interval.checked_sub(t.elapsed()));
+            if let Some(d) = wait {
+                tokio::select! {
+                    _ = tokio::time::sleep(d) => {}
+                    _ = stop.notified() => return,
+                }
+            }
+            // C6: drain any extra permit stored on `wake` while we waited out
+            // grace / min-gap so N fills during grace produce exactly 1 poll.
+            tokio::select! {
+                biased;
+                _ = wake.notified() => {}
+                _ = std::future::ready(()) => {}
+            }
+        }
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        poll_once().await;
+    }
+}
 
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
 /// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).

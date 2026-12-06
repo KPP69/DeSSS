@@ -69,6 +69,9 @@ export function summarizeAccounts(
         pnl: lv.pnlUsd,
       });
     } else {
+      if (prev.equity === 0 && lv.equityUsd > 0) {
+        prev.equity = lv.equityUsd;
+      }
       if (prev.available == null && lv.availableUsd != null) {
         prev.available = lv.availableUsd;
       }
@@ -283,7 +286,7 @@ export default function AccountPage() {
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中
                       </Button>
-                    ) : lv && lv.status === "connected" ? (
+                    ) : lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting") ? (
                       <Button
                         variant="ghost"
                         size="sm"

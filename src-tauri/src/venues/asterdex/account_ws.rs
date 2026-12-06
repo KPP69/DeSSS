@@ -31,20 +31,17 @@ const MAX_CONN_LIFETIME: Duration = Duration::from_secs(23 * 3600);
 pub(crate) const ASTER_DEGRADED_AFTER: Duration = Duration::from_secs(45);
 pub(crate) const ASTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(90);
 
-fn map_ws_order_status(status: &str, filled: f64) -> OrderStatus {
+pub(crate) fn map_ws_order_status(status: &str, _filled: f64) -> OrderStatus {
+    // H12: keep strict terminal parity with REST `asterdex/order.rs::map_order_status`.
+    // Partially-filled CANCELED/EXPIRED IOC orders are terminal, NEVER non-terminal `PartiallyFilled`.
     match status {
-        "NEW" => OrderStatus::Submitted,
+        "NEW" => OrderStatus::Open,
         "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
         "FILLED" => OrderStatus::Filled,
-        "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" => {
-            if filled > 0.0 {
-                OrderStatus::PartiallyFilled
-            } else {
-                OrderStatus::Canceled
-            }
-        }
+        "CANCELED" => OrderStatus::Canceled,
+        "EXPIRED" | "EXPIRED_IN_MATCH" => OrderStatus::Expired,
         "REJECTED" => OrderStatus::Rejected,
-        _ => OrderStatus::Pending,
+        _ => OrderStatus::Unresolved,
     }
 }
 
@@ -272,9 +269,8 @@ impl AsterdexAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             st.on_connect(Instant::now());
         }
-        // Pull fresh REST snapshot first, then mark WS live (AsterDEX user stream
-        // is event-driven and sends no frames while an account is idle).
-        self.poll_account().await;
+        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
+        self.poll_account_force().await;
         self.note_ws_frame();
         if attempt == 0 {
             self.log("info", format!("[私有 WS] {} 已连接", self.account_tag()));

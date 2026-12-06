@@ -131,13 +131,16 @@ pub(crate) fn update_auto_recording_pool_with_quality(
 
     let mut protected_warming = Vec::new();
     let mut kept_ready_hot = Vec::new();
+    let mut kept_ready_cold = Vec::new();
     for s in pool.drain(..) {
         let mins = progress.get(&s).copied().unwrap_or(0);
         let q = quality.get(&s).copied().unwrap_or(0.0);
         if (1..30).contains(&mins) {
             protected_warming.push(s);
-        } else if mins >= 30 && (q > 0.0 || top_window.contains(s.as_str())) {
+        } else if mins >= 30 && q > 0.0 {
             kept_ready_hot.push((s, q));
+        } else if mins >= 30 && top_window.contains(s.as_str()) {
+            kept_ready_cold.push(s);
         }
     }
     kept_ready_hot.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -145,6 +148,29 @@ pub(crate) fn update_auto_recording_pool_with_quality(
         .into_iter()
         .chain(kept_ready_hot.into_iter().map(|(s, _)| s))
     {
+        if pool.len() >= max_len {
+            break;
+        }
+        if !pool.contains(&s) {
+            pool.push(s);
+        }
+    }
+    // Prefer fresh/unqualified-free ranked symbols inside `top_window` before
+    // falling back to proven dead-water (`q <= 0`) ready symbols, so unqualified
+    // pairs rotate out for fresh top-window candidates without ever pulling a
+    // cold ready symbol outside `keep_window` into the pool (v5_props I6).
+    for s in ranked_bases.iter().take(keep_window) {
+        if pool.len() >= max_len {
+            break;
+        }
+        if kept_ready_cold.contains(s) {
+            continue;
+        }
+        if !pool.contains(s) {
+            pool.push(s.clone());
+        }
+    }
+    for s in kept_ready_cold {
         if pool.len() >= max_len {
             break;
         }
@@ -249,5 +275,25 @@ mod tests {
         quality.insert("PROFIT".into(), 180.0);
         update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 2);
         assert_eq!(pool[0], "PROFIT", "profitable ready symbol must rank first");
+    }
+
+    #[test]
+    fn unqualified_ready_symbol_rotates_out_for_unrecorded_candidate() {
+        let mut pool = vec!["SNDK".to_string(), "SOXL".to_string()];
+        let ranked: Vec<String> = vec![
+            "SNDK".into(),
+            "SOXL".into(),
+            "FRESH".into(),
+        ];
+        let mut progress = HashMap::new();
+        progress.insert("SNDK".into(), 60);
+        progress.insert("SOXL".into(), 60);
+        let mut quality = HashMap::new();
+        quality.insert("SNDK".into(), 0.0); // unqualified
+        quality.insert("SOXL".into(), 220.0); // qualified
+        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 2);
+        assert_eq!(pool[0], "SOXL");
+        assert!(pool.contains(&"FRESH".to_string()), "unqualified SNDK must yield slot to FRESH: {pool:?}");
+        assert!(!pool.contains(&"SNDK".to_string()));
     }
 }

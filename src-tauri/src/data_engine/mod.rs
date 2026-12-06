@@ -355,8 +355,9 @@ impl DataEngine {
             .collect()
     }
 
-    /// Wait until all queued `save_order_history` writes have landed in SQLite.
-    fn flush_order_history(&self) {
+    /// Wait until all queued `save_order_history` / `save_trade_fills` writes
+    /// have landed in SQLite (H3: also invoked on graceful `RunEvent::Exit`).
+    pub fn flush_order_history(&self) {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let sent = self
             .order_writer

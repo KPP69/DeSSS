@@ -141,6 +141,18 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto `spread` mode (default 10, clamped 1..=100).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
+
+    /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
+    /// (`auto_floor_bps` in Auto mode; 0.0 = disabled in Manual mode).
+    #[serde(skip)]
+    pub min_open_net_bps: f64,
+    /// Runtime-only realized opening spread (bps) for the currently held round, used
+    /// by the time-decayed closing profit guard.
+    #[serde(skip)]
+    pub open_entry_spread_bps: Option<f64>,
+    /// Runtime-only elapsed holding time (seconds) for the currently held round.
+    #[serde(skip)]
+    pub open_held_secs: f64,
 }
 
 impl SpreadParams {
@@ -170,6 +182,22 @@ impl SpreadParams {
             10
         } else {
             self.auto_pool_size.clamp(1, 100)
+        }
+    }
+
+    pub fn effective_leg_slippage_bps(&self) -> f64 {
+        if self.leg_slippage_bps.is_finite() && self.leg_slippage_bps > 0.0 {
+            self.leg_slippage_bps
+        } else {
+            default_leg_slippage_bps()
+        }
+    }
+
+    pub fn effective_hedge_slippage_bps(&self) -> f64 {
+        if self.hedge_slippage_bps.is_finite() && self.hedge_slippage_bps > 0.0 {
+            self.hedge_slippage_bps
+        } else {
+            default_hedge_slippage_bps()
         }
     }
 }
@@ -211,8 +239,12 @@ impl StrategyInstance {
             .as_deref()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                let s = self.leg_a.symbol.trim();
-                if s.is_empty() { None } else { Some(s) }
+                if self.mode == "auto" {
+                    None
+                } else {
+                    let s = self.leg_a.symbol.trim();
+                    if s.is_empty() { None } else { Some(s) }
+                }
             });
         let label = match sym {
             Some(s) => format!("{ex_a}/{ex_b} {s}"),
@@ -255,15 +287,12 @@ pub struct SaveStrategyResult {
 
 /// Runtime stats for one instance (memory only, restart resets).
 /// `last_skip` is the last round-skip reason, kept so the runner logs
-/// a skip only when the reason changes; it is never sent to the
-/// frontend. `profit_taken` marks that this pair already fired its
-/// profit target once; it resets when the pair goes flat.
+/// a skip only when the reason changes; it is never sent to the frontend.
 #[derive(Clone, Debug, Default)]
 pub struct StrategyStats {
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_skip: Option<String>,
-    pub profit_taken: bool,
     pub consecutive_failures: u32,
     pub status_phase: Option<String>,
     pub status_note: Option<String>,
@@ -785,14 +814,15 @@ pub fn list_strategy_views(
     orders: &OrderStore,
     stats: &StrategyStatsMap,
 ) -> Result<Vec<StrategyView>, String> {
-    let list = load_strategies(db)?;
-    let all_orders = orders.list();
+    // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
+    let list = runner::cached_strategies(db)?;
+    let counts = orders.counts_by_origin();
     let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
     Ok(list
         .into_iter()
         .map(|s| {
             let origin = format!("strategy:{}", s.id);
-            let orders_placed = all_orders.iter().filter(|o| o.origin == origin).count();
+            let orders_placed = counts.get(&origin).copied().unwrap_or(0);
             let st = stats.get(&s.id);
             StrategyView {
                 id: s.id.clone(),
@@ -1136,5 +1166,33 @@ mod tests {
         p.leverage_b = 0.0;
         assert!(validate_params(&p, "auto").is_ok());
         assert!(validate_params(&p, "manual").is_err());
+    }
+
+    #[test]
+    fn auto_display_tag_hides_stale_leg_symbol_when_flat() {
+        let inst = StrategyInstance {
+            id: "ec436f42-0000-0000-0000-000000000000".to_string(),
+            kind: "spread".to_string(),
+            mode: "auto".to_string(),
+            active_symbol: None,
+            leg_a: LegRef {
+                account_id: "a".to_string(),
+                exchange_id: "arcus".to_string(),
+                symbol: "ZEC-USD".to_string(),
+            },
+            leg_b: LegRef {
+                account_id: "b".to_string(),
+                exchange_id: "lighter".to_string(),
+                symbol: "ZEC".to_string(),
+            },
+            params: testkit::params(),
+            instant_params: None,
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+        let tag = inst.display_tag();
+        assert!(!tag.contains("ZEC"), "flat auto tag must not leak stale symbol: {tag}");
+        assert!(tag.contains("Arcus/Lighter"), "got {tag}");
     }
 }

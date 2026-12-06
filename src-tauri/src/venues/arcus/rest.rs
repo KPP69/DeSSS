@@ -172,7 +172,13 @@ impl ArcusAdapter {
         })
     }
     pub(crate) async fn poll_account(&self) {
-        if self.reconcile.in_grace(&self.account_id) {
+        self.poll_account_inner(false).await;
+    }
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+    async fn poll_account_inner(&self, force: bool) {
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
@@ -193,43 +199,21 @@ impl ArcusAdapter {
             }
         }
     }
-    fn rest_poll_due(&self) -> bool {
-        self.last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true)
-    }
-    /// REST poll loop: 60s reconciliation while private WS is healthy,
-    /// 10s fallback while degraded, immediate on `wake_sync`.
+    /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
+    /// degraded WS → 1s takeover, `wake_sync` coalesced across 5s post-fill grace.
     async fn rest_loop(&self) {
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-                _ = self.stop.notified() => break,
-            };
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if woken || !self.ws_healthy() || self.rest_poll_due() {
-                if woken {
-                    let wait = self
-                        .last_poll
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed()));
-                    if let Some(d) = wait {
-                        tokio::time::sleep(d).await;
-                    }
-                }
-                self.poll_account().await;
-            }
-        }
+        crate::venues::common::run_rest_poll_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            || self.poll_account(),
+        )
+        .await;
     }
 }
 
@@ -655,7 +639,7 @@ mod tests {
         let e = a.check_cool().unwrap_err();
         assert!(matches!(
             e,
-            VenueError::Rejected {
+            VenueError::RateLimited {
                 code: Some(429),
                 ..
             }

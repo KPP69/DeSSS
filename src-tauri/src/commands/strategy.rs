@@ -28,17 +28,27 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         catalog: state.catalog.clone(),
         bus: state.bus.clone(),
     };
-    for o in state.orders.list_open() {
-        if !o.origin.starts_with("strategy:") {
-            continue;
-        }
-        let cancel_ref = if o.order_id.is_empty() {
-            o.client_order_id.as_str()
-        } else {
-            o.order_id.as_str()
-        };
-        let _ = crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol).await;
-    }
+    // P6: cancel all open `strategy:*` orders concurrently (O(1*RTT) emergency stop).
+    let cancel_futs: Vec<_> = state
+        .orders
+        .list_open()
+        .into_iter()
+        .filter(|o| o.origin.starts_with("strategy:"))
+        .map(|o| {
+            let deps = deps.clone();
+            async move {
+                let cancel_ref = if o.order_id.is_empty() {
+                    o.client_order_id.as_str()
+                } else {
+                    o.order_id.as_str()
+                };
+                let _ =
+                    crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
+                        .await;
+            }
+        })
+        .collect();
+    futures_util::future::join_all(cancel_futs).await;
     state.bus.log(
         "warn",
         "策略",

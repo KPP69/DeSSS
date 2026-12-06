@@ -367,9 +367,10 @@ proptest! {
                     let s = sum_delta.get(oid).copied().unwrap_or(0.0);
                     prop_assert!((s - m).abs() < 1e-9, "sum={s} vs max={m}");
                 }
+                // H2: `note_snapshot` clears per-fill IDs (`seen_ids`), but MUST
+                // preserve `applied_cum_fills` (`max_cum`/`sum_delta`) so partial fills
+                // spanning a snapshot never double-count pre-snapshot volume!
                 seen_ids.clear();
-                max_cum.clear();
-                sum_delta.clear();
                 continue;
             }
             let oid = format!("oid-{ord_idx}");
@@ -543,5 +544,179 @@ proptest! {
         prop_assert_eq!(hash_before.as_ref(), hash_after.as_ref());
 
         let _ = std::fs::remove_dir_all(&paths.root);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch 1 P0 Regression Property Tests (C1, C2, C9)
+// ---------------------------------------------------------------------------
+fn arb_order_status() -> impl Strategy<Value = OrderStatus> {
+    prop_oneof![
+        Just(OrderStatus::Pending),
+        Just(OrderStatus::Submitted),
+        Just(OrderStatus::Open),
+        Just(OrderStatus::PartiallyFilled),
+        Just(OrderStatus::Filled),
+        Just(OrderStatus::Canceled),
+        Just(OrderStatus::Rejected),
+        Just(OrderStatus::Expired),
+        Just(OrderStatus::Failed),
+        Just(OrderStatus::Unresolved),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// C1: Full 10x10 `OrderInfo::transition` matrix.
+    /// `Submitted -> Expired` MUST succeed (IOC/reduce-only expiration), and
+    /// every terminal status MUST reject transitions to any different status.
+    #[test]
+    fn p21_order_status_transition_full_matrix(
+        from in arb_order_status(),
+        to in arb_order_status(),
+    ) {
+        let mut info = OrderInfo {
+            order_id: "oid-1".to_string(),
+            client_order_id: "0x01".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "ioc".to_string(),
+            status: from.clone(),
+            price: Some(90000.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "manual".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        let res = info.transition(to.clone(), 2000);
+        if from == to {
+            prop_assert!(res.is_ok());
+        } else if from.is_terminal() {
+            prop_assert!(res.is_err(), "terminal {from:?} must reject transition to {to:?}");
+            prop_assert_eq!(info.status, from);
+        } else if from == OrderStatus::Submitted && to == OrderStatus::Expired {
+            prop_assert!(res.is_ok(), "C1: Submitted -> Expired must be allowed");
+            prop_assert_eq!(info.status, OrderStatus::Expired);
+        } else if to == OrderStatus::Unresolved {
+            prop_assert!(res.is_ok());
+            prop_assert_eq!(info.status, OrderStatus::Unresolved);
+        }
+    }
+
+    /// C2: `SyncManager::apply_fill` must NEVER book an empty/invalid `side` as SELL;
+    /// `"buy"` adds +qty and `"sell"` adds -qty.
+    #[test]
+    fn p22_sync_apply_fill_rejects_empty_or_invalid_side(
+        qty in 0.01f64..100.0,
+        price in 1.0f64..100_000.0,
+        bad_side in prop_oneof![Just("".to_string()), Just("BUY".to_string()), Just("unknown".to_string()), "[a-z]{5,10}"],
+    ) {
+        prop_assume!(bad_side != "buy" && bad_side != "sell");
+        let sync = crate::market::sync::SyncManager::new();
+        sync.live_map().write().unwrap().insert(
+            "acc-1".to_string(),
+            AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10_000.0,
+                available_usd: Some(10_000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: vec![],
+                error: None,
+                source: "ws".to_string(),
+                degraded: false,
+                ts: 1000,
+            },
+        );
+        // Invalid/empty side must return None and leave positions untouched.
+        prop_assert!(sync.apply_fill("acc-1", "BTC", &bad_side, qty, price).is_none());
+        prop_assert!(sync.get_live("acc-1").unwrap().positions.is_empty());
+
+        // Valid BUY must create a LONG position, never SHORT.
+        let after_buy = sync.apply_fill("acc-1", "BTC", "buy", qty, price).unwrap();
+        prop_assert_eq!(after_buy.positions.len(), 1);
+        prop_assert_eq!(after_buy.positions[0].side.as_str(), "long");
+        prop_assert!((after_buy.positions[0].qty - qty).abs() < 1e-9);
+    }
+
+    /// C9: `clear_stream_state` (nonce gap / unsubscribe) and `clear_exchange_state`
+    /// (WS disconnect) immediately drop cached EventBus books AND primed timestamps,
+    /// and subsequent `touch_alive_all` frames from other symbols NEVER re-prime them.
+    #[test]
+    fn p23_ws_disconnect_and_nonce_gap_clear_book_and_primed(
+        sym_a in "[A-Z]{2,6}",
+        sym_b in "[A-Z]{2,6}",
+        bid in 10.0f64..1000.0,
+    ) {
+        prop_assume!(sym_a != sym_b);
+        let bus = EventBus::new(64);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let rt = RealtimeEngine::new(bus.clone(), catalog, None);
+        let key_a = ("lighter".to_string(), sym_a.clone());
+        let key_b = ("lighter".to_string(), sym_b.clone());
+        let mk_book = |sym: &str| OrderBook {
+            adapter_id: "lighter".to_string(),
+            symbol: sym.to_string(),
+            bids: vec![PriceLevel(bid, 5.0)],
+            asks: vec![PriceLevel(bid + 1.0, 5.0)],
+            ts: crate::core::util::now_ms(),
+        };
+        rt.inject_book(&key_a, mk_book(&sym_a));
+        rt.inject_book(&key_b, mk_book(&sym_b));
+        prop_assert!(bus.get_book("lighter", &sym_a).is_some());
+        prop_assert!(rt.last_update_at(&key_a).is_some());
+
+        // Single-symbol nonce gap / unsubscribe clears only sym_a.
+        rt.clear_stream_state(&key_a);
+        prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+        prop_assert!(rt.last_update_at(&key_a).is_none());
+        prop_assert!(bus.get_book("lighter", &sym_b).is_some());
+
+        // Active traffic on sym_b must NEVER re-prime sym_a.
+        let mut sub = HashSet::new();
+        sub.insert(sym_a.clone());
+        sub.insert(sym_b.clone());
+        rt.touch_alive_all("lighter", &sub);
+        prop_assert!(rt.last_update_at(&key_a).is_none());
+        prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+        prop_assert!(rt.last_update_at(&key_b).is_some());
+
+        // Full exchange WS disconnect clears sym_b too.
+        rt.clear_exchange_state("lighter");
+        prop_assert!(bus.get_book("lighter", &sym_b).is_none());
+        prop_assert!(rt.last_update_at(&key_b).is_none());
+    }
+
+    /// H15: `core::util::f64_from` ALWAYS returns a finite number, rejecting
+    /// `"NaN"`, `"-NaN"`, `"Infinity"`, `"-Infinity"`, `"inf"` as `0.0`.
+    #[test]
+    fn p24_f64_from_always_finite(
+        raw in prop_oneof![
+            Just(serde_json::json!("NaN")),
+            Just(serde_json::json!("-NaN")),
+            Just(serde_json::json!("Infinity")),
+            Just(serde_json::json!("-Infinity")),
+            Just(serde_json::json!("inf")),
+            Just(serde_json::json!("-inf")),
+            Just(serde_json::Value::Null),
+            (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v)),
+            (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v.to_string())),
+        ],
+    ) {
+        let out = crate::core::util::f64_from(&raw);
+        prop_assert!(out.is_finite(), "f64_from({raw:?}) returned non-finite {out}");
     }
 }
