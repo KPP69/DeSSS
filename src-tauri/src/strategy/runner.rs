@@ -678,6 +678,152 @@ async fn top_up_isolated_legs_after_open(
 
 const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 
+/// Compute the estimated one-way execution cost (`exec_cost_bps`) for a pair
+/// using its live book mid (falling back to catalog quote) and both legs' `tick_size`.
+fn pair_exec_cost_bps(
+    deps: &RunnerDeps,
+    ex_a: &str,
+    sym_a: &str,
+    ex_b: &str,
+    sym_b: &str,
+) -> f64 {
+    let tick_a = deps
+        .exec
+        .catalog
+        .get_exact(ex_a, sym_a)
+        .map(|r| r.tick_size)
+        .unwrap_or(0.0);
+    let tick_b = deps
+        .exec
+        .catalog
+        .get_exact(ex_b, sym_b)
+        .map(|r| r.tick_size)
+        .unwrap_or(0.0);
+    let mid_from_book = |ex: &str, sym: &str| -> Option<f64> {
+        let b = deps.exec.streams.latest(ex, sym)?;
+        let bid = b.bids.first().map(|l| l.0)?;
+        let ask = b.asks.first().map(|l| l.0)?;
+        if bid > 0.0 && ask > 0.0 {
+            Some((bid + ask) * 0.5)
+        } else {
+            None
+        }
+    };
+    let mid_a = mid_from_book(ex_a, sym_a)
+        .or_else(|| deps.exec.catalog.get_quote_px(ex_a, sym_a))
+        .unwrap_or(0.0);
+    let mid_b = mid_from_book(ex_b, sym_b)
+        .or_else(|| deps.exec.catalog.get_quote_px(ex_b, sym_b))
+        .unwrap_or(0.0);
+    premium::compute_auto_cost(tick_a, mid_a, tick_b, mid_b).1
+}
+
+/// Resolve `(open_entry_spread_bps, open_held_secs)` for an open position from
+/// `deps.open_rounds` (falling back to live position `entry_price` after restart).
+fn resolve_open_round_context(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    live_a: &crate::core::types::AccountLive,
+    live_b: &crate::core::types::AccountLive,
+    net_a: f64,
+    now: i64,
+) -> (Option<f64>, f64) {
+    let spread_from_prices = |px_a: f64, px_b: f64| -> Option<f64> {
+        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+            return None;
+        }
+        if net_a < 0.0 {
+            // Short A / Long B: entry captured A - B
+            Some((px_a / px_b - 1.0) * 10_000.0)
+        } else if net_a > 0.0 {
+            // Long A / Short B: entry captured B - A
+            Some((px_b / px_a - 1.0) * 10_000.0)
+        } else {
+            None
+        }
+    };
+    if let Ok(rounds) = deps.open_rounds.lock() {
+        if let Some(r) = rounds.get(&inst.id) {
+            if let Some(sp) = spread_from_prices(r.entry_px_a, r.entry_px_b) {
+                let held_secs = ((now - r.opened_at).max(0) as f64) / 1000.0;
+                return (Some(sp), held_secs);
+            }
+        }
+    }
+    let pos_a = live_a
+        .positions
+        .iter()
+        .find(|p| p.symbol == inst.leg_a.symbol)
+        .map(|p| p.entry_price)
+        .unwrap_or(0.0);
+    let pos_b = live_b
+        .positions
+        .iter()
+        .find(|p| p.symbol == inst.leg_b.symbol)
+        .map(|p| p.entry_price)
+        .unwrap_or(0.0);
+    (spread_from_prices(pos_a, pos_b), 0.0)
+}
+
+/// Data-driven thin-leg selection (zero exchange hardcoding): returns `true`
+/// when Leg A is thinner/wider and should be sent first in sequential IOC
+/// execution, `false` when Leg B should be sent first.
+pub(crate) fn pick_thin_leg_first(
+    book_a: &BookSnapshot,
+    book_b: &BookSnapshot,
+    side_a: &str,
+) -> bool {
+    let (levels_a, levels_b) = if side_a == "sell" {
+        (&book_a.bids, &book_b.asks)
+    } else {
+        (&book_a.asks, &book_b.bids)
+    };
+    let top3_usd = |levels: &[(f64, f64)]| -> f64 {
+        levels
+            .iter()
+            .take(3)
+            .map(|&(px, sz)| (px * sz).max(0.0))
+            .sum()
+    };
+    let spread_bps = |b: &BookSnapshot| -> f64 {
+        match (b.best_bid(), b.best_ask()) {
+            (Some(bid), Some(ask)) if bid > 0.0 && ask >= bid => {
+                (ask - bid) / ((bid + ask) * 0.5) * 10_000.0
+            }
+            _ => f64::INFINITY,
+        }
+    };
+    let depth_a = top3_usd(levels_a);
+    let depth_b = top3_usd(levels_b);
+    if depth_a < depth_b * 0.75 {
+        return true;
+    }
+    if depth_b < depth_a * 0.75 {
+        return false;
+    }
+    let sp_a = spread_bps(book_a);
+    let sp_b = spread_bps(book_b);
+    if sp_a > sp_b + 0.5 {
+        return true;
+    }
+    if sp_b > sp_a + 0.5 {
+        return false;
+    }
+    true
+}
+
+/// Classify expected IOC liquidity misses ("order could not immediately match")
+/// so thin-leg-first skips do NOT increment `consecutive_failures` and
+/// auto-disable the strategy.
+pub(crate) fn is_expected_ioc_no_match(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("could not immediately match")
+        || lower.contains("immediately match")
+        || lower.contains("ioc")
+        || err.contains("立即成交")
+        || err.contains("未成交")
+}
+
 /// Maintain the stable Top-5 auto-mode recording pool (cached for 15s to keep
 /// hot-path book ticks O(1) — I6), keep all Top-5 WS streams (plus an optional
 /// locked holding pair) subscribed, and sample 1m premium history for every
@@ -745,7 +891,16 @@ fn sync_auto_spread_pool_and_sample(
             let mins = premium::recent_minute_count(&deps.db, &pk, 24);
             progress_map.insert(cand.base_symbol.clone(), mins);
             if mins >= 30 {
-                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    &inst.leg_a.exchange_id,
+                    &cand.symbol_a,
+                    &inst.leg_b.exchange_id,
+                    &cand.symbol_b,
+                );
+                if let Some(prof) =
+                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+                {
                     quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
                 }
             }
@@ -904,13 +1059,29 @@ fn resolve_auto_instance(
                     now,
                 );
                 let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    &locked.leg_a.exchange_id,
+                    &locked.leg_a.symbol,
+                    &locked.leg_b.exchange_id,
+                    &locked.leg_b.symbol,
+                );
+                if let Some(prof) =
+                    premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+                {
                     locked.params.midline_bps = prof.midline_bps;
                     locked.params.upper_bps = prof.upper_bps;
                     locked.params.lower_bps = prof.lower_bps;
+                    locked.params.min_open_net_bps = prof.auto_floor_bps;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     locked.params.midline_bps = mid;
+                    locked.params.min_open_net_bps = exec_cost + 1.0;
                 }
+                let net_a = net_qty(&live_a, &locked.leg_a.symbol);
+                let (entry_sp, held_secs) =
+                    resolve_open_round_context(deps, &locked, &live_a, &live_b, net_a, now);
+                locked.params.open_entry_spread_bps = entry_sp;
+                locked.params.open_held_secs = held_secs;
             }
             set_status_note(
                 deps,
@@ -955,6 +1126,7 @@ fn resolve_auto_instance(
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
+            out.params.min_open_net_bps = prof.auto_floor_bps;
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;
@@ -977,11 +1149,25 @@ fn resolve_auto_instance(
                 inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
             );
             let prof = if inst.kind == "spread" {
-                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps)
+                let exec_cost = pair_exec_cost_bps(
+                    deps,
+                    &inst.leg_a.exchange_id,
+                    &existing.symbol_a,
+                    &inst.leg_b.exchange_id,
+                    &existing.symbol_b,
+                );
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
             } else {
                 None
             };
-            let locked = apply_candidate(inst, existing, prof);
+            let mut locked = apply_candidate(inst, existing, prof);
+            if inst.kind == "spread" {
+                let net_a = net_qty(live_a, &locked.leg_a.symbol);
+                let (entry_sp, held_secs) =
+                    resolve_open_round_context(deps, &locked, live_a, live_b, net_a, now);
+                locked.params.open_entry_spread_bps = entry_sp;
+                locked.params.open_held_secs = held_secs;
+            }
             let _ = update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -1051,6 +1237,7 @@ fn resolve_auto_instance(
             premium::RollingProfile,
         )> = None;
         let mut best_idle: Option<(f64, usize, StrategyInstance)> = None;
+        let mut ready_count: usize = 0;
 
         for (idx, cand) in pool.iter().enumerate() {
             if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
@@ -1069,9 +1256,24 @@ fn resolve_auto_instance(
                 symbol: cand.symbol_b.clone(),
             };
             let pk = premium::pair_key(&la, &lb);
-            let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) else {
+            let exec_cost = pair_exec_cost_bps(
+                deps,
+                &inst.leg_a.exchange_id,
+                &cand.symbol_a,
+                &inst.leg_b.exchange_id,
+                &cand.symbol_b,
+            );
+            let Some(prof) =
+                premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps, exec_cost)
+            else {
                 continue;
             };
+            ready_count += 1;
+            // Hard qualification gate: unqualified pairs are excluded from BOTH
+            // `best_exec` AND `best_idle` so they can never sneak into `run_instance`.
+            if !prof.qualified {
+                continue;
+            }
             let candidate_inst = apply_candidate(inst, cand, Some(prof));
             let idle_better = match &best_idle {
                 None => true,
@@ -1168,8 +1370,9 @@ fn resolve_auto_instance(
                 &inst.id,
                 sel.active_symbol.as_ref().map(|sym| {
                     format!(
-                        "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
+                        "自动执行：{sym}（净 {:.1}bps ≥ 底 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
                         detail.exec_net_bps,
+                        prof.auto_floor_bps,
                         prof.midline_bps,
                         prof.upper_bps,
                         prof.lower_bps,
@@ -1191,6 +1394,14 @@ fn resolve_auto_instance(
                 precomputed_spread: None,
                 precomputed_instant: None,
             });
+        }
+
+        if ready_count > 0 {
+            let note = format!("监控中（{ready_count} 个已录，0 个达标）");
+            set_status_phase(deps, &inst.id, "monitoring");
+            set_status_note(deps, &inst.id, Some(note));
+            log_auto_pool_ready(deps, inst, inst, pool.len(), now);
+            return None;
         }
 
         // Stable tie-breaking by pool order so equal-minute coins never flicker logs (N35).
@@ -1624,12 +1835,19 @@ async fn run_instance(
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.remove(&skey).unwrap_or_default()
         };
+        let mut eval_params = inst.params.clone();
+        if inst.mode != "auto" && !is_flat(net, spec_a.step_size) && eval_params.open_entry_spread_bps.is_none() {
+            let (entry_sp, held_secs) =
+                resolve_open_round_context(deps, inst, &live_a, &live_b, net, now);
+            eval_params.open_entry_spread_bps = entry_sp;
+            eval_params.open_held_secs = held_secs;
+        }
         let out = spread::evaluate(
             &snap_a,
             &snap_b,
             &spec_a,
             &spec_b,
-            &inst.params,
+            &eval_params,
             &mut state,
             net,
             now,
@@ -1723,11 +1941,177 @@ async fn run_instance(
             ),
         );
     }
-    // (c) both legs concurrently: closing orders send `reduce_only: true`.
-    let (ra, rb) = tokio::join!(
-        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
-        execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
-    );
+    // (c) Thin-leg-first sequential IOC execution (closing orders send `reduce_only: true`):
+    // send the shallower/wider leg first; if it does not fill, never send the thick leg
+    // (zero orphan exposure, zero rescue slippage, and expected IOC misses never trip
+    // `consecutive_failures`).
+    let a_first = pick_thin_leg_first(&snap_a, &snap_b, &ia.side);
+    let first_leg_label = if a_first { "A" } else { "B" };
+    let (ra, rb) = if a_first {
+        let first_res =
+            execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing))
+                .await;
+        match first_res {
+            Err(e) => {
+                if is_expected_ioc_no_match(&e) {
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "[跳过] 策略 {} 先发薄腿（A {}）未成交，未发厚腿（零敞口）：{e}",
+                            inst.display_tag(),
+                            inst.leg_a.symbol
+                        ),
+                    );
+                } else {
+                    let err_msg = format!("先发薄腿失败：A {e}");
+                    {
+                        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.entry(inst.id.clone()).or_default().last_error =
+                            Some(err_msg.clone());
+                    }
+                    log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
+                    record_strategy_outcome(deps, inst, false, &err_msg);
+                }
+                return;
+            }
+            Ok(info) if !info.status.is_terminal() => {
+                let st_a = info.status.label_zh();
+                set_status_phase(deps, &inst.id, "reconciling");
+                set_status_note(deps, &inst.id, Some(format!("对账中（先发A={st_a}）")));
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "[对账中] 策略 {} 先发薄腿非终态（A={st_a}），暂不发厚腿，立即主动对账确认",
+                        inst.display_tag()
+                    ),
+                );
+                let r_a = Ok(info);
+                let r_b: Result<crate::core::types::OrderInfo, String> =
+                    Err("未发送厚腿".to_string());
+                rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &r_a, &r_b)
+                    .await;
+                return;
+            }
+            Ok(info) if info.filled_quantity <= 0.0 => {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[跳过] 策略 {} 先发薄腿（A {}）0 成交（{}），未发厚腿（零敞口）",
+                        inst.display_tag(),
+                        inst.leg_a.symbol,
+                        info.status.label_zh()
+                    ),
+                );
+                return;
+            }
+            Ok(info) => {
+                let hedge_qty =
+                    spread::align_qty(info.filled_quantity, spec_a.step_size, spec_b.step_size);
+                let b_too_small = hedge_qty <= 0.0
+                    || (!is_closing
+                        && spec_b
+                            .min_notional
+                            .is_some_and(|m| hedge_qty * ib.price < m));
+                let second_res = if b_too_small {
+                    Err("先发薄腿部分成交量低于对冲腿最小名义价值，转孤腿平仓".to_string())
+                } else {
+                    let mut ib_adj = ib.clone();
+                    ib_adj.quantity = hedge_qty;
+                    execution::place_order(
+                        &deps.exec,
+                        to_exec_intent(&inst.leg_b, &ib_adj, &origin, is_closing),
+                    )
+                    .await
+                };
+                (Ok(info), second_res)
+            }
+        }
+    } else {
+        let first_res =
+            execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing))
+                .await;
+        match first_res {
+            Err(e) => {
+                if is_expected_ioc_no_match(&e) {
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "[跳过] 策略 {} 先发薄腿（B {}）未成交，未发厚腿（零敞口）：{e}",
+                            inst.display_tag(),
+                            inst.leg_b.symbol
+                        ),
+                    );
+                } else {
+                    let err_msg = format!("先发薄腿失败：B {e}");
+                    {
+                        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.entry(inst.id.clone()).or_default().last_error =
+                            Some(err_msg.clone());
+                    }
+                    log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
+                    record_strategy_outcome(deps, inst, false, &err_msg);
+                }
+                return;
+            }
+            Ok(info) if !info.status.is_terminal() => {
+                let st_b = info.status.label_zh();
+                set_status_phase(deps, &inst.id, "reconciling");
+                set_status_note(deps, &inst.id, Some(format!("对账中（先发B={st_b}）")));
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "[对账中] 策略 {} 先发薄腿非终态（B={st_b}），暂不发厚腿，立即主动对账确认",
+                        inst.display_tag()
+                    ),
+                );
+                let r_a: Result<crate::core::types::OrderInfo, String> =
+                    Err("未发送厚腿".to_string());
+                let r_b = Ok(info);
+                rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &r_a, &r_b)
+                    .await;
+                return;
+            }
+            Ok(info) if info.filled_quantity <= 0.0 => {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[跳过] 策略 {} 先发薄腿（B {}）0 成交（{}），未发厚腿（零敞口）",
+                        inst.display_tag(),
+                        inst.leg_b.symbol,
+                        info.status.label_zh()
+                    ),
+                );
+                return;
+            }
+            Ok(info) => {
+                let hedge_qty =
+                    spread::align_qty(info.filled_quantity, spec_a.step_size, spec_b.step_size);
+                let a_too_small = hedge_qty <= 0.0
+                    || (!is_closing
+                        && spec_a
+                            .min_notional
+                            .is_some_and(|m| hedge_qty * ia.price < m));
+                let second_res = if a_too_small {
+                    Err("先发薄腿部分成交量低于对冲腿最小名义价值，转孤腿平仓".to_string())
+                } else {
+                    let mut ia_adj = ia.clone();
+                    ia_adj.quantity = hedge_qty;
+                    execution::place_order(
+                        &deps.exec,
+                        to_exec_intent(&inst.leg_a, &ia_adj, &origin, is_closing),
+                    )
+                    .await
+                };
+                (second_res, Ok(info))
+            }
+        }
+    };
     for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
         if let Ok(info) = r {
             if matches!(
@@ -1800,15 +2184,23 @@ async fn run_instance(
             crate::core::util::short_id(k)
         })
         .unwrap_or_else(|_| "ERR".to_string());
+    let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+    let net_edge_l1 = if ia.side == "sell" {
+        prem - inst.params.midline_bps - fees_bps
+    } else {
+        prem + inst.params.midline_bps - fees_bps
+    };
     log(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中轴 {:.1} / 底 {:.1} / 先发 {first_leg_label} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
+            inst.params.midline_bps,
+            inst.params.min_open_net_bps,
         ),
     );
     // (d) first-order check concurrently on both legs (C3/P1): cancel any
@@ -3895,7 +4287,7 @@ mod tests {
                         "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                            premium_open, premium_high, premium_low, premium_close, premium_mean,
                            premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-                         VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 30)",
+                         VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 30)",
                         rusqlite::params![pk, ts],
                     )
                     .unwrap();
@@ -3996,5 +4388,45 @@ mod tests {
             resolved.precomputed_instant.is_some(),
             "must return precomputed instant signal directly"
         );
+    }
+
+    #[test]
+    fn pick_thin_leg_first_prefers_shallower_depth_and_wider_spread() {
+        let thin_a = BookSnapshot {
+            bids: vec![(100.0, 1.0)],
+            asks: vec![(100.1, 1.0)],
+            last_update_ms: 1000,
+        };
+        let deep_b = BookSnapshot {
+            bids: vec![(100.0, 20.0)],
+            asks: vec![(100.1, 20.0)],
+            last_update_ms: 1000,
+        };
+        assert!(pick_thin_leg_first(&thin_a, &deep_b, "sell"));
+        assert!(!pick_thin_leg_first(&deep_b, &thin_a, "sell"));
+
+        // Equal depth: wider own bid-ask spread goes first.
+        let tight = BookSnapshot {
+            bids: vec![(100.00, 10.0)],
+            asks: vec![(100.01, 10.0)],
+            last_update_ms: 1000,
+        };
+        let wide = BookSnapshot {
+            bids: vec![(99.90, 10.0)],
+            asks: vec![(100.10, 10.0)],
+            last_update_ms: 1000,
+        };
+        assert!(!pick_thin_leg_first(&tight, &wide, "buy"));
+        assert!(pick_thin_leg_first(&wide, &tight, "buy"));
+    }
+
+    #[test]
+    fn expected_ioc_no_match_is_classified_separately_from_transport_errors() {
+        assert!(is_expected_ioc_no_match(
+            "Order could not immediately match against any resting orders. asset=200017"
+        ));
+        assert!(is_expected_ioc_no_match("IOC 委托未成交"));
+        assert!(!is_expected_ioc_no_match("HTTP 502 bad gateway"));
+        assert!(!is_expected_ioc_no_match("invalid signature"));
     }
 }

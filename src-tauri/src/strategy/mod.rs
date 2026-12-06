@@ -141,6 +141,18 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto `spread` mode (default 10, clamped 1..=100).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
+
+    /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
+    /// (`auto_floor_bps` in Auto mode; 0.0 = disabled in Manual mode).
+    #[serde(skip)]
+    pub min_open_net_bps: f64,
+    /// Runtime-only realized opening spread (bps) for the currently held round, used
+    /// by the time-decayed closing profit guard.
+    #[serde(skip)]
+    pub open_entry_spread_bps: Option<f64>,
+    /// Runtime-only elapsed holding time (seconds) for the currently held round.
+    #[serde(skip)]
+    pub open_held_secs: f64,
 }
 
 impl SpreadParams {

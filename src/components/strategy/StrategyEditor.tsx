@@ -534,7 +534,7 @@ export default function StrategyEditor({
           ) : (
             <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于全成本保底线自动淘汰", "自动按 24h p90 计算", "info")
               ) : (
                 renderField(
                   "upperBps",
@@ -547,7 +547,7 @@ export default function StrategyEditor({
                 )
               )}
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于全成本保底线自动淘汰", "自动按 24h p90 计算", "info")
               ) : (
                 renderField(
                   "lowerBps",
@@ -584,7 +584,7 @@ export default function StrategyEditor({
               {renderField(
                 "legSlippageBps",
                 "开仓滑点",
-                "双腿 IOC 下单允许的最大滑点",
+                "开仓受预期净空间 35%/腿封顶，平仓用全额",
                 draft.params.legSlippageBps ?? "",
                 (v) => setParam("legSlippageBps", v),
                 "bps",

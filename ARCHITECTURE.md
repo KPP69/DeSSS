@@ -89,7 +89,7 @@ pub struct VenueCapabilities {
   - `mode = "manual"`：交易用户指定的 `leg_a` / `leg_b` 合约。
   - `mode = "auto"`：调用 `MarketCatalog::rank_common_symbols(exchange_a, exchange_b, kind)` 按 `normalize_base_symbol` 匹配双所共有品种、计算跨所价差 `spread_bps` 与有效最大杠杆 `min(max_leverage_a, max_leverage_b)`（杠杆填 `0`/`None` 时自动采用有效最大杠杆）。
   - **持仓锁币**：一旦在某品种开仓，`active_symbol` 锁定该品种直至双腿平仓归零，防止持仓期间切币。
-  - **24h 滚动窗口录制与内存环形缓存**：`spread` 自动模式按 `autoPoolSize`（默认 10，可配 1–100）自动固定候选品种的 WS 并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），仅当 `rolling_midline(..., 24, 30)` 满 **≥ 30 分钟** 有效样本后才允许开仓（不足时状态显示录制进度）。
+  - **24h 滚动窗口录制、全成本淘汰与薄腿优先执行**：`spread` 自动模式按 `autoPoolSize`（默认 10，可配 1–100）固定候选品种 WS 并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），满 **≥ 30 分钟** 后按单标的 `tick_bps` + 隐性滑点计算 `auto_floor_bps` 淘汰负期望标的，开仓按预期净空间 35%/腿封顶滑点，下单采用数据驱动的**薄腿优先串行 IOC**（薄腿未成零敞口跳过）与时间衰减平仓保本护栏。
 - **内置安全与孤腿平仓**：
   - **单策略连续失败停用（`strategy/runner.rs::record_strategy_outcome`）**：每策略独立配置 `max_consecutive_failures`（默认 3，0 为关闭），达阈值仅自动停用该策略，不影响其他策略。
   - **内置孤腿平仓（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan`）或持仓巡检发现单腿残留/同向双倍裸仓（`check_holding_orphan`，`net_a * net_b > 0`），按 **4 档滑点阶梯（`base → 2.5× → 5× → 150 bps`）** IOC 减仓平掉孤腿，杜绝裸露单边风险。
