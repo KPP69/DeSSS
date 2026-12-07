@@ -237,7 +237,7 @@ impl AsterdexAdapter {
             self.log(
                 "warn",
                 format!(
-                    "[私有WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
+                    "[私有 WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
                     self.account_tag(),
                     crate::core::util::sanitize_error(&reason),
                     crate::net::ws::format_delay(wait)
@@ -271,13 +271,23 @@ impl AsterdexAdapter {
         }
         // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
         self.poll_account_force().await;
+        if attempt > 0 && self.check_cool().is_ok() {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                self.sync.as_deref(),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
+        }
         self.note_ws_frame();
         if attempt == 0 {
             self.log("info", format!("[私有 WS] {} 已连接", self.account_tag()));
         } else {
             self.log(
                 "info",
-                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
+                format!("[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);

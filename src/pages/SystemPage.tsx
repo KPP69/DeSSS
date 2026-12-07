@@ -54,7 +54,7 @@ export default function SystemPage() {
       <div className={CARD}>
         <div className="text-base font-semibold text-ds-text-1 mb-1">外观主题</div>
         <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          深色（默认）/ 暖色，切换后立即生效并保存在本机。
+          深色（默认）/ 暖纸，切换后立即生效并保存在本机。
         </div>
         <ThemeSwitcher />
       </div>

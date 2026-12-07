@@ -113,9 +113,9 @@ pub struct AsterdexAdapter {
     /// Signer-scoped write lock shared across all accounts using the same
     /// agent private key so concurrent writes never race on nonce ordering (N30).
     pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Private account WS health state (45s degraded, 90s zombie with 25s Ping).
+    /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
     pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
-    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
     pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
     /// Shutdown signal for ws_loop + rest_loop.
     pub(crate) stop: Arc<tokio::sync::Notify>,

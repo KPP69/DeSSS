@@ -93,10 +93,10 @@ pub fn check_ready(
     }
 
     let Some(spec_a) = spec_for(exec, &inst.leg_a) else {
-        return ReadyResult::Skip("挂单腿品种不在目录中".to_string());
+        return ReadyResult::Skip("挂单腿标的不在目录中".to_string());
     };
     let Some(spec_b) = spec_for(exec, &inst.leg_b) else {
-        return ReadyResult::Skip("市价腿品种不在目录中".to_string());
+        return ReadyResult::Skip("市价腿标的不在目录中".to_string());
     };
 
     if has_inflight_order(exec, &inst.id) {

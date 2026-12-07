@@ -50,27 +50,23 @@ type StrategyListProps = {
 
 function phaseMeta(v: StrategyView): {
   label: string;
-  tone: "neutral" | "info" | "up" | "warn" | "down";
+  tone: "neutral" | "info" | "up" | "down";
+  sub: string | null;
 } {
-  if (!v.enabled) return { label: "已停用", tone: "neutral" };
-  switch (v.statusPhase) {
-    case "recording":
-      return { label: "录制中", tone: "info" };
-    case "monitoring":
-      return { label: "监控中", tone: "info" };
-    case "holding":
-      return { label: "持仓中", tone: "up" };
-    case "trading":
-      return { label: "交易中", tone: "up" };
-    case "reconciling":
-      return { label: "对账中", tone: "warn" };
-    case "paused":
-      return { label: "暂停", tone: "warn" };
-    case "rescuing":
-      return { label: "风控补平", tone: "down" };
-    default:
-      return { label: "运行中", tone: "info" };
+  if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
+  if (v.statusPhase === "rescuing" || v.statusPhase === "paused" || Boolean(v.lastError)) {
+    return {
+      label: "异常",
+      tone: "down",
+      sub: v.lastError || v.statusNote || null,
+    };
   }
+  if (v.statusPhase === "holding") {
+    return { label: "持仓中", tone: "up", sub: null };
+  }
+  const warmNote =
+    v.statusPhase === "recording" && v.statusNote?.startsWith("预热 ") ? v.statusNote : null;
+  return { label: "运行中", tone: "info", sub: warmNote };
 }
 
 export default function StrategyList({
@@ -117,7 +113,7 @@ export default function StrategyList({
         rows={instances.map((v) => {
           const pm = phaseMeta(v);
           const isAuto = v.mode === "auto";
-          const poolSize = v.params.autoPoolSize ?? 10;
+          const poolSize = v.params.autoPoolSize || 200;
           const symbolLabel = isAuto
             ? v.activeSymbol
               ? displaySymbol(v.activeSymbol)
@@ -134,13 +130,12 @@ export default function StrategyList({
             v.kind === "spread_instant" && v.instantParams
               ? `门槛 ${v.instantParams.enterBps} bps`
               : isAuto
-                ? "自动 24h 中轴 / p90 轨"
+                ? "自动 24h 中线 / p90"
                 : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
-          const subError = v.lastError;
-          const subNote = v.enabled ? v.statusNote : null;
           const dimCls = v.enabled ? "" : "opacity-60";
+          const canAnalyze = Boolean(v.legA.symbol && v.legB.symbol);
 
           return [
             <Switch
@@ -155,15 +150,17 @@ export default function StrategyList({
             />,
             <div key="st" className={`space-y-1 min-w-0 ${dimCls}`}>
               <Badge tone={pm.tone}>{pm.label}</Badge>
-              {subError ? (
-                <Tooltip content={subError}>
-                  <span className="block truncate text-xs text-ds-down">{subError}</span>
+              {pm.sub && (
+                <Tooltip content={pm.sub}>
+                  <span
+                    className={`block truncate text-xs ${
+                      pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
+                    }`}
+                  >
+                    {pm.sub}
+                  </span>
                 </Tooltip>
-              ) : subNote ? (
-                <Tooltip content={subNote}>
-                  <span className="block truncate text-xs text-ds-text-2">{subNote}</span>
-                </Tooltip>
-              ) : null}
+              )}
             </div>,
             <div key="legs" className={`space-y-1 min-w-0 ${dimCls}`}>
               {legRow("A", v.legA, names, accounts)}
@@ -184,7 +181,7 @@ export default function StrategyList({
                 >
                   {symbolLabel}
                 </span>
-                {v.recordOnly && <Badge tone="warn">试运行</Badge>}
+                {v.recordOnly && <Badge tone="warn">演练</Badge>}
               </div>
               <Tooltip content={fullParamText}>
                 <div className="truncate text-xs text-ds-text-2 num">
@@ -214,7 +211,7 @@ export default function StrategyList({
                   size="sm"
                   variant="ghost"
                   onClick={() => void onAnalyze(v)}
-                  disabled={analyzingId === v.id}
+                  disabled={analyzingId === v.id || !canAnalyze}
                 >
                   分析
                 </Button>

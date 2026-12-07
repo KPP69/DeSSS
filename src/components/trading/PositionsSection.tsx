@@ -5,9 +5,9 @@ import {
   ConfirmDialog,
   DataTable,
   Icon,
+  SplitPair,
   SymbolLabel,
   tdClsCompactLeft,
-  tdClsCompactRight,
   trCls,
 } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
@@ -25,7 +25,6 @@ import {
 
 const HEADERS = ["策略 / 交易所", "标的", "状态 / 方向", "数量", "价差 / 价格", "盈亏", "操作"];
 const COL_WIDTHS = ["15%", "13%", "14%", "13%", "20%", "12%", "13%"];
-const COL_ALIGNS = ["left", "left", "left", "right", "right", "right", "right"] as const;
 
 const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
@@ -139,7 +138,6 @@ export default function PositionsSection({
         headers={HEADERS}
         minWidth={820}
         colWidths={COL_WIDTHS}
-        colAligns={[...COL_ALIGNS]}
         emptyText="暂无真实持仓 — 连接账户后，交易所同步到的当前持仓会显示在这里。"
       >
         {groups.length === 0
@@ -177,9 +175,13 @@ export default function PositionsSection({
                   >
                     <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
                       <span className="inline-flex items-center gap-1.5">
-                        <span className="inline-block w-3 text-[10px] text-ds-accent select-none">
-                          {isCollapsed ? "▶" : "▼"}
-                        </span>
+                        <Icon
+                          name="chevron-down"
+                          size={12}
+                          className={`text-ds-accent shrink-0 transition-transform ${
+                            isCollapsed ? "-rotate-90" : ""
+                          }`}
+                        />
                         <span className="font-semibold text-ds-text-1">
                           {KIND_LABEL[strat.kind] ?? strat.kind}
                         </span>
@@ -198,15 +200,15 @@ export default function PositionsSection({
                         </Badge>
                       )}
                     </td>
-                    <td className={`${tdClsCompactRight} whitespace-nowrap`}>{qtySummary}</td>
-                    <td className={`${tdClsCompactRight} text-ds-text-2 whitespace-nowrap`}>
+                    <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>{qtySummary}</td>
+                    <td className={`${tdClsCompactLeft} num text-ds-text-2 whitespace-nowrap`}>
                       {spreadText}
                     </td>
-                    <td className={`${tdClsCompactRight} font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
+                    <td className={`${tdClsCompactLeft} num font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
                       {netPnlFmt.text}
                     </td>
                     <td
-                      className="text-right px-2.5 py-2 whitespace-nowrap"
+                      className="text-left px-2.5 py-2 whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <Button
@@ -297,40 +299,42 @@ export default function PositionsSection({
                           </Badge>
                           {hasProt && (
                             <span
-                              className="num text-[11px] text-ds-text-2 hover:text-ds-text-1"
+                              className="text-[11px] text-ds-text-2 hover:text-ds-text-1 cursor-pointer"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (act) onProtect(p);
                               }}
                               title="点击编辑止盈止损"
                             >
-                              <span className={prot.tp != null ? "text-ds-up" : "text-ds-text-3"}>
-                                {prot.tp != null ? fmtPrice(prot.tp) : "—"}
-                              </span>
-                              <span className="text-ds-text-3 mx-0.5">/</span>
-                              <span className={prot.sl != null ? "text-ds-down" : "text-ds-text-3"}>
-                                {prot.sl != null ? fmtPrice(prot.sl) : "—"}
-                              </span>
+                              <SplitPair
+                                left={prot.tp != null ? fmtPrice(prot.tp) : "—"}
+                                right={prot.sl != null ? fmtPrice(prot.sl) : "—"}
+                                leftClassName={prot.tp != null ? "text-ds-up" : "text-ds-text-3"}
+                                rightClassName={prot.sl != null ? "text-ds-down" : "text-ds-text-3"}
+                              />
                             </span>
                           )}
                         </span>
                       </td>
-                      <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
                         {fmtQty(Math.abs(p.qty))}
                       </td>
-                      <td className={`${tdClsCompactRight} whitespace-nowrap`}>
-                        <span className="text-ds-text-1">{fmtPrice(p.entryPrice)}</span>
-                        <span className="text-ds-text-3 mx-1">→</span>
-                        <span className="text-ds-text-2">{fmtPrice(p.markPrice)}</span>
+                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+                        <SplitPair
+                          left={fmtPrice(p.entryPrice)}
+                          right={fmtPrice(p.markPrice)}
+                          leftClassName="text-ds-text-1"
+                          rightClassName="text-ds-text-2"
+                        />
                       </td>
-                      <td className={`${tdClsCompactRight} whitespace-nowrap ${pnlFmt.cls}`}>
+                      <td className={`${tdClsCompactLeft} num whitespace-nowrap ${pnlFmt.cls}`}>
                         {pnlFmt.text}
                       </td>
                       <td
-                        className="text-right px-2.5 py-2 whitespace-nowrap"
+                        className="text-left px-2.5 py-2 whitespace-nowrap"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <span className="inline-flex items-center justify-end gap-1">
+                        <span className="inline-flex items-center justify-start gap-1">
                           <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
                             平仓
                           </Button>
@@ -450,8 +454,7 @@ export default function PositionsSection({
         message={
           pendingStrategyClose && (
             <div className="text-[13px]">
-              将停用策略「{KIND_LABEL[pendingStrategyClose.kind] ?? pendingStrategyClose.kind}」并按
-              IOC 仅减仓平掉其两腿全部持仓。
+              将按 IOC 仅减仓平掉策略「{KIND_LABEL[pendingStrategyClose.kind] ?? pendingStrategyClose.kind}」两腿全部持仓（不自动停用策略）。
             </div>
           )
         }

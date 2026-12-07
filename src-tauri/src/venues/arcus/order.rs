@@ -330,7 +330,7 @@ impl ArcusAdapter {
         .await
         .map_err(VenueError::transport)?;
         let row = parse_market_row(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：品种 {symbol} 未在 Arcus 上线"))
+            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
         })?;
         let row = Arc::new(row);
         self.markets
@@ -449,9 +449,9 @@ impl ArcusAdapter {
             };
             let market = self.market_row(&req.symbol).await?;
             let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
             let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
             let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
             let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
             let rounded = rounded_dec.to_f64().unwrap_or(0.0);
@@ -536,7 +536,7 @@ impl ArcusAdapter {
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
-            .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
         let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
         let rounded = rounded_dec.to_f64().unwrap_or(0.0);
@@ -642,7 +642,7 @@ impl ArcusAdapter {
     pub(crate) async fn cancel_order_arcus(&self, order_id: &str, symbol: &str) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少品种".to_string()));
+            return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }
         // Website orders on Arcus carry a UUID clientId alongside a 16-char hex
         // server orderId. When the store already knows the server orderId for a
@@ -709,7 +709,7 @@ impl ArcusAdapter {
     pub(crate) async fn set_leverage_arcus(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));

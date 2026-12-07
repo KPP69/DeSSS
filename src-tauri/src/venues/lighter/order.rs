@@ -275,7 +275,7 @@ impl LighterAdapter {
         }
         let v = self.get_json_read("/api/v1/orderBookDetails").await?;
         let row = parse_precision(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：品种 {symbol} 未在 Lighter 上线"))
+            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Lighter 上线"))
         })?;
         let row = Arc::new(row);
         self.precision
@@ -697,7 +697,7 @@ impl LighterAdapter {
     ) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少品种".to_string()));
+            return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }
         let cancel_index: i64 = if order_id.starts_with("0x") {
             match sign::cloid_to_client_order_index(order_id) {
@@ -764,7 +764,7 @@ impl LighterAdapter {
     pub(crate) async fn set_leverage_lighter(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));

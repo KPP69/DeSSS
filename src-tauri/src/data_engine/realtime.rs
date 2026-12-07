@@ -38,8 +38,7 @@ use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
 use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 
-/// Milliseconds without a frame after which a streamed book counts as
-/// stale (the Data page then shows the 2s REST values instead).
+/// Milliseconds without a frame after which a streamed book counts as stale (10s).
 pub const STREAM_STALE_MS: i64 = 10_000;
 
 /// One subscribed market: `(exchange_id, symbol)`.
@@ -739,7 +738,7 @@ impl RealtimeEngine {
                         "warn",
                         "行情",
                         format!(
-                            "[公共WS] {} [断线] {}，{} 后重连",
+                            "[公共 WS] {} [断线] {}，{} 后重连",
                             crate::core::util::exchange_label(&exchange_id),
                             crate::core::util::sanitize_error(&err),
                             crate::net::ws::format_delay(wait)

@@ -1,4 +1,4 @@
-//! Lighter / Lighter RH venue (PR-1.3 commit 1): one implementation,
+//! Lighter / RH Lighter venue (PR-1.3 commit 1): one implementation,
 //! two registry entries — mainnet (chain 304, USDC) and Robinhood
 //! Chain (chain 466324, USDG) differ only by the `LighterNetwork`
 //! parameter, never by a branch on the exchange id.
@@ -142,13 +142,13 @@ pub struct LighterAdapter {
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
-    /// Private account WS health state (45s degraded, 90s zombie with 25s Ping).
+    /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
     pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
     /// Outbound WS RPC hub for `jsonapi/sendtx`.
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
-    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
     pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
     /// Shutdown signal for ws_loop + rest_loop.
     pub(crate) stop: Arc<tokio::sync::Notify>,
@@ -316,7 +316,7 @@ impl Venue for LighterVenue {
     fn display_name(&self) -> &'static str {
         match self.network {
             LighterNetwork::Mainnet => "Lighter",
-            LighterNetwork::Robinhood => "Lighter RH",
+            LighterNetwork::Robinhood => "RH Lighter",
         }
     }
 
@@ -358,13 +358,13 @@ impl Venue for LighterVenue {
             return Err(match v {
                 NumberViolation::BelowMin | NumberViolation::AboveMax => {
                     if self.network == LighterNetwork::Robinhood {
-                        "Lighter RH API Key Index 须为 4–156 或 158–254".to_string()
+                        "RH Lighter API Key Index 须为 4–156 或 158–254".to_string()
                     } else {
                         "Lighter API Key Index 须在 4–254 之间".to_string()
                     }
                 }
                 NumberViolation::Forbidden => {
-                    "Lighter RH 的 API Key Index 157 已保留，不可用".to_string()
+                    "RH Lighter 的 API Key Index 157 已保留，不可用".to_string()
                 }
             });
         }

@@ -93,13 +93,13 @@ pub struct ArcusAdapter {
     /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
     /// writes never arrive out of order at Arcus.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
-    /// Private account WS health state (10s degraded, 60s zombie).
+    /// Private account WS health state (30s degraded, 50s disconnect).
     pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
     /// Outbound WS RPC hub for placeOrder / cancelOrder / setLeverage.
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
-    /// Last REST poll timestamp (for 60s healthy reconciliation cadence).
+    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
     pub(crate) last_poll: Mutex<Option<Instant>>,
     /// Shutdown signal for ws_loop + rest_loop.
     pub(crate) stop: Arc<tokio::sync::Notify>,

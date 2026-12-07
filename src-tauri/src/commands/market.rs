@@ -112,8 +112,7 @@ pub async fn refresh_market_catalog(
 /// endpoint per venue, merged memory-only (SQLite instruments and the
 /// "目录更新于" timestamp are untouched). Returns per-venue ok/rows/
 /// error. `force` (the refresh button) bypasses the 30s failure
-/// backoff; the Data page's 5s loop passes false. Unlike the catalog
-/// refresh this awaits the fetches (each capped at 5s, venues
+/// backoff. Unlike the catalog refresh this awaits the fetches (each capped at 10s, venues
 /// concurrent), so the caller knows the outcome; the page re-searches
 /// when `CatalogUpdated` arrives.
 #[tauri::command]

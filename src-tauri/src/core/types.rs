@@ -118,7 +118,7 @@ pub enum OrderStatus {
     PartiallyFilled,
     /// Fully filled.
     Filled,
-    /// Rejected by the exchange (or by the risk gateway before sending).
+    /// Rejected by the exchange (or by the execution engine before sending).
     Rejected,
     /// Cancelled by the user (or by the kill switch / dead man's switch).
     Canceled,
@@ -166,7 +166,7 @@ impl OrderStatus {
 /// Canonical order record (phase 5A §3, field names per the §3 spec).
 /// `Order` above is the thin wire shape the adapter trait and
 /// `AppEvent::OrderUpdate` carry; this is the record the order store,
-/// the risk gateway and the Trading page reason about. The two agree by
+/// the execution engine and the Trading page reason about. The two agree by
 /// construction (`Order::from_info`).
 ///
 /// `account_id` is not in the spec's wire shape but the order path
@@ -277,7 +277,9 @@ impl OrderInfo {
         };
         if !legal {
             return Err(format!(
-                "订单状态非法转移：{from:?} → {to:?}（订单 {0}）",
+                "订单状态非法转移：{} → {}（订单 {}）",
+                from.label_zh(),
+                to.label_zh(),
                 self.client_order_id
             ));
         }
@@ -300,8 +302,9 @@ impl OrderInfo {
     ) -> Result<(), String> {
         if self.status.is_terminal() {
             return Err(format!(
-                "订单 {} 已终结（{:?}），不能再记录成交",
-                self.client_order_id, self.status
+                "订单 {} 已终结（{}），不能再记录成交",
+                self.client_order_id,
+                self.status.label_zh()
             ));
         }
         if self.status == OrderStatus::Pending {
@@ -424,7 +427,7 @@ pub struct AccountLive {
     pub adapter_id: String,
     /// Underlying wallet behind this live state, when the funds are
     /// shared: the Hyperliquid master wallet address for HL/Entropy.
-    /// The 10s sampler counts each wallet once — both adapters
+    /// `SyncManager::total_equity` counts each wallet once — both adapters
     /// aggregate main + io + spot for the same wallet, so summing
     /// both would double the equity. `None` falls back to the
     /// account id (each account counted separately).
@@ -438,7 +441,7 @@ pub struct AccountLive {
     /// Free margin the venue reports. `None` means unknown — never a
     /// fake 0 (a venue that does not report it, or a snapshot that
     /// has not arrived yet). The strategy runner refuses to open when
-    /// it is `None`; the risk gateway skips its available-funds check.
+    /// it is `None`; the execution layer skips its available-funds check.
     pub available_usd: Option<f64>,
     /// Unrealised PnL, when the venue reports it. `None` means
     /// unknown — never a fake 0 (Lighter has no account-level
@@ -448,19 +451,27 @@ pub struct AccountLive {
     pub positions: Vec<LivePosition>,
     pub error: Option<String>,
     /// Where the numbers in this snapshot came from: "ws" (a private
-    /// account-WS frame) or "rest" (a REST poll). Phase 3.3: only the
-    /// Hyperliquid / Entropy adapters ever report "ws"; every other
-    /// venue is always "rest".
+    /// account-WS frame) or "rest" (a REST poll). All 6 venues support
+    /// private account WS and fall back to REST when degraded.
     #[serde(default = "default_source_rest")]
     pub source: String,
-    /// True while the account WS is down or silent (no frame for 10s):
-    /// the numbers are REST fallback, not live. Phase 3.3: the
-    /// strategy runner refuses to open new positions while degraded,
-    /// and the UI shows the fallback line. Always false for venues
-    /// without an account WS.
+    /// True while the account WS is down or silent (no frame for 30s):
+    /// the numbers are REST fallback, not live. The strategy runner
+    /// refuses to open new positions while degraded.
     #[serde(default)]
     pub degraded: bool,
     pub ts: i64,
+}
+
+/// One leg of a cross-venue pair: which account, on which exchange, which
+/// symbol. The two legs carry their own account ids — Hyperliquid
+/// main and Entropy are two account rows (same wallet).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegRef {
+    pub account_id: String,
+    pub exchange_id: String,
+    pub symbol: String,
 }
 
 fn default_source_rest() -> String {

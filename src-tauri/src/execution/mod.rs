@@ -1,10 +1,9 @@
 //! Execution engine (phase 5A §4): the only path from a trading
 //! intent to an adapter.
 //!
-//! Pipeline (spec §3 §4): 下单意图 → Risk Engine（允许/拒绝） →
-//! Execution Engine → Adapter. Nothing — no page, no command, no
-//! other module — calls an adapter's `place_order` / `cancel_order`
-//! directly; every write goes through here.
+//! Pipeline: 下单意图 → Execution Engine（内联硬安全不变量 + 精度对齐） → Adapter.
+//! Nothing — no page, no command, no other module — calls an adapter's
+//! `place_order` / `cancel_order` directly; every write goes through here.
 //!
 //! Rules the engine enforces:
 //! - Prices / quantities are aligned to the catalog tick / step in
@@ -185,7 +184,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         log(
             deps,
             "info",
-            format!("[REST] {} 品种目录尚未加载，正在按需拉取…", crate::core::util::exchange_label(&exchange_id)),
+            format!("[REST] {} 标的目录尚未加载，正在按需拉取…", crate::core::util::exchange_label(&exchange_id)),
         );
         deps.catalog.ensure_exchange_loaded(&exchange_id).await;
     }
@@ -201,7 +200,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 .search(query, std::slice::from_ref(&exchange_id))
                 .into_iter()
                 .find(|r| r.symbol.eq_ignore_ascii_case(query))
-                .ok_or_else(|| format!("{query} 不在 {exchange_id} 的品种目录中"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "{query} 不在 {} 的标的目录中",
+                        crate::core::util::exchange_label(&exchange_id)
+                    )
+                })?;
             (row.symbol, row.tick_size, row.step_size, row.min_notional)
         };
     let tick = tick_opt
@@ -260,7 +264,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     if !intent.reduce_only {
         if let Some(min) = min_notional {
             if aligned_price * aligned_qty < min {
-                return Err(format!("订单名义价值低于该品种最小值 ${min}", min = min));
+                return Err(format!("订单名义价值低于该标的最小值 ${min}", min = min));
             }
         }
     }
@@ -273,7 +277,10 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps.bus.account_tag_with_exchange(&intent.account_id, &exchange_id),
                 symbol,
                 if intent.side == "buy" { "买" } else { "卖" },
-                price_dec, aligned_price, qty_dec, aligned_qty
+                crate::core::util::fmt_num(price_dec.to_f64().unwrap_or(intent.price)),
+                crate::core::util::fmt_num(aligned_price.to_f64().unwrap_or(0.0)),
+                crate::core::util::fmt_num(qty_dec.to_f64().unwrap_or(intent.quantity)),
+                crate::core::util::fmt_num(aligned_qty.to_f64().unwrap_or(0.0)),
             ),
         );
     }
@@ -286,7 +293,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         aligned_price.to_f64().unwrap_or(0.0),
     ) {
         return Err(format!(
-            "存在未确认订单 {dup}（相同账户/品种/方向/数量/价格），请先查询或对账，禁止重复提交"
+            "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
+            crate::core::util::short_id(&dup)
         ));
     }
 
@@ -903,7 +911,7 @@ pub async fn flatten_leg_ladder(
             Ok(info) => {
                 if !info.status.is_terminal() {
                     return Err(format!(
-                        "孤腿补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                        "敞口补平第 {} bps 档返回{}（{}），停止加档等待对账",
                         slip_bps,
                         info.status.label_zh(),
                         crate::core::util::short_id(&info.client_order_id)
@@ -927,7 +935,8 @@ pub async fn flatten_leg_ladder(
         }
     }
     Err(format!(
-        "孤腿补平 4 档滑点后仍余 {remaining} 未成交（最近错误：{}）",
+        "敞口补平 4 档滑点后仍余 {} 未成交（最近错误：{}）",
+        crate::core::util::fmt_num(remaining),
         last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
     ))
 }
@@ -1158,9 +1167,8 @@ pub async fn sync_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<O
     .await
 }
 
-/// Live open orders from the store only (F7): the 10s background
-/// task owns the exchange sync, so this never touches the network.
-/// The page may lag the exchange by up to 10s.
+/// Live open orders from the in-memory `OrderStore` only: the unified
+/// `reconcile::run_account_reconcile_loop` owns exchange sync (20s healthy / ~5s degraded).
 pub async fn list_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<OrderInfo>, String> {
     Ok(deps
         .orders
@@ -1284,7 +1292,7 @@ mod tests {
     /// lowercase "btc" on purpose: the engine must normalize the symbol
     /// before matching, or the row is missed even when loaded. The order
     /// itself is expected to fail later in the pipeline — there is no
-    /// live account state here, so the risk gateway rejects it — but
+    /// live account state here, so the execution engine rejects it — but
     /// never with the catalog-missing error.
     #[tokio::test]
     async fn place_order_loads_cold_catalog_for_its_exchange() {
@@ -1350,7 +1358,7 @@ mod tests {
         if catalog.has_rows_for("hyperliquid") {
             // The catalog stage passed; the stored record carries the
             // normalized symbol even though the intent was lowercase.
-            assert!(!err.contains("品种目录"), "{err}");
+            assert!(!err.contains("标的目录"), "{err}");
             let records = deps.orders.list();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].symbol, "BTC");
@@ -2005,8 +2013,8 @@ mod tests {
         assert_eq!(store.get("0xddd").unwrap().status, OrderStatus::Open);
     }
 
-    /// F4: an Unresolved record older than 30s is re-queried on the
-    /// 10s sync; 5 consecutive `unknownOid` strikes turn it Failed
+    /// F4: an Unresolved record older than 3s is re-queried on the unified
+    /// reconcile loop; 5 consecutive `unknownOid` strikes turn it Failed
     /// (releasing the duplicate guard), a terminal answer updates
     /// it, and a fresh Unresolved record is never touched.
     #[tokio::test]

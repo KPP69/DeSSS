@@ -179,7 +179,7 @@ export function useStrategies() {
       parsed.autoPoolSize !== undefined &&
       (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
     ) {
-      errors.autoPoolSize = "自动录制池上限必须为 0–200 的整数（0 表示全量录制，上限 200）。";
+      errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
     }
 
     if (isInstant) {
@@ -187,13 +187,27 @@ export function useStrategies() {
         errors.enterBps = "进场门槛必须大于 0。";
       }
       if (parsedInstant.fillTimeoutMs !== undefined && parsedInstant.fillTimeoutMs <= 0) {
-        errors.fillTimeoutMs = "超时必须大于 0。";
+        errors.fillTimeoutMs = "成交超时必须大于 0。";
       }
-    } else if (
-      parsed.takeFraction !== undefined &&
-      (parsed.takeFraction <= 0 || parsed.takeFraction > 1)
-    ) {
-      errors.takeFraction = "吃深度比例必须在 (0, 1] 之间。";
+    } else {
+      if (!isAuto && parsed.upperBps !== undefined && parsed.upperBps <= 0) {
+        errors.upperBps = "上轨必须大于 0。";
+      }
+      if (!isAuto && parsed.lowerBps !== undefined && parsed.lowerBps <= 0) {
+        errors.lowerBps = "下轨必须大于 0。";
+      }
+      if (
+        parsed.takeFraction !== undefined &&
+        (parsed.takeFraction <= 0 || parsed.takeFraction > 1)
+      ) {
+        errors.takeFraction = "吃深度比例必须在 (0, 1] 之间。";
+      }
+      if (
+        parsed.inventoryFloorFrac !== undefined &&
+        (parsed.inventoryFloorFrac < 0 || parsed.inventoryFloorFrac > 1)
+      ) {
+        errors.inventoryFloorFrac = "偏移起点必须在 [0, 1] 之间。";
+      }
     }
 
     if (Object.keys(errors).length > 0) {

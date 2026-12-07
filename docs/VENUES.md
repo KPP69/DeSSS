@@ -12,12 +12,12 @@
 | `hyperliquid` | Hyperliquid | ✅ | ✅（市价/限价触发） | ✅ | ✅ | ❌ | 私有 WS + 统一对账 | 1h |
 | `entropy` | Entropy (`io`) | ✅ | ✅（市价/限价触发） | ✅ | ✅ | ✅ | 私有 WS + 统一对账 | 1h |
 | `lighter` | Lighter | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | ✅ | ❌ | 私有 WS + 统一对账 | 8h（已换算 1h） |
-| `lighter_robinhood` | Lighter RH | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | ✅ | ❌ | 私有 WS + 统一对账 | 8h（已换算 1h） |
+| `lighter_robinhood` | RH Lighter | ✅ | ✅（SL/TP 触发单） | ✅（`SignUpdateLeverage`） | ✅ | ❌ | 私有 WS + 统一对账 | 8h（已换算 1h） |
 | `asterdex` | AsterDEX | ✅ | ✅（V3 `STOP`/`TAKE_PROFIT`） | ✅ | ❌ | ❌ | 私有 WS + 统一对账 | 按合约元信息 |
 | `arcus` | Arcus | ✅ | ✅（`batchPlaceOrders op=4`） | ✅ | ✅ | ❌ | 私有 WS + 统一对账 | 1h |
 
 ### 统一通道与同步契约（第 1 层铁律）
-1. **传输层级**：由 `VenueCapabilities.ws_trading` 驱动写路径（Hyperliquid / Entropy / Lighter / Lighter RH / Arcus 支持私有 WS 写路径，AsterDEX 走 REST）；实时订单/成交/持仓推送 6 所全部接入私有 WS；主动查单与权威持仓全量同步统一走 REST。
+1. **传输层级**：由 `VenueCapabilities.ws_trading` 驱动写路径（Hyperliquid / Entropy / Lighter / RH Lighter / Arcus 支持私有 WS 写路径，AsterDEX 走 REST）；实时订单/成交/持仓推送 6 所全部接入私有 WS；主动查单与权威持仓全量同步统一走 REST。
 2. **心跳与连接保活（完全对齐交易所协议）**：
    - 公共行情 WS 与私有账户 WS 统一 **20s** 单一心跳：Hyperliquid / Entropy 发 JSON `{"method":"ping"}`；Lighter / Arcus / AsterDEX 发协议层 `Ping`（已彻底移除 Lighter 主动 JSON ping；Arcus 与 Lighter 仍被动回复服务端应用层 ping）。
    - 私有 WS **30s** 无帧标降级、**50s** 静默强制断线；公共 WS **45s** 读静默强制断线；退避重连统一 **`0.5s → 1s → 2s → 4s → 10s`**；任何入站帧（含 `pong`）刷新 `alive_ts`。
@@ -25,7 +25,7 @@
    - 私有 WS 健康时：**20s** 全量校对一次（余额/保证金 + 全部持仓 + 活跃挂单 + 未决单）。
    - 私有 WS 断线时：自动切换 **1s** REST 账户接管（Lighter 严格遵守 **1.05s** 串行门禁防 429），并每 **5 轮（约 5s）**同步一次挂单与未决单。
    - 私有 WS 重连（带 `force: true` 绕过宽限期）、下单/撤单/成交/持仓变更时：在循环内原生合并 5s 宽限期内的多次唤醒为期满后 1 次权威 REST 同步（不另起定时器，遵守各交易所最小安全间隔防 429）。
-4. **`NaN` 安全底线**：REST 超时、断连或 5xx 一律视为未知（`NaN`），绝不将持仓覆盖为 0，绝不将订单标为未成交；置 `degraded = true`，阻断策略开仓与孤腿平仓并按接管节奏自动重试；鉴权失败触发通道熔断。
+4. **`NaN` 安全底线**：REST 超时、断连或 5xx 一律视为未知（`NaN`），绝不将持仓覆盖为 0，绝不将订单标为未成交；置 `degraded = true`，阻断策略开仓与敞口补平并按接管节奏自动重试；鉴权失败触发通道熔断。
 
 ---
 
@@ -37,14 +37,14 @@
 - **隔离与健壮性**：
   - `account_ws` 的 `openOrders` / `orderUpdates` / `userFills` 全部按 `coin_matches_dex`（是否含 `io:` 前缀）严格隔离，同钱包双开零串台；
   - 私有 WS 20s 应用层 `{"method":"ping"}` + 30s 降级 / 50s 静默强制断线重连，收到 `pong` / `Message::Pong` 立即刷新 `alive_ts`（防僵尸连接与误降级）；
-  - 同钱包多账户常规轮询（`force = false`）共享 **3s** 单飞钱包快照（`WALLET_SNAP_CACHE`），`force = true` 重连基线与救腿权威查仓（`fetch_positions_rest`）强制穿透直查最新持仓；
+  - 同钱包多账户常规轮询（`force = false`）共享 **3s** 单飞钱包快照（`WALLET_SNAP_CACHE`），`force = true` 重连基线、成交唤醒与敞口补平权威查仓（`fetch_positions_rest`）强制穿透直查最新持仓；
   - REST 持仓具备闪 0 粘性保护（需连续 2 次空仓才清空非零快照）；
   - HTTP `400` → `Rejected`、`429` → `RateLimited`（不再误标 `UnknownOutcome`）；
   - 连接时异步执行 `extraAgents` `validUntil` 过期预检（过期或 24h 内到期输出告警）。
 
-### 2. Lighter & Lighter RH — `venues/lighter/`
+### 2. Lighter & RH Lighter — `venues/lighter/`
 - **端点与链 ID**：主网 `chainId: 304`；Robinhood 链 `chainId: 466324`。
-- **签名依赖**：Windows 需在程序同目录放置官方 `lighter-signer-windows-amd64.dll`（v1.0.13，启动加载前强制 `ring::digest::SHA256` 校验固定哈希）。
+- **签名依赖**：Windows 需在程序同目录放置官方 `lighter-signer-windows-amd64.dll`（`v1.0.12`，启动加载前强制 `ring::digest::SHA256` 校验固定哈希）。
 - **并发与防坑**：
   - 进程级 `GLOBAL_DLL` 互斥锁保护 `CreateClient` + `Sign*`（包括 `SignCreateOrder` / `SignCancelOrder` / `CreateAuthToken` / `SignUpdateLeverage`），自动检测 `(chain_id, account_index, api_key_index)` 切换，主网与 RH 同进程共存零互毁；
   - `write_lock` + 本地单调 `LAST_NONCES` 防止 mempool 滞后导致的 nonce 碰撞（遇 `invalid nonce` 自动重置）；REST 轮询与唤醒严格遵守 `1.05s` 最小间隔防 429；

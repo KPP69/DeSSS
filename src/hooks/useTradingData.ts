@@ -84,7 +84,7 @@ export const STATUS_LABEL: Record<string, string> = {
   open: "挂单中",
   partially_filled: "部分成交",
   filled: "已成交",
-  rejected: "被拒绝",
+  rejected: "已拒绝",
   canceled: "已撤销",
   expired: "已过期",
   failed: "失败",
@@ -182,10 +182,9 @@ export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook 
   return ask == null ? null : ask * (1 + 0.002);
 }
 
-/** The book counts as fresh for 5s — the same window the risk
- * gateway enforces backend-side. */
+/** The book counts as fresh for 10s — matching backend `BOOK_STALE_MS` (10_000 ms). */
 export function bookFresh(book: OrderBook | undefined): boolean {
-  return book != null && Date.now() - book.ts <= 5000;
+  return book != null && Date.now() - book.ts <= 10_000;
 }
 
 /** Validate the protect inputs against the position's mark price,
@@ -337,6 +336,7 @@ export function useTradingData() {
     for (const pass of [false, true]) {
       for (const v of list) {
         if (Boolean(v.enabled) !== pass) continue;
+        if (v.mode === "auto" && !v.activeSymbol) continue;
         if (v.legA.accountId && v.legA.symbol) {
           map.set(`${v.legA.accountId}:${v.legA.symbol}`, v);
         }
@@ -421,11 +421,7 @@ export function useTradingData() {
       const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
       if (info.error) {
         toast.error(`${summary}：${info.error}`);
-      } else if (info.status === "canceled") {
-        toast.success(`已撤销：${summary}`);
-      } else if (info.status === "filled") {
-        toast.success(`订单已成交：${summary}`);
-      } else {
+      } else if (info.status !== "canceled" && info.status !== "filled") {
         const st = STATUS_LABEL[info.status] ?? info.status;
         toast.error(`撤单未完成（当前${st}）：${summary}`);
       }

@@ -1,8 +1,8 @@
-/// One venue, one directory: the registry every exchange plugs into
-/// (v3 §1.1). Adding an exchange is one new directory + one line in
-/// [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
-/// PR-1.3 commit 1, AsterDEX / Arcus in commit 2. Dispatch is
-/// registry-only since PR-1.3 commit 3 (no match arms remain).
+//! One venue, one directory: the registry every exchange plugs into
+//! (v3 §1.1). Adding an exchange is one new directory + one line in
+//! [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
+//! PR-1.3 commit 1, AsterDEX / Arcus in commit 2. Dispatch is
+//! registry-only since PR-1.3 commit 3 (no match arms remain).
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -54,7 +54,7 @@ pub struct CredentialField {
     pub kind: CredentialKind,
     pub min: Option<i64>,
     pub max: Option<i64>,
-    /// Reserved values inside the range (Lighter RH: 157).
+    /// Reserved values inside the range (RH Lighter: 157).
     pub forbidden: &'static [i64],
     /// Short help the form shows under the field, if any.
     pub hint: Option<&'static str>,
@@ -98,15 +98,8 @@ pub fn check_number_bounds(value: i64, field: &CredentialField) -> Option<Number
     None
 }
 
-/// What `Venue::build` needs beyond the credential JSON: the account
-/// being connected and the shared runtime handles. Mirrors the
-/// arguments of `SyncManager::build_adapter` today, so the PR-1.2
-/// move is a re-route, not a redesign.
+/// Shared runtime handles passed to `Venue::build` when constructing an adapter.
 #[derive(Clone)]
-/// What a venue needs to build one adapter: the account id, the bus,
-/// the shared live map, the reconciliation state, and the order store
-/// (Phase 3.3: the Hyperliquid account WS applies orderUpdates /
-/// openOrders / userFills frames to the store; other venues ignore it).
 pub struct VenueCtx {
     pub account_id: String,
     pub bus: EventBus,
@@ -466,7 +459,7 @@ mod tests {
         // Spot checks on the values the form depends on.
         let rh = &schemas[3];
         assert_eq!(rh.id, "lighter_robinhood");
-        assert_eq!(rh.name, "Lighter RH");
+        assert_eq!(rh.name, "RH Lighter");
         let idx = rh.fields.iter().find(|f| f.key == "api_key_index").unwrap();
         assert_eq!(idx.kind, "number");
         assert_eq!(idx.min, Some(4));

@@ -1,7 +1,7 @@
 # DeSSS 量化策略引擎文档
 
 > 对应当前源码实现（`src-tauri/src/strategy/` + `src-tauri/src/execution/maker.rs`）。  
-> **核心铁律：每个策略完全独立（零跨策略共用前置门控、净敞口规则或救腿策略）**，确保修改任意一个策略绝不会影响其他策略。手动平仓与异常补平均**绝不自动停用策略**。
+> **核心铁律：每个策略完全独立（零跨策略共用前置门控、净敞口规则或敞口补平策略）**，确保修改任意一个策略绝不会影响其他策略。手动平仓与异常补平均**绝不自动停用策略**。
 
 ---
 
@@ -22,7 +22,7 @@
 - **净敞口检查与全场景闭环**：
   - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
   - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`[base, base+10, base+20, 80 bps]`，默认 `8 → 18 → 28 → 80 bps`）补平，不自动停用策略。
-  - 支持 8 态运行状态展示（`录制中` / `监控中` / `持仓中` / `对账中` / `补平中` / `冷却中` / `已暂停` / `已停用`），`录制中`/`监控中` 每 60 秒输出 1 次心跳。
+  - 前端状态列统一收敛为 **4 态**展示（`已停用` / `运行中`（预热未满 30m 附 `预热 X/30m`） / `持仓中` / `异常`），`录制中`/`监控中` 每 60 秒输出 1 次心跳。
 
 | 参数（`SpreadParams`） | 默认值 | 说明 |
 |---|---|---|
@@ -30,11 +30,11 @@
 | `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动统一杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)` |
 | `pairs` | `1` | 最大同时持仓组数 |
 | `autoPoolSize` | `200` | 自动模式标的录制池上限（`1..=200`，填 `0` 按 `200` 全量永久录制不驱逐） |
-| `midlineBps` | `0`（24h 自动） | 价差中轴（满 30 分钟自动滚动计算） |
+| `midlineBps` | `0`（24h 自动） | 价差中线（满 30 分钟自动滚动计算） |
 | `upperBps` / `lowerBps` | `10.0` / `10.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
-| `feeBpsA` / `feeBpsB` | `0` / `0` | A/B 腿 Taker 手续费（bps，兼容 `feeABps`/`feeBBps` 别名） |
+| `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
 | `inventoryScaleBps` / `inventoryFloorFrac` | `10.0` / `0.5` | 库存偏斜附加斜坡（仅加仓方向生效） |
 | `legSlippageBps` / `hedgeSlippageBps` | `8.0` / `8.0` | 开平仓与补平起始保护滑点（bps） |
 | `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
@@ -46,7 +46,7 @@
 ### 2. 策略 2：即时价差套利（`kind = "spread_instant"`，独立前置模块 `instant_engine.rs`）
 
 - **定位与标的模式**：
-  - A 腿为 Maker（`post_only` 挂单），B 腿为 Hedge（IOC 市价对冲），不等价差回归；支持手动指定标的或自动模式按 `autoPoolSize` 扫描净价差最高且深度/保证金充足的标的（持仓期间锁定标的直至平清）。
+  - A 腿为 Maker（`post_only` 挂单），B 腿为 Hedge（IOC 市价对冲），不等价差回归；支持手动指定标的或自动模式按 `autoPoolSize`（上限 `200`）扫描净价差最高且深度/保证金充足的标的（自动与手动开仓路径均校验实时盘口 `price_deviation_bps <= max_price_diff_bps`，持仓期间锁定标的直至平清）。
 - **前置校验（独立维护）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`，含 `execution/maker.rs` 同步统一为 10 秒），无 1.5 秒盘口时间差、无策略层 5 秒持仓陈旧拦截；双账户已连接、`!degraded` 且 `ts > 0`（已完成首轮权威同步）。
 - **信号与执行闭环**：
@@ -61,7 +61,7 @@
 | `marginPerLegUsd` / `leverage` / `pairs` | 必填 | 统一推导单笔量 `sizeBase` 与最大仓位 `maxPositionBase` |
 | `enterBps` | `10.0` | 默认入场/平仓净价差门槛（bps） |
 | `longThresholdBps` / `shortThresholdBps` | 留空用 `enterBps` | 开多 / 开空独立门槛 |
-| `feeMakerBps` / `feeTakerBps` | `3.0` / `3.0` | Maker / Taker 费率（bps） |
+| `feeMakerBps` / `feeTakerBps` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
 | `fillTimeoutMs` | `1500` | Maker 挂单等待超时（ms） |
 | `slippageBps` / `hedgeSlippageBps` | `50.0` / `20.0` | 挂单与对冲腿保护滑点（bps） |
 | `cooldownSec` | `0.0` | 每轮完成后冷却秒数 |

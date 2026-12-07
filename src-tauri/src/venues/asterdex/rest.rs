@@ -427,9 +427,6 @@ impl AsterdexAdapter {
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
         self.fetch_account_state_v3().await
     }
-    pub(crate) async fn poll_account(&self) {
-        self.poll_account_inner(false).await;
-    }
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
     }
@@ -446,6 +443,7 @@ impl AsterdexAdapter {
             Ok(snap) => {
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.orders.note_snapshot(&self.account_id, started);
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
@@ -467,7 +465,7 @@ impl AsterdexAdapter {
             &self.last_poll,
             &self.reconcile,
             || self.ws_healthy(),
-            || self.poll_account(),
+            |force| self.poll_account_inner(force),
             || async {
                 if self.check_cool().is_err() {
                     return;

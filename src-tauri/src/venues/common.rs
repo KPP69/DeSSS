@@ -448,7 +448,7 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
     last_poll: &Mutex<Option<Instant>>,
     reconcile: &crate::market::reconcile::ReconcileState,
     ws_healthy: H,
-    poll_once: F,
+    mut poll_once: F,
 ) where
     H: Fn() -> bool,
     F: FnMut() -> Fut,
@@ -463,7 +463,7 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
         last_poll,
         reconcile,
         ws_healthy,
-        poll_once,
+        |_force| poll_once(),
         || async {},
     )
     .await;

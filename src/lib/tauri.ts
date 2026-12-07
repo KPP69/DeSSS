@@ -31,7 +31,7 @@ const FIELD_NAMES: Record<string, string> = {
   clientOrderId: "客户端订单号",
   orderType: "订单类型",
   exchangeId: "交易所",
-  symbol: "交易对",
+  symbol: "标的",
   quantity: "数量",
   price: "价格",
   side: "方向",

@@ -6,14 +6,6 @@ const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
 const ROW_ESTIMATE = 36;
 
-export type ColAlign = "left" | "right" | "center";
-
-const ALIGN_CLS: Record<ColAlign, string> = {
-  left: "text-left",
-  right: "text-right",
-  center: "text-center",
-};
-
 function tagGroup(node: React.ReactNode, i: number): React.ReactNode {
   if (!React.isValidElement(node)) return node;
   const el = node as React.ReactElement<Record<string, unknown>>;
@@ -42,7 +34,6 @@ export default function DataTable({
   minWidth = 680,
   children,
   colWidths,
-  colAligns,
   onRowClick,
   onRowKeyDown,
 }: {
@@ -52,7 +43,6 @@ export default function DataTable({
   minWidth?: number;
   children?: React.ReactNode;
   colWidths?: (number | string)[];
-  colAligns?: ColAlign[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
@@ -85,8 +75,6 @@ export default function DataTable({
       : computeWindow(count, heightAt, scrollTop, viewportH, OVERSCAN)
     : null;
 
-  const alignCls = (idx: number) => ALIGN_CLS[colAligns?.[idx] ?? "left"];
-
   const renderedGroups: React.ReactNode[] = isRowsPath
     ? (win ? rows.slice(win.start, win.end) : rows).map((cells, k) => {
         const absIndex = win ? win.start + k : k;
@@ -105,7 +93,7 @@ export default function DataTable({
             {cells.map((cell, j) => (
               <td
                 key={j}
-                className={`${alignCls(j)} px-2.5 py-2 text-[13px] text-ds-text-1 overflow-hidden`}
+                className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 overflow-hidden"
               >
                 {cell}
               </td>
@@ -183,7 +171,7 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`${alignCls(i)} font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
+                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
                   virtualized ? "sticky top-0 bg-ds-panel-2 z-ds-sticky" : ""
                 }`}
               >
@@ -220,5 +208,4 @@ export default function DataTable({
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
 export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactRight = "num text-right px-2.5 py-2 text-[13px] text-ds-text-1";
 export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

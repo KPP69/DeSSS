@@ -64,15 +64,19 @@ export default function Sidebar() {
             {appInfo ? `${appInfo.name} v${appInfo.version}` : "DeSSS"}
           </div>
         </div>
-        <button
-          type="button"
+        <Button
+          size="sm"
+          variant="secondary"
           onClick={() => setTheme(nextTheme)}
           title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
           aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
-          className="shrink-0 px-2 py-1 rounded-ds-xs border border-ds-line bg-ds-panel-2 text-[11px] text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover transition-colors ds-focus-ring"
+          className="shrink-0 !h-6 !px-2 !text-[11px]"
         >
-          {theme === "dark" ? "深色 ⇄" : "暖纸 ⇄"}
-        </button>
+          <span className="inline-flex items-center gap-1">
+            <span>{theme === "dark" ? "深色" : "暖纸"}</span>
+            <Icon name="refresh" size={12} className="text-ds-text-3" />
+          </span>
+        </Button>
       </div>
     </aside>
   );

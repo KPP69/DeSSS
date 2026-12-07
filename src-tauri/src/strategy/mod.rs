@@ -36,16 +36,7 @@ pub mod instant_engine;
 pub mod spread;
 pub mod spread_engine;
 
-/// One leg of a spread: which account, on which exchange, which
-/// symbol. The two legs carry their own account ids — Hyperliquid
-/// main and Entropy are two account rows (same wallet).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LegRef {
-    pub account_id: String,
-    pub exchange_id: String,
-    pub symbol: String,
-}
+pub use crate::core::types::LegRef;
 
 fn default_max_failures() -> u32 {
     3
@@ -128,7 +119,7 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 50).
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 8.0).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.
@@ -383,48 +374,50 @@ fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), St
 
 fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     for (v, name) in [
-        (p.midline_bps, "midline_bps"),
-        (p.upper_bps, "upper_bps"),
-        (p.lower_bps, "lower_bps"),
-        (p.persist_sec, "persist_sec"),
-        (p.take_fraction, "take_fraction"),
-        (p.max_notional_usd, "max_notional_usd"),
-        (p.fee_bps_a, "fee_bps_a"),
-        (p.fee_bps_b, "fee_bps_b"),
-
-        (p.margin_per_leg_usd, "margin_per_leg_usd"),
-        (p.leverage_a, "leverage_a"),
-        (p.leverage_b, "leverage_b"),
-        (p.pairs, "pairs"),
-
-        (p.inventory_scale_bps, "inventory_scale_bps"),
-        (p.inventory_floor_frac, "inventory_floor_frac"),
-        (p.leg_slippage_bps, "leg_slippage_bps"),
-        (p.hedge_slippage_bps, "hedge_slippage_bps"),
-        (p.cooldown_sec, "cooldown_sec"),
+        (p.midline_bps, "中线"),
+        (p.upper_bps, "上轨"),
+        (p.lower_bps, "下轨"),
+        (p.persist_sec, "持续秒数"),
+        (p.take_fraction, "吃深度比例"),
+        (p.max_notional_usd, "最大名义额"),
+        (p.fee_bps_a, "A 腿费率"),
+        (p.fee_bps_b, "B 腿费率"),
+        (p.margin_per_leg_usd, "每腿保证金"),
+        (p.leverage_a, "A 腿杠杆"),
+        (p.leverage_b, "B 腿杠杆"),
+        (p.pairs, "配对"),
+        (p.inventory_scale_bps, "库存偏移"),
+        (p.inventory_floor_frac, "偏移起点"),
+        (p.leg_slippage_bps, "滑点保护"),
+        (p.hedge_slippage_bps, "补平滑点"),
+        (p.cooldown_sec, "冷却时间"),
+        (p.max_price_diff_bps, "最大价差保护"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
         }
     }
-    for (opt, name) in [(p.fee_a_bps, "fee_a_bps"), (p.fee_b_bps, "fee_b_bps")] {
+    for (opt, name) in [(p.fee_a_bps, "A 腿费率"), (p.fee_b_bps, "B 腿费率")] {
         if let Some(v) = opt {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{name} 必须为非负有限数值"));
             }
         }
     }
+    if p.max_price_diff_bps < 0.0 {
+        return Err("最大价差保护不能小于 0".to_string());
+    }
     if mode != "auto" && p.upper_bps <= 0.0 {
-        return Err("upper_bps 必须大于 0".to_string());
+        return Err("上轨必须大于 0".to_string());
     }
     if mode != "auto" && p.lower_bps <= 0.0 {
-        return Err("lower_bps 必须大于 0".to_string());
+        return Err("下轨必须大于 0".to_string());
     }
     if p.persist_sec < 0.0 {
-        return Err("persist_sec 不能小于 0".to_string());
+        return Err("持续秒数不能小于 0".to_string());
     }
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
-        return Err("take_fraction 必须在 (0, 1] 之间".to_string());
+        return Err("吃深度比例必须在 (0, 1] 之间".to_string());
     }
     // max_notional_usd is legacy (migration source only); the live
     // cap is margin * leverage, so it is no longer required > 0.
@@ -432,7 +425,7 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         return Err("费率不能小于 0".to_string());
     }
     if p.margin_per_leg_usd <= 0.0 {
-        return Err("保证金必须大于 0".to_string());
+        return Err("每腿保证金必须大于 0".to_string());
     }
     // N31: Auto mode always normalizes leverage to 0 (min of both venues' max leverage).
     if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
@@ -442,39 +435,39 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         return Err("配对必须大于等于 1".to_string());
     }
     if p.inventory_scale_bps < 0.0 {
-        return Err("inventory_scale_bps 不能小于 0".to_string());
+        return Err("库存偏移不能小于 0".to_string());
     }
     if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
-        return Err("inventory_floor_frac 必须在 [0, 1] 之间".to_string());
+        return Err("偏移起点必须在 [0, 1] 之间".to_string());
     }
     if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
-        return Err("滑点保护 bps 不能小于 0".to_string());
+        return Err("滑点保护不能小于 0".to_string());
     }
     if p.cooldown_sec < 0.0 {
-        return Err("cooldown_sec 不能小于 0".to_string());
+        return Err("冷却时间不能小于 0".to_string());
     }
     Ok(())
 }
 
 fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
     for (v, name) in [
-        (p.size_base, "size_base"),
-        (p.max_position_base, "max_position_base"),
-        (p.enter_bps, "enter_bps"),
-        (p.fee_maker_bps, "fee_maker_bps"),
-        (p.fee_taker_bps, "fee_taker_bps"),
-        (p.fill_timeout_ms, "fill_timeout_ms"),
-        (p.slippage_bps, "slippage_bps"),
-        (p.cooldown_sec, "cooldown_sec"),
-        (p.hedge_slippage_bps, "hedge_slippage_bps"),
+        (p.size_base, "单笔数量"),
+        (p.max_position_base, "最大仓位"),
+        (p.enter_bps, "进场门槛"),
+        (p.fee_maker_bps, "Maker 费率"),
+        (p.fee_taker_bps, "Taker 费率"),
+        (p.fill_timeout_ms, "成交超时"),
+        (p.slippage_bps, "滑点保护"),
+        (p.cooldown_sec, "冷却时间"),
+        (p.hedge_slippage_bps, "补平滑点"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
         }
     }
     for (opt, name) in [
-        (p.long_threshold_bps, "long_threshold_bps"),
-        (p.short_threshold_bps, "short_threshold_bps"),
+        (p.long_threshold_bps, "做多阈值"),
+        (p.short_threshold_bps, "做空阈值"),
     ] {
         if let Some(v) = opt {
             if !v.is_finite() || v < 0.0 {
@@ -483,25 +476,25 @@ fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
         }
     }
     if p.cooldown_sec < 0.0 || p.hedge_slippage_bps < 0.0 {
-        return Err("cooldown_sec 与 hedge_slippage_bps 不能小于 0".to_string());
+        return Err("冷却时间与补平滑点不能小于 0".to_string());
     }
     if p.size_base < 0.0 {
-        return Err("size_base 不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
+        return Err("单笔数量不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
     }
     if p.max_position_base < 0.0 {
-        return Err("max_position_base 不能小于 0（0 表示按配对数自动计算）".to_string());
+        return Err("最大仓位不能小于 0（0 表示按配对数自动计算）".to_string());
     }
     if p.enter_bps <= 0.0 {
-        return Err("enter_bps 必须大于 0".to_string());
+        return Err("进场门槛必须大于 0".to_string());
     }
     if p.fee_maker_bps < 0.0 || p.fee_taker_bps < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
     if p.fill_timeout_ms <= 0.0 {
-        return Err("fill_timeout_ms 必须大于 0".to_string());
+        return Err("成交超时必须大于 0".to_string());
     }
     if p.slippage_bps < 0.0 {
-        return Err("slippage_bps 不能小于 0".to_string());
+        return Err("滑点保护不能小于 0".to_string());
     }
     Ok(())
 }

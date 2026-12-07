@@ -307,10 +307,6 @@ impl LighterAdapter {
         (equity, available, pnl_known.then_some(pnl_sum), positions)
     }
 
-    pub(crate) async fn poll_account(&self) {
-        self.poll_account_inner(false).await;
-    }
-
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
     }
@@ -350,6 +346,7 @@ impl LighterAdapter {
                     *cur = snap;
                 }
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.orders.note_snapshot(&self.account_id, started);
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
@@ -360,7 +357,7 @@ impl LighterAdapter {
         }
     }
 
-    /// Unified REST poll loop (D2 + P5 + C6): healthy WS → 30s reconciliation,
+    /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s reconciliation,
     /// degraded WS → 1.05s takeover (rate-limit safe), `wake_sync` coalesced across 5s grace.
     async fn rest_loop(&self) {
         if !self.has_market_mapping() {
@@ -380,7 +377,7 @@ impl LighterAdapter {
             &self.last_poll,
             &self.reconcile,
             || self.ws_healthy(),
-            || async {
+            |force| async move {
                 if !self.has_market_mapping() {
                     if let Err(e) = self.fetch_markets().await {
                         self.log(
@@ -389,7 +386,7 @@ impl LighterAdapter {
                         );
                     }
                 }
-                self.poll_account().await;
+                self.poll_account_inner(force).await;
             },
             || async {
                 if self.check_cool().is_err() {

@@ -216,10 +216,7 @@ pub fn update_account(
     // Exchange lock, enforced on the server side: the requested exchange
     // must match what is already stored, no matter what the caller sends.
     if exchange_id != existing.exchange_id {
-        return Err(
-            "the exchange of an existing account cannot be changed; delete the account and create a new one to switch exchanges"
-                .to_string(),
-        );
+        return Err("已有账户不支持修改交易所，请删除后重新添加".to_string());
     }
     let label = validate_label(label)?;
     let maker_fee_pct =
@@ -362,7 +359,7 @@ mod tests {
         let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
             .expect_err("must reject exchange change");
-        assert!(err.contains("cannot be changed"));
+        assert!(err.contains("不支持修改交易所"));
         // And the stored row is untouched.
         let row = db.get_account(&view.id).unwrap().unwrap();
         assert_eq!(row.exchange_id, "hyperliquid");
