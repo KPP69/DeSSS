@@ -297,8 +297,8 @@ struct MinuteAgg {
     last_sample_sec: i64,
 }
 
-/// Per-pair minute aggregator. `sample` is called by the runner
-/// every 200ms round; it records at most once per second per pair.
+/// Per-pair minute aggregator. `sample` is called on each event-driven
+/// strategy tick; it records at most once per second per pair.
 #[derive(Default)]
 pub struct Recorder {
     aggs: HashMap<String, MinuteAgg>,

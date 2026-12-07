@@ -1,6 +1,5 @@
-//! Lighter account reads (PR-1.3 commit 1): REST polling only, no
-//! market WS is opened for an account. Moved verbatim from
-//! `adapters/lighter.rs` except for the PnL fix (see `parse_account`).
+//! Lighter / RH Lighter account REST sync, balance/position parsing, and
+//! fallback polling (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

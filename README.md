@@ -84,7 +84,7 @@ cargo test --manifest-path src-tauri/Cargo.toml                                 
 ### CI 便携版产物
 
 推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
-- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 18 组 `proptest!` / 63 个属性测试）。
+- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 20 组 `proptest!` 属性测试）。
 - **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO`），自动下载并校验 `lighter-signer-windows-amd64.dll` `v1.0.12`（SHA256 + `scripts/test_lighter_dll.py` 冒烟测试），上传 Artifact **`DeSSS-windows-portable`**。
 
 ---

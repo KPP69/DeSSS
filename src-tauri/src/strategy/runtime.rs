@@ -35,7 +35,7 @@ const WARMUP_IDLE_MS: i64 = 60_000;
 const ROUND_MS: u64 = 200;
 
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
-/// 200ms hot path while keeping parallel test DBs isolated by `db_path`.
+/// event-driven hot path while keeping parallel test DBs isolated by `db_path`.
 static STRATEGY_CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<StrategyInstance>>>> = OnceLock::new();
 
 fn strategy_cache() -> &'static RwLock<HashMap<PathBuf, Vec<StrategyInstance>>> {

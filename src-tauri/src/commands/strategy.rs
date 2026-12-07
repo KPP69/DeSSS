@@ -77,9 +77,9 @@ pub fn save_strategy(
     Ok(res)
 }
 
-/// Flip one instance's enabled flag. The runner picks the change up
-/// within one 200ms round. Disabling an instant instance with a
-/// residual position warns once (v1 never auto-closes).
+/// Flip one instance's enabled flag. The runtime supervisor picks up
+/// the change immediately on its next wake cycle. Disabling an instance
+/// with a residual position warns once without auto-closing.
 #[tauri::command]
 pub fn set_strategy_enabled(
     state: State<'_, Arc<AppState>>,

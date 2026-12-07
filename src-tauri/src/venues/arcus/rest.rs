@@ -1,6 +1,5 @@
-//! Arcus account reads (PR-1.3 commit 2): REST polling only, no
-//! market WS is opened for an account. Moved verbatim from
-//! `adapters/arcus.rs`.
+//! Arcus account REST sync, balance/position parsing, and fallback polling
+//! (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
