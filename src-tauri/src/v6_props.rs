@@ -794,4 +794,56 @@ proptest! {
         prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
         prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some(ts_b));
     }
+
+    /// V7-P7: Hyperliquid / Entropy official `IocCancel` message is always
+    /// recognized as a normal zero-fill cancel (never a hard failure).
+    #[test]
+    fn prop_hl_ioc_no_match_classified_as_cancel(asset_id in 0u32..500_000) {
+        use crate::venues::hyperliquid::order::is_ioc_no_match_error;
+        let msg = format!(
+            "Order could not immediately match against any resting orders. asset={asset_id}"
+        );
+        prop_assert!(is_ioc_no_match_error(&msg));
+        prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
+        prop_assert!(!is_ioc_no_match_error("Invalid signature"));
+    }
+
+    /// V7-P8: Arcus HTTP `Date` clock-offset calibration accurately recovers
+    /// arbitrary PC clock drift (±5 minutes) so `local + offset == server`.
+    #[test]
+    fn prop_arcus_clock_offset_recovers_arbitrary_drift(
+        server_sec in 1_700_000_000i64..1_900_000_000,
+        drift_sec in -300i64..300,
+    ) {
+        use crate::venues::arcus::sign::compute_http_date_offset_ns;
+        let dt = chrono::DateTime::from_timestamp(server_sec, 0).unwrap();
+        let hdr = dt.to_rfc2822();
+        let local_ns = (server_sec + drift_sec) * 1_000_000_000;
+        let offset = compute_http_date_offset_ns(&hdr, local_ns).expect("valid rfc2822");
+        prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000);
+    }
+
+    /// V7-P9: Official symbol-level exchange restrictions are classified as
+    /// symbol-scoped (never account/auth outages).
+    #[test]
+    fn prop_symbol_limit_error_classifier(
+        sym_err in prop_oneof![
+            Just("Order price too far from oracle."),
+            Just("Order would increase open interest while open interest is capped."),
+            Just("Order must have minimum value of $10."),
+            Just("21753: order price is too far from the index price"),
+            Just("21638: order book is frozen"),
+            Just("-4164: Order's notional must be no smaller than 5"),
+        ],
+        hard_err in prop_oneof![
+            Just("Invalid signature"),
+            Just("21108: invalid PublicKey"),
+            Just("HTTP 502 Bad Gateway"),
+            Just("AuthenticationError"),
+        ],
+    ) {
+        use crate::strategy::spread::rate_guard::is_symbol_limit_error;
+        prop_assert!(is_symbol_limit_error(sym_err), "missed symbol limit: {sym_err}");
+        prop_assert!(!is_symbol_limit_error(hard_err), "misclassified hard err: {hard_err}");
+    }
 }

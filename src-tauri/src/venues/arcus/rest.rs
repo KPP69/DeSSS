@@ -152,6 +152,13 @@ impl ArcusAdapter {
         let resp = crate::net::send_read(|| self.http.get(&url))
             .await
             .map_err(|e| format!("Arcus 账户请求失败：{e}"))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -257,6 +264,13 @@ impl ArcusAdapter {
         let resp = crate::net::send_write(req)
             .await
             .map_err(|e| format!("Arcus {path} 请求失败：{}", crate::net::http_error(&e)))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
@@ -418,6 +432,13 @@ impl ArcusAdapter {
                     crate::net::http_error(&e)
                 ))
             })?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {

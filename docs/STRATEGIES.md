@@ -14,7 +14,7 @@
   - **三条件合格门控（与 IOC 滑点保护及单格跳动完全解耦）**：同时满足 ① 双边单程 `raw_upper_bps ≥ 1.0 && raw_lower_bps ≥ 1.0`；② 来回总空间 `raw_upper_bps + raw_lower_bps ≥ 8.0 bps`；③ 当前实时盘口多档深度吃得下单笔名义额（`has_live_depth_for_notional`），才标为合格。合格标的按 **① 24h 双向稳定闭环日化净收益（`hist_daily_bps = rt_per_day × (raw_upper + raw_lower)`）→ ② 实时盘口吃深扣费净空间（`live_exec_net_bps`）→ ③ `raw_upper + raw_lower`** 三级排序择优；空仓时仅允许对合格标的开仓，有仓期间锁定标的直至双腿归零。
 - **前置校验与限流冷却（独立维护，均绝不拦截平仓与敞口补平）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；每次发单（含双腿 `[未成交已撤]`）按 `(策略, 交易对)` 刷新 `last_send_book_ts`，同标的必须等到新盘口帧才再开火，自动切标的互不干扰。
-  - 按交易所维护滑动 60 秒主动下单预算（Hyperliquid/Entropy `120` 单/分、Lighter/RH Lighter `30` 单/分、AsterDEX/Arcus `60` 单/分，仅拦截开仓/加仓）；遇 HTTP 429 限流按交易所暂停 10 秒、遇保证金不足按账户暂停开仓 10 秒，均不计入 `maxConsecutiveFailures` 停用计数；连续 3 次未成交或触发敞口补平后自动冷却 `cooldownSec` 秒（默认 10 秒，自动模式按标的冷却并立刻切去其他健康标的）。
+  - 按交易所维护滑动 60 秒主动下单预算（Hyperliquid/Entropy `120` 单/分、Lighter/RH Lighter `30` 单/分、AsterDEX/Arcus `60` 单/分，仅拦截开仓/加仓）；遇 HTTP 429/418 限流按交易所暂停 10 秒、遇保证金不足（如 HL `PerpMargin`、Aster `-2019`）按账户暂停开仓 10 秒，自动模式遇单标的限制（如 HL `Oracle`/`OpenInterestCap`/`MinTradeNtl`、Lighter `21753`/`21638`、Aster `-4164`）复用 `cooldownSec` 仅冷却该标的（填 0 则关闭隔离并计入失败），均不计入 `maxConsecutiveFailures` 停用计数；开仓/加仓连续 3 次未成交（含 HL/Entropy `IocCancel`）或触发敞口补平后自动冷却 `cooldownSec` 秒（默认 10 秒，平仓阶段不计入，自动模式按标的冷却并立刻切去其他健康标的）。
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
 - **信号、统一滑点与双腿并发执行**：

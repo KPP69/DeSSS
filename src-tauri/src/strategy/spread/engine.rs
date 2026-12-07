@@ -481,6 +481,32 @@ pub(crate) async fn execute(
                             leg.exchange_id
                         ),
                     );
+                } else if inst.mode == "auto"
+                    && inst.params.cooldown_sec.is_finite()
+                    && inst.params.cooldown_sec > 0.0
+                    && rate_guard::is_symbol_limit_error(e)
+                {
+                    let cd_ms = (inst.params.cooldown_sec * 1000.0).round() as i64;
+                    if cd_ms > 0 {
+                        had_transient_pause = true;
+                        deps.spread_guard
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .pause_symbol(&inst.id, &symbol_key, cd_ms, now);
+                        log(
+                            deps,
+                            "warn",
+                            format!(
+                                "策略 {} [{}] 标的 {} 触发交易所单标的限制，冷却该标的 {} 秒（不计入策略连续失败）：{e}",
+                                inst.display_tag(),
+                                leg.exchange_id,
+                                symbol_key,
+                                fmt_num(inst.params.cooldown_sec),
+                            ),
+                        );
+                    } else {
+                        had_hard_err = true;
+                    }
                 } else {
                     had_hard_err = true;
                 }
@@ -766,7 +792,7 @@ pub(crate) async fn execute(
                     "补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试敞口补平）"
                 );
                 log(deps, "error", format!("[敞口补平] 策略 {} {msg}", inst.display_tag()));
-                if !had_transient_pause {
+                if !had_transient_pause && !is_closing {
                     record_miss_strike(deps, inst, &symbol_key, now);
                 }
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -786,10 +812,11 @@ pub(crate) async fn execute(
     } else {
         record_strategy_outcome(deps, inst, true, "");
     }
-    // 3-strike symbol cooldown: count consecutive zero-fill cancels or
-    // single-leg rescue rounds; reset on clean two-leg fills.
+    // 3-strike symbol cooldown: count consecutive opening/adding zero-fill
+    // cancels or single-leg rescue rounds (closing rounds excluded); reset on
+    // clean two-leg fills.
     let zero_fill_miss = ra.is_ok() && rb.is_ok() && fill_a == 0.0 && fill_b == 0.0;
-    if !had_transient_pause && (zero_fill_miss || triggered_rescue) {
+    if !had_transient_pause && !is_closing && (zero_fill_miss || triggered_rescue) {
         record_miss_strike(deps, inst, &symbol_key, now);
     } else if fill_a > 0.0 && fill_b > 0.0 && !triggered_rescue {
         deps.spread_guard

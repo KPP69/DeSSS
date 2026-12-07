@@ -85,14 +85,49 @@ pub fn canonical_json(pairs: &[(&str, Value)]) -> String {
     serde_json::to_string(&Value::Object(map)).unwrap_or_default()
 }
 
-/// Strictly monotonic wall-clock nanoseconds since the Unix epoch
-/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses
-/// even under concurrent calls or backward clock adjustments.
-pub fn now_ns() -> i64 {
-    let now = std::time::SystemTime::now()
+/// Process-wide Arcus server clock offset in nanoseconds (`server_ns - local_ns`),
+/// calibrated from Arcus HTTP `Date` headers so local PC clock drift (>30s)
+/// never triggers `TimestampExpired`.
+static CLOCK_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+
+/// Pure helper: parse an RFC 2822 HTTP `Date` header and return
+/// `server_ns - local_ns` in nanoseconds.
+pub fn compute_http_date_offset_ns(date_hdr: &str, local_ns: i64) -> Option<i64> {
+    let dt = chrono::DateTime::parse_from_rfc2822(date_hdr.trim()).ok()?;
+    let server_ns = dt.timestamp_nanos_opt()?;
+    Some(server_ns.saturating_sub(local_ns))
+}
+
+/// Calibrate `CLOCK_OFFSET_NS` from an Arcus HTTP `Date` response header.
+/// Updates only when the new offset differs by >500ms to avoid 1-second HTTP
+/// header rounding jitter.
+pub fn sync_clock_from_http_date(date_hdr: &str) {
+    let local_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
+    let Some(new_offset) = compute_http_date_offset_ns(date_hdr, local_ns) else {
+        return;
+    };
+    let cur = CLOCK_OFFSET_NS.load(Ordering::Relaxed);
+    if (new_offset - cur).abs() > 500_000_000 {
+        CLOCK_OFFSET_NS.store(new_offset, Ordering::Relaxed);
+    }
+}
+
+fn adjusted_wall_ns() -> i64 {
+    let local = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    local.saturating_add(CLOCK_OFFSET_NS.load(Ordering::Relaxed))
+}
+
+/// Strictly monotonic server-adjusted wall-clock nanoseconds since Unix epoch
+/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses even
+/// under concurrent calls or backward clock adjustments.
+pub fn now_ns() -> i64 {
+    let now = adjusted_wall_ns();
     let mut prev = LAST_NS.load(Ordering::Relaxed);
     loop {
         let next = now.max(prev + 1);
@@ -103,13 +138,10 @@ pub fn now_ns() -> i64 {
     }
 }
 
-/// goodTilTime, microseconds: now + 40 days (≥ 1 month, the
+/// goodTilTime, microseconds: server-adjusted now + 40 days (≥ 1 month, the
 /// guide's value). The signed `g` is this × 1000 (nanoseconds).
 pub fn good_til_us() -> i64 {
-    let now_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
+    let now_us = adjusted_wall_ns() / 1_000;
     now_us + 40 * 24 * 3600 * 1_000_000
 }
 

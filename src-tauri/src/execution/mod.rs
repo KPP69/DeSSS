@@ -519,8 +519,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             } else {
                                 "卖出"
                             },
-                            info.filled_quantity,
-                            info.average_fill_price.unwrap_or(0.0),
+                            crate::core::precision::to_decimal(info.filled_quantity).normalize(),
+                            crate::core::precision::to_decimal(info.average_fill_price.unwrap_or(0.0)).normalize(),
                             crate::core::util::short_id(&info.order_id)
                         ),
                     );
