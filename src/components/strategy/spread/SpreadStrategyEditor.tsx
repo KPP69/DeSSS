@@ -277,7 +277,7 @@ export default function SpreadStrategyEditor({
               <EditorField
                 label="标的池上限"
                 unit="个"
-                hint="自动模式最多同时监控录制的共同标的数量，0 为上限 200"
+                hint="最多同时监控录制的共同标的数，0 为 200"
                 value={draft.params.autoPoolSize ?? ""}
                 onChange={(v) => setParam("autoPoolSize", v)}
                 placeholder="默认 200"
@@ -311,7 +311,7 @@ export default function SpreadStrategyEditor({
                 label="上轨"
                 unit="bps"
                 hint="价差高于中线加此值时卖 A 买 B"
-                badge="24h p90 - 0.3"
+                badge="24h p90"
                 tone="info"
               />
             ) : (
@@ -330,7 +330,7 @@ export default function SpreadStrategyEditor({
                 label="下轨"
                 unit="bps"
                 hint="价差低于中线减此值时买 A 卖 B"
-                badge="24h p90 - 0.3"
+                badge="24h p90"
                 tone="info"
               />
             ) : (
@@ -392,7 +392,7 @@ export default function SpreadStrategyEditor({
             />
             <EditorField
               label="吃深度比例"
-              hint="按盘口可用深度该比例拆单，大于 0 且不超过 1"
+              hint="按盘口可用深度比例拆单，大于 0 不超过 1"
               value={draft.params.takeFraction}
               onChange={(v) => setParam("takeFraction", v)}
               placeholder="默认 0.5"
@@ -409,7 +409,7 @@ export default function SpreadStrategyEditor({
             />
             <EditorField
               label="偏移起点"
-              hint="仓位达上限该比例后开始叠加偏移，0 到 1 之间"
+              hint="仓位达上限该比例后叠加偏移，0 到 1"
               value={draft.params.inventoryFloorFrac ?? ""}
               onChange={(v) => setParam("inventoryFloorFrac", v)}
               placeholder="默认 0.5"

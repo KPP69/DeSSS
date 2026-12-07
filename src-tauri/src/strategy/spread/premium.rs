@@ -73,12 +73,12 @@ pub struct RollingProfile {
     pub raw_upper_bps: f64,
     /// Raw measured p90 lower net room (after `fees_bps`, unclamped).
     pub raw_lower_bps: f64,
-    /// Auto-filled upper band (`raw_upper_bps - 0.3`, >= 0.1 bps).
+    /// Auto-filled upper band (raw p90 `raw_upper_bps`, >= 0.1 bps).
     pub upper_bps: f64,
-    /// Auto-filled lower band (`raw_lower_bps - 0.3`, >= 0.1 bps).
+    /// Auto-filled lower band (raw p90 `raw_lower_bps`, >= 0.1 bps).
     pub lower_bps: f64,
     /// Whether this pair passes the historical qualification gate:
-    /// `raw_upper >= 1.0 && raw_lower >= 1.0 && (raw_upper + raw_lower) >= 6.0`.
+    /// `raw_upper >= 1.0 && raw_lower >= 1.0 && (raw_upper + raw_lower) >= 8.0`.
     pub qualified: bool,
     /// Expected daily net bps (`rt_per_day * (raw_upper + raw_lower)`, `0.0` when `!qualified`).
     pub hist_daily_bps: f64,
@@ -1027,7 +1027,7 @@ mod tests {
         let conn = db.lock();
         for i in 0..35 {
             let ts = now - (35 - i) * 60_000;
-            // sell_room = 14 bps, buy_room = -2 bps => sum = 12 >= 6, but lower < 1.0 => unqualified!
+            // sell_room = 14 bps, buy_room = -2 bps => sum = 12 >= 8, but lower < 1.0 => unqualified!
             conn.execute(
                 "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                    premium_open, premium_high, premium_low, premium_close, premium_mean,

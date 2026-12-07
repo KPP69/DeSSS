@@ -275,7 +275,7 @@ export default function InstantStrategyEditor({
               <EditorField
                 label="标的池上限"
                 unit="个"
-                hint="自动模式最多同时监控扫描的共同标的数量，0 为上限 200"
+                hint="最多同时监控扫描的共同标的数，0 为 200"
                 value={draft.params.autoPoolSize ?? ""}
                 onChange={(v) => setParam("autoPoolSize", v)}
                 placeholder="默认 200"
@@ -332,7 +332,7 @@ export default function InstantStrategyEditor({
             <EditorField
               label="做多阈值"
               unit="bps"
-              hint="买 A 卖 B 方向的独立进场净价差门槛，0 为沿用进场门槛"
+              hint="买 A 卖 B 独立进场净价差，0 沿用进场门槛"
               value={draft.instantParams.longThresholdBps ?? ""}
               onChange={(v) => setInstantParam("longThresholdBps", v)}
               placeholder="默认 0"
@@ -341,7 +341,7 @@ export default function InstantStrategyEditor({
             <EditorField
               label="做空阈值"
               unit="bps"
-              hint="卖 A 买 B 方向的独立进场净价差门槛，0 为沿用进场门槛"
+              hint="卖 A 买 B 独立进场净价差，0 沿用进场门槛"
               value={draft.instantParams.shortThresholdBps ?? ""}
               onChange={(v) => setInstantParam("shortThresholdBps", v)}
               placeholder="默认 0"
@@ -369,7 +369,7 @@ export default function InstantStrategyEditor({
             <EditorField
               label="冷却时间"
               unit="秒"
-              hint="完成一轮套利平仓后暂停开仓的冷却秒数，0 为不冷却"
+              hint="每轮平仓后暂停开仓的冷却秒数，0 关闭"
               value={draft.instantParams.cooldownSec ?? ""}
               onChange={(v) => setInstantParam("cooldownSec", v)}
               placeholder="默认 0"
