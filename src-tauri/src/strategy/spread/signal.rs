@@ -495,7 +495,7 @@ pub fn evaluate_detailed(
     }
     st.clear();
     // (f) limits: price off the deepest walked marginal level on each
-    // leg (not L1 only) using full configured `leg_slippage_bps` (0 -> 8 bps)
+    // leg (not L1 only) using full configured `leg_slippage_bps` (0 -> 10 bps)
     // uniformly for opening, adding, and closing.
     let slip_bps = p.effective_leg_slippage_bps();
     let prot = slip_bps / 10_000.0;
@@ -980,23 +980,23 @@ mod tests {
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_8() {
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_10() {
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 8 bps uniformly
+        p.leg_slippage_bps = 0.0; // falls back to 10 bps uniformly
         let mut st_close = SpreadState::default();
         let close_intents =
             evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_close, 1.0, 1000)
                 .expect("closing fires");
-        assert!((close_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
-        assert!((close_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
+        assert!((close_intents[0].price - 91000.0 * 0.9990).abs() < 1e-9);
+        assert!((close_intents[1].price - 90000.0 * 1.0010).abs() < 1e-9);
 
         let mut st_open = SpreadState::default();
         let open_intents =
             evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_open, 0.0, 1000)
                 .expect("opening fires");
-        assert!((open_intents[0].price - 91000.0 * 0.9992).abs() < 1e-9);
-        assert!((open_intents[1].price - 90000.0 * 1.0008).abs() < 1e-9);
+        assert!((open_intents[0].price - 91000.0 * 0.9990).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * 1.0010).abs() < 1e-9);
     }
 
     #[test]

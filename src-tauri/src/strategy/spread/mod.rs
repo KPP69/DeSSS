@@ -20,6 +20,15 @@ pub fn hedge_slippage_bps(inst: &StrategyInstance) -> f64 {
     inst.params.effective_hedge_slippage_bps()
 }
 
+/// Strategy 1 rescue policy passed explicitly to parameter-blind `rescue` helpers.
+pub fn rescue_policy(inst: &StrategyInstance) -> rescue::RescuePolicy {
+    rescue::RescuePolicy {
+        base_slippage_bps: hedge_slippage_bps(inst),
+        leverage_a: inst.params.leverage_a,
+        leverage_b: inst.params.leverage_b,
+    }
+}
+
 /// Run one evaluation/execution tick for a Strategy 1 (`spread`) instance.
 pub async fn run_tick(
     deps: &RunnerDeps,
@@ -47,7 +56,7 @@ pub async fn run_tick(
         &effective,
         &effective.leg_a,
         &effective.leg_b,
-        hedge_slippage_bps(&effective),
+        rescue_policy(&effective),
     )
     .await
     {

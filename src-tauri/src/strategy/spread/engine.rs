@@ -1,7 +1,9 @@
 //! Independent pre-trade readiness & execution engine for Strategy 1
 //! (`spread` — mean reversion).
 
-use crate::core::precision::is_flat;
+use rust_decimal::prelude::ToPrimitive;
+
+use crate::core::precision::{align_down, is_flat, to_decimal};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 use crate::strategy::guard::{
     self, book_is_fresh, find_book, fresh_unresolved, has_inflight_order, live_of, net_qty,
@@ -17,7 +19,7 @@ use crate::strategy::runtime::{
 use crate::strategy::{update_active_symbol, LegRef, StrategyInstance};
 
 use super::auto_pool::spread_state_key;
-use super::{hedge_slippage_bps, premium, signal};
+use super::{hedge_slippage_bps, premium, rescue_policy, signal};
 
 /// Strategy 1 (`spread`) independent readiness check.
 pub fn check_ready(
@@ -178,6 +180,7 @@ pub(crate) async fn execute(
         ReadyResult::Ready(ctx) => *ctx,
     };
     let net = net_qty(&live_a, &inst.leg_a.symbol);
+    let net_b = net_qty(&live_b, &inst.leg_b.symbol);
     let snap_a = BookSnapshot::from_order_book_with_ts(
         &book_a,
         guard::effective_book_ts(&deps.exec, &inst.leg_a, &book_a),
@@ -254,9 +257,26 @@ pub(crate) async fn execute(
             }
         }
     }
-    let (ia, ib) = (&intents[0], &intents[1]);
+    let mut ia = intents[0].clone();
+    let mut ib = intents[1].clone();
     let is_closing = !is_flat(net, spec_a.step_size)
         && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
+    // On full close of opposite-direction legs, close each leg's exact actual
+    // position aligned to its own step so any Step 3 holding-period dust
+    // imbalance clears cleanly in one round with zero extra fees.
+    if is_closing && ia.quantity >= net.abs() - 0.5 * spec_a.step_size && net * net_b < 0.0 {
+        let adj_a = align_down(to_decimal(net.abs()), to_decimal(spec_a.step_size))
+            .to_f64()
+            .unwrap_or(0.0);
+        let adj_b = align_down(to_decimal(net_b.abs()), to_decimal(spec_b.step_size))
+            .to_f64()
+            .unwrap_or(0.0);
+        if adj_a > 0.0 && adj_b > 0.0 {
+            ia.quantity = adj_a;
+            ib.quantity = adj_b;
+        }
+    }
+    let (ia, ib) = (&ia, &ib);
     let _margin_guard = if !is_closing {
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
@@ -438,6 +458,7 @@ pub(crate) async fn execute(
     let non_terminal_a = ra.as_ref().is_ok_and(|info| !info.status.is_terminal());
     let non_terminal_b = rb.as_ref().is_ok_and(|info| !info.status.is_terminal());
     let slip_bps = hedge_slippage_bps(inst);
+    let policy = rescue_policy(inst);
     if non_terminal_a || non_terminal_b {
         let st_a = ra.as_ref().map(|i| i.status.label_zh()).unwrap_or("错误");
         let st_b = rb.as_ref().map(|i| i.status.label_zh()).unwrap_or("错误");
@@ -469,12 +490,12 @@ pub(crate) async fn execute(
                 &inst.leg_b,
                 &ra,
                 &rb,
-                slip_bps,
+                policy,
             )
             .await;
         }
         if coin_bad {
-            disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+            disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");
         }
         return;
     }
@@ -540,6 +561,61 @@ pub(crate) async fn execute(
                 );
             }
             Err(e) => {
+                if execution::is_min_notional_rejection(&e) && matched > 0.0 && !is_closing {
+                    let (lighter_leg, lighter_side, lighter_px, lighter_lev) = if is_leg_a {
+                        (&inst.leg_b, ib.side.as_str(), ib.price, policy.leverage_b)
+                    } else {
+                        (&inst.leg_a, ia.side.as_str(), ia.price, policy.leverage_a)
+                    };
+                    match execution::top_up_lighter_leg(
+                        &deps.exec,
+                        &lighter_leg.account_id,
+                        &lighter_leg.exchange_id,
+                        &lighter_leg.symbol,
+                        lighter_side,
+                        excess,
+                        lighter_px,
+                        lighter_lev,
+                        &origin,
+                        slip_bps,
+                    )
+                    .await
+                    {
+                        Ok((info, aligned_qty))
+                            if info.status.is_terminal()
+                                && info.filled_quantity >= aligned_qty - 0.5 * spec.step_size =>
+                        {
+                            matched += info.filled_quantity;
+                            log(
+                                deps,
+                                "warn",
+                                format!(
+                                    "[敞口补平] 策略 {} 较重腿差额 {} 低于最小名义，已通过较轻腿 {} 补齐 {}",
+                                    inst.display_tag(),
+                                    fmt_num(excess),
+                                    lighter_leg.symbol,
+                                    fmt_num(info.filled_quantity)
+                                ),
+                            );
+                            continue;
+                        }
+                        _ => {
+                            if let Ok(mut ex) = deps.dust_exempt.lock() {
+                                ex.insert(inst.id.clone(), (leg.symbol.clone(), excess));
+                            }
+                            log(
+                                deps,
+                                "warn",
+                                format!(
+                                    "[敞口补平] 策略 {} 差额 {} 双边均低于最小名义限制，已转入持有期粉尘豁免（平仓时随整仓归零）",
+                                    inst.display_tag(),
+                                    fmt_num(excess)
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let msg = format!(
                     "补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试敞口补平）"
                 );

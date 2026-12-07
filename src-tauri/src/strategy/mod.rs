@@ -57,11 +57,11 @@ fn default_inventory_floor_frac() -> f64 {
 }
 
 fn default_leg_slippage_bps() -> f64 {
-    8.0
+    10.0
 }
 
 fn default_hedge_slippage_bps() -> f64 {
-    8.0
+    10.0
 }
 
 fn default_max_price_diff_bps() -> f64 {
@@ -119,7 +119,7 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 8.0).
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 10.0).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.

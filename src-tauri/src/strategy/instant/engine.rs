@@ -25,7 +25,7 @@ use crate::strategy::runtime::{
 use crate::strategy::{update_active_symbol, StrategyInstance};
 
 use super::signal::{self, InstantDir, InstantEvalDetail};
-use super::hedge_slippage_bps;
+use super::rescue_policy;
 
 struct ActiveInstantGuard {
     set: Arc<Mutex<HashSet<String>>>,
@@ -239,13 +239,17 @@ pub(crate) async fn execute(
         inst.params.pairs * size_base
     };
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
-    let slip_bps = hedge_slippage_bps(inst);
+    let policy = rescue_policy(inst);
     if net.abs() > 2.0 * size_base {
-        let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, slip_bps).await;
+        let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, policy).await;
         return skip(
             deps,
             inst,
-            &format!("净敞口超限（{net} > {}），已触发双边 REST 复核救腿", 2.0 * size_base),
+            &format!(
+                "净敞口超限（{} > {}），已触发双边 REST 复核敞口补平",
+                fmt_num(net),
+                fmt_num(2.0 * size_base)
+            ),
         );
     }
     {
@@ -456,7 +460,7 @@ pub(crate) async fn execute(
                 stats.entry(inst.id.clone()).or_default().last_trade_ts =
                     Some(book_a.ts.max(book_b.ts).max(now));
             }
-            let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, slip_bps)
+            let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, policy)
                 .await;
             record_strategy_outcome(deps, inst, false, &msg);
         }

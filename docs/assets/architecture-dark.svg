@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 628" width="960" height="628" role="img" aria-labelledby="architecture-dark-title architecture-dark-desc">
-  <title id="architecture-dark-title">DeSSS v3.2 四层单向架构</title>
-  <desc id="architecture-dark-desc">展示 DeSSS v3.2 前端展示层、Tauri v2 IPC 边界、Rust 策略与执行核心、6 家永续合约 DEX 适配器以及底层网络、内存总线与 SQLite 便携存储的单向架构关系。</desc>
+  <title id="architecture-dark-title">DeSSS 四层单向架构</title>
+  <desc id="architecture-dark-desc">展示 DeSSS 前端展示层、Tauri v2 IPC 边界、Rust 策略与执行核心、6 家永续合约 DEX 适配器以及底层网络、内存总线与 SQLite 便携存储的单向架构关系。</desc>
   <defs>
     <style>
       .eyebrow { font: 600 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #7c879a; }
@@ -35,7 +35,7 @@
   <rect x="1" y="1" width="958" height="626" rx="8" fill="url(#architecture-dark-dots)" opacity="0.55"/>
 
   <!-- Header -->
-  <text x="36" y="38" class="eyebrow">ARCHITECTURE · DESSS V3.2</text>
+  <text x="36" y="38" class="eyebrow">ARCHITECTURE · DESSS</text>
   <text x="36" y="64" class="title">DeSSS 四层单向架构</text>
   <text x="36" y="84" class="subtitle">Tauri v2 (Rust + Tokio + mimalloc) · React 18 · Zustand · SQLite WAL · 前端零直连交易所</text>
 
@@ -99,7 +99,7 @@
     <rect x="52" y="116" width="112" height="16" rx="2" fill="#1f2633"/>
     <text x="58" y="127.5" class="tag-text">01 · FRONTEND</text>
     <text x="52" y="146" class="node-title">React 18 + Zustand 前端</text>
-    <text x="52" y="164" class="node-sub">5 业务页 (账户 · 数据 · 交易 · 策略 · 系统) · 左对齐 DataTable · 前端零直连交易所</text>
+    <text x="52" y="164" class="node-sub">5 业务页 (账户 · 策略 · 交易 · 数据 · 系统) · 左对齐 DataTable · 前端零直连交易所</text>
   </g>
   <g>
     <rect x="36" y="240" width="364" height="76" rx="6" fill="#0f1218"/>

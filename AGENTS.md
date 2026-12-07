@@ -13,7 +13,8 @@ DeSSS/
 ├── src/                          # React 18 + TypeScript + Tailwind + Zustand 前端
 │   ├── pages/                    # 5 个业务页：AccountPage / DataPage / TradingPage / StrategyPage / SystemPage
 │   ├── components/ui/            # 唯一允许原生 <button>/<input> 的基础组件库（含 Icon.tsx / Skeleton.tsx / useFloatingPosition.ts / SplitPair.tsx 等）
-│   ├── components/{strategy,trading}/
+│   ├── components/strategy/      # 策略列表与独立编辑页：StrategyEditor(薄路由) / shared/ / spread/ / instant/
+│   ├── components/trading/       # 交易页子表与弹窗
 │   ├── hooks/                    # useInvoke / useLiveStream / useMarketSearch / useStrategies / useTradingData / useVenueSchemas
 │   ├── store/                    # Zustand 状态（含 UI 草稿持久化：useAccountUiStore / useDataUiStore / useStrategyUiStore 等）
 │   └── lib/                      # format.ts / tauri.ts / types.ts / symbol.ts / venues.ts / virtualWindow.ts / escapeStack.ts
@@ -29,7 +30,7 @@ DeSSS/
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
     ├── execution/                # mod.rs（唯一写路径）/ maker.rs（Post-Only + IOC 对冲）
-    ├── strategy/                 # mod.rs / guard.rs / rescue.rs / runner.rs / spread.rs / spread_engine.rs / instant.rs / instant_engine.rs / premium.rs / pool.rs / round_tracker.rs
+    ├── strategy/                 # runtime.rs（公共调度底座）/ guard.rs / rescue.rs（参数无关 5 步粉尘闭环）/ pool.rs / round_tracker.rs / spread/{mod,signal,premium,auto_pool,engine}.rs / instant/{mod,signal,auto_pool,engine}.rs
     ├── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
     └── {lib, main, logging, portable}.rs
 ```
@@ -67,7 +68,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 5. **无全局 `risk/` 模块**：
    - 已彻底移除全局 `risk/` 与风控页。不可配置的底层硬安全不变量（账户已连接、非 reduce-only 盘口未过期、正数且 Decimal 对齐、`min_notional`、未确认重复单拦截）直接内联在 `execution/mod.rs`；业务级限额（保证金、杠杆、配对数、连续失败自动停用）归各策略实例自有（`strategy/`）。
 6. **策略完全独立与净敞口补平红线**：
-   - 每个策略（如 `spread_engine.rs`、`instant_engine.rs`）**必须完全独立维护**各自的前置校验、信号、净敞口阈值与补平策略，**严禁跨策略共用业务规则**，确保改一个策略绝不影响另一个。
+   - 每个策略（`strategy/spread/`、`strategy/instant/`）**必须完全独立维护**各自的前置校验、自动池、信号、执行、净敞口阈值与补平参数，**严禁跨策略互相引用或共用业务规则**，`rescue.rs` 绝不读取 `inst.params`/`inst.instant_params`（改一个策略绝不影响另一个）。
    - 不在策略层设 1.5s 盘口时间差与 5s 持仓陈旧拦截；账户就绪统一看第 1 层「已连接 + `!degraded`（非 `NaN`）+ 已完成首轮权威 REST 同步（`ts > 0`）」。
    - 异常补平必须先做双边 REST 权威查仓二次确认（失败/超时按 `NaN` 中止）；无论异常补平还是手动平仓均**绝不自动停用策略**。
    - **控制台日志必须过统一清洗器**（`core::util::sanitize_error` / `sanitize_console_message`），严禁打印原始 URL 或裸 Rust 堆栈；业务术语统一使用「标的」（禁止写「选币」）。

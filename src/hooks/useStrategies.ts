@@ -133,8 +133,8 @@ export function useStrategies() {
 
       inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
       inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
-      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 8,
-      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 8,
+      legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 10,
+      hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 10,
       cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
       maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
       autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,

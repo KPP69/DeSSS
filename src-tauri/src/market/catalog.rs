@@ -20,7 +20,7 @@
 //!   true BBO comes only from the per-hit `POST l2Book` fill (coin =
 //!   native symbol, `io:NVDA` works for Entropy); a failed fill leaves
 //!   bid/ask `None`, never a proxy number.
-//! - Lighter / Lighter RH: `GET orderBookDetails` (all markets) +
+//! - Lighter / RH Lighter: `GET orderBookDetails` (all markets) +
 //!   `GET funding-rates` (filter `exchange == "lighter"`). The funding rate
 //!   is an **8h-equivalent quote** (settlement itself is hourly); divide by
 //!   8 for the hourly rate. No bid/ask in bulk REST — the BBO is filled

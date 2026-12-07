@@ -244,15 +244,15 @@ export default function PositionsSection({
                               {p.side === "long" ? "多" : "空"}
                             </Badge>
                           </td>
-                          <td className="num text-right px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
+                          <td className="num text-left px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
                             {fmtQty(Math.abs(p.qty))}
                           </td>
-                          <td className="num text-right px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
+                          <td className="num text-left px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
                             <span className="text-ds-text-1">{fmtPrice(p.entryPrice)}</span>
                             <span className="text-ds-text-3 mx-1">→</span>
                             <span className="text-ds-text-2">{fmtPrice(p.markPrice)}</span>
                           </td>
-                          <td className={`num text-right px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
+                          <td className={`num text-left px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
                             {pnlFmt.text}
                           </td>
                           <td className="px-2.5 py-1.5" />
@@ -323,6 +323,7 @@ export default function PositionsSection({
                         <SplitPair
                           left={fmtPrice(p.entryPrice)}
                           right={fmtPrice(p.markPrice)}
+                          separator="→"
                           leftClassName="text-ds-text-1"
                           rightClassName="text-ds-text-2"
                         />
@@ -389,10 +390,10 @@ export default function PositionsSection({
                                   <tr className="border-b border-ds-line text-xs text-ds-text-3">
                                     <th className="py-1.5 pr-3 font-medium">订单号</th>
                                     <th className="py-1.5 pr-3 font-medium">类型</th>
-                                    <th className="py-1.5 pr-3 font-medium text-right">触发价</th>
-                                    <th className="py-1.5 pr-3 font-medium text-right">数量</th>
+                                    <th className="py-1.5 pr-3 font-medium text-left">触发价</th>
+                                    <th className="py-1.5 pr-3 font-medium text-left">数量</th>
                                     <th className="py-1.5 pr-3 font-medium">状态</th>
-                                    <th className="py-1.5 font-medium text-right">操作</th>
+                                    <th className="py-1.5 font-medium text-left">操作</th>
                                   </tr>
                                 </thead>
                                 <tbody>
@@ -410,10 +411,10 @@ export default function PositionsSection({
                                             {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
                                           </Badge>
                                         </td>
-                                        <td className="py-1.5 pr-3 num text-right whitespace-nowrap">
+                                        <td className="py-1.5 pr-3 num text-left whitespace-nowrap">
                                           {fmtPrice(o.triggerPx)}
                                         </td>
-                                        <td className="py-1.5 pr-3 num text-right whitespace-nowrap">
+                                        <td className="py-1.5 pr-3 num text-left whitespace-nowrap">
                                           {fmtQty(o.quantity)}
                                         </td>
                                         <td className="py-1.5 pr-3 whitespace-nowrap">
@@ -421,7 +422,7 @@ export default function PositionsSection({
                                             {STATUS_LABEL[o.status] ?? o.status}
                                           </Badge>
                                         </td>
-                                        <td className="py-1.5 text-right whitespace-nowrap">
+                                        <td className="py-1.5 text-left whitespace-nowrap">
                                           <Button
                                             variant="ghost"
                                             size="sm"

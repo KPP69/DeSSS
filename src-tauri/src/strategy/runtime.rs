@@ -107,6 +107,12 @@ pub struct RunnerDeps {
     /// preventing two concurrent Auto strategies sharing an account from simultaneously
     /// selecting and entering the same symbol before `active_symbol` persists.
     pub auto_leases: Arc<Mutex<AutoLeaseMap>>,
+    /// Holding-period dust imbalance exemptions (`strategy_id -> (symbol, excess)`):
+    /// populated only after both Step 1 (heavy-leg reduce) and Step 2 (lighter-leg top-up)
+    /// fail due to exchange minimum-notional limits, preventing infinite retry loops.
+    pub dust_exempt: Arc<Mutex<HashMap<String, (String, f64)>>>,
+    /// Step 5 single-shot guard (`strategy_id -> symbol`) for naked dust bump-and-flatten.
+    pub dust_bump_tried: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl RunnerDeps {
@@ -126,7 +132,20 @@ impl RunnerDeps {
             margin_res: Default::default(),
             verified_coins: Default::default(),
             auto_leases: Default::default(),
+            dust_exempt: Default::default(),
+            dust_bump_tried: Default::default(),
         }
+    }
+}
+
+/// Clear both in-memory dust caches for `strategy_id` (called when both legs
+/// return flat or when the strategy is disabled / its actor exits).
+pub(crate) fn clear_dust_state(deps: &RunnerDeps, strategy_id: &str) {
+    if let Ok(mut m) = deps.dust_exempt.lock() {
+        m.remove(strategy_id);
+    }
+    if let Ok(mut m) = deps.dust_bump_tried.lock() {
+        m.remove(strategy_id);
     }
 }
 
@@ -412,6 +431,7 @@ async fn run_strategy_actor(
             _ = fallback.tick() => {}
         }
     }
+    clear_dust_state(&deps, &inst_id);
     deps.exec
         .streams
         .release_all_for(&format!("strategy:{inst_id}"));
@@ -736,6 +756,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         );
         return;
     }
+    clear_dust_state(deps, &inst.id);
     invalidate_strategy_cache(&deps.db);
     deps.exec
         .streams

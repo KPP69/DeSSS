@@ -106,7 +106,7 @@
     <rect x="36" y="296" width="176" height="72" rx="6" fill="#ffffff" stroke="#cfd4dc" stroke-width="1"/>
     <rect x="52" y="308" width="84" height="16" rx="2" fill="#f1f3f5"/>
     <text x="58" y="319.5" class="tag-text">WS STREAM</text>
-    <text x="52" y="338" class="node-title">6 所公有 WS</text>
+    <text x="52" y="338" class="node-title">6 所公共 WS</text>
     <text x="52" y="356" class="node-sub">实时 L2 盘口帧</text>
   </g>
   <g>

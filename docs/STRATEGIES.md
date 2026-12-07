@@ -7,7 +7,7 @@
 
 ## 一、两大独立内置策略
 
-### 1. 策略 1：价差均值回归（`kind = "spread"`，独立前置模块 `spread_engine.rs`）
+### 1. 策略 1：价差均值回归（`kind = "spread"`，独立子模块 `strategy/spread/`）
 
 - **永久全量录制、三条件门槛与三级排序**：
   - 手动指定标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`，并自动回填 `upper_bps = (raw_upper_bps - 0.3).max(0.1)`、`lower_bps = (raw_lower_bps - 0.3).max(0.1)`。
@@ -17,11 +17,11 @@
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
 - **信号、统一滑点与双腿并发执行**：
-  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓叠加 `inv_add`（库存偏斜附加，平仓不加），平仓达到回归轨即执行（已移除时间衰减平仓保本护栏）；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `8.0 bps`）发单。
-  - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`）。
-- **净敞口检查与全场景闭环**：
+  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓叠加 `inv_add`（库存偏斜附加，平仓不加），平仓达到回归轨即执行（已移除时间衰减平仓保本护栏）；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `10.0 bps`）发单。
+  - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`；反向持仓触发全平时双腿分别按各自实仓 `|net_a|` / `|net_b|` 对齐清零，持有期豁免的粉尘差额随整仓一笔归零）。
+- **净敞口检查与粉尘不等量 5 步闭环**：
   - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
-  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；按 `net = pos_a + pos_b` 判定：只要 `|net| >= max(step_a, step_b)`（涵盖单腿成交、部分成交数量不对等、双腿同向持仓），立刻对重腿按精确超额数量发 `reduce_only` 阶梯滑点 IOC（`[base, base+10, base+20, 80 bps]`，默认 `8 → 18 → 28 → 80 bps`）补平，不自动停用策略。
+  - 下单后经第 2 层立即 WS+REST 短轮询确认终态并刷新第 1 层权威 REST 持仓；统一通过参数无关的 `rescue.rs` 按 5 步闭环收敛（绝不自动停用策略、绝不死循环）：① 双腿不等量先对重腿发 `reduce_only` 阶梯 IOC（默认 `10 → 20 → 30 → 80 bps`，遇最小名义硬拒单立刻中止加档）；② 遇最小名义拒单则在轻腿按 `align_down` 差额尝试 1 次同向补仓（1.05x 可用保证金校验）；③ 双边均无法执行则记入持有期粉尘豁免（后续 tick 在 500ms/REST 前快速放行，差额扩大重触发、平仓/归零自动清除）；④ 单边裸尾仓直接发 `reduce_only` 全平单；⑤ 若单边裸尾仓全平仍被最小名义拒单，仅触发 1 次 `bump_and_flatten_leg`（按 `max(min_notional, 10) × 1.15` 同向凑单，仅实成 `> 0` 时按最新总仓位全平归零，失败即停手报警）。
   - 前端状态列统一收敛为 **4 态**展示（`已停用` / `运行中`（预热未满 30m 附 `预热 X/30m`） / `持仓中` / `异常`），`录制中`/`监控中` 每 60 秒输出 1 次心跳。
 
 | 参数（`SpreadParams`） | 默认值 | 说明 |
@@ -36,14 +36,14 @@
 | `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
 | `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
 | `inventoryScaleBps` / `inventoryFloorFrac` | `10.0` / `0.5` | 库存偏斜附加斜坡（仅加仓方向生效） |
-| `legSlippageBps` / `hedgeSlippageBps` | `8.0` / `8.0` | 开平仓与补平起始保护滑点（bps） |
+| `legSlippageBps` / `hedgeSlippageBps` | `10.0` / `10.0` | 开平仓与补平起始保护滑点（bps） |
 | `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
 | `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps） |
 | `cooldownSec` | `0.0` | 成交后冷却秒数 |
 
 ---
 
-### 2. 策略 2：即时价差套利（`kind = "spread_instant"`，独立前置模块 `instant_engine.rs`）
+### 2. 策略 2：即时价差套利（`kind = "spread_instant"`，独立子模块 `strategy/instant/`）
 
 - **定位与标的模式**：
   - A 腿为 Maker（`post_only` 挂单），B 腿为 Hedge（IOC 市价对冲），不等价差回归；支持手动指定标的或自动模式按 `autoPoolSize`（上限 `200`）扫描净价差最高且深度/保证金充足的标的（自动与手动开仓路径均校验实时盘口 `price_deviation_bps <= max_price_diff_bps`，持仓期间锁定标的直至平清）。

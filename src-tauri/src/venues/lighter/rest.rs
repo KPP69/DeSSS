@@ -581,7 +581,7 @@ impl ExchangeAdapter for LighterAdapter {
     }
     fn name(&self) -> &str {
         if self.network == LighterNetwork::Robinhood {
-            "Lighter RH"
+            "RH Lighter"
         } else {
             "Lighter"
         }

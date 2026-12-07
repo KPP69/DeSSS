@@ -1,4 +1,4 @@
-//! Lighter / Lighter RH stream: the `order_book` dial plan and frame
+//! Lighter / RH Lighter stream: the `order_book` dial plan and frame
 //! parser. Moved verbatim from `data_engine/realtime.rs` (PR-1.3
 //! commit 1); the plan needs the numeric market id from the catalog,
 //! so a missing id is a transient error, not a plan.
