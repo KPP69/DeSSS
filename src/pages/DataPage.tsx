@@ -103,10 +103,10 @@ const MarketBookCells = React.memo(function MarketBookCells({
 
   return (
     <>
-      <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
         {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
       </td>
-      <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
+      <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
         {bidPx != null || askPx != null ? (
           <SplitPair
             left={fmtPrice(bidPx, tickSize)}
@@ -246,7 +246,7 @@ function marketRowNodes({
             fallbackAsk={m.askPx}
             tickSize={m.tickSize}
           />
-          <td className="text-right px-2.5 py-2 text-[13px] whitespace-nowrap">
+          <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
             {m.funding1h != null || m.fundingApr != null ? (
               <SplitPair
                 left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
