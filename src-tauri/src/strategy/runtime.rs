@@ -65,7 +65,7 @@ pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>
 }
 
 pub use super::pool::{AutoPoolCacheEntry, MarginReservationGuard, MarginReservations};
-pub use super::pool::isolated_margin_top_up_usd;
+pub(crate) use super::pool::isolated_margin_top_up_usd;
 #[cfg(test)]
 pub(crate) use super::pool::update_auto_recording_pool;
 pub use super::round_tracker::OpenRound;
@@ -1033,6 +1033,8 @@ mod tests {
     use super::*;
     use crate::core::types::{LivePosition, OrderBook, OrderStatus};
     use crate::data_engine::realtime::RealtimeEngine;
+    use crate::strategy::guard::BookSnapshot;
+    use crate::strategy::round_tracker::record_round_open;
     use crate::strategy::{instant, spread};
     use crate::strategy::testkit::{self, FakeStrategyAdapter};
 
@@ -2385,11 +2387,11 @@ mod tests {
         auto_inst.params.fee_b_bps = Some(0.0);
         auto_inst.params.margin_per_leg_usd = 100.0;
 
-        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+        let resolved = spread::auto_pool::resolve_auto(&h.deps, &auto_inst, now)
             .expect("auto mode must resolve DEEP");
         assert_eq!(resolved.inst.active_symbol.as_deref(), Some("DEEP"));
         assert!(
-            resolved.precomputed_spread.is_some(),
+            resolved.precomputed.is_some(),
             "must return precomputed executable intents directly"
         );
     }
@@ -2441,11 +2443,11 @@ mod tests {
         auto_inst.leg_a.symbol.clear();
         auto_inst.leg_b.symbol.clear();
 
-        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+        let resolved = instant::auto_pool::resolve_auto(&h.deps, &auto_inst, now)
             .expect("auto instant must resolve DEEP");
         assert_eq!(resolved.inst.active_symbol.as_deref(), Some("DEEP"));
         assert!(
-            resolved.precomputed_instant.is_some(),
+            resolved.precomputed.is_some(),
             "must return precomputed instant signal directly"
         );
     }
@@ -2503,10 +2505,10 @@ mod tests {
         auto_inst.leg_b.symbol.clear();
         auto_inst.params.max_price_diff_bps = 500.0;
 
-        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+        let resolved = instant::auto_pool::resolve_auto(&h.deps, &auto_inst, now)
             .expect("auto instant still returns pool head");
         assert!(
-            resolved.precomputed_instant.is_none(),
+            resolved.precomputed.is_none(),
             "live deviation > max_price_diff_bps must NOT emit an executable instant signal"
         );
     }
