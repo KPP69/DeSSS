@@ -167,7 +167,7 @@ impl OrderStore {
     }
 
     fn evict_old_terminal_orders(&self) {
-        let evicted: Vec<(String, String)> = {
+        let evicted: Vec<(String, String, String)> = {
             let Ok(mut m) = self.orders.write() else {
                 return;
             };
