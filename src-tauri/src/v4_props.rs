@@ -13,7 +13,7 @@ use crate::core::precision::is_aligned;
 use crate::core::signing::{decode_agent_secret, try_address_from_secret};
 use crate::core::symbol::normalize_base_symbol;
 use crate::core::types::{OrderBook, PriceLevel};
-use crate::market::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
+use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 use crate::strategy::instant::{evaluate_with_size, InstantParams};

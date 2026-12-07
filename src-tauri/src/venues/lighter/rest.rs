@@ -683,7 +683,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
 
     #[test]
     fn network_endpoints_are_distinct() {

@@ -630,7 +630,7 @@ mod tests {
     }
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
     use crate::venues::arcus::sign::ArcusSigner;
     use std::collections::HashMap;

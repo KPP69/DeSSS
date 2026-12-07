@@ -24,7 +24,7 @@ DeSSS/
     ├── bus/                      # 内存事件总线（两级 latest_books + book_notifiers + 33ms 合并推送）
     ├── accounts/                 # 账户元数据 CRUD 与凭证校验辅助
     ├── venues/                   # 交易所适配层：mod.rs / common.rs / {hyperliquid, lighter, asterdex, arcus}/
-    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs（兼容重导出）
+    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs
     ├── reconcile/                # mod.rs（统一对账中心：20s 健康全量对账 / 1s 断线接管 / 下单短轮询 / 双边权威查仓）
     ├── data_engine/              # mod.rs（SQLite WAL + desss-order-history 后台写线程）/ realtime.rs（公共 WS 聚合）
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
@@ -98,7 +98,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 5. **系统页（`SystemPage.tsx`）**：
    - **无顶部工具栏**，直接展示代理配置、日志与关于信息（版本号与 `./data` 路径取自 `getAppInfo()`）。
 6. **成对数值对齐、全左对齐表格与极简表单规范**：
-   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中 `/` + `tabular-nums`），确保 `/` 永不左右跳动且贴紧单元格左缘。
+   - 所有成对数值单元格（如买一/卖一、开仓价 `→` 标记价（`separator="→"`）、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中分隔符 + `tabular-nums`），确保分隔符永不左右跳动且贴紧单元格左缘。
    - **禁止**在页面底部或弹窗内堆砌冗长的多行说明段落；默认值与输入提示一律放进输入框 `placeholder`。
    - **全站表格 100% 左对齐（编译期锁死）**：`DataTable` 已彻底删除 `aligns` 参数，禁止重新引入右对齐/居中混排或表头拖拽调列宽。
    - **严禁渲染未打通后端的假开关/伪选项**（如市价/限价切换等），所有 UI 控件必须端到端贯穿至交易所适配器生效。

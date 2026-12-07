@@ -125,7 +125,7 @@ pub fn run() {
                 let prune_db = s2.db.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::strategy::premium::prune_old(&prune_db);
+                        let _ = crate::strategy::spread::premium::prune_old(&prune_db);
                         prune_db.prune_order_history(90);
                         let _ = prune_db.prune_strategy_records(90);
                     })
@@ -178,9 +178,8 @@ pub fn run() {
                     }
                 });
             }
-            // Strategy runner (Phase 3.1): one task, 200ms rounds
-            // over the enabled spread instances. Same spawn rule as
-            // the sampler above.
+            // Strategy runtime supervisor: spawns one event-driven Actor
+            // per enabled strategy instance with isolated spread/instant engines.
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {

@@ -1030,7 +1030,7 @@ mod tests {
 
     use super::super::sign::LighterSigner;
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
 
     /// An adapter with a dummy (never loaded) signer: enough for

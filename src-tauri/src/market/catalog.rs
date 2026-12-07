@@ -270,7 +270,7 @@ impl MarketCatalog {
     /// True when the exchange has cached catalog rows. The order path
     /// uses this to detect a cold start: a user who never visited the
     /// Data page has an empty catalog, and ordering must not fail with
-    /// "不在品种目录中" before even trying to load it.
+    /// "不在标的目录中" before even trying to load it.
     pub fn has_rows_for(&self, exchange_id: &str) -> bool {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.values().any(|row| row.exchange_id == exchange_id)
@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     /// Cold-start detection (incident 2026-11-26: ordering without
-    /// visiting the Data page failed with "不在品种目录中" because the
+    /// visiting the Data page failed with "不在标的目录中" because the
     /// catalog was empty): `has_rows_for` reports a cold exchange, and
     /// `ensure_exchange_loaded` short-circuits without any fetch once
     /// rows are present. This test uses injected rows, so it never

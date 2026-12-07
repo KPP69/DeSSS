@@ -5,7 +5,7 @@
 //! Command names are the function names: `list_strategies`,
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
-use crate::strategy::premium::PremiumAnalysis;
+use crate::strategy::spread::premium::PremiumAnalysis;
 use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
 use std::sync::Arc;
@@ -161,5 +161,5 @@ pub fn analyze_premium(
     hours: f64,
     fees_bps: f64,
 ) -> Result<PremiumAnalysis, String> {
-    crate::strategy::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
+    crate::strategy::spread::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
 }

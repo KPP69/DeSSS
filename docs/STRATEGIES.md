@@ -52,13 +52,16 @@
 - **信号与执行闭环**：
   - 按真实挂单价计算净价差：做多 `long_px = maker_ask - tick`，做空 `short_px = maker_bid + tick`，扣减双边费率并校验对冲腿可吃深度 `>= size_base`；平仓阶段按当前完整持仓 `pos_a.abs()` 对齐下单，多组持仓平仓时按整仓量重走对冲腿深度 VWAP 校验，避免分拆平仓遗留残仓。
   - 挂单后通过 `OrderStore::notifier_for(cloid)` 事件驱动等待成交，超时自动走第 2 层撤单并 REST 终态核实：0 成交直接放弃信号（绝不降级成市价单）；全成或部分成交按实际成交量对 B 腿发 IOC 对冲。
-  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即触发 `reconcile::fetch_pair_positions_authoritative` 双边 REST 复核补平残仓，绝不遗漏。
+  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即经 `rescue::check_holding_orphan` 触发双边 REST 权威复核与 **5 步粉尘闭环**（按策略 2 自有 `hedgeSlippageBps` 起始滑点执行，含轻腿补仓、持有期粉尘豁免与极端单次凑单全平），绝不遗漏。
 - **净敞口巡检**：
   - 常规每轮巡检沿用 `|pos_a + pos_b| > 2 × size_base` 触发双边 REST 复核与阶梯 `reduce_only` 补平；本轮明确对冲失败时不受 `2 × size_base` 限制直接复核补平；均不自动停用策略。
 
 | 参数（`InstantParams` + 共享字段） | 默认值 | 说明 |
 |---|---|---|
-| `marginPerLegUsd` / `leverage` / `pairs` | 必填 | 统一推导单笔量 `sizeBase` 与最大仓位 `maxPositionBase` |
+| `marginPerLegUsd` / `leverage` / `pairs` | `10.0` / `1`（自动取最大） / `1` | 统一推导单笔量 `sizeBase` 与最大仓位 `maxPositionBase` |
+| `autoPoolSize` | `200` | 自动模式标的池扫描上限（`1..=200`，填 `0` 按上限 `200`） |
+| `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps，自动与手动模式均生效） |
+| `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
 | `enterBps` | `10.0` | 默认入场/平仓净价差门槛（bps） |
 | `longThresholdBps` / `shortThresholdBps` | 留空用 `enterBps` | 开多 / 开空独立门槛 |
 | `feeMakerBps` / `feeTakerBps` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |

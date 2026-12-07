@@ -33,7 +33,6 @@ pub mod spread;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-pub use spread::premium;
 
 pub use crate::core::types::LegRef;
 

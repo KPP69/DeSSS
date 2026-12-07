@@ -46,7 +46,7 @@
 1. **连接与防并发竞态**：`commands/accounts.rs::connect_account` 通过 RAII `ConnectGuard` 防止同一账户并发重复连接；读取 SQLite `accounts` 元数据与 `VaultStore` 凭证，经 `market::sync::build_adapter` 构造适配器，执行 `adapter.connect().await` 后在 `SyncManager` 中注册并启动 `adapter.run()`。
 2. **WS / REST 同步（统一 `reconcile::run_account_reconcile_loop`）**：
    - **全部 6 所（Hyperliquid / Entropy / Lighter / RH Lighter / AsterDEX / Arcus）**均已接入私有账户 WS 实时推单/推成交/推持仓（20s 心跳、30s 降级、50s 静默断线、0.5s→1s→2s→4s→10s 退避重连），并由 `reconcile/mod.rs::run_account_reconcile_loop` 统一执行 **WS 健康 20s 全量对账（余额/持仓 + 挂单/未决单）/ WS 断线降级 1s（Lighter 1.05s）接管（每 5 轮约 5s 同步挂单）**；WS 重连基线带 `force: true` 绕过 5s 宽限期并同步挂单，成交后 `wake_sync()` 在轮询器内自然合并为宽限期满后 1 次 `force = true` 权威 REST 同步。
-3. **5 秒成交宽限期与权益去重**：成交后 `SyncManager::apply_fill` 立即做本地持仓估算并启动 5s `ReconcileState`（`reconcile/mod.rs`，`market/reconcile.rs` 兼容重导出）宽限期，避免尚未结算的 REST 轮询覆盖最新成交；`SyncManager::total_equity` 通过 `wallet_key` 去重（Hyperliquid 主网与 Entropy 共用同一主钱包资金池，不重复计入，常规轮询共享 3s 钱包快照，`force=true` 与敞口补平查仓强制穿透）。每次状态更新通过 `AppEvent::AccountLive` → **`account://live`** 推送至前端。
+3. **5 秒成交宽限期与权益去重**：成交后 `SyncManager::apply_fill` 立即做本地持仓估算并启动 5s `ReconcileState`（`reconcile/mod.rs`）宽限期，避免尚未结算的 REST 轮询覆盖最新成交；`SyncManager::total_equity` 通过 `wallet_key` 去重（Hyperliquid 主网与 Entropy 共用同一主钱包资金池，不重复计入，常规轮询共享 3s 钱包快照，`force=true` 与敞口补平查仓强制穿透）。每次状态更新通过 `AppEvent::AccountLive` → **`account://live`** 推送至前端。
 
 ### 2.3 订单与成交流
 

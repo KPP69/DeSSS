@@ -16,7 +16,7 @@
    - 表格统一单密度：`36px` 行高（`h-9`）、`px-2.5 py-2` 内边距、`13px` 正文；纯数字值使用 `.num`（`tabular-nums` 等宽数字），绝不把 `.num` 误套到中文文本。
    - 不做表头鼠标拖拽调列宽，靠合理列宽比例与 `truncate` + `Tooltip` 保证默认 `1280×800`（内容区净宽 `1040px`）下零溢出、零叠行。
 3. **成对数值防跳动（`<SplitPair>`）**：
-   - 全站所有 `A / B` 组合数值（数据页 `买/卖`、持仓页 `开仓价 / 标记价`、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中 `/` + 右值，小数位变化时 `/` 绝不左右跳动。
+   - 全站所有成对组合数值（数据页 `买/卖` 与 `资金费/年化`、持仓页 `开仓价 → 标记价`（传入 `separator="→"` 区分汇总行）、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中分隔符（默认 `/`）+ 右值，小数位变化时分隔符绝不左右跳动。
 4. **控件高度与视觉统一**：
    - **顶部工具栏所有控件一律 `h-8`（`32px`、`text-[13px]`）**：`Button (md)`、`RefreshButton`（默认 `size="md"`，无 hover 悬浮提示）、`SegmentedControl`、`Input`、`SelectDropdown`。
    - **表格行内操作按钮一律 `size="sm"`（`h-7 px-2.5 text-xs`，`28px`）**。

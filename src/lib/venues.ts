@@ -2,8 +2,8 @@
  * The one venue display-name map for the whole app (F4.3). Every
  * table, dropdown and toast reads names through here (via the venue
  * store, which overrides the backend schema names with this map on
- * load) — never a second per-page map. Backend names differ
- * ("Lighter RH"); the UI always shows these six full names.
+ * load) — never a second per-page map. The UI always shows these
+ * six canonical display names consistently.
  */
 export const VENUE_DISPLAY_NAMES: Record<string, string> = {
   hyperliquid: "Hyperliquid",

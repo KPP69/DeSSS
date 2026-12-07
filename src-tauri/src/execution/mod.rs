@@ -1505,7 +1505,7 @@ mod tests {
     /// Cold-start order (incident 2026-11-26): the user opened the app
     /// and ordered BTC on Hyperliquid without ever visiting the Data
     /// page, so the catalog was empty and `place_order` failed with
-    /// "BTC 不在 hyperliquid 的品种目录中". The order path must now
+    /// "BTC 不在 hyperliquid 的标的目录中". The order path must now
     /// load just that one exchange's catalog on demand first.
     ///
     /// The test does one real Hyperliquid `meta` fetch (the scratch

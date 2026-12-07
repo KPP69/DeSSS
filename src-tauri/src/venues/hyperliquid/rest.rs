@@ -630,7 +630,7 @@ impl HyperliquidAdapter {
 mod tests {
     use super::*;
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 

@@ -108,7 +108,7 @@ async fn record_only_samples_without_placing() {
     assert!(placed_accounts(&h.fake_a).is_empty());
     assert!(placed_accounts(&h.fake_b).is_empty());
     // The recorder sampled once for the pair.
-    let pair = crate::strategy::premium::pair_key(
+    let pair = crate::strategy::spread::premium::pair_key(
         &LegRef {
             account_id: "acc-a".to_string(),
             exchange_id: "hyperliquid".to_string(),

@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
     use std::collections::HashMap;
     use std::sync::RwLock;

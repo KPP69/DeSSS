@@ -34,7 +34,7 @@ export const useVenueStore = create<S>((set, get) => ({
     set({ loading: true, error: null });
     try {
       // One name map for the whole app (F4.3): backend schema names
-      // are overridden here (e.g. "Lighter RH" → "RH Lighter"), so
+      // are normalized through `VENUE_DISPLAY_NAMES` here, so
       // every consumer — tables, dropdowns, toasts — sees the same
       // six full names without its own mapping.
       const schemas = (await api.getVenueSchemas()).map((s) => ({
