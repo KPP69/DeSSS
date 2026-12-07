@@ -17,7 +17,7 @@ use tauri::State;
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     // Give any mid-flight `run_round` a brief window to finish recording
     // newly submitted orders in `OrderStore` before sweeping cancels.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -73,7 +73,7 @@ pub fn save_strategy(
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
     let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
 
@@ -87,7 +87,7 @@ pub fn set_strategy_enabled(
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
     let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     if !enabled {
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
@@ -106,7 +106,7 @@ pub fn delete_strategy(
     id: String,
 ) -> Result<StrategyInstance, String> {
     let res = crate::strategy::delete_strategy(&state.db, &state.streams, &id)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
 
@@ -135,11 +135,17 @@ pub async fn close_strategy_positions(
         bus: state.bus.clone(),
     };
     let res =
-        crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id)
+        crate::strategy::runtime::close_strategy_positions_core(&deps, &state.db, &strategy_id)
             .await;
     if res.is_ok() {
         if let Ok(mut rounds) = state.open_rounds.lock() {
             rounds.remove(&strategy_id);
+        }
+        if let Ok(mut exempt) = state.dust_exempt.lock() {
+            exempt.remove(&strategy_id);
+        }
+        if let Ok(mut tried) = state.dust_bump_tried.lock() {
+            tried.remove(&strategy_id);
         }
     }
     res

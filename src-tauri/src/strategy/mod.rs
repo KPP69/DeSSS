@@ -33,7 +33,6 @@ pub mod spread;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-pub use runtime as runner;
 pub use spread::premium;
 
 pub use crate::core::types::LegRef;
@@ -804,7 +803,7 @@ pub fn list_strategy_views(
     stats: &StrategyStatsMap,
 ) -> Result<Vec<StrategyView>, String> {
     // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
-    let list = runner::cached_strategies(db)?;
+    let list = runtime::cached_strategies(db)?;
     let counts = orders.counts_by_origin();
     let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
     Ok(list

@@ -17,7 +17,7 @@ use crate::market::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 use crate::strategy::instant::{evaluate_with_size, InstantParams};
-use crate::strategy::runner::{isolated_margin_top_up_usd, update_auto_recording_pool};
+use crate::strategy::runtime::{isolated_margin_top_up_usd, update_auto_recording_pool};
 use crate::strategy::spread::BookSnapshot;
 use crate::venues::hyperliquid::account_ws::WsState;
 use crate::venues::hyperliquid::sign::{

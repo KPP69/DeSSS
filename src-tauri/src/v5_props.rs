@@ -20,7 +20,7 @@ use crate::strategy::pool::{
     isolated_margin_top_up_usd, update_auto_recording_pool, MarginReservations,
 };
 use crate::strategy::round_tracker::{fmt_num, record_round_close, record_round_open};
-use crate::strategy::runner::RunnerDeps;
+use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{check_strategy_symbol_conflict, LegRef, StrategyInstance};
 use crate::venues::hyperliquid::rest::{merge_perp, merge_spot, SpotBalance};
 use crate::venues::hyperliquid::Snapshot;
