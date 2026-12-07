@@ -13,7 +13,9 @@
 
 use std::time::Duration;
 
-use crate::core::precision::is_flat;
+use rust_decimal::prelude::ToPrimitive;
+
+use crate::core::precision::{is_flat, to_decimal};
 use crate::core::types::{OrderBook, OrderInfo};
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps};
@@ -35,6 +37,15 @@ pub struct RescuePolicy {
     pub base_slippage_bps: f64,
     pub leverage_a: f64,
     pub leverage_b: f64,
+}
+
+/// Exact Decimal difference `||net_a| - |net_b||` avoiding IEEE-754 drift
+/// (e.g. `0.99_f64 - 0.93_f64 = 0.05999999999999994` flooring down to `0.059`).
+fn exact_excess(net_a: f64, net_b: f64) -> f64 {
+    (to_decimal(net_a.abs()) - to_decimal(net_b.abs()))
+        .abs()
+        .to_f64()
+        .unwrap_or_else(|| (net_a.abs() - net_b.abs()).abs())
 }
 
 fn is_dust_exempt(
@@ -174,7 +185,7 @@ pub(crate) fn detect_anomaly(
         Some(ExposureAnomaly::SameDirection)
     } else if !flat_a && !flat_b {
         let a_heavier = net_a.abs() > net_b.abs();
-        let diff = (net_a.abs() - net_b.abs()).abs();
+        let diff = exact_excess(net_a, net_b);
         let heavier_step = if a_heavier { step_a } else { step_b };
         let tol = heavier_step.max(1e-9);
         if diff >= tol {
@@ -360,7 +371,7 @@ pub async fn reconcile_pair_immediately(
             }
         }
         ExposureAnomaly::Imbalanced { a_heavier } => {
-            let excess = (net_a.abs() - net_b.abs()).abs();
+            let excess = exact_excess(net_a, net_b);
             let (heavy_leg, heavy_net, heavy_px, heavy_step, lighter_leg, lighter_net, lighter_px, lighter_step, lighter_lev) =
                 if a_heavier {
                     (leg_a, net_a, mark_a, step_a, leg_b, net_b, mark_b, step_b, policy.leverage_b)
@@ -582,7 +593,7 @@ async fn check_holding_orphan_with_delay(
     // already exhausted its single-shot Step 5 bump attempt.
     match anomaly1 {
         ExposureAnomaly::Imbalanced { a_heavier } => {
-            let excess1 = (net_a.abs() - net_b.abs()).abs();
+            let excess1 = exact_excess(net_a, net_b);
             let (heavy_sym, heavy_step) = if a_heavier {
                 (&leg_a.symbol, step_a)
             } else {
@@ -853,7 +864,7 @@ async fn check_holding_orphan_with_delay(
             }
         }
         ExposureAnomaly::Imbalanced { a_heavier } => {
-            let excess = (net_a2.abs() - net_b2.abs()).abs();
+            let excess = exact_excess(net_a2, net_b2);
             let (heavy_leg, heavy_net, heavy_px, heavy_step, lighter_leg, lighter_net, lighter_px, lighter_step, lighter_lev) =
                 if a_heavier {
                     (
