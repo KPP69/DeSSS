@@ -219,6 +219,12 @@ async fn partial_fill_still_matches_and_hedges() {
 async fn no_fill_places_no_protection_and_keeps_evaluating() {
     let now = now_ms();
     let h = harness(now).await;
+    h.fake_a
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.fake_b
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     run_round(&h.deps, now).await;
     // Nothing filled: no protection, no hedge, instance stays enabled.
     let placed_a = placed(&h.fake_a);
@@ -340,7 +346,13 @@ async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
 async fn three_consecutive_misses_trigger_cooldown_until_elapsed() {
     let now = now_ms();
     let h = harness(now).await;
-    // Leave fake adapters returning Canceled (0 fill) to simulate 3 consecutive misses.
+    // Configure fake adapters to return terminal Canceled (0 fill) on IOC misses.
+    h.fake_a
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.fake_b
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let mut input = testkit::input();
     input.id = Some(h.inst_id.clone());
     input.params.cooldown_sec = 10.0;

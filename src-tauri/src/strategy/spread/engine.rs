@@ -64,11 +64,6 @@ pub fn check_ready(
     if inst.record_only {
         return ReadyResult::RecordOnly { book_a, book_b };
     }
-    if let Some(ts) = last_trade_ts {
-        if book_a.ts <= ts || book_b.ts <= ts {
-            return ReadyResult::Skip("等待发单后的新盘口帧".to_string());
-        }
-    }
 
     let Some(live_a) = live_of(exec, &inst.leg_a.account_id) else {
         return ReadyResult::Skip("无法获取 A 腿可用保证金，请确认账户已连接".to_string());
@@ -107,6 +102,11 @@ pub fn check_ready(
     }
     if let Some((cloid, age)) = fresh_unresolved(exec, &inst.id, now) {
         return ReadyResult::Skip(format!("等待未确认订单 {cloid}（已 {age} 秒）"));
+    }
+    if let Some(ts) = last_trade_ts {
+        if book_a.ts <= ts || book_b.ts <= ts {
+            return ReadyResult::Skip("等待发单后的新盘口帧".to_string());
+        }
     }
 
     ReadyResult::Ready(Box::new(ReadyContext {
@@ -424,10 +424,13 @@ pub(crate) async fn execute(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
     );
-    // Reference behavior: refresh per-pair last_send_book_ts on every
-    // accepted/canceled order send (including zero-fill IOC cancels) so the
-    // same book frame never fires twice without blocking other Auto symbols.
-    if ra.is_ok() || rb.is_ok() {
+    // Reference behavior: refresh per-pair last_send_book_ts when at least one
+    // leg reached a terminal state (Filled / Canceled / Expired / Failed),
+    // including zero-fill IOC cancels, so the same book frame never fires twice.
+    // Non-terminal (Open/Unresolved) orders are already gated by inflight checks.
+    if ra.as_ref().is_ok_and(|i| i.status.is_terminal())
+        || rb.as_ref().is_ok_and(|i| i.status.is_terminal())
+    {
         deps.spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())

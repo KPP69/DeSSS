@@ -53,6 +53,9 @@ impl Side {
         if !already_sorted {
             self.sort();
         }
+        if self.levels.len() > MAX_BOOK_LEVELS {
+            self.levels.truncate(MAX_BOOK_LEVELS);
+        }
     }
 
     fn apply(&mut self, levels: &[(f64, f64)]) {
