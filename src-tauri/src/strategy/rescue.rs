@@ -1514,7 +1514,13 @@ mod tests {
             .get_exact("entropy", "io:BTC")
             .expect("io:BTC row");
         row_b.min_notional = Some(5.0);
-        deps.exec.catalog.store("entropy", vec![row_b]);
+        deps.exec.catalog.store(
+            "entropy",
+            vec![crate::core::market::MarketInfo::assemble(
+                &row_b,
+                &crate::core::market::Quote::default(),
+            )],
+        );
         {
             let map = deps.exec.sync.live_map();
             let mut m = map.write().unwrap();
@@ -1552,20 +1558,26 @@ mod tests {
             );
         }
         // Inject 100.0 books so IOC pricing is ~$100 (0.06 * 100 = $6).
-        deps.exec.bus.publish_book(OrderBook {
-            adapter_id: "hyperliquid".into(),
-            symbol: "BTC".into(),
-            bids: vec![PriceLevel(99.9, 10.0)],
-            asks: vec![PriceLevel(100.1, 10.0)],
-            ts: now,
-        });
-        deps.exec.bus.publish_book(OrderBook {
-            adapter_id: "entropy".into(),
-            symbol: "io:BTC".into(),
-            bids: vec![PriceLevel(99.9, 10.0)],
-            asks: vec![PriceLevel(100.1, 10.0)],
-            ts: now,
-        });
+        deps.exec.streams.inject_book(
+            &("hyperliquid".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(99.9, 10.0)],
+                asks: vec![PriceLevel(100.1, 10.0)],
+                ts: now,
+            },
+        );
+        deps.exec.streams.inject_book(
+            &("entropy".into(), "io:BTC".into()),
+            OrderBook {
+                adapter_id: "entropy".into(),
+                symbol: "io:BTC".into(),
+                bids: vec![PriceLevel(99.9, 10.0)],
+                asks: vec![PriceLevel(100.1, 10.0)],
+                ts: now,
+            },
+        );
 
         let handled = check_holding_orphan_with_delay(
             &deps,
@@ -1594,20 +1606,26 @@ mod tests {
         let (deps, inst, fake_a, fake_b) = orphan_harness(now);
         *fake_a.min_notional_usd.lock().unwrap() = Some(10.0);
         *fake_b.min_notional_usd.lock().unwrap() = Some(10.0);
-        deps.exec.bus.publish_book(OrderBook {
-            adapter_id: "hyperliquid".into(),
-            symbol: "BTC".into(),
-            bids: vec![PriceLevel(99.9, 10.0)],
-            asks: vec![PriceLevel(100.1, 10.0)],
-            ts: now,
-        });
-        deps.exec.bus.publish_book(OrderBook {
-            adapter_id: "entropy".into(),
-            symbol: "io:BTC".into(),
-            bids: vec![PriceLevel(99.9, 10.0)],
-            asks: vec![PriceLevel(100.1, 10.0)],
-            ts: now,
-        });
+        deps.exec.streams.inject_book(
+            &("hyperliquid".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(99.9, 10.0)],
+                asks: vec![PriceLevel(100.1, 10.0)],
+                ts: now,
+            },
+        );
+        deps.exec.streams.inject_book(
+            &("entropy".into(), "io:BTC".into()),
+            OrderBook {
+                adapter_id: "entropy".into(),
+                symbol: "io:BTC".into(),
+                bids: vec![PriceLevel(99.9, 10.0)],
+                asks: vec![PriceLevel(100.1, 10.0)],
+                ts: now,
+            },
+        );
         {
             let map = deps.exec.sync.live_map();
             let mut m = map.write().unwrap();
@@ -1686,13 +1704,16 @@ mod tests {
         fake_b
             .ioc_miss_canceled
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        deps.exec.bus.publish_book(OrderBook {
-            adapter_id: "entropy".into(),
-            symbol: "io:BTC".into(),
-            bids: vec![PriceLevel(99.9, 10.0)],
-            asks: vec![PriceLevel(100.1, 10.0)],
-            ts: now,
-        });
+        deps.exec.streams.inject_book(
+            &("entropy".into(), "io:BTC".into()),
+            OrderBook {
+                adapter_id: "entropy".into(),
+                symbol: "io:BTC".into(),
+                bids: vec![PriceLevel(99.9, 10.0)],
+                asks: vec![PriceLevel(100.1, 10.0)],
+                ts: now,
+            },
+        );
         {
             let map = deps.exec.sync.live_map();
             let mut m = map.write().unwrap();
