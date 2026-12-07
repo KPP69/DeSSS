@@ -359,7 +359,7 @@ mod tests {
         let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
             .expect_err("must reject exchange change");
-        assert!(err.contains("cannot be changed"));
+        assert!(err.contains("不支持修改交易所"));
         // And the stored row is untouched.
         let row = db.get_account(&view.id).unwrap().unwrap();
         assert_eq!(row.exchange_id, "hyperliquid");
