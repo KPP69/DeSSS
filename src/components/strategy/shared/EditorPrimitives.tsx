@@ -124,8 +124,8 @@ export function AccountMiniSummary({
   feeTypeA: "Maker" | "Taker";
   feeA: number;
   feeB: number;
-  availA: number | undefined;
-  availB: number | undefined;
+  availA: number | null | undefined;
+  availB: number | null | undefined;
   maxLevA: number | null | undefined;
   maxLevB: number | null | undefined;
 }) {
