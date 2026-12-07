@@ -72,7 +72,6 @@ export default function OrdersSection({
               headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
               minWidth={860}
               colWidths={["12%", "17%", "11%", "7%", "10%", "11%", "10%", "12%", "10%"]}
-              colAligns={["left", "left", "left", "left", "right", "right", "left", "left", "right"]}
               rows={openOrders.map((o) => [
                 <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
                 <AccountCell

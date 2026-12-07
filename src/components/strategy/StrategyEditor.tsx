@@ -355,19 +355,19 @@ export default function StrategyEditor({
             {renderField(
               "marginPerLegUsd",
               "每腿保证金",
-              "单边每组投入本金，决定单笔大小",
+              "单组每腿本金",
               draft.params.marginPerLegUsd,
               (v) => setParam("marginPerLegUsd", v),
               "USD",
               "默认 10",
             )}
             {draft.mode === "auto" ? (
-              renderReadonlyBadge("两腿杠杆", "x", "自动同步两所共同最大杠杆", "自动匹配标的最大杠杆", "info")
+              renderReadonlyBadge("两腿杠杆", "x", "", "双边最大杠杆", "info")
             ) : (
               renderField(
                 "leverage",
                 "两腿杠杆",
-                "两所统一杠杆倍数",
+                "",
                 draft.leverage,
                 (v) => patchDraft({ leverage: v }),
                 "x",
@@ -379,7 +379,7 @@ export default function StrategyEditor({
                 {renderField(
                   "pairs",
                   "配对",
-                  "最多同时持仓的组数上限",
+                  "最大持仓组数",
                   draft.params.pairs,
                   (v) => setParam("pairs", v),
                   "对",
@@ -387,62 +387,59 @@ export default function StrategyEditor({
                 )}
                 {renderField(
                   "maxConsecutiveFailures",
-                  "连续失败自动停用",
-                  "单腿连败达此次数停用，0 关闭",
+                  "连续失败停用",
+                  "0 关闭",
                   draft.params.maxConsecutiveFailures ?? "",
                   (v) => setParam("maxConsecutiveFailures", v),
                   "次",
-                  "默认3，0关闭",
+                  "默认 3",
                   true,
                 )}
                 {draft.mode === "auto" && (
                   <>
                     {renderField(
                       "autoPoolSize",
-                      "自动候选池上限",
-                      "自动模式同时监控的标的数量上限（1–200）",
+                      "标的池上限",
+                      "0 按 200 扫描",
                       draft.params.autoPoolSize ?? "",
                       (v) => setParam("autoPoolSize", v),
                       "个",
-                      "默认200，填0全量录制(上限200)",
+                      "默认 200",
                       true,
                     )}
                     {renderField(
                       "maxPriceDiffBps",
                       "最大价差保护",
-                      "两所价差超此值拒绝开仓，防异常标的",
+                      "超值拒绝开仓",
                       draft.params.maxPriceDiffBps ?? "",
                       (v) => setParam("maxPriceDiffBps", v),
                       "bps",
-                      "默认500，填0按500",
+                      "默认 500",
                     )}
                   </>
                 )}
               </>
             ) : (
               <>
-                {draft.mode === "manual" ? (
-                  renderReadonlyBadge("自动候选池上限", "个", "自动模式同时常驻录制的标的数量上限（1–200）", "仅自动模式生效", "neutral")
-                ) : (
+                {draft.mode === "auto" &&
                   renderField(
                     "autoPoolSize",
-                    "自动候选池上限",
-                    "自动模式同时常驻录制的标的数量上限（1–200）",
+                    "标的池上限",
+                    "0 为全量（上限 200）",
                     draft.params.autoPoolSize ?? "",
                     (v) => setParam("autoPoolSize", v),
                     "个",
-                    "默认200，填0全量录制(上限200)",
+                    "默认 200",
                     true,
-                  )
-                )}
+                  )}
                 {renderField(
                   "maxPriceDiffBps",
                   "最大价差保护",
-                  "两所价差超此值拒绝开仓，防异常标的",
+                  "超值拒绝开仓",
                   draft.params.maxPriceDiffBps ?? "",
                   (v) => setParam("maxPriceDiffBps", v),
                   "bps",
-                  "默认500，填0按500",
+                  "默认 500",
                 )}
               </>
             )}
@@ -458,6 +455,7 @@ export default function StrategyEditor({
                 variant="secondary"
                 size="sm"
                 loading={analyzing}
+                disabled={!instance.legA.symbol || !instance.legB.symbol}
                 onClick={() => onAnalyze(instance)}
               >
                 24h 标定分析
@@ -470,7 +468,7 @@ export default function StrategyEditor({
               {renderField(
                 "enterBps",
                 "进场门槛",
-                "扣费后默认对称净价差门槛，超此值挂单进场",
+                "扣费净价差",
                 draft.instantParams.enterBps,
                 (v) => setInstantParam("enterBps", v),
                 "bps",
@@ -479,7 +477,7 @@ export default function StrategyEditor({
               {renderField(
                 "fillTimeoutMs",
                 "成交超时",
-                "A 腿挂单等待成交的最长时间，超时撤单放弃",
+                "超时撤单放弃",
                 draft.instantParams.fillTimeoutMs,
                 (v) => setInstantParam("fillTimeoutMs", v),
                 "ms",
@@ -488,7 +486,7 @@ export default function StrategyEditor({
               {renderField(
                 "slippageBps",
                 "滑点保护",
-                "开仓挂单与保护价格允许的最大滑点",
+                "挂单保护滑点",
                 draft.instantParams.slippageBps,
                 (v) => setInstantParam("slippageBps", v),
                 "bps",
@@ -496,50 +494,50 @@ export default function StrategyEditor({
               )}
               {renderField(
                 "hedgeSlippageBps",
-                "对冲滑点",
-                "B 腿对冲与孤腿追平（+10 / +20 / 80）",
+                "补平滑点",
+                "敞口补平起始值",
                 draft.instantParams.hedgeSlippageBps ?? "",
                 (v) => setInstantParam("hedgeSlippageBps", v),
                 "bps",
-                "默认20，填0按20",
+                "默认 20",
               )}
               {renderField(
                 "longThresholdBps",
                 "做多阈值",
-                "开多独立净价差门槛，留空或 0 沿用进场门槛",
+                "0 沿用进场门槛",
                 draft.instantParams.longThresholdBps ?? "",
                 (v) => setInstantParam("longThresholdBps", v),
                 "bps",
-                "默认0，0沿用进场",
+                "默认 0",
               )}
               {renderField(
                 "shortThresholdBps",
                 "做空阈值",
-                "开空独立净价差门槛，留空或 0 沿用进场门槛",
+                "0 沿用进场门槛",
                 draft.instantParams.shortThresholdBps ?? "",
                 (v) => setInstantParam("shortThresholdBps", v),
                 "bps",
-                "默认0，0沿用进场",
+                "默认 0",
               )}
               {renderField(
                 "cooldownSec",
                 "冷却时间",
-                "每轮对冲完成后的最短等待间隔，0 不冷却",
+                "0 不冷却",
                 draft.instantParams.cooldownSec ?? "",
                 (v) => setInstantParam("cooldownSec", v),
                 "秒",
-                "默认0，0不冷却",
+                "默认 0",
               )}
             </div>
           ) : (
             <div className="grid grid-cols-2 xl:grid-cols-3 lg:grid-cols-3 gap-x-2.5 gap-y-2">
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("上轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于费率+滑点保底线自动淘汰", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("上轨", "bps", "", "24h p90 - 0.3", "info")
               ) : (
                 renderField(
                   "upperBps",
                   "上轨",
-                  "价差高于中线此值，卖 A 买 B",
+                  "卖 A 买 B",
                   draft.params.upperBps,
                   (v) => setParam("upperBps", v),
                   "bps",
@@ -547,12 +545,12 @@ export default function StrategyEditor({
                 )
               )}
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("下轨", "bps", "按 24h 实测扣费净空间 p90 自动计算，低于费率+滑点保底线自动淘汰", "自动按 24h p90 计算", "info")
+                renderReadonlyBadge("下轨", "bps", "", "24h p90 - 0.3", "info")
               ) : (
                 renderField(
                   "lowerBps",
                   "下轨",
-                  "价差低于中线此值，买 A 卖 B",
+                  "买 A 卖 B",
                   draft.params.lowerBps,
                   (v) => setParam("lowerBps", v),
                   "bps",
@@ -560,12 +558,12 @@ export default function StrategyEditor({
                 )
               )}
               {draft.mode === "auto" ? (
-                renderReadonlyBadge("中线", "bps", "按 24h 滚动价差自动计算", "自动按 24h 价差计算", "info")
+                renderReadonlyBadge("中线", "bps", "", "24h 滚动中值", "info")
               ) : (
                 renderField(
                   "midlineBps",
                   "中线",
-                  "价差回归基准线",
+                  "回归基准",
                   draft.params.midlineBps,
                   (v) => setParam("midlineBps", v),
                   "bps",
@@ -575,34 +573,34 @@ export default function StrategyEditor({
               {renderField(
                 "persistSec",
                 "持续秒数",
-                "达标持续满此时长再下单，防毛刺",
+                "防毛刺，0 不等",
                 draft.params.persistSec,
                 (v) => setParam("persistSec", v),
                 "秒",
-                "默认0.3，0不等待",
+                "默认 0.3",
               )}
               {renderField(
                 "legSlippageBps",
                 "滑点保护",
-                "开仓/补仓/平仓双腿 IOC 最大滑点",
+                "双腿 IOC 滑点",
                 draft.params.legSlippageBps ?? "",
                 (v) => setParam("legSlippageBps", v),
                 "bps",
-                "默认8，填0按8",
+                "默认 8",
               )}
               {renderField(
                 "hedgeSlippageBps",
-                "对冲滑点",
-                "孤腿追平：起始值 → +10 → +20 → 80",
+                "补平滑点",
+                "敞口补平起始值",
                 draft.params.hedgeSlippageBps ?? "",
                 (v) => setParam("hedgeSlippageBps", v),
                 "bps",
-                "默认8，填0按8",
+                "默认 8",
               )}
               {renderField(
                 "takeFraction",
                 "吃深度比例",
-                "吃盘口深度的比例 (0, 1]",
+                "(0, 1]",
                 draft.params.takeFraction,
                 (v) => setParam("takeFraction", v),
                 undefined,
@@ -611,16 +609,16 @@ export default function StrategyEditor({
               {renderField(
                 "inventoryScaleBps",
                 "库存偏移",
-                "满仓时对加仓方向附加的门槛",
+                "加仓附加门槛",
                 draft.params.inventoryScaleBps ?? "",
                 (v) => setParam("inventoryScaleBps", v),
                 "bps",
-                "默认10，0关闭",
+                "默认 10，0 关闭",
               )}
               {renderField(
                 "inventoryFloorFrac",
-                "库存底线比例",
-                "仓位超此比例 [0, 1] 开始加偏移",
+                "偏移起点",
+                "[0, 1]",
                 draft.params.inventoryFloorFrac ?? "",
                 (v) => setParam("inventoryFloorFrac", v),
                 undefined,
@@ -629,16 +627,16 @@ export default function StrategyEditor({
               {renderField(
                 "cooldownSec",
                 "冷却时间",
-                "每轮成交后等待间隔，0 不冷却",
+                "0 不冷却",
                 draft.params.cooldownSec ?? "",
                 (v) => setParam("cooldownSec", v),
                 "秒",
-                "默认0，0不冷却",
+                "默认 0",
               )}
               {renderField(
                 "pairs",
                 "配对",
-                "最多同时持仓的组数上限",
+                "最大持仓组数",
                 draft.params.pairs,
                 (v) => setParam("pairs", v),
                 "对",
@@ -646,12 +644,12 @@ export default function StrategyEditor({
               )}
               {renderField(
                 "maxConsecutiveFailures",
-                "连续失败自动停用",
-                "单腿连败达此次数停用，0 关闭",
+                "连续失败停用",
+                "0 关闭",
                 draft.params.maxConsecutiveFailures ?? "",
                 (v) => setParam("maxConsecutiveFailures", v),
                 "次",
-                "默认3，0关闭",
+                "默认 3",
                 true,
               )}
             </div>
@@ -660,19 +658,18 @@ export default function StrategyEditor({
           <div className="border-t border-ds-line pt-2.5 grid grid-cols-2 gap-3">
             <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
               <div className="min-w-0">
-                <div className="text-xs font-medium text-ds-text-1 truncate">演练开关（只录不下单）</div>
-                <div className="text-[11px] text-ds-text-3 truncate">仅采集盘口与价差</div>
+                <div className="text-xs font-medium text-ds-text-1 truncate">演练</div>
+                <div className="text-[11px] text-ds-text-3 truncate">只录不下单</div>
               </div>
               <Switch
                 checked={draft.recordOnly}
                 onChange={(v) => patchDraft({ recordOnly: v })}
-                label="演练开关"
+                label="演练"
               />
             </div>
             <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
               <div className="min-w-0">
                 <div className="text-xs font-medium text-ds-text-1 truncate">保存后启用</div>
-                <div className="text-[11px] text-ds-text-3 truncate">保存后立即后台运行</div>
               </div>
               <Switch
                 checked={draft.enabled}

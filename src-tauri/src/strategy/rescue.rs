@@ -160,7 +160,7 @@ pub async fn reconcile_pair_immediately(
             "warn",
             "策略",
             format!(
-                "[对账中] 策略 {} 立即查仓未获双边完整快照（按 NaN 防误平），已交由后台 3s 对账与孤腿巡检持续跟进",
+                "[对账中] 策略 {} 立即查仓未获双边完整快照（按 NaN 防误平），已交由后台统一核对与敞口巡检持续跟进",
                 inst.display_tag()
             ),
         );
@@ -228,17 +228,21 @@ pub async fn reconcile_pair_immediately(
                     "warn",
                     "策略",
                     format!(
-                        "[对账完成] 策略 {} 立即对账发现单边孤腿（A={net_a} / B={net_b}），已立即平掉裸仓 {}",
+                        "[敞口补平] 策略 {} 立即对账发现单边敞口（A={} / B={}），已立即平掉裸仓 {}",
                         inst.display_tag(),
-                        naked_qty.abs()
+                        crate::core::util::fmt_num(net_a),
+                        crate::core::util::fmt_num(net_b),
+                        crate::core::util::fmt_num(naked_qty.abs())
                     ),
                 ),
                 Err(e) => deps.exec.bus.log(
                     "error",
                     "策略",
                     format!(
-                        "[风控补平] 策略 {} 立即对账发现单边孤腿（A={net_a} / B={net_b}），本次补平失败：{e}，下轮继续重试",
-                        inst.display_tag()
+                        "[敞口补平] 策略 {} 立即对账发现单边敞口（A={} / B={}），本次补平失败：{e}，下轮继续重试",
+                        inst.display_tag(),
+                        crate::core::util::fmt_num(net_a),
+                        crate::core::util::fmt_num(net_b)
                     ),
                 ),
             }
@@ -266,17 +270,23 @@ pub async fn reconcile_pair_immediately(
                     "warn",
                     "策略",
                     format!(
-                        "[对账完成] 策略 {} 立即对账发现双腿不等量（A={net_a} / B={net_b}），已按差额补平 {} 数量 {excess}",
+                        "[敞口补平] 策略 {} 立即对账发现双腿不等量（A={} / B={}），已按差额补平 {} 数量 {}",
                         inst.display_tag(),
-                        heavy_leg.symbol
+                        crate::core::util::fmt_num(net_a),
+                        crate::core::util::fmt_num(net_b),
+                        heavy_leg.symbol,
+                        crate::core::util::fmt_num(excess)
                     ),
                 ),
                 Err(e) => deps.exec.bus.log(
                     "error",
                     "策略",
                     format!(
-                        "[风控补平] 策略 {} 立即对账发现双腿不等量（A={net_a} / B={net_b}），差额 {excess} 补平失败：{e}，下轮继续重试",
-                        inst.display_tag()
+                        "[敞口补平] 策略 {} 立即对账发现双腿不等量（A={} / B={}），差额 {} 补平失败：{e}，下轮继续重试",
+                        inst.display_tag(),
+                        crate::core::util::fmt_num(net_a),
+                        crate::core::util::fmt_num(net_b),
+                        crate::core::util::fmt_num(excess)
                     ),
                 ),
             }
@@ -297,16 +307,20 @@ pub async fn reconcile_pair_immediately(
                         inst.display_tag()
                     ),
                 ),
-                (ra2, rb2) => deps.exec.bus.log(
-                    "error",
-                    "策略",
-                    format!(
-                        "[风控补平] 策略 {} 立即对账发现同向敞口（A={net_a} / B={net_b}），补平未全成（A={:?} / B={:?}），下轮继续重试",
-                        inst.display_tag(),
-                        ra2.err(),
-                        rb2.err()
-                    ),
-                ),
+                (ra2, rb2) => {
+                    let ea = ra2.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+                    let eb = rb2.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[敞口补平] 策略 {} 立即对账发现同向敞口（A={} / B={}），补平未全成（A={ea} / B={eb}），下轮继续重试",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a),
+                            crate::core::util::fmt_num(net_b)
+                        ),
+                    );
+                }
             }
         }
     }
@@ -391,63 +405,26 @@ async fn check_holding_orphan_with_delay(
     ) else {
         return false;
     };
-    let rest_timeout = Duration::from_secs(5);
-    let (res_a, res_b) = tokio::join!(
-        tokio::time::timeout(rest_timeout, adapter_a.fetch_positions_rest()),
-        tokio::time::timeout(rest_timeout, adapter_b.fetch_positions_rest()),
-    );
-    let rest_pos_a = match res_a {
-        Ok(Ok(opt)) => opt,
-        Ok(Err(e)) => {
-            deps.exec.bus.log(
-                "warn",
-                "策略",
-                format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
-                    inst.display_tag()
-                ),
-            );
-            // H11: abort blind flatten (NaN-safe), but return `true` so the
-            // runner blocks new opening orders until REST confirms clean state.
-            return true;
-        }
-        Err(_) => {
-            deps.exec.bus.log(
-                "warn",
-                "策略",
-                format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），A 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
-                    inst.display_tag()
-                ),
-            );
-            return true;
-        }
-    };
-    let rest_pos_b = match res_b {
-        Ok(Ok(opt)) => opt,
-        Ok(Err(e)) => {
-            deps.exec.bus.log(
-                "warn",
-                "策略",
-                format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓失败：{e}，按 NaN 中止平仓并阻断新开仓",
-                    inst.display_tag()
-                ),
-            );
-            return true;
-        }
-        Err(_) => {
-            deps.exec.bus.log(
-                "warn",
-                "策略",
-                format!(
-                    "[孤腿复核中止] 策略 {} 本地异常（A={net_a}, B={net_b}），B 腿 REST 查仓超时，按 NaN 中止平仓并阻断新开仓",
-                    inst.display_tag()
-                ),
-            );
-            return true;
-        }
-    };
+    let (rest_pos_a, rest_pos_b) =
+        match crate::reconcile::fetch_pair_positions_authoritative_opt(&adapter_a, &adapter_b).await
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                deps.exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[敞口补平] 策略 {} 本地异常（A={}, B={}），{reason}，按 NaN 中止平仓并阻断新开仓",
+                        inst.display_tag(),
+                        crate::core::util::fmt_num(net_a),
+                        crate::core::util::fmt_num(net_b)
+                    ),
+                );
+                // H11: abort blind flatten (NaN-safe), but return `true` so the
+                // runner blocks new opening orders until REST confirms clean state.
+                return true;
+            }
+        };
 
     let now2 = now_ms();
     let (Some(live_a2), Some(live_b2)) = (
@@ -491,8 +468,12 @@ async fn check_holding_orphan_with_delay(
                 "warn",
                 "策略",
                 format!(
-                    "[孤腿复核拦截] 策略 {} 本地缓存异常（A={net_a}, B={net_b}），交易所 REST 实查双边正常（A={net_a2}, B={net_b2}），已拦截误平并触发同步",
-                    inst.display_tag()
+                    "[敞口补平] 策略 {} 本地缓存异常（A={}, B={}），交易所 REST 实查双边正常（A={}, B={}），已拦截误平并触发同步",
+                    inst.display_tag(),
+                    crate::core::util::fmt_num(net_a),
+                    crate::core::util::fmt_num(net_b),
+                    crate::core::util::fmt_num(net_a2),
+                    crate::core::util::fmt_num(net_b2)
                 ),
             );
             adapter_a.wake_sync();
@@ -543,8 +524,10 @@ async fn check_holding_orphan_with_delay(
                         "warn",
                         "策略",
                         format!(
-                            "[孤腿平仓] 策略 {} 经交易所 REST 权威复核确认单边裸仓（A={net_a2}, B={net_b2}），已市价平仓，策略保持运行继续监控",
-                            inst.display_tag()
+                            "[敞口补平] 策略 {} 经交易所 REST 权威复核确认单边裸仓（A={}, B={}），已市价平仓，策略保持运行继续监控",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2)
                         ),
                     );
                 }
@@ -555,8 +538,10 @@ async fn check_holding_orphan_with_delay(
                         "error",
                         "策略",
                         format!(
-                            "[孤腿平仓重试] 策略 {} 单边裸仓（A={net_a2}, B={net_b2}）本次平仓失败：{e}，已暂停开新仓并将持续自动重试直至归零",
-                            inst.display_tag()
+                            "[敞口补平] 策略 {} 单边裸仓（A={}, B={}）本次平仓失败：{e}，已暂停开新仓并将持续自动重试直至归零",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2)
                         ),
                     );
                 }
@@ -588,9 +573,12 @@ async fn check_holding_orphan_with_delay(
                         "warn",
                         "策略",
                         format!(
-                            "[风控补平] 策略 {} 经 REST 复核确认双腿不等量（A={net_a2}, B={net_b2}），已按差额补平 {} 数量 {excess}，策略保持运行",
+                            "[敞口补平] 策略 {} 经 REST 复核确认双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行",
                             inst.display_tag(),
-                            heavy_leg.symbol
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2),
+                            heavy_leg.symbol,
+                            crate::core::util::fmt_num(excess)
                         ),
                     );
                 }
@@ -601,8 +589,11 @@ async fn check_holding_orphan_with_delay(
                         "error",
                         "策略",
                         format!(
-                            "[风控补平] 策略 {} 双腿不等量（A={net_a2}, B={net_b2}）差额 {excess} 本次补平失败：{e}，下轮持续重试",
-                            inst.display_tag()
+                            "[敞口补平] 策略 {} 双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2),
+                            crate::core::util::fmt_num(excess)
                         ),
                     );
                 }
@@ -648,20 +639,24 @@ async fn check_holding_orphan_with_delay(
                         "warn",
                         "策略",
                         format!(
-                            "[孤腿平仓] 策略 {} 经交易所 REST 权威复核确认同向双边敞口（A={net_a2}, B={net_b2}），已双腿平仓，策略保持运行继续监控",
-                            inst.display_tag()
+                            "[敞口补平] 策略 {} 经交易所 REST 权威复核确认同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行继续监控",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2)
                         ),
                     );
                 }
                 _ => {
+                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     deps.exec.bus.log(
                         "error",
                         "策略",
                         format!(
-                            "[孤腿平仓重试] 策略 {} 同向双边敞口（A={net_a2}, B={net_b2}）本次平仓未完全成功（A={:?}, B={:?}），已暂停开新仓并将持续自动重试直至归零",
+                            "[敞口补平] 策略 {} 同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），已暂停开新仓并将持续自动重试直至归零",
                             inst.display_tag(),
-                            ra.as_ref().err(),
-                            rb.as_ref().err(),
+                            crate::core::util::fmt_num(net_a2),
+                            crate::core::util::fmt_num(net_b2),
                         ),
                     );
                 }

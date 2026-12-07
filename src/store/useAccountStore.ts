@@ -44,8 +44,7 @@ type AccountState = {
     takerFeePct?: number,
   ) => Promise<boolean>;
   remove: (id: string) => Promise<boolean>;
-  /** True when the account is live afterwards (F3: the page toasts
-   * success on true; failures already toast inside, unless silent). */
+  /** True when the account is live afterwards (failures toast inside, unless silent). */
   connect: (id: string, silent?: boolean) => Promise<boolean>;
   /** True when the disconnect call succeeded. */
   disconnect: (id: string) => Promise<boolean>;
@@ -70,9 +69,7 @@ const connectTried = new Set<string>();
 export const useAccountStore = create<AccountState>((set, get) => {
   /** Connect every credentialed account that is not already live.
    * Runs after the list + live hydration; also after create/update
-   * (they reload the list). Private keys are never involved: the
-   * backend only reads the public address / account index from the
-   * vault. */
+   * (they reload the list). */
   const autoConnect = () => {
     const live = useLiveStore.getState().live;
     for (const a of get().accounts) {

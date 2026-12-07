@@ -8,7 +8,7 @@
 //!
 //! Direction matters for limit orders: a buy aligned UP would pay more
 //! than the user asked, a sell aligned DOWN would accept less. The order
-//! path aligns buys down / sells up; the risk gateway then verifies the
+//! path aligns buys down / sells up; the execution layer then verifies the
 //! result is exactly aligned and rejects anything that is not.
 
 use rust_decimal::prelude::FromPrimitive;

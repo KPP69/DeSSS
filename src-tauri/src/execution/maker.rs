@@ -17,8 +17,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::core::precision::{is_aligned, to_decimal};
-use crate::core::types::{OrderBook, OrderStatus};
-use crate::strategy::LegRef;
+use crate::core::types::{LegRef, OrderBook, OrderStatus};
 
 use super::{cancel_order, place_order, ExecDeps, PlaceIntent};
 
@@ -251,7 +250,7 @@ pub async fn place_maker_then_hedge(
         None => {
             return failed(
                 Stage::PreCheck,
-                format!("{} 不在品种目录中", params.maker.symbol),
+                format!("{} 不在标的目录中", params.maker.symbol),
             )
         }
     };

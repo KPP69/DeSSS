@@ -463,7 +463,7 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
         last_poll,
         reconcile,
         ws_healthy,
-        poll_once,
+        |_force| poll_once(),
         || async {},
     )
     .await;

@@ -17,15 +17,18 @@ pub const BOOK_STALE_MS: i64 = 10_000;
 /// Fresh Unresolved orders younger than this block new strategy fires.
 pub const UNRESOLVED_GATE_MS: i64 = 60_000;
 
-/// Freshness check for one leg using `max(book.ts, stream.alive_ts)`.
-pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
-    if now - book.ts <= BOOK_STALE_MS {
-        return true;
-    }
+/// Effective freshness timestamp `max(book.ts, stream.last_update_at)` so
+/// quiet-venue heartbeats stay preserved inside `BookSnapshot`.
+pub fn effective_book_ts(exec: &ExecDeps, leg: &LegRef, book: &OrderBook) -> i64 {
     exec.streams
         .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
-        .map(|alive| now - alive <= BOOK_STALE_MS)
-        .unwrap_or(false)
+        .map(|alive| book.ts.max(alive))
+        .unwrap_or(book.ts)
+}
+
+/// Freshness check for one leg using `max(book.ts, stream.alive_ts)`.
+pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
+    now - effective_book_ts(exec, leg, book) <= BOOK_STALE_MS
 }
 
 /// Verified inputs for one strategy evaluation round.

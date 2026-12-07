@@ -225,7 +225,7 @@ impl HyperliquidAdapter {
     }
 
     /// The account-WS run loop: dial, subscribe, read until the
-    /// socket drops, then reconnect with backoff (1s → 30s). Exits
+    /// socket drops, then reconnect with backoff (0.5s → 10s). Exits
     /// when the adapter stops running (disconnect / delete).
     pub(crate) async fn ws_loop(&self) {
         let mut backoff = WsBackoff::new();
@@ -246,7 +246,7 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
+                            "[私有 WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
                             self.account_tag(),
                             crate::net::ws::format_delay(wait)
                         ),
@@ -256,8 +256,9 @@ impl HyperliquidAdapter {
                     self.log(
                         "warn",
                         format!(
-                            "[私有 WS] {} 断开：{e}，{} 后重连",
+                            "[私有 WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
                             self.account_tag(),
+                            crate::core::util::sanitize_error(&e),
                             crate::net::ws::format_delay(wait)
                         ),
                     );
@@ -287,6 +288,16 @@ impl HyperliquidAdapter {
         }
         // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
         self.poll_account_force().await;
+        if attempt > 0 {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                Some(self.sync.as_ref()),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
+        }
         for sub in self.subscriptions() {
             ws.send(Message::Text(sub.into()))
                 .await
@@ -302,7 +313,7 @@ impl HyperliquidAdapter {
         } else {
             self.log(
                 "info",
-                format!("[私有WS] {} [已恢复] 重连成功（第 {attempt} 次），立即同步持仓与挂单", self.account_tag()),
+                format!("[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单", self.account_tag()),
             );
         }
         let mut health_tick = tokio::time::interval(HEALTH_TICK);
@@ -458,7 +469,7 @@ impl HyperliquidAdapter {
 
     /// An `openOrders` frame replaces the store's open list for this
     /// account (same merge as the REST sync). Orders missing from the
-    /// frame are NOT reconciled here — the 60s REST sync owns that;
+    /// frame are NOT reconciled here — the 20s REST sync owns that;
     /// reconciling on every 5s frame would spam REST queries.
     fn on_open_orders_frame(&self, data: &Value) {
         let Some((dex, orders)) = parse_open_orders_frame(data, &self.id, &self.account_id) else {
@@ -496,7 +507,7 @@ impl HyperliquidAdapter {
     /// An `orderUpdates` frame applies each order status to the store
     /// — this is the execution layer's main confirmation path (Phase
     /// 3.3 §5). Unknown active website orders are imported so they appear
-    /// immediately without waiting for the 60s REST sync.
+    /// immediately without waiting for the 20s REST sync.
     fn on_order_updates_frame(&self, data: &Value) {
         let dex = self.dex_name();
         let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)

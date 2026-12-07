@@ -31,14 +31,9 @@ use super::{
     StrategyStatsMap,
 };
 
-/// A protection order younger than this is left alone by the cleanup
-/// below: it may predate the position snapshot, which can lag a fresh
-/// fill by up to one 10s poll. Split from POSITION_STALE_MS in Phase
-/// 3.3 — the two numbers mean different things now.
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
 const WARMUP_IDLE_MS: i64 = 60_000;
-/// Aggressive IOC slippage buffer for profit-target closes (10 bps).
 const ROUND_MS: u64 = 200;
 
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
@@ -296,7 +291,7 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     // H10: acquire atomic in-memory symbol lease for Auto strategies before
     // opening so two concurrent Auto actors sharing an account never race on
     // the same symbol prior to `active_symbol` persistence.
-    let _auto_lease = if effective.mode == "auto" && effective.active_symbol.is_none() {
+    let _auto_lease = if effective.mode == "auto" && base.active_symbol.is_none() {
         match try_acquire_auto_lease(deps, &effective) {
             Some(g) => Some(g),
             None => return,
@@ -816,7 +811,9 @@ fn sync_auto_spread_pool_and_sample(
         };
         let pk = premium::pair_key(&la, &lb);
         if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
-            if now - ba.ts <= guard::BOOK_STALE_MS && now - bb.ts <= guard::BOOK_STALE_MS {
+            if guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+            {
                 let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
             }
@@ -1126,8 +1123,14 @@ fn resolve_auto_instance(
             else {
                 continue;
             };
-            let sa = BookSnapshot::from_order_book(&ba);
-            let sb = BookSnapshot::from_order_book(&bb);
+            let sa = BookSnapshot::from_order_book_with_ts(
+                &ba,
+                guard::effective_book_ts(&deps.exec, &la, &ba),
+            );
+            let sb = BookSnapshot::from_order_book_with_ts(
+                &bb,
+                guard::effective_book_ts(&deps.exec, &lb, &bb),
+            );
             if let (Some(ma), Some(mb)) = (sa.mid(), sb.mid()) {
                 if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
                     if dev_bps > max_diff {
@@ -1340,7 +1343,7 @@ fn resolve_auto_instance(
             .map(|(_, sym, mins)| (sym, mins))
             .unwrap_or((pool[0].base_symbol.as_str(), 0));
         let _ = best_sym;
-        let note = format!("录制中（{} 个标的）{best_mins}/30 分钟", pool.len());
+        let note = format!("预热 {best_mins}/30m");
         {
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             let entry = stats.entry(inst.id.clone()).or_default();
@@ -1409,8 +1412,24 @@ fn resolve_auto_instance(
                 continue;
             };
             let candidate_inst = apply_candidate(inst, cand, None);
-            let sa = BookSnapshot::from_order_book(&ba);
-            let sb = BookSnapshot::from_order_book(&bb);
+            let sa = BookSnapshot::from_order_book_with_ts(
+                &ba,
+                guard::effective_book_ts(&deps.exec, &la, &ba),
+            );
+            let sb = BookSnapshot::from_order_book_with_ts(
+                &bb,
+                guard::effective_book_ts(&deps.exec, &lb, &bb),
+            );
+            let max_diff = candidate_inst.params.effective_max_price_diff_bps();
+            if let (Some(ma), Some(mb)) = (sa.mid(), sb.mid()) {
+                if let Some(dev_bps) =
+                    crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb)
+                {
+                    if dev_bps > max_diff {
+                        continue;
+                    }
+                }
+            }
             let ref_px = sa.best_bid().or_else(|| sa.best_ask()).unwrap_or(0.0);
             let eff_lev = candidate_inst
                 .params
@@ -1497,7 +1516,7 @@ fn resolve_auto_instance(
 /// Skip this round for one instance, logging only when the reason
 /// changed since the last skip.
 fn skip(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
-    let is_recording = reason.starts_with("录制中");
+    let is_recording = reason.starts_with("预热 ") || reason.starts_with("录制中");
     let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
     let entry = stats.entry(inst.id.clone()).or_default();
     entry.status_phase = Some(if is_recording { "recording" } else { "paused" }.to_string());
@@ -1516,14 +1535,14 @@ fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
     let prev = {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.get_mut(&inst.id).and_then(|entry| {
-            if entry.status_phase.as_deref() == Some("paused") {
+            if matches!(entry.status_phase.as_deref(), Some("paused" | "recording")) {
                 entry.status_phase = Some("monitoring".to_string());
             }
             entry.last_skip.take()
         })
     };
     if let Some(prev_reason) = prev {
-        if !prev_reason.starts_with("录制中") {
+        if !(prev_reason.starts_with("预热 ") || prev_reason.starts_with("录制中")) {
             log(
                 deps,
                 "info",
@@ -1724,8 +1743,14 @@ async fn run_instance(
         ReadyResult::Ready(ctx) => *ctx,
     };
     let net = net_qty(&live_a, &inst.leg_a.symbol);
-    let snap_a = BookSnapshot::from_order_book(&book_a);
-    let snap_b = BookSnapshot::from_order_book(&book_b);
+    let snap_a = BookSnapshot::from_order_book_with_ts(
+        &book_a,
+        guard::effective_book_ts(&deps.exec, &inst.leg_a, &book_a),
+    );
+    let snap_b = BookSnapshot::from_order_book_with_ts(
+        &book_b,
+        guard::effective_book_ts(&deps.exec, &inst.leg_b, &book_b),
+    );
     if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
         if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
             let max_diff = inst.params.effective_max_price_diff_bps();
@@ -1734,7 +1759,9 @@ async fn run_instance(
                     deps,
                     inst,
                     &format!(
-                        "双边价差异常（{dev_bps:.1} bps > 上限 {max_diff:.0} bps，A={ma} / B={mb}），拒绝开仓"
+                        "双边价差异常（{dev_bps:.1} bps > 上限 {max_diff:.0} bps，A={} / B={}），拒绝开仓",
+                        fmt_num(ma),
+                        fmt_num(mb)
                     ),
                 );
             }
@@ -1881,11 +1908,9 @@ async fn run_instance(
     // I-3: Defer single-leg failure accounting / auto-disable until AFTER
     // orphan rescue finishes so public WS books remain live during rescue.
     let single_leg_err: Option<String> = if ra.is_err() || rb.is_err() {
-        Some(format!(
-            "单腿下单失败：A={:?} / B={:?}",
-            ra.as_ref().err(),
-            rb.as_ref().err()
-        ))
+        let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+        let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+        Some(format!("单腿下单失败：A={ea} / B={eb}"))
     } else {
         None
     };
@@ -1935,13 +1960,12 @@ async fn run_instance(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中轴 {:.1} / 底 {:.1} | A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中线 {:.1} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
             inst.params.midline_bps,
-            inst.params.min_open_net_bps,
         ),
     );
     // (d) first-order check concurrently on both legs (C3/P1): cancel any
@@ -1965,11 +1989,13 @@ async fn run_instance(
     for (leg, r, verr) in [(&inst.leg_a, &ra, va), (&inst.leg_b, &rb, vb)] {
         if let (Ok(info), Some(e)) = (r, verr) {
             coin_bad = true;
-            if let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) {
-                let _ = adapter
-                    .cancel_order(&leg.account_id, &info.client_order_id, &leg.symbol)
-                    .await;
-            }
+            let _ = execution::cancel_order(
+                &deps.exec,
+                &leg.account_id,
+                &info.client_order_id,
+                &leg.symbol,
+            )
+            .await;
             log(
                 deps,
                 "error",
@@ -2084,17 +2110,18 @@ async fn run_instance(
                     deps,
                     "info",
                     format!(
-                        "策略 {} 补平：{} {} x {excess} @ {}",
+                        "[敞口补平] 策略 {} 补平：{} {} x {} @ {}",
                         inst.display_tag(),
                         leg.symbol,
                         info.side,
-                        r_px
+                        fmt_num(excess),
+                        fmt_num(r_px)
                     ),
                 );
             }
             Err(e) => {
-                let msg = format!("补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试救腿）");
-                log(deps, "error", format!("策略 {} {msg}", inst.display_tag()));
+                let msg = format!("补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试敞口补平）");
+                log(deps, "error", format!("[敞口补平] 策略 {} {msg}", inst.display_tag()));
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
                 return;
@@ -2103,7 +2130,7 @@ async fn run_instance(
     }
     // C3: disable AFTER orphan rescue has flattened any single-leg exposure.
     if coin_bad {
-        disable_instance(deps, inst, "首单校验失败，订单 coin 与腿品种不符");
+        disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");
         return;
     }
     // I-3: Record outcome (and trigger auto-disable + WS stream release if
@@ -2244,8 +2271,31 @@ async fn run_instant_instance(
         }
         ReadyResult::Ready(ctx) => *ctx,
     };
-    let snap_a = BookSnapshot::from_order_book(&book_a);
-    let snap_b = BookSnapshot::from_order_book(&book_b);
+    let snap_a = BookSnapshot::from_order_book_with_ts(
+        &book_a,
+        guard::effective_book_ts(&deps.exec, &inst.leg_a, &book_a),
+    );
+    let snap_b = BookSnapshot::from_order_book_with_ts(
+        &book_b,
+        guard::effective_book_ts(&deps.exec, &inst.leg_b, &book_b),
+    );
+    if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
+        if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
+            let max_diff = inst.params.effective_max_price_diff_bps();
+            let pos_a_check = net_qty(&live_a, &inst.leg_a.symbol);
+            if dev_bps > max_diff && is_flat(pos_a_check, spec_a.step_size) {
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "双边价差异常（{dev_bps:.1} bps > 上限 {max_diff:.0} bps，A={} / B={}），拒绝开仓",
+                        fmt_num(ma),
+                        fmt_num(mb)
+                    ),
+                );
+            }
+        }
+    }
     let ref_px = snap_a
         .best_bid()
         .or_else(|| snap_a.best_ask())
@@ -4161,5 +4211,47 @@ mod tests {
         let edge = spread::live_depth_exec_net_bps(&deep_a, &deep_b, 1.0, 1.0, 0.0, 200.0);
         // (100.12*(1-1e-4)/(100.02*(1+1e-4)) - 1)*10000 ≈ 8.0 bps
         assert!(edge > 7.5 && edge < 8.5, "unexpected live depth edge: {edge}");
+    }
+
+    #[tokio::test]
+    async fn auto_instant_rejects_live_price_deviation_above_max_price_diff_bps() {
+        let now = now_ms();
+        let h = instant_harness(now, true).await;
+        // Catalog looks normal (within 500 bps), but live book jumps > 600 bps!
+        h.deps.exec.catalog.store(
+            "hyperliquid",
+            vec![auto_test_row("hyperliquid", "JUMP", "JUMP", 100.00, 100.05, None)],
+        );
+        h.deps.exec.catalog.store(
+            "entropy",
+            vec![auto_test_row("entropy", "io:JUMP", "JUMP", 100.10, 100.15, None)],
+        );
+        for b in [
+            book("hyperliquid", "JUMP", &[(100.00, 5.0)], &[(100.05, 5.0)], now),
+            // Live B leg jumped to 107.0 (+680 bps > 500 bps cap)
+            book("entropy", "io:JUMP", &[(107.00, 5.0)], &[(107.05, 5.0)], now),
+        ] {
+            h.deps
+                .exec
+                .streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
+        let mut auto_inst = cached_strategies(&h.deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == h.inst_id)
+            .unwrap();
+        auto_inst.mode = "auto".into();
+        auto_inst.active_symbol = None;
+        auto_inst.leg_a.symbol.clear();
+        auto_inst.leg_b.symbol.clear();
+        auto_inst.params.max_price_diff_bps = 500.0;
+
+        let resolved = resolve_auto_instance(&h.deps, &auto_inst, now)
+            .expect("auto instant still returns pool head");
+        assert!(
+            resolved.precomputed_instant.is_none(),
+            "live deviation > max_price_diff_bps must NOT emit an executable instant signal"
+        );
     }
 }

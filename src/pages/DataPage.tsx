@@ -11,7 +11,6 @@ import {
   TableSkeleton,
   Tooltip,
   tdClsCompactLeft,
-  tdClsCompactRight,
   trCls,
 } from "../components/ui";
 import PageState from "../components/PageState";
@@ -264,7 +263,7 @@ function marketRowNodes({
               />
             )}
           </td>
-          <td className={`${tdClsCompactRight} whitespace-nowrap`}>
+          <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
             {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
           </td>
         </tr>
@@ -437,7 +436,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS} colAligns={["left", "left", "right", "right", "right", "right"]}>
+          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
             {marketRowNodes({
               rows: orderedResults,
               expandedKey,

@@ -23,20 +23,7 @@ pub struct OpenRound {
     pub entry_fee_usd: f64,
 }
 
-/// Format a floating-point price or quantity cleanly for logs without IEEE-754
-/// tail noise like `91.36089999999999`.
-pub(crate) fn fmt_num(v: f64) -> String {
-    if !v.is_finite() {
-        return v.to_string();
-    }
-    let s = format!("{v:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" || trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
+pub(crate) use crate::core::util::fmt_num;
 
 pub(crate) fn record_round_open(
     deps: &RunnerDeps,

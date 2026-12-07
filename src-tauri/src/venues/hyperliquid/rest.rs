@@ -511,10 +511,6 @@ impl HyperliquidAdapter {
         Ok(snap)
     }
 
-    pub(crate) async fn poll_account(&self) {
-        self.poll_account_inner(false).await;
-    }
-
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
     }
@@ -545,9 +541,9 @@ impl HyperliquidAdapter {
                 *guard = snap;
                 drop(streak);
                 drop(guard);
-                // D10 §5: this REST snapshot is a base too — forget
-                // fills applied since the last one.
-                self.orders.note_snapshot(&self.account_id, Instant::now());
+                // D10 §5: stamp snapshot receipt with request start time so fills
+                // executed while the REST poll was in flight are never dropped.
+                self.orders.note_snapshot(&self.account_id, started);
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
@@ -570,7 +566,7 @@ impl HyperliquidAdapter {
             &self.last_poll,
             &self.reconcile,
             || self.ws_healthy(),
-            || self.poll_account(),
+            |force| self.poll_account_inner(force),
             || async {
                 let _ = crate::reconcile::sync_open_orders_for_adapter(
                     self,

@@ -187,7 +187,7 @@ impl OrderStore {
             let mut dropped = Vec::with_capacity(to_drop);
             for (key, _) in terminal.into_iter().take(to_drop) {
                 if let Some(removed) = m.remove(&key) {
-                    dropped.push((key, removed.order_id));
+                    dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
             self.terminal_count.store(
@@ -198,14 +198,30 @@ impl OrderStore {
         };
         if !evicted.is_empty() {
             if let Ok(mut f) = self.fills.write() {
-                for (cloid, _) in &evicted {
+                for (cloid, oid, _) in &evicted {
                     f.remove(cloid);
+                    if !oid.is_empty() {
+                        f.remove(oid);
+                    }
                 }
             }
             if let Ok(mut idx) = self.oid_to_cloid.write() {
-                for (_, oid) in &evicted {
+                for (_, oid, _) in &evicted {
                     if !oid.is_empty() {
                         idx.remove(oid);
+                    }
+                }
+            }
+            if let Ok(mut notifiers) = self.order_notifiers.lock() {
+                for (cloid, _, _) in &evicted {
+                    notifiers.remove(cloid);
+                }
+            }
+            if let Ok(mut cum) = self.applied_cum_fills.lock() {
+                for (cloid, oid, acc) in &evicted {
+                    cum.remove(&(acc.clone(), cloid.clone()));
+                    if !oid.is_empty() {
+                        cum.remove(&(acc.clone(), oid.clone()));
                     }
                 }
             }
@@ -252,7 +268,7 @@ impl OrderStore {
 
     /// C6: track monotonic cumulative filled qty per `(account_id, order_id)`
     /// and return the newly filled increment `(cum_qty - prev).max(0.0)`.
-    /// Cleared on `note_snapshot`.
+    /// Preserved across `note_snapshot` (cleaned when terminal orders are evicted).
     pub fn note_applied_cum_fill(&self, account_id: &str, order_id: &str, cum_qty: f64) -> f64 {
         if !cum_qty.is_finite() || cum_qty <= 0.0 {
             return 0.0;
@@ -844,6 +860,8 @@ mod tests {
         let capped = OrderStore::new();
         for i in 0..505 {
             let cloid = format!("e-{i}");
+            let _ = capped.notifier_for(&cloid);
+            capped.note_applied_cum_fill("acc-1", &cloid, 0.1);
             capped.record_fills(
                 &cloid,
                 vec![TradeInfo {
@@ -864,6 +882,14 @@ mod tests {
             capped.insert(sample_order(&cloid, OrderStatus::Filled, 1_000 + i as i64));
         }
         assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
+        assert!(
+            capped.order_notifiers.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            "order_notifiers must be bounded by MAX_TERMINAL_ORDERS"
+        );
+        assert!(
+            capped.applied_cum_fills.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            "applied_cum_fills must be bounded by MAX_TERMINAL_ORDERS"
+        );
     }
 
     #[test]

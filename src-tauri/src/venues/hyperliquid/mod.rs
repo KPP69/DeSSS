@@ -121,7 +121,7 @@ pub struct HyperliquidAdapter {
     /// `AccountLive.source` / `degraded` and for the REST cadence.
     ws_state: Mutex<WsState>,
     /// Last REST poll that actually fetched (not a grace skip): the
-    /// 60s healthy cadence counts from here.
+    /// 20s healthy cadence counts from here.
     last_poll: Mutex<Option<Instant>>,
     /// Consecutive empty `assetPositions` REST responses while a previous
     /// non-zero position snapshot existed (flash-0 stickiness: require 2).

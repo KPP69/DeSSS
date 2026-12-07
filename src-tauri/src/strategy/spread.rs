@@ -47,10 +47,14 @@ pub struct BookSnapshot {
 
 impl BookSnapshot {
     pub fn from_order_book(book: &OrderBook) -> Self {
+        Self::from_order_book_with_ts(book, book.ts)
+    }
+
+    pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
         Self {
             bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
             asks: book.asks.iter().map(|l| (l.0, l.1)).collect(),
-            last_update_ms: book.ts,
+            last_update_ms,
         }
     }
 

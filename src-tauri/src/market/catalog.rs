@@ -7,7 +7,7 @@
 //! the first search after a restart reads local data only; live fields
 //! ([`Quote`]) stay in memory and come from bulk refreshes, WS frames,
 //! or the one-time 5s-staleness REST fallback for the top rows. The
-//! catalog refreshes in the background (startup, every 12h, manual,
+//! catalog refreshes in the background (startup, every 6h, manual,
 //! or a search/order miss) — never on the search path. A search
 //! therefore makes zero requests; a failed exchange backs off 60s and
 //! its last good rows stay in place.
@@ -475,7 +475,10 @@ impl MarketCatalog {
         };
         let ok = match tokio::time::timeout(REFRESH_TIMEOUT, fetched).await {
             Ok(ok) => ok,
-            Err(_) => self.apply(exchange_id, Err("刷新超时（5s）".to_string())),
+            Err(_) => self.apply(
+                exchange_id,
+                Err(format!("刷新超时（{}s）", REFRESH_TIMEOUT.as_secs())),
+            ),
         };
         let rows = if ok {
             self.venue_status(exchange_id).0
@@ -704,7 +707,10 @@ impl MarketCatalog {
                 }
             }
             Ok(Err(e)) => self.record_quote_failure(exchange_id, e),
-            Err(_) => self.record_quote_failure(exchange_id, "报价刷新超时（5s）".to_string()),
+            Err(_) => self.record_quote_failure(
+                exchange_id,
+                format!("报价刷新超时（{}s）", REFRESH_TIMEOUT.as_secs()),
+            ),
         }
     }
 

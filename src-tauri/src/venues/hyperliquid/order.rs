@@ -447,7 +447,7 @@ impl HyperliquidAdapter {
                             )
                         })
                         .ok_or_else(|| {
-                            VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中"))
+                            VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中"))
                         });
                 }
             }
@@ -483,7 +483,7 @@ impl HyperliquidAdapter {
             .unwrap_or_default();
         if universe.is_empty() {
             return Err(VenueError::rejected(
-                "Hyperliquid 品种列表为空，无法解析交易对".to_string(),
+                "Hyperliquid 标的列表为空，无法解析标的".to_string(),
             ));
         }
         let mut dex_offset = 0u32;
@@ -503,7 +503,7 @@ impl HyperliquidAdapter {
                 })
                 .unwrap_or_default();
             dex_offset = dex_offset_for(&names, dex).ok_or_else(|| {
-                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析交易对"))
+                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
             })?;
         }
         let (asset, sz_dec, iso) = universe
@@ -516,7 +516,7 @@ impl HyperliquidAdapter {
                     only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
                 )
             })
-            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
+            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
         *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
@@ -960,8 +960,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         !self.ws_degraded()
     }
 
-    /// Phase 3.3 §8: degraded is the stored WS flag (socket down or
-    /// 10s without a frame).
+    /// Degraded is the stored WS flag (socket down or 30s without a frame).
     fn ws_degraded(&self) -> bool {
         self.ws_state
             .lock()

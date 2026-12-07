@@ -10,13 +10,12 @@ const KIND_LABEL: Record<string, string> = {
 };
 
 const REASON_LABEL: Record<string, string> = {
+  signal_close: "信号平仓",
+  instant_close: "即时平仓",
   reversion: "均值回归",
   mean_reversion: "均值回归",
   instant_hedge: "即时对冲",
-  tp: "止盈",
-  sl: "止损",
-  profit_target: "收益目标",
-  orphan_flatten: "孤腿平仓",
+  orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
 };
@@ -57,7 +56,6 @@ export default function StrategyRecordsSection({
       headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
       minWidth={860}
       colWidths={["12%", "11%", "22%", "10%", "11%", "10%", "13%", "11%"]}
-      colAligns={["left", "left", "left", "right", "right", "right", "right", "right"]}
       rows={records.map((r) => {
         const pnlCls =
           r.netPnlUsd > 0 ? "text-ds-up" : r.netPnlUsd < 0 ? "text-ds-down" : "text-ds-text-1";

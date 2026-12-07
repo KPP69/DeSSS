@@ -176,7 +176,7 @@ impl AsterdexAdapter {
         };
         let symbol = found.map(|o| o.symbol).unwrap_or_default();
         if symbol.is_empty() {
-            let msg = "无法查询订单：本地无此单记录，品种未知";
+            let msg = "无法查询订单：本地无此单记录，标的未知";
             return Err(VenueError::rejected(msg));
         }
         Ok(symbol)
@@ -255,7 +255,7 @@ impl AsterdexAdapter {
     pub(crate) async fn cancel_order_v3(&self, order_id: &str, symbol: &str) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少品种".to_string()));
+            return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }
         let params = if order_id.starts_with("0x") {
             format!("symbol={symbol}&origClientOrderId={order_id}")
@@ -307,7 +307,7 @@ impl AsterdexAdapter {
     pub(crate) async fn set_leverage_v3(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));

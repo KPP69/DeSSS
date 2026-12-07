@@ -107,7 +107,7 @@
     <rect x="52" y="252" width="112" height="16" rx="2" fill="#ffedd5"/>
     <text x="58" y="263.5" class="tag-text-accent">02 · STRATEGY</text>
     <text x="52" y="282" class="node-title">策略引擎  strategy/</text>
-    <text x="52" y="300" class="node-sub">均值回归 · 即时套利 · Auto 锁币 · 孤腿平仓</text>
+    <text x="52" y="300" class="node-sub">均值回归 · 即时套利 · Auto 锁标 · 敞口补平</text>
   </g>
   <g>
     <rect x="444" y="240" width="360" height="76" rx="6" fill="#fafaf8"/>
@@ -147,7 +147,7 @@
     <rect x="648" y="496" width="104" height="16" rx="2" fill="#f1f3f5"/>
     <text x="654" y="507.5" class="tag-text">04 · STORAGE</text>
     <text x="648" y="526" class="node-title">便携持久化  ./data</text>
-    <text x="648" y="544" class="node-sub">SQLite WAL (6 表) · AES-256-GCM Vault</text>
+    <text x="648" y="544" class="node-sub">SQLite WAL (7 表) · AES-256-GCM Vault</text>
   </g>
 
   <!-- Legend -->

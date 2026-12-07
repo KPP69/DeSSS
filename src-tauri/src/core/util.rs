@@ -37,16 +37,28 @@ pub(crate) fn f64_from(v: &serde_json::Value) -> f64 {
     }
 }
 
-/// Human-readable exchange display name for console logs and UI.
+/// Human-readable exchange display name for console logs and UI, driven by
+/// the venue registry (`venues::all()`).
 pub fn exchange_label(exchange_id: &str) -> &str {
-    match exchange_id {
-        "hyperliquid" => "Hyperliquid",
-        "entropy" => "Entropy",
-        "arcus" => "Arcus",
-        "lighter" => "Lighter",
-        "lighter_robinhood" => "RH Lighter",
-        "asterdex" => "AsterDEX",
-        other => other,
+    crate::venues::all()
+        .iter()
+        .find(|v| v.id() == exchange_id)
+        .map(|v| v.display_name())
+        .unwrap_or(exchange_id)
+}
+
+/// Format a floating-point price or quantity cleanly for logs without IEEE-754
+/// tail noise like `91.36089999999999`.
+pub fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    let s = format!("{v:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 

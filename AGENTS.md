@@ -16,10 +16,12 @@ DeSSS/
 │   ├── components/{strategy,trading}/
 │   ├── hooks/                    # useInvoke / useLiveStream / useMarketSearch / useStrategies / useTradingData / useVenueSchemas
 │   ├── store/                    # Zustand 状态（含 UI 草稿持久化：useAccountUiStore / useDataUiStore / useStrategyUiStore 等）
-│   └── lib/                      # format.ts / tauri.ts / types.ts / symbol.ts / venues.ts / virtualWindow.ts
+│   └── lib/                      # format.ts / tauri.ts / types.ts / symbol.ts / venues.ts / virtualWindow.ts / escapeStack.ts
 └── src-tauri/src/                # Rust (Tauri v2) 后端
     ├── core/                     # 交易所无关基础层：types / precision / book / error / signing / market / symbol / stream_kind / util
     ├── net/                      # HTTP 客户端（send_read / send_write / read_json，ring TLS）、代理（proxy.rs）、WS（ws.rs）
+    ├── bus/                      # 内存事件总线（两级 latest_books + book_notifiers + 33ms 合并推送）
+    ├── accounts/                 # 账户元数据 CRUD 与凭证校验辅助
     ├── venues/                   # 交易所适配层：mod.rs / common.rs / {hyperliquid, lighter, asterdex, arcus}/
     ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs（兼容重导出）
     ├── reconcile/                # mod.rs（统一对账中心：20s 健康全量对账 / 1s 断线接管 / 下单短轮询 / 双边权威查仓）
@@ -28,7 +30,8 @@ DeSSS/
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
     ├── execution/                # mod.rs（唯一写路径）/ maker.rs（Post-Only + IOC 对冲）
     ├── strategy/                 # mod.rs / guard.rs / rescue.rs / runner.rs / spread.rs / spread_engine.rs / instant.rs / instant_engine.rs / premium.rs / pool.rs / round_tracker.rs
-    └── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
+    ├── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
+    └── {lib, main, logging, portable}.rs
 ```
 
 ### 常用命令
@@ -58,7 +61,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 2. **金额与精度统一使用 `Decimal`**：
    - 所有价格/数量步长对齐、成交均价、字符串格式化必须通过 `rust_decimal::Decimal`（`core::precision` 与 `venues::common::format_decimal` / `format_f64_decimal`），禁止直接用 `f64::to_string()` 拼接交易所线缆参数。
 3. **单一写路径（`src-tauri/src/execution/mod.rs`）**：
-   - 所有下单、撤单、孤腿平仓都必须经过 `execution::place_order` / `execution::cancel_order` / `execution::ensure_leverage`，严禁任何模块绕过 `OrderStore` 直接调用 `adapter.place_order` 或 `adapter.cancel_order`。
+   - 所有下单、撤单、敞口补平都必须经过 `execution::place_order` / `execution::cancel_order` / `execution::ensure_leverage`，严禁任何模块绕过 `OrderStore` 直接调用 `adapter.place_order` 或 `adapter.cancel_order`。
 4. **能力驱动，禁止硬编码交易所**：
    - 一律通过 `VenueCapabilities`（`venues/mod.rs`，含 `trading`、`trigger_orders`、`account_ws`、`set_leverage`、`ws_trading`、`isolated_margin_only`）与 `VenueSchema.symbol_prefix` 判断能力与前缀，严禁在业务层写 `exchange_id == "hyperliquid"`、`adapter.id() != "asterdex"`、`exchangeId === "entropy"` 等特判。
 5. **无全局 `risk/` 模块**：
@@ -69,7 +72,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
    - 异常补平必须先做双边 REST 权威查仓二次确认（失败/超时按 `NaN` 中止）；无论异常补平还是手动平仓均**绝不自动停用策略**。
    - **控制台日志必须过统一清洗器**（`core::util::sanitize_error` / `sanitize_console_message`），严禁打印原始 URL 或裸 Rust 堆栈；业务术语统一使用「标的」（禁止写「选币」）。
 7. **便携目录 `./data` 存储与非阻塞落盘规范**：
-   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 7 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘并在退出时 `flush_order_history`）、`trade_fills`（成交明细）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
+   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 7 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘并在退出时 `flush_order_history`）、`trade_fills`（成交明细，保留 90 天）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
 8. **IPC 对齐、运行时性能与静态门禁**：
    - 跨 IPC 的 Rust DTO 必须标注 `#[serde(rename_all = "camelCase")]`；订单状态更新由 `OrderStore` 经 `EventBus` 自动推送 `order://update` 至前端。
    - 全局分配器使用 `mimalloc`，TLS 统一走 `ring` + `webpki-roots`（禁止混入重复 TLS provider）；所有提交必须通过 CI 的 `cargo clippy --lib -- -D warnings` 零警告门禁。
@@ -79,7 +82,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 ## 3. 前端不可妥协约束
 
 1. **5 页结构与零冗余浮层**：
-   - 仅保留 5 个业务页：`账户 / 数据 / 交易 / 策略 / 系统`（已删除 `RiskPage`）。
+   - 仅保留 5 个业务页：`账户 / 策略 / 交易 / 数据 / 系统`（已删除 `RiskPage`）。
    - **禁止右侧 `Drawer` 抽屉**；**禁止 `RefreshButton` 悬浮 tooltip**；**禁止 `toast.success`**（仅错误路径弹出 error toast）。
    - `src/components/ui/` 之外**禁止出现原生 `<button>` 与 `<input>`**，全部复用 UI 组件库。
 2. **统一格式化与表格规范**：
@@ -109,7 +112,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 
 ### 4.1 新增交易所（2 步）
 1. 在 `src-tauri/src/venues/<dex>/` 下实现 `Venue` 与 `ExchangeAdapter`（目录解析、认证签名、REST/WS、下单/撤单/原生触发单/`set_leverage`，写路径用 `net::send_write`，精度格式化用 `venues::common::format_f64_decimal`，准确声明 `VenueCapabilities`）。
-2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态切片中注册该 `Venue`（1 行）；前端账户表单、能力标签与品种搜索自动通过 `get_venue_schemas` 生效。
+2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态切片中注册该 `Venue`（1 行）；前端账户表单、能力标签与标的搜索自动通过 `get_venue_schemas` 生效。
 
 ### 4.2 新增策略（2 步）
 1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试 / `proptest`。

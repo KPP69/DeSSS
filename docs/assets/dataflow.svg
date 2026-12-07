@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 428" width="960" height="428" role="img" aria-labelledby="dataflow-title dataflow-desc">
   <title id="dataflow-title">DeSSS 行情与盘口双通道数据流</title>
-  <desc id="dataflow-desc">展示 DeSSS 两条并行行情管道：REST 批量报价预热经 MarketCatalog 与 SQLite 实现小于 8ms 的内存搜索；公有 WebSocket 经 RealtimeEngine 与 EventBus 零延迟直达策略内核，并按 33ms 合并推送至前端。</desc>
+  <desc id="dataflow-desc">展示 DeSSS 两条并行行情管道：启动与每 6h 目录 REST 刷新经 MarketCatalog 与 SQLite 实现小于 8ms 的内存搜索；按需公共 WebSocket 经 RealtimeEngine 与 EventBus 零延迟直达策略内核，并按 33ms 合并推送至前端。</desc>
   <defs>
     <style>
       .eyebrow { font: 600 10.5px ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; letter-spacing: 0.08em; fill: #6b7280; }
@@ -37,7 +37,7 @@
   <!-- Header -->
   <text x="36" y="38" class="eyebrow">DATA FLOW · DUAL-CHANNEL MARKET PIPELINE</text>
   <text x="36" y="64" class="title">行情与盘口双通道数据流</text>
-  <text x="36" y="84" class="subtitle">目录与报价走 REST 预热（内存检索 &lt;8ms）· 实时盘口走公有 WS（策略零延迟直读 · 前端 33ms 合并）</text>
+  <text x="36" y="84" class="subtitle">6h 目录 REST 刷新（内存检索 &lt;8ms）· 实时盘口走按需公共 WS（策略零延迟直读 · 前端 33ms 合并）</text>
 
   <!-- Connectors (drawn behind boxes) -->
   <g>
@@ -75,7 +75,7 @@
     <rect x="52" y="124" width="96" height="16" rx="2" fill="#f1f3f5"/>
     <text x="58" y="135.5" class="tag-text">REST SOURCE</text>
     <text x="52" y="154" class="node-title">6 所批量 REST</text>
-    <text x="52" y="172" class="node-sub">10s 报价 · 12h 目录</text>
+    <text x="52" y="172" class="node-sub">6h 目录 · 按需公共 WS</text>
   </g>
   <g>
     <rect x="264" y="112" width="192" height="72" rx="6" fill="#fafaf8"/>

@@ -13,8 +13,8 @@ export function streamSignature(keys: { exchangeId: string; symbol: string }[]):
  * Data page manual search state:
  * - Typing edits `query` only; `searchNow()` submits explicitly.
  * - `clearSearch()` resets query, submittedQuery, results, and WS streams.
- * - `setStreamSymbols` is deduplicated via `lastStreamSigRef` so 2s polls
- *   never spam unchanged subscriptions.
+ * - `setStreamSymbols` is deduplicated via `lastStreamSigRef` so catalog
+ *   updates never spam unchanged subscriptions.
  * - `searchGen` bumps only on fresh searches / filter changes so DataPage
  *   can lock row sort order and update live prices in-place without jumping.
  */
