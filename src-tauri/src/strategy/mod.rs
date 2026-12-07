@@ -22,19 +22,19 @@ use crate::store::orders::OrderStore;
 use instant::InstantParams;
 
 pub mod guard;
-pub mod pool;
-pub mod round_tracker;
 pub mod instant;
-pub mod premium;
+pub mod pool;
 pub mod rescue;
-pub mod runner;
+pub mod round_tracker;
+pub mod runtime;
 #[cfg(test)]
 mod sim_props;
+pub mod spread;
 #[cfg(test)]
 pub(crate) mod testkit;
-pub mod instant_engine;
-pub mod spread;
-pub mod spread_engine;
+
+pub use runtime as runner;
+pub use spread::premium;
 
 pub use crate::core::types::LegRef;
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::precision::to_decimal;
 
-use super::spread::BookSnapshot;
+use crate::strategy::guard::BookSnapshot;
 
 fn default_enter_bps() -> f64 {
     10.0

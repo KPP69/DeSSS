@@ -16,11 +16,10 @@
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
-use crate::core::market::MarketInfo;
-use crate::core::precision::{align_down, align_up, is_flat, to_decimal};
-use crate::core::types::OrderBook;
+use crate::core::precision::{align_down, align_qty_pair, align_up, is_flat, lcm_decimal, to_decimal};
 
-use super::SpreadParams;
+pub use crate::strategy::guard::{BookSnapshot, MarketSpec};
+use crate::strategy::SpreadParams;
 
 /// In-memory armed state for one instance (restart resets it).
 #[derive(Clone, Debug, Default)]
@@ -33,67 +32,6 @@ impl SpreadState {
     pub fn clear(&mut self) {
         self.armed_at_ms = None;
         self.armed_side = None;
-    }
-}
-
-/// One side of the book the evaluator reads: levels best-first plus
-/// the receipt time of the last frame.
-#[derive(Clone, Debug)]
-pub struct BookSnapshot {
-    pub bids: Vec<(f64, f64)>,
-    pub asks: Vec<(f64, f64)>,
-    pub last_update_ms: i64,
-}
-
-impl BookSnapshot {
-    pub fn from_order_book(book: &OrderBook) -> Self {
-        Self::from_order_book_with_ts(book, book.ts)
-    }
-
-    pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
-        Self {
-            bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
-            asks: book.asks.iter().map(|l| (l.0, l.1)).collect(),
-            last_update_ms,
-        }
-    }
-
-    pub fn best_bid(&self) -> Option<f64> {
-        self.bids.first().map(|l| l.0)
-    }
-
-    pub fn best_ask(&self) -> Option<f64> {
-        self.asks.first().map(|l| l.0)
-    }
-
-    pub fn mid(&self) -> Option<f64> {
-        match (self.best_bid(), self.best_ask()) {
-            (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some(0.5 * (b + a)),
-            (Some(b), None) if b > 0.0 => Some(b),
-            (None, Some(a)) if a > 0.0 => Some(a),
-            _ => None,
-        }
-    }
-}
-
-/// Static contract facts the evaluator needs, from the catalog row.
-/// `None` when the row has no usable step — without a step the
-/// quantity cannot be aligned, so the runner skips the round.
-#[derive(Clone, Debug)]
-pub struct MarketSpec {
-    pub tick_size: f64,
-    pub step_size: f64,
-    pub min_notional: Option<f64>,
-}
-
-impl MarketSpec {
-    pub fn from_row(row: &MarketInfo) -> Option<Self> {
-        let step = row.step_size.filter(|s| *s > 0.0)?;
-        Some(Self {
-            tick_size: row.tick_size.unwrap_or(0.0),
-            step_size: step,
-            min_notional: row.min_notional,
-        })
     }
 }
 
@@ -199,47 +137,10 @@ fn walk_depth(
     (accum, worst)
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
-    let a = a.normalize();
-    let b = b.normalize();
-    if a <= Decimal::ZERO || b <= Decimal::ZERO {
-        return None;
-    }
-    let scale = a.scale().max(b.scale());
-    let scale_pow = |diff: u32| -> Option<u128> { 10u128.checked_pow(diff) };
-    let ia = (a.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - a.scale())?)?;
-    let ib = (b.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - b.scale())?)?;
-    let g = gcd_u128(ia, ib);
-    if g == 0 {
-        return None;
-    }
-    let lcm_int = (ia / g).checked_mul(ib)?;
-    let lcm_i128 = i128::try_from(lcm_int).ok()?;
-    Some(Decimal::from_i128_with_scale(lcm_i128, scale).normalize())
-}
-
 /// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in
 /// `Decimal` (zero binary float drift such as `0.3 / 0.1 = 2.9999...`).
 pub(crate) fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
-    let q = to_decimal(qty);
-    let sa = to_decimal(step_a);
-    let sb = to_decimal(step_b);
-    if q <= Decimal::ZERO || sa <= Decimal::ZERO || sb <= Decimal::ZERO {
-        return 0.0;
-    }
-    let Some(lcm) = lcm_decimal(sa, sb) else {
-        return 0.0;
-    };
-    align_down(q, lcm).to_f64().unwrap_or(0.0)
+    align_qty_pair(qty, step_a, step_b)
 }
 
 /// Volume-weighted average execution price when sweeping `qty` across `levels`.

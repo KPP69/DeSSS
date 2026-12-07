@@ -19,7 +19,7 @@ use crate::core::types::OrderBook;
 use crate::core::util::now_ms;
 use crate::data_engine::DataEngine;
 
-use super::LegRef;
+use crate::strategy::LegRef;
 
 /// Rows older than this are deleted at startup.
 const RETENTION_MS: i64 = 90 * 24 * 3600 * 1000;

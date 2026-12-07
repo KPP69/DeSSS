@@ -18,7 +18,7 @@ use crate::execution::{self, ExecDeps};
 use super::guard::{
     fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
 };
-use super::runner::{record_round_close, RunnerDeps};
+use super::runtime::{record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
 /// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 80 bps).
@@ -140,6 +140,7 @@ pub async fn reconcile_pair_immediately(
     leg_b: &LegRef,
     _ra: &Result<OrderInfo, String>,
     _rb: &Result<OrderInfo, String>,
+    base_slippage_bps: f64,
 ) {
     let (Some(adapter_a), Some(adapter_b)) = (
         deps.exec.sync.adapter(&leg_a.account_id),
@@ -220,7 +221,7 @@ pub async fn reconcile_pair_immediately(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.effective_hedge_slippage_bps(),
+                base_slippage_bps,
             )
             .await
             {
@@ -262,7 +263,7 @@ pub async fn reconcile_pair_immediately(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.effective_hedge_slippage_bps(),
+                base_slippage_bps,
             )
             .await
             {
@@ -295,8 +296,8 @@ pub async fn reconcile_pair_immediately(
             let side_a = if net_a > 0.0 { "buy" } else { "sell" };
             let side_b = if net_b > 0.0 { "buy" } else { "sell" };
             let (fa, fb) = tokio::join!(
-                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, inst.params.effective_hedge_slippage_bps()),
-                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, inst.params.effective_hedge_slippage_bps()),
+                rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, base_slippage_bps),
+                rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, base_slippage_bps),
             );
             match (fa, fb) {
                 (Ok(_), Ok(_)) => deps.exec.bus.log(
@@ -338,8 +339,17 @@ pub async fn check_holding_orphan(
     inst: &StrategyInstance,
     leg_a: &LegRef,
     leg_b: &LegRef,
+    base_slippage_bps: f64,
 ) -> bool {
-    check_holding_orphan_with_delay(deps, inst, leg_a, leg_b, ORPHAN_CONFIRM_DELAY_MS).await
+    check_holding_orphan_with_delay(
+        deps,
+        inst,
+        leg_a,
+        leg_b,
+        ORPHAN_CONFIRM_DELAY_MS,
+        base_slippage_bps,
+    )
+    .await
 }
 
 async fn check_holding_orphan_with_delay(
@@ -348,6 +358,7 @@ async fn check_holding_orphan_with_delay(
     leg_a: &LegRef,
     leg_b: &LegRef,
     confirm_delay_ms: u64,
+    base_slippage_bps: f64,
 ) -> bool {
     if inst.record_only || leg_a.symbol.is_empty() || leg_b.symbol.is_empty() {
         return false;
@@ -502,7 +513,7 @@ async fn check_holding_orphan_with_delay(
                 naked_qty.abs(),
                 fallback_px,
                 &origin,
-                inst.params.effective_hedge_slippage_bps(),
+                base_slippage_bps,
             )
             .await
             {
@@ -562,7 +573,7 @@ async fn check_holding_orphan_with_delay(
                 excess,
                 fallback_px,
                 &origin,
-                inst.params.effective_hedge_slippage_bps(),
+                base_slippage_bps,
             )
             .await
             {
@@ -610,7 +621,7 @@ async fn check_holding_orphan_with_delay(
                     net_a2.abs(),
                     mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
                     &origin,
-                    inst.params.effective_hedge_slippage_bps(),
+                    base_slippage_bps,
                 ),
                 rescue_orphan_with_base(
                     &deps.exec,
@@ -619,7 +630,7 @@ async fn check_holding_orphan_with_delay(
                     net_b2.abs(),
                     mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
                     &origin,
-                    inst.params.effective_hedge_slippage_bps(),
+                    base_slippage_bps,
                 ),
             );
             adapter_a.wake_sync();
@@ -741,7 +752,7 @@ mod tests {
             m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
         }
         let handled =
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20).await;
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20, 8.0).await;
         assert!(handled, "persistent naked leg must be flattened");
         let placed_a = fake_a.placed.lock().unwrap().clone();
         assert_eq!(placed_a.len(), 1);
@@ -783,7 +794,7 @@ mod tests {
         // Recover Leg B's position during the confirmation delay.
         let live_map = deps.exec.sync.live_map();
         let (handled, _) = tokio::join!(
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 80),
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 80, 8.0),
             async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let mut m = live_map.write().unwrap();
@@ -886,7 +897,7 @@ mod tests {
             );
         }
         let handled =
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20).await;
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 20, 8.0).await;
         assert!(handled, "same-direction exposure must be flattened");
         assert_eq!(fake_a.placed.lock().unwrap().len(), 1);
         assert_eq!(fake_b.placed.lock().unwrap().len(), 1);
@@ -936,7 +947,7 @@ mod tests {
         }]));
 
         let handled =
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, 8.0).await;
         assert!(!handled, "REST-confirmed hedged position must NEVER be flattened");
         assert!(fake_a.placed.lock().unwrap().is_empty());
         assert!(fake_b.placed.lock().unwrap().is_empty());
@@ -979,7 +990,7 @@ mod tests {
         *fake_b.rest_positions.lock().unwrap() = Some(Err("timeout".to_string()));
 
         let handled =
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, 8.0).await;
         assert!(
             handled,
             "H11: REST error must block new opens while aborting blind flatten"
@@ -1017,7 +1028,7 @@ mod tests {
             m.insert("acc-b".to_string(), make_live("acc-b", "entropy", None, now));
         }
         let handled =
-            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10).await;
+            check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, 8.0).await;
         assert!(handled, "failed flatten must still block new opens on this tick");
         assert!(fake_b.placed.lock().unwrap().is_empty());
         assert!(

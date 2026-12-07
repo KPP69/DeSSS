@@ -11,7 +11,7 @@
 //! path aligns buys down / sells up; the execution layer then verifies the
 //! result is exactly aligned and rejects anything that is not.
 
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 
 /// `f64` → `Decimal` via its shortest string form. Order inputs arrive
@@ -91,6 +91,49 @@ pub fn align_price_for_order_type(
         "ioc" | "market" => align_price_for_taker(price, tick, is_buy),
         _ => align_price_for_side(price, tick, is_buy),
     }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+pub fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let a = a.normalize();
+    let b = b.normalize();
+    if a <= Decimal::ZERO || b <= Decimal::ZERO {
+        return None;
+    }
+    let scale = a.scale().max(b.scale());
+    let scale_pow = |diff: u32| -> Option<u128> { 10u128.checked_pow(diff) };
+    let ia = (a.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - a.scale())?)?;
+    let ib = (b.mantissa().unsigned_abs()).checked_mul(scale_pow(scale - b.scale())?)?;
+    let g = gcd_u128(ia, ib);
+    if g == 0 {
+        return None;
+    }
+    let lcm_int = (ia / g).checked_mul(ib)?;
+    let lcm_i128 = i128::try_from(lcm_int).ok()?;
+    Some(Decimal::from_i128_with_scale(lcm_i128, scale).normalize())
+}
+
+/// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in
+/// `Decimal` (zero binary float drift such as `0.3 / 0.1 = 2.9999...`).
+pub fn align_qty_pair(qty: f64, step_a: f64, step_b: f64) -> f64 {
+    let q = to_decimal(qty);
+    let sa = to_decimal(step_a);
+    let sb = to_decimal(step_b);
+    if q <= Decimal::ZERO || sa <= Decimal::ZERO || sb <= Decimal::ZERO {
+        return 0.0;
+    }
+    let Some(lcm) = lcm_decimal(sa, sb) else {
+        return 0.0;
+    };
+    align_down(q, lcm).to_f64().unwrap_or(0.0)
 }
 
 #[cfg(test)]
