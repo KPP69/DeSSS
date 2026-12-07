@@ -113,6 +113,8 @@ pub struct RunnerDeps {
     pub dust_exempt: Arc<Mutex<HashMap<String, (String, f64)>>>,
     /// Step 5 single-shot guard (`strategy_id -> symbol`) for naked dust bump-and-flatten.
     pub dust_bump_tried: Arc<Mutex<HashMap<String, String>>>,
+    /// Strategy 1 (`spread`) rate-budget, 429/margin 10s pause, and 3-strike symbol cooldown.
+    pub spread_guard: Arc<Mutex<super::spread::rate_guard::SpreadGuard>>,
 }
 
 impl RunnerDeps {
@@ -134,6 +136,7 @@ impl RunnerDeps {
             auto_leases: Default::default(),
             dust_exempt: Default::default(),
             dust_bump_tried: Default::default(),
+            spread_guard: Default::default(),
         }
     }
 }

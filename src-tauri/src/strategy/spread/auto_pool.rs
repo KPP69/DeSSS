@@ -330,6 +330,45 @@ pub(crate) fn resolve_auto(
         return None;
     }
 
+    // Flat-mode opening gate: check 429 pause, margin pause, and 60s order
+    // budget before probing candidates so paused venues don't wipe `persist_sec`
+    // arming timers or waste CPU scanning the pool.
+    {
+        let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        for leg in [&inst.leg_a, &inst.leg_b] {
+            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                skip(
+                    deps,
+                    inst,
+                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
+                );
+                return None;
+            }
+            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&leg.account_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                skip(
+                    deps,
+                    inst,
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                );
+                return None;
+            }
+            let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
+            if used >= limit {
+                skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
+                        leg.exchange_id
+                    ),
+                );
+                return None;
+            }
+        }
+    }
+
     let max_diff = inst.params.effective_max_price_diff_bps();
     struct BestExecCandidate {
         hist_daily_bps: f64,
@@ -381,6 +420,15 @@ pub(crate) fn resolve_auto(
         {
             continue;
         }
+        let cooled_down = deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .symbol_cooldown_remaining_ms(&inst.id, &cand.base_symbol, now)
+            .is_some();
+        if cooled_down {
+            continue;
+        }
         let la = LegRef {
             account_id: inst.leg_a.account_id.clone(),
             exchange_id: inst.leg_a.exchange_id.clone(),
@@ -408,6 +456,16 @@ pub(crate) fn resolve_auto(
             || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
         {
             continue;
+        }
+        if let Some(last_ts) = deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_send_book_ts(&inst.id, &pk)
+        {
+            if ba.ts <= last_ts || bb.ts <= last_ts {
+                continue;
+            }
         }
         let (Some(spec_a), Some(spec_b)) = (spec_for(&deps.exec, &la), spec_for(&deps.exec, &lb))
         else {

@@ -288,7 +288,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   inventoryFloorFrac: 0.5,
   legSlippageBps: 10,
   hedgeSlippageBps: 10,
-  cooldownSec: 0,
+  cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
 };

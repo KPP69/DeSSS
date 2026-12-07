@@ -19,7 +19,7 @@ use crate::strategy::runtime::{
 use crate::strategy::{update_active_symbol, LegRef, StrategyInstance};
 
 use super::auto_pool::spread_state_key;
-use super::{hedge_slippage_bps, premium, rescue_policy, signal};
+use super::{hedge_slippage_bps, premium, rate_guard, rescue_policy, signal};
 
 /// Strategy 1 (`spread`) independent readiness check.
 pub fn check_ready(
@@ -66,7 +66,7 @@ pub fn check_ready(
     }
     if let Some(ts) = last_trade_ts {
         if book_a.ts <= ts || book_b.ts <= ts {
-            return ReadyResult::Skip("等待成交后的新盘口帧".to_string());
+            return ReadyResult::Skip("等待发单后的新盘口帧".to_string());
         }
     }
 
@@ -119,6 +119,32 @@ pub fn check_ready(
     }))
 }
 
+fn record_miss_strike(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    symbol_key: &str,
+    now: i64,
+) {
+    let triggered_ms = deps
+        .spread_guard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_miss_or_rescue(&inst.id, symbol_key, inst.params.cooldown_sec, now);
+    if let Some(ms) = triggered_ms {
+        log(
+            deps,
+            "warn",
+            format!(
+                "[冷却] 策略 {} 标的 {} 连续 {} 次未成交/敞口补平，自动冷却 {:.0} 秒",
+                inst.display_tag(),
+                symbol_key,
+                rate_guard::COOLDOWN_STRIKE_THRESHOLD,
+                ms as f64 / 1000.0
+            ),
+        );
+    }
+}
+
 fn to_exec_intent(
     leg: &LegRef,
     intent: &signal::PlaceIntent,
@@ -147,19 +173,17 @@ pub(crate) async fn execute(
     now: i64,
     precomputed_intents: Option<Vec<signal::PlaceIntent>>,
 ) {
+    let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
     let last_trade_ts = deps
-        .stats
+        .spread_guard
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&inst.id)
-        .and_then(|s| s.last_trade_ts);
-    if inst.params.cooldown_sec > 0.0 {
-        if let Some(lt) = last_trade_ts {
-            if now - lt < (inst.params.cooldown_sec * 1000.0) as i64 {
-                return skip(deps, inst, "策略冷却中");
-            }
-        }
-    }
+        .last_send_book_ts(&inst.id, &pair_key);
+    let symbol_key = inst
+        .active_symbol
+        .as_deref()
+        .unwrap_or(inst.leg_a.symbol.as_str())
+        .to_string();
     let ReadyContext {
         book_a,
         book_b,
@@ -179,8 +203,39 @@ pub(crate) async fn execute(
         }
         ReadyResult::Ready(ctx) => *ctx,
     };
+    {
+        let guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        for leg in [&inst.leg_a, &inst.leg_b] {
+            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(
+                    deps,
+                    inst,
+                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
+                );
+            }
+        }
+    }
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
+    if is_flat(net, spec_a.step_size) && is_flat(net_b, spec_b.step_size) {
+        if let Some(rem_ms) = deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
+        {
+            let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+            return skip(
+                deps,
+                inst,
+                &format!(
+                    "连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）",
+                    rate_guard::COOLDOWN_STRIKE_THRESHOLD
+                ),
+            );
+        }
+    }
     let snap_a = BookSnapshot::from_order_book_with_ts(
         &book_a,
         guard::effective_book_ts(&deps.exec, &inst.leg_a, &book_a),
@@ -277,6 +332,41 @@ pub(crate) async fn execute(
         }
     }
     let (ia, ib) = (&ia, &ib);
+    if !is_closing {
+        let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rem_ms) = guard.symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now) {
+            let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+            return skip(
+                deps,
+                inst,
+                &format!(
+                    "连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）",
+                    rate_guard::COOLDOWN_STRIKE_THRESHOLD
+                ),
+            );
+        }
+        for leg in [&inst.leg_a, &inst.leg_b] {
+            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&leg.account_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(
+                    deps,
+                    inst,
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                );
+            }
+            let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
+            if used >= limit {
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
+                        leg.exchange_id
+                    ),
+                );
+            }
+        }
+    }
     let _margin_guard = if !is_closing {
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
@@ -325,19 +415,72 @@ pub(crate) async fn execute(
             ),
         );
     }
+    {
+        let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_send(&inst.leg_a.exchange_id, now);
+        guard.record_send(&inst.leg_b.exchange_id, now);
+    }
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
     );
+    // Reference behavior: refresh per-pair last_send_book_ts on every
+    // accepted/canceled order send (including zero-fill IOC cancels) so the
+    // same book frame never fires twice without blocking other Auto symbols.
+    if ra.is_ok() || rb.is_ok() {
+        deps.spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_send_book_ts(&inst.id, &pair_key, book_a.ts.max(book_b.ts));
+    }
+    let mut had_transient_pause = false;
+    let mut had_hard_err = false;
     for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
-        if let Ok(info) = r {
-            if matches!(
-                info.status,
-                crate::core::types::OrderStatus::Open
-                    | crate::core::types::OrderStatus::Filled
-                    | crate::core::types::OrderStatus::PartiallyFilled
-            ) {
-                note_success(deps, &leg.exchange_id, now);
+        match r {
+            Ok(info) => {
+                if matches!(
+                    info.status,
+                    crate::core::types::OrderStatus::Open
+                        | crate::core::types::OrderStatus::Filled
+                        | crate::core::types::OrderStatus::PartiallyFilled
+                ) {
+                    note_success(deps, &leg.exchange_id, now);
+                }
+            }
+            Err(e) => {
+                if rate_guard::is_rate_limit_error(e) {
+                    had_transient_pause = true;
+                    deps.spread_guard
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .pause_rate_limit(&leg.exchange_id, now);
+                    log(
+                        deps,
+                        "warn",
+                        format!(
+                            "策略 {} [{}] 触发 429 限流，暂停 10 秒（不计入连续失败）：{e}",
+                            inst.display_tag(),
+                            leg.exchange_id
+                        ),
+                    );
+                } else if rate_guard::is_margin_error(e) {
+                    had_transient_pause = true;
+                    deps.spread_guard
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .pause_margin(&leg.account_id, now);
+                    log(
+                        deps,
+                        "warn",
+                        format!(
+                            "策略 {} [{}] 保证金不足，暂停开仓 10 秒（不计入连续失败）：{e}",
+                            inst.display_tag(),
+                            leg.exchange_id
+                        ),
+                    );
+                } else {
+                    had_hard_err = true;
+                }
             }
         }
     }
@@ -351,7 +494,9 @@ pub(crate) async fn execute(
             entry.last_error = Some(err_msg.clone());
         }
         log(deps, "error", format!("策略 {} {err_msg}", inst.display_tag()));
-        record_strategy_outcome(deps, inst, false, &err_msg);
+        if had_hard_err {
+            record_strategy_outcome(deps, inst, false, &err_msg);
+        }
         return;
     }
     let single_leg_err: Option<String> = if ra.is_err() || rb.is_err() {
@@ -361,10 +506,6 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    if fill_a > 0.0 || fill_b > 0.0 {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        stats.entry(inst.id.clone()).or_default().last_trade_ts = Some(book_a.ts.max(book_b.ts));
-    }
     if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
         let _ = update_active_symbol(
             &deps.db,
@@ -500,6 +641,7 @@ pub(crate) async fn execute(
         return;
     }
     let mut matched = fill_a.min(fill_b);
+    let mut triggered_rescue = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
@@ -526,6 +668,7 @@ pub(crate) async fn execute(
             );
             continue;
         }
+        triggered_rescue = true;
         match rescue::rescue_orphan_with_base(
             &deps.exec,
             leg,
@@ -620,6 +763,9 @@ pub(crate) async fn execute(
                     "补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试敞口补平）"
                 );
                 log(deps, "error", format!("[敞口补平] 策略 {} {msg}", inst.display_tag()));
+                if !had_transient_pause {
+                    record_miss_strike(deps, inst, &symbol_key, now);
+                }
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
                 return;
@@ -631,9 +777,22 @@ pub(crate) async fn execute(
         return;
     }
     if let Some(ref err_msg) = single_leg_err {
-        record_strategy_outcome(deps, inst, false, err_msg);
+        if had_hard_err {
+            record_strategy_outcome(deps, inst, false, err_msg);
+        }
     } else {
         record_strategy_outcome(deps, inst, true, "");
+    }
+    // 3-strike symbol cooldown: count consecutive zero-fill cancels or
+    // single-leg rescue rounds; reset on clean two-leg fills.
+    let zero_fill_miss = ra.is_ok() && rb.is_ok() && fill_a == 0.0 && fill_b == 0.0;
+    if !had_transient_pause && (zero_fill_miss || triggered_rescue) {
+        record_miss_strike(deps, inst, &symbol_key, now);
+    } else if fill_a > 0.0 && fill_b > 0.0 && !triggered_rescue {
+        deps.spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_strikes(&inst.id, &symbol_key);
     }
     if matched > 0.0 {
         let base_px_a = ra

@@ -10,10 +10,11 @@
 ### 1. 策略 1：价差均值回归（`kind = "spread"`，独立子模块 `strategy/spread/`）
 
 - **永久全量录制、三条件门槛与三级排序**：
-  - 手动指定标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`，并自动回填 `upper_bps = (raw_upper_bps - 0.3).max(0.1)`、`lower_bps = (raw_lower_bps - 0.3).max(0.1)`。
-  - **三条件合格门控（与 IOC 滑点保护及单格跳动完全解耦）**：同时满足 ① 双边单程 `raw_upper_bps ≥ 1.0 && raw_lower_bps ≥ 1.0`；② 来回总空间 `raw_upper_bps + raw_lower_bps ≥ 6.0 bps`；③ 当前实时盘口多档深度吃得下单笔名义额（`has_live_depth_for_notional`），才标为合格。合格标的按 **① 24h 双向稳定闭环日化净收益（`hist_daily_bps = rt_per_day × (raw_upper + raw_lower)`）→ ② 实时盘口吃深扣费净空间（`live_exec_net_bps`）→ ③ `raw_upper + raw_lower`** 三级排序择优；空仓时仅允许对合格标的开仓，有仓期间锁定标的直至双腿归零。
-- **前置校验（独立维护）**：
-  - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；成交后必须等到新盘口帧（`book.ts > last_trade_ts`）。
+  - 手动指定标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`，并直接按原始 `p90` 回填 `upper_bps = raw_upper_bps.max(0.1)`、`lower_bps = raw_lower_bps.max(0.1)`。
+  - **三条件合格门控（与 IOC 滑点保护及单格跳动完全解耦）**：同时满足 ① 双边单程 `raw_upper_bps ≥ 1.0 && raw_lower_bps ≥ 1.0`；② 来回总空间 `raw_upper_bps + raw_lower_bps ≥ 8.0 bps`；③ 当前实时盘口多档深度吃得下单笔名义额（`has_live_depth_for_notional`），才标为合格。合格标的按 **① 24h 双向稳定闭环日化净收益（`hist_daily_bps = rt_per_day × (raw_upper + raw_lower)`）→ ② 实时盘口吃深扣费净空间（`live_exec_net_bps`）→ ③ `raw_upper + raw_lower`** 三级排序择优；空仓时仅允许对合格标的开仓，有仓期间锁定标的直至双腿归零。
+- **前置校验与限流冷却（独立维护，均绝不拦截平仓与敞口补平）**：
+  - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；每次发单（含双腿 `[未成交已撤]`）按 `(策略, 交易对)` 刷新 `last_send_book_ts`，同标的必须等到新盘口帧才再开火，自动切标的互不干扰。
+  - 按交易所维护滑动 60 秒主动下单预算（Hyperliquid/Entropy `120` 单/分、Lighter/RH Lighter `30` 单/分、AsterDEX/Arcus `60` 单/分，仅拦截开仓/加仓）；遇 HTTP 429 限流按交易所暂停 10 秒、遇保证金不足按账户暂停开仓 10 秒，均不计入 `maxConsecutiveFailures` 停用计数；连续 3 次未成交或触发敞口补平后自动冷却 `cooldownSec` 秒（默认 10 秒，自动模式按标的冷却并立刻切去其他健康标的）。
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
 - **信号、统一滑点与双腿并发执行**：
@@ -33,13 +34,13 @@
 | `midlineBps` | `0`（24h 自动） | 价差中线（满 30 分钟自动滚动计算） |
 | `upperBps` / `lowerBps` | `10.0` / `10.0` | 上/下触发带宽（bps） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
-| `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
+| `takeFraction` | `0.5` | 吃深度比例（大于 0 且不超过 1） |
 | `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
 | `inventoryScaleBps` / `inventoryFloorFrac` | `10.0` / `0.5` | 库存偏斜附加斜坡（仅加仓方向生效） |
 | `legSlippageBps` / `hedgeSlippageBps` | `10.0` / `10.0` | 开平仓与补平起始保护滑点（bps） |
 | `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
 | `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps） |
-| `cooldownSec` | `0.0` | 成交后冷却秒数 |
+| `cooldownSec` | `10.0` | 连续 3 次未成交或触发敞口补平后自动冷却秒数（自动模式按标的冷却，`0` 为关闭） |
 
 ---
 

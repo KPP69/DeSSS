@@ -4,7 +4,7 @@ use crate::core::types::OrderStatus;
 use crate::core::util::now_ms;
 use crate::strategy::guard::BookSnapshot;
 use crate::strategy::runtime::tests::{
-    auto_test_row, book, fill_both, harness, instance_enabled, last_skip, placed, placed_accounts,
+    auto_test_row, book, harness, instance_enabled, last_skip, placed, placed_accounts,
     set_available, set_available_none, set_margin_params, set_position, set_strategy_orders_status,
 };
 use crate::strategy::runtime::{cached_strategies, invalidate_strategy_cache, run_round};
@@ -230,11 +230,22 @@ async fn no_fill_places_no_protection_and_keeps_evaluating() {
     assert!(placed_a.iter().all(|r| r.trigger_px.is_none()));
     assert!(placed_b.iter().all(|r| r.trigger_px.is_none()));
     assert!(instance_enabled(&h.deps, &h.inst_id));
-    // The exchange cancels the unfilled IOC remainder; the next
-    // round evaluates and fires again.
+    // The exchange cancels the unfilled IOC remainder: same book frame must
+    // NOT refire (reference last_trade_ts refreshes on every send).
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Canceled);
     run_round(&h.deps, now).await;
-    assert_eq!(placed(&h.fake_a).len(), 2, "round 2 fires again");
+    assert_eq!(placed(&h.fake_a).len(), 1, "same book frame blocked after unfilled IOC");
+    // Once fresh books arrive, round 2 evaluates and fires again.
+    let t1 = now + 200;
+    for b in [
+        book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], t1),
+        book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], t1),
+    ] {
+        h.streams
+            .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+    }
+    run_round(&h.deps, t1).await;
+    assert_eq!(placed(&h.fake_a).len(), 2, "round 2 fires again on fresh books");
     assert_eq!(placed(&h.fake_b).len(), 2);
     assert!(instance_enabled(&h.deps, &h.inst_id));
 }
@@ -326,70 +337,62 @@ async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
 }
 
 #[tokio::test]
-async fn cooldown_sec_blocks_refire_until_elapsed() {
+async fn three_consecutive_misses_trigger_cooldown_until_elapsed() {
     let now = now_ms();
     let h = harness(now).await;
-    fill_both(&h);
+    // Leave fake adapters returning Canceled (0 fill) to simulate 3 consecutive misses.
     let mut input = testkit::input();
     input.id = Some(h.inst_id.clone());
-    input.params.cooldown_sec = 5.0;
+    input.params.cooldown_sec = 10.0;
     input.params.pairs = 2.0;
     crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
         .expect("save cooldown");
     invalidate_strategy_cache(&h.deps.db);
 
-    // Round 1 at `now`: fires and fills both legs, setting last_trade_ts = now.
-    run_round(&h.deps, now).await;
-    assert_eq!(placed(&h.fake_a).len(), 1, "round 1 fires");
-    assert_eq!(placed(&h.fake_b).len(), 1, "round 1 fires");
-
-    // Advance 1s with fresh books + live snapshots: still inside 5s cooldown.
-    let t1 = now + 1_000;
-    for b in [
-        book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], t1),
-        book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], t1),
-    ] {
-        h.streams
-            .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
-    }
-    {
+    let push_fresh = |ts: i64| {
+        for b in [
+            book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], ts),
+            book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], ts),
+        ] {
+            h.streams
+                .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+        }
         let map = h.deps.exec.sync.live_map();
         let mut m = map.write().unwrap();
         for acc in ["acc-a", "acc-b"] {
             if let Some(l) = m.get_mut(acc) {
-                l.ts = t1;
+                l.ts = ts;
             }
         }
+    };
+
+    // 3 consecutive zero-fill IOC misses on fresh books trigger 10s cooldown.
+    for i in 0..3 {
+        let ts = now + i * 200;
+        if i > 0 {
+            push_fresh(ts);
+        }
+        run_round(&h.deps, ts).await;
+        set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Canceled);
     }
-    run_round(&h.deps, t1).await;
-    assert_eq!(placed(&h.fake_a).len(), 1, "blocked by cooldown at +1s");
+    assert_eq!(placed(&h.fake_a).len(), 3, "3 misses fired");
+
+    // +2s after 3rd miss: still inside 10s cooldown.
+    let t_cool = now + 2_400;
+    push_fresh(t_cool);
+    run_round(&h.deps, t_cool).await;
+    assert_eq!(placed(&h.fake_a).len(), 3, "blocked by 3-strike cooldown");
     assert!(
         last_skip(&h.deps, &h.inst_id).contains("策略冷却中"),
         "skip reason mentions cooldown: {}",
         last_skip(&h.deps, &h.inst_id)
     );
 
-    // Advance to +5.5s with fresh books + live snapshots: cooldown elapsed, fires again.
-    let t2 = now + 5_500;
-    for b in [
-        book("hyperliquid", "BTC", &[(91000.0, 1.0)], &[(91010.0, 1.0)], t2),
-        book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], t2),
-    ] {
-        h.streams
-            .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
-    }
-    {
-        let map = h.deps.exec.sync.live_map();
-        let mut m = map.write().unwrap();
-        for acc in ["acc-a", "acc-b"] {
-            if let Some(l) = m.get_mut(acc) {
-                l.ts = t2;
-            }
-        }
-    }
-    run_round(&h.deps, t2).await;
-    assert_eq!(placed(&h.fake_a).len(), 2, "fires again after cooldown");
-    assert_eq!(placed(&h.fake_b).len(), 2, "fires again after cooldown");
+    // +10.5s after 3rd miss: cooldown elapsed, fires again.
+    let t_after = now + 11_000;
+    push_fresh(t_after);
+    run_round(&h.deps, t_after).await;
+    assert_eq!(placed(&h.fake_a).len(), 4, "fires again after 10s cooldown");
 }
 
 /// Auto `spread` single-pass executable selection:

@@ -275,10 +275,10 @@ export default function InstantStrategyEditor({
               <EditorField
                 label="标的池上限"
                 unit="个"
-                hint="自动模式最多同时监控扫描的共同标的数量"
+                hint="自动模式最多同时监控扫描的共同标的数量，0 为上限 200"
                 value={draft.params.autoPoolSize ?? ""}
                 onChange={(v) => setParam("autoPoolSize", v)}
-                placeholder="默认 200（0=上限 200）"
+                placeholder="默认 200"
                 error={fieldErrors.autoPoolSize}
                 integerOnly
               />
@@ -314,7 +314,7 @@ export default function InstantStrategyEditor({
             <EditorField
               label="滑点保护"
               unit="bps"
-              hint="B 腿市价对冲兜底滑点（补平滑点为 0 时生效）"
+              hint="B 腿市价对冲允许的最大保护滑点"
               value={draft.instantParams.slippageBps}
               onChange={(v) => setInstantParam("slippageBps", v)}
               placeholder="默认 50"
@@ -332,19 +332,19 @@ export default function InstantStrategyEditor({
             <EditorField
               label="做多阈值"
               unit="bps"
-              hint="买 A 卖 B 方向的独立进场净价差门槛"
+              hint="买 A 卖 B 方向的独立进场净价差门槛，0 为沿用进场门槛"
               value={draft.instantParams.longThresholdBps ?? ""}
               onChange={(v) => setInstantParam("longThresholdBps", v)}
-              placeholder="默认 0（沿用进场门槛）"
+              placeholder="默认 0"
               error={fieldErrors.longThresholdBps}
             />
             <EditorField
               label="做空阈值"
               unit="bps"
-              hint="卖 A 买 B 方向的独立进场净价差门槛"
+              hint="卖 A 买 B 方向的独立进场净价差门槛，0 为沿用进场门槛"
               value={draft.instantParams.shortThresholdBps ?? ""}
               onChange={(v) => setInstantParam("shortThresholdBps", v)}
-              placeholder="默认 0（沿用进场门槛）"
+              placeholder="默认 0"
               error={fieldErrors.shortThresholdBps}
             />
             <EditorField
@@ -359,20 +359,20 @@ export default function InstantStrategyEditor({
             <EditorField
               label="连续失败停用"
               unit="次"
-              hint="连续下单失败达此次数后自动停用策略"
+              hint="连续下单失败达此次数后自动停用，0 为关闭"
               value={draft.params.maxConsecutiveFailures ?? ""}
               onChange={(v) => setParam("maxConsecutiveFailures", v)}
-              placeholder="默认 3（0=关闭）"
+              placeholder="默认 3"
               error={fieldErrors.maxConsecutiveFailures}
               integerOnly
             />
             <EditorField
               label="冷却时间"
               unit="秒"
-              hint="完成一轮套利平仓后暂停开仓的冷却秒数"
+              hint="完成一轮套利平仓后暂停开仓的冷却秒数，0 为不冷却"
               value={draft.instantParams.cooldownSec ?? ""}
               onChange={(v) => setInstantParam("cooldownSec", v)}
-              placeholder="默认 0（不冷却）"
+              placeholder="默认 0"
               error={fieldErrors.cooldownSec}
             />
           </div>

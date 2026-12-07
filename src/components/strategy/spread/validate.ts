@@ -78,7 +78,7 @@ export function validateSpreadForm(
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
     legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 10,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 10,
-    cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 0,
+    cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
     autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
   };
@@ -132,13 +132,13 @@ export function validateSpreadForm(
     parsed.takeFraction !== undefined &&
     (parsed.takeFraction <= 0 || parsed.takeFraction > 1)
   ) {
-    errors.takeFraction = "吃深度比例必须在 (0, 1] 之间。";
+    errors.takeFraction = "吃深度比例必须大于 0 且不超过 1。";
   }
   if (
     parsed.inventoryFloorFrac !== undefined &&
     (parsed.inventoryFloorFrac < 0 || parsed.inventoryFloorFrac > 1)
   ) {
-    errors.inventoryFloorFrac = "偏移起点必须在 [0, 1] 之间。";
+    errors.inventoryFloorFrac = "偏移起点必须在 0 到 1 之间。";
   }
 
   if (Object.keys(errors).length > 0) {

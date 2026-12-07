@@ -277,10 +277,10 @@ export default function SpreadStrategyEditor({
               <EditorField
                 label="标的池上限"
                 unit="个"
-                hint="自动模式最多同时监控录制的共同标的数量"
+                hint="自动模式最多同时监控录制的共同标的数量，0 为上限 200"
                 value={draft.params.autoPoolSize ?? ""}
                 onChange={(v) => setParam("autoPoolSize", v)}
-                placeholder="默认 200（0=全量 200）"
+                placeholder="默认 200"
                 error={fieldErrors.autoPoolSize}
                 integerOnly
               />
@@ -366,10 +366,10 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="持续秒数"
               unit="秒"
-              hint="信号连续满足该时长才下单防毛刺"
+              hint="信号连续满足该时长才下单防毛刺，0 为不等待"
               value={draft.params.persistSec}
               onChange={(v) => setParam("persistSec", v)}
-              placeholder="默认 0.3（0=不等待）"
+              placeholder="默认 0.3"
               error={fieldErrors.persistSec}
             />
             <EditorField
@@ -392,36 +392,40 @@ export default function SpreadStrategyEditor({
             />
             <EditorField
               label="吃深度比例"
-              hint="按盘口可用深度该比例拆单防吃穿"
+              hint="按盘口可用深度该比例拆单，大于 0 且不超过 1"
               value={draft.params.takeFraction}
               onChange={(v) => setParam("takeFraction", v)}
-              placeholder="范围 (0, 1]，默认 0.5"
+              placeholder="默认 0.5"
               error={fieldErrors.takeFraction}
             />
             <EditorField
               label="库存偏移"
               unit="bps"
-              hint="持仓增加时额外提高的开仓门槛"
+              hint="持仓增加时额外提高的开仓门槛，0 为关闭"
               value={draft.params.inventoryScaleBps ?? ""}
               onChange={(v) => setParam("inventoryScaleBps", v)}
-              placeholder="默认 10（0=关闭）"
+              placeholder="默认 10"
               error={fieldErrors.inventoryScaleBps}
             />
             <EditorField
               label="偏移起点"
-              hint="仓位达上限该比例后开始叠加偏移"
+              hint="仓位达上限该比例后开始叠加偏移，0 到 1 之间"
               value={draft.params.inventoryFloorFrac ?? ""}
               onChange={(v) => setParam("inventoryFloorFrac", v)}
-              placeholder="范围 [0, 1]，默认 0.5"
+              placeholder="默认 0.5"
               error={fieldErrors.inventoryFloorFrac}
             />
             <EditorField
               label="冷却时间"
               unit="秒"
-              hint="完成一轮平仓后暂停开仓的秒数"
+              hint={
+                draft.mode === "auto"
+                  ? "标的连 3 次未成交或补平后冷却，0 关闭"
+                  : "连 3 次未成交或补平后冷却，0 关闭"
+              }
               value={draft.params.cooldownSec ?? ""}
               onChange={(v) => setParam("cooldownSec", v)}
-              placeholder="默认 0（不冷却）"
+              placeholder="默认 10"
               error={fieldErrors.cooldownSec}
             />
             <EditorField
@@ -436,10 +440,10 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="连续失败停用"
               unit="次"
-              hint="连续下单失败达此次数自动停用"
+              hint="连续下单失败达此次数自动停用，0 为关闭"
               value={draft.params.maxConsecutiveFailures ?? ""}
               onChange={(v) => setParam("maxConsecutiveFailures", v)}
-              placeholder="默认 3（0=关闭）"
+              placeholder="默认 3"
               error={fieldErrors.maxConsecutiveFailures}
               integerOnly
             />

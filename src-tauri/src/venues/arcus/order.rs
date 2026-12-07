@@ -614,6 +614,14 @@ impl ArcusAdapter {
         } else {
             map_order_status(status_raw, filled)
         };
+        let avg_px = {
+            let a = f64_from(&v["averageFillPrice"]);
+            if a > 0.0 {
+                a
+            } else {
+                f64_from(&v["avgPrice"])
+            }
+        };
         OrderInfo {
             order_id: id_str(&v["orderId"]),
             client_order_id: req.client_order_id.clone().unwrap_or_default(),
@@ -627,7 +635,11 @@ impl ArcusAdapter {
             quantity: req.quantity,
             filled_quantity: filled,
             remaining_quantity: (req.quantity - filled).max(0.0),
-            average_fill_price: None,
+            average_fill_price: if filled > 0.0 && avg_px > 0.0 {
+                Some(avg_px)
+            } else {
+                None
+            },
             trigger_px: None,
             tpsl: None,
             error: None,
@@ -764,14 +776,8 @@ impl ArcusAdapter {
             quantity: qty,
             filled_quantity: filled,
             remaining_quantity: f64_from(&v["remainingSize"]).max(0.0),
-            average_fill_price: if filled > 0.0 {
-                if avg_px > 0.0 {
-                    Some(avg_px)
-                } else if price > 0.0 {
-                    Some(price)
-                } else {
-                    None
-                }
+            average_fill_price: if filled > 0.0 && avg_px > 0.0 {
+                Some(avg_px)
             } else {
                 None
             },
@@ -815,7 +821,58 @@ impl ArcusAdapter {
                 self.address
             ))
             .await?;
-        Ok(self.parse_order_object(&v))
+        let mut parsed = self.parse_order_object(&v);
+        if parsed.filled_quantity > 0.0 && parsed.average_fill_price.is_none() {
+            let cached_vwap = (!parsed.client_order_id.is_empty())
+                .then(|| self.orders.real_fill_vwap(&parsed.client_order_id))
+                .flatten()
+                .or_else(|| {
+                    self.orders
+                        .get_by_oid(&parsed.order_id)
+                        .and_then(|o| self.orders.real_fill_vwap(&o.client_order_id))
+                });
+            if let Some(px) = cached_vwap {
+                parsed.average_fill_price = Some(px);
+            } else if !parsed.order_id.trim().is_empty() {
+                if let Ok(Some(px)) = self
+                    .fetch_fill_vwap_for_order(&parsed.order_id, &parsed.symbol)
+                    .await
+                {
+                    parsed.average_fill_price = Some(px);
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    async fn fetch_fill_vwap_for_order(
+        &self,
+        order_id: &str,
+        symbol: &str,
+    ) -> VenueResult<Option<f64>> {
+        let mut url = format!(
+            "/v1/fills?address={}&accountIndex=0&limit=100",
+            self.address
+        );
+        if !symbol.is_empty() {
+            url.push_str(&format!("&market={symbol}"));
+        }
+        let v = self.unsigned_get(&url).await?;
+        let arr = v["fills"].as_array().cloned().unwrap_or_default();
+        let mut notional = 0.0;
+        let mut qty = 0.0;
+        for f in &arr {
+            if !id_str(&f["orderId"]).eq_ignore_ascii_case(order_id) {
+                continue;
+            }
+            let px = f64_from(&f["price"]);
+            let sz = f64_from(&f["size"]);
+            if px > 0.0 && sz > 0.0 {
+                notional += px * sz;
+                qty += sz;
+            }
+        }
+        Ok(if qty > 0.0 { Some(notional / qty) } else { None })
     }
 
     /// Query by cloid (or hex server orderId imported from website openOrders):
@@ -1230,7 +1287,11 @@ mod tests {
         let pi = a.parse_order_object(&p);
         assert_eq!(pi.status, OrderStatus::PartiallyFilled);
         assert!((pi.filled_quantity - 0.1).abs() < 1e-9);
-        assert_eq!(pi.average_fill_price, Some(60000.1));
+        // Never fabricate average_fill_price from the limit price.
+        assert_eq!(pi.average_fill_price, None);
+        p["averageFillPrice"] = serde_json::json!("59990.5");
+        let pi_avg = a.parse_order_object(&p);
+        assert_eq!(pi_avg.average_fill_price, Some(59990.5));
     }
 
     #[test]

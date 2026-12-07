@@ -62,6 +62,10 @@ fn default_hedge_slippage_bps() -> f64 {
     10.0
 }
 
+fn default_cooldown_sec() -> f64 {
+    10.0
+}
+
 fn default_max_price_diff_bps() -> f64 {
     crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS
 }
@@ -123,8 +127,8 @@ pub struct SpreadParams {
     /// Starting slippage (bps) for orphan-leg rescue ladder.
     #[serde(default = "default_hedge_slippage_bps")]
     pub hedge_slippage_bps: f64,
-    /// Minimum seconds between filled rounds (0 = no cooldown).
-    #[serde(default)]
+    /// Auto-cooldown seconds after 3 consecutive misses or single-leg rescues (default 10s, 0 = off).
+    #[serde(default = "default_cooldown_sec")]
     pub cooldown_sec: f64,
     /// Hard upper bound on cross-venue price deviation in bps (default 500 bps = 5%).
     /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
@@ -135,7 +139,7 @@ pub struct SpreadParams {
     pub auto_pool_size: usize,
 
     /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
-    /// (0.0 = disabled; Auto mode uses `raw - 0.3` bands directly without extra floor).
+    /// (0.0 = disabled; Auto mode uses raw p90 bands directly without extra floor).
     #[serde(skip)]
     pub min_open_net_bps: f64,
 }
@@ -415,7 +419,7 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         return Err("持续秒数不能小于 0".to_string());
     }
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
-        return Err("吃深度比例必须在 (0, 1] 之间".to_string());
+        return Err("吃深度比例必须大于 0 且不超过 1".to_string());
     }
     // max_notional_usd is legacy (migration source only); the live
     // cap is margin * leverage, so it is no longer required > 0.
@@ -436,7 +440,7 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         return Err("库存偏移不能小于 0".to_string());
     }
     if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
-        return Err("偏移起点必须在 [0, 1] 之间".to_string());
+        return Err("偏移起点必须在 0 到 1 之间".to_string());
     }
     if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
         return Err("滑点保护不能小于 0".to_string());

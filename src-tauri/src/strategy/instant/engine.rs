@@ -165,11 +165,7 @@ pub(crate) async fn execute(
         .unwrap_or_else(|e| e.into_inner())
         .get(&inst.id)
         .and_then(|s| s.last_trade_ts);
-    let cooldown_sec = if p.cooldown_sec > 0.0 {
-        p.cooldown_sec
-    } else {
-        inst.params.cooldown_sec
-    };
+    let cooldown_sec = p.cooldown_sec;
     if cooldown_sec > 0.0 {
         if let Some(lt) = last_trade_ts {
             if now - lt < (cooldown_sec * 1000.0) as i64 {

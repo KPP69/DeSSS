@@ -7,6 +7,7 @@
 pub mod auto_pool;
 pub mod engine;
 pub mod premium;
+pub mod rate_guard;
 pub mod signal;
 #[cfg(test)]
 mod tests;

@@ -59,11 +59,10 @@ const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 /// Qualification constants (aligned with Reference Manual §2.2, completely decoupled
 /// from IOC slippage protection and tick-size penalties):
 /// - Both sides must have >= `AUTO_MIN_SIDE_BPS` (1.0 bps) net room after fees.
-/// - Round-trip `raw_upper + raw_lower` must be >= `AUTO_MIN_ROUND_TRIP_BPS` (6.0 bps).
-/// - Auto-filled execution bands tighten p90 by `AUTO_BAND_OFFSET_BPS` (0.3 bps).
+/// - Round-trip `raw_upper + raw_lower` must be >= `AUTO_MIN_ROUND_TRIP_BPS` (8.0 bps).
+/// - Auto-filled execution bands use raw p90 directly (no offset).
 pub const AUTO_MIN_SIDE_BPS: f64 = 1.0;
-pub const AUTO_MIN_ROUND_TRIP_BPS: f64 = 6.0;
-pub const AUTO_BAND_OFFSET_BPS: f64 = 0.3;
+pub const AUTO_MIN_ROUND_TRIP_BPS: f64 = 8.0;
 
 /// Rolling 24h statistical profile for one pair (computed from recorded
 /// `premium_minutes`, cached in O(1) per minute bucket).
@@ -645,8 +644,8 @@ pub fn rolling_profile(
             let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
             let raw_upper_bps = round_half(quantile(&sell_rooms, 0.9));
             let raw_lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let upper_bps = (raw_upper_bps - AUTO_BAND_OFFSET_BPS).max(0.1);
-            let lower_bps = (raw_lower_bps - AUTO_BAND_OFFSET_BPS).max(0.1);
+            let upper_bps = raw_upper_bps.max(0.1);
+            let lower_bps = raw_lower_bps.max(0.1);
             let qualified = raw_upper_bps >= AUTO_MIN_SIDE_BPS
                 && raw_lower_bps >= AUTO_MIN_SIDE_BPS
                 && (raw_upper_bps + raw_lower_bps) >= AUTO_MIN_ROUND_TRIP_BPS;
@@ -961,17 +960,17 @@ mod tests {
         drop(conn);
         let prof = rolling_profile(&db, pk, 24, 30, 0.0).expect("40 mins >= 30");
         assert!((prof.midline_bps - 1.0).abs() < 1e-6);
-        // With fees=0: raw_upper=4.0, raw_lower=4.0 => sum=8.0 >= 6.0 & both >= 1.0 => qualified!
-        // Auto-filled bands: raw - 0.3 = 3.7 bps.
+        // With fees=0: raw_upper=4.0, raw_lower=4.0 => sum=8.0 >= 8.0 & both >= 1.0 => qualified!
+        // Auto-filled bands use raw p90 directly (no -0.3 offset).
         assert!(prof.qualified);
-        assert!((prof.upper_bps - (prof.raw_upper_bps - 0.3)).abs() < 1e-6);
-        assert!((prof.lower_bps - (prof.raw_lower_bps - 0.3)).abs() < 1e-6);
+        assert!((prof.upper_bps - prof.raw_upper_bps).abs() < 1e-6);
+        assert!((prof.lower_bps - prof.raw_lower_bps).abs() < 1e-6);
         assert!(prof.triggers_per_day > 0.0);
         assert!(prof.hist_daily_bps > 0.0);
         assert_eq!(prof.valid_minutes, 40);
 
-        // With fees=2.0: raw_upper=2.0, raw_lower=2.0 => sum=4.0 < 6.0 => disqualified!
-        let prof_narrow = rolling_profile(&db, pk, 24, 30, 2.0).expect("40 mins >= 30");
+        // With fees=1.0: raw_upper=3.0, raw_lower=3.0 => sum=6.0 < 8.0 => disqualified!
+        let prof_narrow = rolling_profile(&db, pk, 24, 30, 1.0).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
         assert_eq!(prof_narrow.hist_daily_bps, 0.0);
         assert_eq!(prof_narrow.triggers_per_day, 0.0);
