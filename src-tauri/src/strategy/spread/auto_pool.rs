@@ -82,6 +82,16 @@ fn sync_auto_spread_pool_and_sample(
             .collect();
         let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
         let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+        let pair_keys: Vec<String> = ranked
+            .iter()
+            .map(|cand| {
+                format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+                )
+            })
+            .collect();
+        premium::hydrate_rings_batch(&deps.db, &pair_keys, 24);
         let mut progress_map: HashMap<String, usize> = HashMap::with_capacity(ranked.len());
         let mut quality_map: HashMap<String, f64> = HashMap::with_capacity(ranked.len());
         for cand in ranked {
@@ -158,25 +168,40 @@ fn sync_auto_spread_pool_and_sample(
         }
         fresh
     };
-    for cand in &top5 {
-        let la = LegRef {
-            account_id: inst.leg_a.account_id.clone(),
-            exchange_id: inst.leg_a.exchange_id.clone(),
-            symbol: cand.symbol_a.clone(),
-        };
-        let lb = LegRef {
-            account_id: inst.leg_b.account_id.clone(),
-            exchange_id: inst.leg_b.exchange_id.clone(),
-            symbol: cand.symbol_b.clone(),
-        };
-        let pk = premium::pair_key(&la, &lb);
-        if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
-            if guard::book_is_fresh(&deps.exec, &la, &ba, now)
-                && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
-            {
-                let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+    let mut finished_batch = Vec::new();
+    {
+        let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        for cand in &top5 {
+            let la = LegRef {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: cand.symbol_a.clone(),
+            };
+            let lb = LegRef {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: cand.symbol_b.clone(),
+            };
+            let pk = premium::pair_key(&la, &lb);
+            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
+                if guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                    && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+                {
+                    if let Some(done) = rec.sample_collect_finished(&pk, &ba, &bb, now) {
+                        finished_batch.push(done);
+                    }
+                }
             }
+        }
+    }
+    if !finished_batch.is_empty() {
+        let db = deps.db.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = premium::insert_minutes_batch(&db, &finished_batch);
+            });
+        } else {
+            let _ = premium::insert_minutes_batch(&db, &finished_batch);
         }
     }
     top5
@@ -464,8 +489,20 @@ pub(crate) fn resolve_auto(
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
         if let Some(existing) = ranked.iter().find(|cand| {
-            !is_flat(net_qty(live_a, &cand.symbol_a), 0.0)
-                || !is_flat(net_qty(live_b, &cand.symbol_b), 0.0)
+            let step_a = deps
+                .exec
+                .catalog
+                .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
+                .and_then(|i| i.step_size)
+                .unwrap_or(0.0);
+            let step_b = deps
+                .exec
+                .catalog
+                .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
+                .and_then(|i| i.step_size)
+                .unwrap_or(0.0);
+            !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
+                || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
         }) {
             let pk = format!(
                 "{}|{}|{}|{}",

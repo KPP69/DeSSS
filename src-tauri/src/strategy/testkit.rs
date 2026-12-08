@@ -354,8 +354,6 @@ pub fn params() -> SpreadParams {
         max_notional_usd: 5000.0,
         fee_bps_a: 0.0,
         fee_bps_b: 0.0,
-        fee_a_bps: None,
-        fee_b_bps: None,
 
         margin_per_leg_usd: 5000.0,
         leverage_a: 1.0,

@@ -65,6 +65,13 @@ export function validateInstantForm(
 
   if (!form.legA.accountId) errors.legA = "请选择 A 腿账户。";
   if (!form.legB.accountId) errors.legB = "请选择 B 腿账户。";
+  if (
+    form.legA.accountId &&
+    form.legB.accountId &&
+    form.legA.accountId === form.legB.accountId
+  ) {
+    errors.legB = "A/B 腿不能选择同一个账户。";
+  }
   if (!isAuto) {
     const sym = form.legA.symbol.trim();
     if (!sym) {
@@ -139,6 +146,15 @@ export function validateInstantForm(
       parsedShared.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
+  }
+  if (
+    parsedInstant.sizeBase !== undefined &&
+    parsedInstant.maxPositionBase !== undefined &&
+    parsedInstant.sizeBase > 0 &&
+    parsedInstant.maxPositionBase > 0 &&
+    parsedInstant.sizeBase > parsedInstant.maxPositionBase
+  ) {
+    errors.sizeBase = "单笔数量不能大于最大仓位。";
   }
   if (parsedInstant.enterBps !== undefined && parsedInstant.enterBps <= 0) {
     errors.enterBps = "进场门槛必须大于 0。";

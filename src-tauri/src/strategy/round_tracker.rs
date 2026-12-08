@@ -1,15 +1,22 @@
 //! Active trade round tracking & `strategy_records` PnL accounting.
 
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::core::types::AccountLive;
-use crate::data_engine::StrategyRecord;
+use crate::data_engine::{DataEngine, StrategyRecord};
 
 use super::guard::live_of;
 use super::runtime::RunnerDeps;
 use super::StrategyInstance;
 
+const OPEN_ROUNDS_KEY: &str = "open_rounds";
+
 /// Open trade round tracked per strategy instance for Phase 4
 /// `strategy_records` PnL accounting.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenRound {
     pub opened_at: i64,
     pub symbol: String,
@@ -24,6 +31,22 @@ pub struct OpenRound {
 }
 
 pub(crate) use crate::core::util::fmt_num;
+
+/// Load persisted open rounds from SQLite `settings(key="open_rounds")` on startup.
+pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
+    db.get_setting(OPEN_ROUNDS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the current `open_rounds` map into SQLite `settings(key="open_rounds")`.
+pub fn persist_open_rounds(db: &DataEngine, rounds: &HashMap<String, OpenRound>) {
+    if let Ok(raw) = serde_json::to_string(rounds) {
+        let _ = db.set_setting(OPEN_ROUNDS_KEY, &raw);
+    }
+}
 
 pub(crate) fn record_round_open(
     deps: &RunnerDeps,
@@ -54,6 +77,9 @@ pub(crate) fn record_round_open(
             existing.qty = new_qty;
             existing.notional_usd += notional_usd;
             existing.entry_fee_usd += entry_fee_usd;
+            let snapshot = rounds.clone();
+            drop(rounds);
+            persist_open_rounds(&deps.db, &snapshot);
             return;
         }
     }
@@ -72,6 +98,9 @@ pub(crate) fn record_round_open(
             entry_fee_usd,
         },
     );
+    let snapshot = rounds.clone();
+    drop(rounds);
+    persist_open_rounds(&deps.db, &snapshot);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,6 +149,9 @@ pub(crate) fn record_round_close(
             } else {
                 rounds.remove(&inst.id);
             }
+            let snapshot = rounds.clone();
+            drop(rounds);
+            persist_open_rounds(&deps.db, &snapshot);
             Some(slice)
         } else {
             None

@@ -136,14 +136,14 @@ export function useMarketSearch() {
     const sig = streamSignature(keys);
     if (sig === lastStreamSigRef.current) return;
     lastStreamSigRef.current = sig;
-    void api.setStreamSymbols(keys).catch(() => {});
+    void api.setStreamSymbols(keys, "page:data").catch(() => {});
   }, [submittedQuery, results]);
 
   // Unsubscribe on unmount.
   useEffect(() => () => {
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, []);
 
@@ -159,7 +159,7 @@ export function useMarketSearch() {
     void runSearch("", checked, "fresh");
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, [checked, runSearch, setQuery, setSubmittedQuery]);
 

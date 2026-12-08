@@ -279,7 +279,7 @@ pub struct PremiumAnalysis {
 
 /// In-memory aggregation for one pair_key's current minute.
 #[derive(Clone, Debug, Default)]
-struct MinuteAgg {
+pub(crate) struct MinuteAgg {
     minute_ts: i64,
     bid_a: f64,
     ask_a: f64,
@@ -317,26 +317,28 @@ impl Recorder {
         Self::default()
     }
 
-    /// Record one sample (both books must already be fresh). On a
-    /// minute rollover the finished minute is written to SQLite.
-    /// A DB error is returned, never panics; the runner logs it.
-    pub fn sample(
+    /// Pure in-memory aggregation for one sample; returns `Some((pair_key, done))`
+    /// on minute rollover so callers can batch-flush up to 200 pairs in a single
+    /// SQLite transaction off the Tokio worker thread.
+    pub(crate) fn sample_collect_finished(
         &mut self,
-        db: &DataEngine,
         pair_key: &str,
         book_a: &OrderBook,
         book_b: &OrderBook,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Option<(String, MinuteAgg)> {
         let second = now / 1000;
         let minute = now / 60_000 * 60_000;
         let agg = self.aggs.entry(pair_key.to_string()).or_default();
         if agg.samples > 0 && agg.last_sample_sec == second {
-            return Ok(());
+            return None;
         }
+        let mut finished = None;
         if agg.samples > 0 && agg.minute_ts != minute {
             let done = std::mem::take(agg);
-            insert_minute(db, pair_key, &done)?;
+            if done.samples > 0 {
+                finished = Some((pair_key.to_string(), done));
+            }
             agg.minute_ts = minute;
         }
         if agg.samples == 0 {
@@ -349,15 +351,15 @@ impl Recorder {
             book_b.bids.first().map(|l| l.0),
             book_b.asks.first().map(|l| l.0),
         ) else {
-            return Ok(());
+            return finished;
         };
         if bid_a <= 0.0 || ask_a <= 0.0 || bid_b <= 0.0 || ask_b <= 0.0 {
-            return Ok(());
+            return finished;
         }
         let mid_a = (bid_a + ask_a) / 2.0;
         let mid_b = (bid_b + ask_b) / 2.0;
         if mid_b <= 0.0 {
-            return Ok(());
+            return finished;
         }
         // Mid premium: positive when A is expensive (same direction
         // as the sell edge). Edges match `spread::premiums` identically.
@@ -385,7 +387,176 @@ impl Recorder {
         agg.ask_b = ask_b;
         agg.samples += 1;
         agg.last_sample_sec = second;
+        finished
+    }
+
+    /// Record one sample (both books must already be fresh). On a
+    /// minute rollover the finished minute is written to SQLite.
+    /// A DB error is returned, never panics; the runner logs it.
+    pub fn sample(
+        &mut self,
+        db: &DataEngine,
+        pair_key: &str,
+        book_a: &OrderBook,
+        book_b: &OrderBook,
+        now: i64,
+    ) -> Result<(), String> {
+        if let Some((pk, done)) = self.sample_collect_finished(pair_key, book_a, book_b, now) {
+            insert_minute(db, &pk, &done)?;
+        }
         Ok(())
+    }
+}
+
+/// Batch-write finished minute aggregations inside a single SQLite transaction.
+pub(crate) fn insert_minutes_batch(
+    db: &DataEngine,
+    batch: &[(String, MinuteAgg)],
+) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    {
+        let conn = db.lock();
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("开启溢价批写事务失败：{e}"))?;
+        let mut stmt = match conn.prepare_cached(
+            "INSERT OR REPLACE INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+               premium_open, premium_high, premium_low, premium_close, premium_mean,
+               premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("准备溢价批写语句失败：{e}"));
+            }
+        };
+        for (pair_key, agg) in batch {
+            if agg.samples == 0 {
+                continue;
+            }
+            let mean = agg.premium_sum / agg.samples as f64;
+            let var = (agg.premium_sum_sq / agg.samples as f64 - mean * mean).max(0.0);
+            if let Err(e) = stmt.execute(rusqlite::params![
+                pair_key,
+                agg.minute_ts,
+                agg.bid_a,
+                agg.ask_a,
+                agg.bid_b,
+                agg.ask_b,
+                agg.premium_open,
+                agg.premium_high,
+                agg.premium_low,
+                agg.premium_close,
+                mean,
+                var.sqrt(),
+                agg.sell_edge_max,
+                agg.buy_edge_max,
+                agg.samples,
+            ]) {
+                drop(stmt);
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("批量写入溢价分钟数据失败：{e}"));
+            }
+        }
+        drop(stmt);
+        conn.execute_batch("COMMIT")
+            .map_err(|e| format!("提交溢价批写事务失败：{e}"))?;
+    }
+    for (pair_key, agg) in batch {
+        if agg.samples > 0 {
+            cache_push_minute(
+                db,
+                pair_key,
+                agg.minute_ts,
+                agg.premium_close,
+                agg.sell_edge_max,
+                agg.buy_edge_max,
+                agg.samples,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cold-start batch hydration: loads all unhydrated `pair_keys` in a single
+/// `WHERE pair_key IN (...)` query instead of up to 200 individual SELECTs.
+pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: i64) {
+    let window_ms = (hours.max(1) * 3_600_000).max(DEFAULT_CACHE_WINDOW_MS);
+    let missing: Vec<String> = {
+        let Ok(map) = midline_cache().read() else {
+            return;
+        };
+        pair_keys
+            .iter()
+            .filter(|pk| {
+                let key = (db.paths.db_path.clone(), (*pk).clone());
+                map.get(&key).is_none_or(|r| r.window_ms < window_ms)
+            })
+            .cloned()
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let since = now_ms() - window_ms;
+    let mut grouped: HashMap<String, VecDeque<(i64, f64, f64, f64)>> =
+        HashMap::with_capacity(missing.len());
+    for pk in &missing {
+        grouped.insert(pk.clone(), VecDeque::new());
+    }
+    {
+        let conn = db.lock();
+        // Chunk by 100 to stay well below SQLite's parameter limit.
+        for chunk in missing.chunks(100) {
+            let placeholders: String = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT pair_key, minute_ts, premium_close, sell_edge_max_bps, buy_edge_max_bps
+                 FROM premium_minutes
+                 WHERE minute_ts >= ?1 AND samples >= {MIN_SAMPLES} AND pair_key IN ({placeholders})
+                 ORDER BY pair_key, minute_ts"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            params.push(rusqlite::types::Value::Integer(since));
+            for pk in chunk {
+                params.push(rusqlite::types::Value::Text(pk.clone()));
+            }
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, f64>(4)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if let Some(q) = grouped.get_mut(&row.0) {
+                        q.push_back((row.1, row.2, row.3, row.4));
+                    }
+                }
+            };
+        }
+    }
+    if let Ok(mut map) = midline_cache().write() {
+        for (pk, points) in grouped {
+            map.insert(
+                (db.paths.db_path.clone(), pk),
+                MidlineRing {
+                    points,
+                    window_ms,
+                    cached_summary: None,
+                    cached_profile: None,
+                },
+            );
+        }
     }
 }
 

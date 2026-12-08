@@ -153,6 +153,12 @@ impl EventBus {
         }
     }
 
+    pub fn remove_account_label(&self, account_id: &str) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.remove(account_id);
+        }
+    }
+
     /// Resolve a console-friendly account tag (registered `名称 · 交易所`, or `#前8位`).
     pub fn account_tag(&self, account_id: &str) -> String {
         if let Ok(m) = self.account_labels.read() {

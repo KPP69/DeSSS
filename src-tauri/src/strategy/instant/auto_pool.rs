@@ -111,8 +111,20 @@ pub(crate) fn resolve_auto(
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
         if let Some(existing) = ranked.iter().find(|cand| {
-            !is_flat(net_qty(live_a, &cand.symbol_a), 0.0)
-                || !is_flat(net_qty(live_b, &cand.symbol_b), 0.0)
+            let step_a = deps
+                .exec
+                .catalog
+                .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
+                .and_then(|i| i.step_size)
+                .unwrap_or(0.0);
+            let step_b = deps
+                .exec
+                .catalog
+                .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
+                .and_then(|i| i.step_size)
+                .unwrap_or(0.0);
+            !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
+                || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
         }) {
             let locked = apply_candidate(inst, existing);
             let _ = update_active_symbol(

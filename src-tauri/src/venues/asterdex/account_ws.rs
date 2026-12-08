@@ -13,7 +13,7 @@ use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -305,13 +305,15 @@ impl AsterdexAdapter {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Err(reason) = self.on_ws_text(&text) {
-                                let _ = ws.close(None).await;
+                                crate::net::ws::ws_close_timeout(&mut ws).await;
                                 return Err((reason, true));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             self.note_ws_frame();
-                            let _ = ws.send(Message::Pong(payload)).await;
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                                return Err((format!("账户 WS Pong 发送失败：{e}"), false));
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
@@ -325,7 +327,7 @@ impl AsterdexAdapter {
                     }
                 }
                 _ = ping_tick.tick() => {
-                    if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Ping(Vec::new().into())).await {
                         return Err((format!("账户 WS 心跳发送失败：{e}"), false));
                     }
                 }
@@ -335,7 +337,7 @@ impl AsterdexAdapter {
                     }
                 }
                 _ = lifetime.tick() => {
-                    let _ = ws.close(None).await;
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err(("连接达到 23 小时上限，主动轮换".to_string(), true));
                 }
                 _ = health_tick.tick() => {
@@ -346,19 +348,19 @@ impl AsterdexAdapter {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_zombie_at(Instant::now());
                     if zombie {
-                        let _ = ws.close(None).await;
+                        crate::net::ws::ws_close_timeout(&mut ws).await;
                         return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
                     }
                 }
                 _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
-                    self.close_listen_key().await;
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), self.close_listen_key()).await;
                     return Ok(());
                 }
             }
             if !self.running.load(Ordering::SeqCst) {
-                let _ = ws.close(None).await;
-                self.close_listen_key().await;
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.close_listen_key()).await;
                 return Ok(());
             }
         }

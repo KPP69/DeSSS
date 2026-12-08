@@ -237,7 +237,8 @@ pub(crate) async fn execute(
     let net = net_qty(&live_a, &inst.leg_a.symbol) + net_qty(&live_b, &inst.leg_b.symbol);
     let policy = rescue_policy(inst);
     if net.abs() > 2.0 * size_base {
-        let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, policy).await;
+        let _ = rescue::check_holding_orphan_immediate(deps, inst, &inst.leg_a, &inst.leg_b, policy)
+            .await;
         return skip(
             deps,
             inst,
@@ -391,8 +392,17 @@ pub(crate) async fn execute(
     )
     .await;
     match outcome {
-        MakerHedgeOutcome::FilledAndHedged { maker_filled, .. }
-        | MakerHedgeOutcome::CanceledPartial { maker_filled, .. } => {
+        MakerHedgeOutcome::FilledAndHedged {
+            maker_filled,
+            hedge_avg_px,
+            ..
+        }
+        | MakerHedgeOutcome::CanceledPartial {
+            maker_filled,
+            hedge_avg_px,
+            ..
+        } => {
+            let actual_hedge_px = hedge_avg_px.unwrap_or(hedge_price);
             clear_skip(deps, inst);
             record_strategy_outcome(deps, inst, true, "");
             {
@@ -411,7 +421,7 @@ pub(crate) async fn execute(
                         inst,
                         Some(filled_f),
                         maker_price,
-                        hedge_price,
+                        actual_hedge_px,
                         "instant_close",
                         now,
                         Some(&live_a),
@@ -425,11 +435,11 @@ pub(crate) async fn execute(
                             inst.display_tag(),
                             fmt_num(filled_f),
                             fmt_num(maker_price),
-                            fmt_num(hedge_price),
+                            fmt_num(actual_hedge_px),
                         ),
                     );
                 } else {
-                    record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
+                    record_round_open(deps, inst, side_a, filled_f, maker_price, actual_hedge_px, now);
                     log(
                         deps,
                         "info",
@@ -438,7 +448,7 @@ pub(crate) async fn execute(
                             inst.display_tag(),
                             fmt_num(filled_f),
                             fmt_num(maker_price),
-                            fmt_num(hedge_price),
+                            fmt_num(actual_hedge_px),
                         ),
                     );
                 }
@@ -499,8 +509,14 @@ pub(crate) async fn execute(
                 stats.entry(inst.id.clone()).or_default().last_trade_ts =
                     Some(book_a.ts.max(book_b.ts).max(now));
             }
-            let _ = rescue::check_holding_orphan(deps, inst, &inst.leg_a, &inst.leg_b, policy)
-                .await;
+            let _ = rescue::check_holding_orphan_immediate(
+                deps,
+                inst,
+                &inst.leg_a,
+                &inst.leg_b,
+                policy,
+            )
+            .await;
             record_strategy_outcome(deps, inst, false, &msg);
         }
         MakerHedgeOutcome::Failed { stage: _, err } => {

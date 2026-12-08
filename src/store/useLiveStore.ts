@@ -20,6 +20,17 @@ export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
   );
 }
 
+/** Monotonic timestamp guard: ignore out-of-order older snapshots for the same account. */
+export function mergeLiveUpdate(
+  prev: AccountLive | undefined,
+  next: AccountLive,
+): AccountLive {
+  if (prev != null && prev.ts > 0 && next.ts > 0 && next.ts < prev.ts) {
+    return prev;
+  }
+  return next;
+}
+
 /** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
 export function mergeBookUpdate(
   prev: OrderBook | undefined,
@@ -78,7 +89,7 @@ export const useLiveStore = create<S>((set) => {
     set((s) => {
       const nextLive = { ...s.live };
       batch.forEach((acc, id) => {
-        nextLive[id] = acc;
+        nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
       });
       return { live: nextLive };
     });
@@ -91,7 +102,7 @@ export const useLiveStore = create<S>((set) => {
     orderUpdateSawFill: false,
     orderUpdateSeq: 0,
     setLive: (a) => {
-      pendingLive.set(a.accountId, a);
+      pendingLive.set(a.accountId, mergeLiveUpdate(pendingLive.get(a.accountId), a));
       if (liveTimer === null) liveTimer = setTimeout(flushLive, LIVE_FLUSH_MS);
     },
     removeLive: (accountId) => {

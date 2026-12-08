@@ -1,7 +1,6 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -366,7 +365,7 @@ mod tests {
     /// aborts immediately on `stop.notify_waiters()`.
     #[tokio::test]
     async fn rest_poll_loop_coalesces_wakes_and_stops_cleanly() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::Arc;
 
         let running = Arc::new(AtomicBool::new(true));
@@ -386,7 +385,7 @@ mod tests {
         let rec2 = Arc::clone(&reconcile);
         let p2 = Arc::clone(&polls);
         let handle = tokio::spawn(async move {
-            run_rest_poll_loop(
+            crate::reconcile::run_account_reconcile_loop(
                 "acc-1",
                 Duration::from_millis(20),
                 &r2,
@@ -395,7 +394,7 @@ mod tests {
                 &lp2,
                 &rec2,
                 || true, // healthy WS: 30s cadence won't fire on its own
-                || {
+                |_force| {
                     let lp = Arc::clone(&lp2);
                     let p = Arc::clone(&p2);
                     async move {
@@ -403,6 +402,7 @@ mod tests {
                         p.fetch_add(1, Ordering::SeqCst);
                     }
                 },
+                || async {},
             )
             .await;
         });
@@ -432,42 +432,6 @@ mod tests {
     }
 }
 
-
-/// Compatibility wrapper around `crate::reconcile::run_account_reconcile_loop`
-/// (kept for existing unit tests; production venue loops invoke
-/// `crate::reconcile::run_account_reconcile_loop` directly with both account
-/// polling and open-order/unresolved reconciliation).
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
-    account_id: &str,
-    poll_interval: Duration,
-    running: &AtomicBool,
-    wake: &tokio::sync::Notify,
-    stop: &tokio::sync::Notify,
-    last_poll: &Mutex<Option<Instant>>,
-    reconcile: &crate::reconcile::ReconcileState,
-    ws_healthy: H,
-    mut poll_once: F,
-) where
-    H: Fn() -> bool,
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    crate::reconcile::run_account_reconcile_loop(
-        account_id,
-        poll_interval,
-        running,
-        wake,
-        stop,
-        last_poll,
-        reconcile,
-        ws_healthy,
-        |_force| poll_once(),
-        || async {},
-    )
-    .await;
-}
 
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
 /// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).

@@ -12,8 +12,10 @@
 //! (a WebSocket Upgrade is HTTP/1.1 — negotiating `h2` breaks the
 //! tungstenite handshake).
 
+use futures_util::{Sink, SinkExt};
+use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
@@ -33,9 +35,64 @@ pub type WsStream = WebSocketStream<Box<dyn WsIo>>;
 
 /// Shared WebSocket timing constants across public & private WS loops.
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 pub const WS_DEGRADED_AFTER: Duration = Duration::from_secs(30);
 pub const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
 pub const WS_HEALTHY_RESET_SECS: u64 = 60;
+
+/// Compute remaining time before a shared dial `deadline`, failing fast once
+/// exhausted so multi-stage dials (TCP/CONNECT + TLS + WS handshake) never
+/// multiply the timeout by 3x.
+pub fn remaining_budget(deadline: Instant, stage: &str) -> Result<Duration, String> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        Err(format!("{stage}超时"))
+    } else {
+        Ok(rem)
+    }
+}
+
+/// Send one WS frame with a hard timeout so half-open/blackhole sockets
+/// cannot stall a WS event loop indefinitely.
+pub async fn ws_send_with_timeout<S, M, E>(
+    sink: &mut S,
+    msg: M,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    S: Sink<M, Error = E> + Unpin,
+    E: Display,
+{
+    match tokio::time::timeout(timeout, sink.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("WS 发送超时（{}ms）", timeout.as_millis())),
+    }
+}
+
+/// Default 3-second bounded WS send helper.
+pub async fn ws_send_timeout<S, M, E>(sink: &mut S, msg: M) -> Result<(), String>
+where
+    S: Sink<M, Error = E> + Unpin,
+    E: Display,
+{
+    ws_send_with_timeout(sink, msg, WS_SEND_TIMEOUT).await
+}
+
+/// Close a WS sink with a hard timeout; if the peer is a blackhole, drop
+/// after `timeout` instead of hanging shutdown/reconnect.
+pub async fn ws_close_with_timeout<S, M, E>(sink: &mut S, timeout: Duration)
+where
+    S: Sink<M, Error = E> + Unpin,
+{
+    let _ = tokio::time::timeout(timeout, sink.close()).await;
+}
+
+/// Default 500ms bounded WS close helper.
+pub async fn ws_close_timeout(ws: &mut WsStream) {
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
+}
 
 /// Unified reconnect backoff ladder: `0.5s → 1s → 2s → 4s → 10s` with
 /// small positive jitter (`0..=min(10% of base_ms, 500ms)`) to decorrelate
@@ -163,13 +220,16 @@ pub async fn connect_ws_with_proxy(
     timeout: Duration,
 ) -> Result<(WsStream, Response), String> {
     let (host, port, tls) = parse_ws_url(url)?;
+    let deadline = Instant::now() + timeout;
     let stream: Box<dyn WsIo> = match proxy {
         Some(p) => {
-            let reader = tokio::time::timeout(timeout, connect_via_proxy(p, &host, port))
+            let rem = remaining_budget(deadline, "代理 CONNECT ")?;
+            let reader = tokio::time::timeout(rem, connect_via_proxy(p, &host, port))
                 .await
                 .map_err(|_| format!("代理 CONNECT 超时：{host}:{port}"))??;
             if tls {
-                let tls_stream = tokio::time::timeout(timeout, tls_wrap(reader, &host))
+                let rem = remaining_budget(deadline, "TLS 握手")?;
+                let tls_stream = tokio::time::timeout(rem, tls_wrap(reader, &host))
                     .await
                     .map_err(|_| "TLS 握手超时".to_string())??;
                 Box::new(MaybeTlsStream::Rustls(tls_stream))
@@ -178,13 +238,15 @@ pub async fn connect_ws_with_proxy(
             }
         }
         None => {
-            let tcp = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
+            let rem = remaining_budget(deadline, "TCP 连接")?;
+            let tcp = tokio::time::timeout(rem, TcpStream::connect((host.as_str(), port)))
                 .await
                 .map_err(|_| format!("TCP 连接超时：{host}:{port}"))?
                 .map_err(|e| format!("TCP 连接失败：{e:?}"))?;
             if tls {
+                let rem = remaining_budget(deadline, "TLS 握手")?;
                 let tls_stream =
-                    tokio::time::timeout(timeout, tls_wrap(BufReader::new(tcp), &host))
+                    tokio::time::timeout(rem, tls_wrap(BufReader::new(tcp), &host))
                         .await
                         .map_err(|_| "TLS 握手超时".to_string())??;
                 Box::new(MaybeTlsStream::Rustls(tls_stream))
@@ -193,7 +255,8 @@ pub async fn connect_ws_with_proxy(
             }
         }
     };
-    let (ws, resp) = tokio::time::timeout(timeout, client_async(url, stream))
+    let rem = remaining_budget(deadline, "行情握手")?;
+    let (ws, resp) = tokio::time::timeout(rem, client_async(url, stream))
         .await
         .map_err(|_| "行情握手超时".to_string())?
         .map_err(|e| format!("行情握手失败：{e}"))?;

@@ -171,7 +171,7 @@ impl AsterdexAdapter {
     fn order_symbol(&self, cloid: Option<&str>, oid: Option<u64>) -> Result<String, VenueError> {
         let found = match (cloid, oid) {
             (Some(c), _) => self.orders.get(c),
-            (None, Some(o)) => self.orders.get_by_oid(&o.to_string()),
+            (None, Some(o)) => self.orders.get_by_account_oid(&self.account_id, &o.to_string()),
             _ => None,
         };
         let symbol = found.map(|o| o.symbol).unwrap_or_default();

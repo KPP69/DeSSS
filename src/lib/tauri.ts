@@ -83,8 +83,10 @@ export const api = {
   refreshQuotes: (exchangeIds: string[], force: boolean) =>
     invoke<QuoteVenueResult[]>("refresh_quotes", { exchangeIds, force }),
   getCatalogStatus: () => invoke<CatalogStatus>("get_catalog_status"),
-  setStreamSymbols: (keys: { exchangeId: string; symbol: string }[]) =>
-    invoke<void>("set_stream_symbols", { keys }),
+  setStreamSymbols: (
+    keys: { exchangeId: string; symbol: string }[],
+    owner?: string,
+  ) => invoke<void>("set_stream_symbols", { keys, owner }),
 
   // Orders & fills
   placeOrder: (input: {

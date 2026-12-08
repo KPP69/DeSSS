@@ -38,7 +38,7 @@
 use crate::venues::common::AccountWsLifecycle;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -299,7 +299,7 @@ impl HyperliquidAdapter {
             .await;
         }
         for sub in self.subscriptions() {
-            ws.send(Message::Text(sub.into()))
+            crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
                 .await
                 .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
         }
@@ -327,7 +327,10 @@ impl HyperliquidAdapter {
                         Some(Ok(Message::Text(text))) => self.on_ws_text(&text),
                         Some(Ok(Message::Ping(payload))) => {
                             self.note_ws_frame();
-                            let _ = ws.send(Message::Pong(payload)).await;
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                                self.ws_rpc.detach("Hyperliquid 私有 WS Pong 发送超时");
+                                return Err(format!("账户 WS Pong 发送失败：{e}"));
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
@@ -339,9 +342,10 @@ impl HyperliquidAdapter {
                 }
                 outbound = rpc_rx.recv() => {
                     if let Some(frame) = outbound {
-                        ws.send(Message::Text(frame.into()))
-                            .await
-                            .map_err(|e| format!("账户 WS RPC 发送失败：{e}"))?;
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                            self.ws_rpc.detach("Hyperliquid 私有 WS RPC 发送超时");
+                            return Err(format!("账户 WS RPC 发送失败：{e}"));
+                        }
                     }
                 }
                 _ = health_tick.tick() => {
@@ -352,22 +356,31 @@ impl HyperliquidAdapter {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_zombie_at(Instant::now());
                     if zombie {
-                        let _ = ws.close(None).await;
+                        self.ws_rpc.detach("Hyperliquid 私有 WS 僵尸连接重连");
+                        crate::net::ws::ws_close_timeout(&mut ws).await;
                         return Err("账户 WS 50 秒无帧，主动重连".to_string());
                     }
                 }
                 _ = ping_tick.tick() => {
-                    let _ = ws
-                        .send(Message::Text("{\"method\":\"ping\"}".to_string().into()))
-                        .await;
+                    if let Err(e) = crate::net::ws::ws_send_timeout(
+                        &mut ws,
+                        Message::Text("{\"method\":\"ping\"}".to_string().into()),
+                    )
+                    .await
+                    {
+                        self.ws_rpc.detach("Hyperliquid 私有 WS 心跳发送超时");
+                        return Err(format!("账户 WS 心跳发送失败：{e}"));
+                    }
                 }
                 _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
+                    self.ws_rpc.detach("Hyperliquid 私有 WS 已停止");
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Ok(());
                 }
             }
             if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = ws.close(None).await;
+                self.ws_rpc.detach("Hyperliquid 私有 WS 已停止");
+                crate::net::ws::ws_close_timeout(&mut ws).await;
                 return Ok(());
             }
         }
@@ -542,7 +555,9 @@ impl HyperliquidAdapter {
     fn on_user_fills_frame(&self, data: &Value) {
         let dex = self.dex_name();
         let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
-            self.orders.get_by_oid(oid).map(|o| o.client_order_id)
+            self.orders
+                .get_by_account_oid(&self.account_id, oid)
+                .map(|o| o.client_order_id)
         })
         .into_iter()
         .filter(|f| coin_matches_dex(&f.symbol, dex))

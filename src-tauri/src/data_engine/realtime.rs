@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -854,8 +854,7 @@ impl RealtimeEngine {
                 let id = req_id;
                 req_id += 1;
                 let msg = build_asterdex_batch_subscribe(chunk, id);
-                write
-                    .send(Message::Text(msg.into()))
+                crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into()))
                     .await
                     .map_err(|e| (format!("批量订阅发送失败：{e}"), false))?;
                 for sym in chunk {
@@ -879,8 +878,7 @@ impl RealtimeEngine {
                         tokio::time::sleep(Duration::from_millis(60)).await;
                         sent_in_chunk = 0;
                     }
-                    write
-                        .send(Message::Text(msg.into()))
+                    crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into()))
                         .await
                         .map_err(|e| (format!("订阅发送失败：{e}"), false))?;
                     subscribed.insert(sym.clone());
@@ -922,8 +920,8 @@ impl RealtimeEngine {
                     if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
                         return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
                     }
-                    if write.send(public_heartbeat_frame(kind)).await.is_err() {
-                        return Err(("心跳发送失败".to_string(), false));
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, public_heartbeat_frame(kind)).await {
+                        return Err((format!("心跳发送失败：{e}"), false));
                     }
                 }
                 _ = pending_tick.tick(), if !pending_lighter.is_empty() => {
@@ -938,8 +936,8 @@ impl RealtimeEngine {
                             &mut aster_lower_to_sym,
                             &mut pending_lighter,
                         ) {
-                            if write.send(Message::Text(msg.into())).await.is_err() {
-                                return Err(("补订阅发送失败".to_string(), false));
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into())).await {
+                                return Err((format!("补订阅发送失败：{e}"), false));
                             }
                             subscribed.insert(sym);
                         }
@@ -963,8 +961,8 @@ impl RealtimeEngine {
                                 &mut aster_lower_to_sym,
                                 &mut pending_lighter,
                             ) {
-                                if write.send(Message::Text(msg.into())).await.is_err() {
-                                    return Err(("动态订阅发送失败".to_string(), false));
+                                if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into())).await {
+                                    return Err((format!("动态订阅发送失败：{e}"), false));
                                 }
                                 subscribed.insert(sym);
                             }
@@ -981,7 +979,9 @@ impl RealtimeEngine {
                                 let id = req_id;
                                 req_id += 1;
                                 if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, id) {
-                                    let _ = write.send(Message::Text(unsub.into())).await;
+                                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
+                                        return Err((format!("退订发送失败：{e}"), false));
+                                    }
                                 }
                             }
                         }
@@ -998,8 +998,8 @@ impl RealtimeEngine {
                             };
                             match classify_control_frame(kind, &v) {
                                 ControlAction::ReplyText(reply) => {
-                                    if write.send(Message::Text(reply.into())).await.is_err() {
-                                        return Err(("心跳回复发送失败".to_string(), false));
+                                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(reply.into())).await {
+                                        return Err((format!("心跳回复发送失败：{e}"), false));
                                     }
                                     continue;
                                 }
@@ -1037,7 +1037,9 @@ impl RealtimeEngine {
                                     let id = req_id;
                                     req_id += 1;
                                     if let Some(sub) = build_subscribe_msg(kind, &sym, mid, id) {
-                                        let _ = write.send(Message::Text(sub.into())).await;
+                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
+                                            return Err((format!("重订阅发送失败：{e}"), false));
+                                        }
                                     }
                                 }
                                 FrameAction::None => {}
@@ -1045,7 +1047,9 @@ impl RealtimeEngine {
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             alive_handle.store(now_ms(), Ordering::Relaxed);
-                            let _ = write.send(Message::Pong(payload)).await;
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Pong(payload)).await {
+                                return Err((format!("Pong 发送失败：{e}"), false));
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             alive_handle.store(now_ms(), Ordering::Relaxed);

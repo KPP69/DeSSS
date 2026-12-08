@@ -133,6 +133,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
       try {
         await api.deleteAccount(id);
         connectTried.delete(id);
+        useLiveStore.getState().removeLive(id);
         await get().fetchAll();
         return true;
       } catch (e) {

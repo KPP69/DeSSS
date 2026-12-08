@@ -16,11 +16,20 @@ use tauri::State;
 /// `strategy:*` orders (leaving existing positions untouched).
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let ids: Vec<String> = crate::strategy::load_strategies(&state.db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id)
+        .collect();
     let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    // Give any mid-flight `run_round` a brief window to finish recording
-    // newly submitted orders in `OrderStore` before sweeping cancels.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Drain any in-flight `run_one_instance` per strategy via its round lock
+    // instead of a blind 50ms sleep before sweeping open strategy orders.
+    for id in ids {
+        let lock = crate::strategy::runtime::strategy_round_lock(&id);
+        let _guard = lock.lock().await;
+    }
     let deps = crate::execution::ExecDeps {
         orders: state.orders.clone(),
         sync: state.sync.clone(),
@@ -106,6 +115,23 @@ pub fn delete_strategy(
     id: String,
 ) -> Result<StrategyInstance, String> {
     let res = crate::strategy::delete_strategy(&state.db, &state.streams, &id)?;
+    crate::strategy::runtime::remove_strategy_round_lock(&id);
+    if let Ok(mut st) = state.strategy_stats.lock() {
+        st.remove(&id);
+    }
+    if let Ok(mut rounds) = state.open_rounds.lock() {
+        if rounds.remove(&id).is_some() {
+            let snapshot = rounds.clone();
+            drop(rounds);
+            crate::strategy::round_tracker::persist_open_rounds(&state.db, &snapshot);
+        }
+    }
+    if let Ok(mut ex) = state.dust_exempt.lock() {
+        ex.remove(&id);
+    }
+    if let Ok(mut tr) = state.dust_bump_tried.lock() {
+        tr.remove(&id);
+    }
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
@@ -139,7 +165,11 @@ pub async fn close_strategy_positions(
             .await;
     if res.is_ok() {
         if let Ok(mut rounds) = state.open_rounds.lock() {
-            rounds.remove(&strategy_id);
+            if rounds.remove(&strategy_id).is_some() {
+                let snapshot = rounds.clone();
+                drop(rounds);
+                crate::strategy::round_tracker::persist_open_rounds(&state.db, &snapshot);
+            }
         }
         if let Ok(mut exempt) = state.dust_exempt.lock() {
             exempt.remove(&strategy_id);

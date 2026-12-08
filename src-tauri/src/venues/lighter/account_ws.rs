@@ -16,7 +16,7 @@ use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -207,7 +207,7 @@ pub(crate) fn parse_ws_positions(
 }
 
 impl LighterAdapter {
-    fn ws_subscriptions(&self) -> Vec<String> {
+    async fn ws_subscriptions(&self) -> Vec<String> {
         let idx = self.account_index;
         let mut subs = vec![
             serde_json::json!({
@@ -221,7 +221,7 @@ impl LighterAdapter {
             })
             .to_string(),
         ];
-        if let Ok(token) = self.signer.auth_token() {
+        if let Ok(token) = self.signer.auth_token_async().await {
             subs.push(
                 serde_json::json!({
                     "type": "subscribe",
@@ -302,8 +302,8 @@ impl LighterAdapter {
             )
             .await;
         }
-        for sub in self.ws_subscriptions() {
-            ws.send(Message::Text(sub.into()))
+        for sub in self.ws_subscriptions().await {
+            crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
                 .await
                 .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
         }
@@ -329,12 +329,18 @@ impl LighterAdapter {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(reply) = self.on_ws_text(&text)? {
-                                let _ = ws.send(Message::Text(reply.into())).await;
+                                if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(reply.into())).await {
+                                    self.ws_rpc.detach("Lighter 私有 WS 心跳回复超时");
+                                    return Err((format!("账户 WS 心跳回复发送失败：{e}"), false));
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             self.note_ws_frame();
-                            let _ = ws.send(Message::Pong(payload)).await;
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                                self.ws_rpc.detach("Lighter 私有 WS Pong 发送超时");
+                                return Err((format!("账户 WS Pong 发送失败：{e}"), false));
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
@@ -349,18 +355,21 @@ impl LighterAdapter {
                 }
                 outbound = rpc_rx.recv() => {
                     if let Some(frame) = outbound {
-                        ws.send(Message::Text(frame.into()))
-                            .await
-                            .map_err(|e| (format!("账户 WS RPC 发送失败：{e}"), false))?;
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                            self.ws_rpc.detach("Lighter 私有 WS RPC 发送超时");
+                            return Err((format!("账户 WS RPC 发送失败：{e}"), false));
+                        }
                     }
                 }
                 _ = ping_tick.tick() => {
-                    if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Ping(Vec::new().into())).await {
+                        self.ws_rpc.detach("Lighter 私有 WS 心跳发送超时");
                         return Err((format!("账户 WS 心跳发送失败：{e}"), false));
                     }
                 }
                 _ = auth_refresh.tick() => {
-                    let _ = ws.close(None).await;
+                    self.ws_rpc.detach("Lighter 认证令牌满 6 小时轮换");
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err(("认证令牌满 6 小时，主动无缝重连续签".to_string(), true));
                 }
                 _ = health_tick.tick() => {
@@ -371,17 +380,20 @@ impl LighterAdapter {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_zombie_at(Instant::now());
                     if zombie {
-                        let _ = ws.close(None).await;
+                        self.ws_rpc.detach("Lighter 私有 WS 僵尸连接重连");
+                        crate::net::ws::ws_close_timeout(&mut ws).await;
                         return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
                     }
                 }
                 _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
+                    self.ws_rpc.detach("Lighter 私有 WS 已停止");
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Ok(());
                 }
             }
             if !self.running.load(Ordering::SeqCst) {
-                let _ = ws.close(None).await;
+                self.ws_rpc.detach("Lighter 私有 WS 已停止");
+                crate::net::ws::ws_close_timeout(&mut ws).await;
                 return Ok(());
             }
         }
@@ -505,7 +517,7 @@ impl LighterAdapter {
                     // the tracked local record by `order_id` so WS updates update the
                     // live strategy/manual order instead of spawning `"external"` dupes.
                     if let Some(tracked) = (!info.order_id.is_empty())
-                        .then(|| self.orders.get_by_oid(&info.order_id))
+                        .then(|| self.orders.get_by_account_oid(&self.account_id, &info.order_id))
                         .flatten()
                     {
                         info.client_order_id = tracked.client_order_id;
@@ -560,7 +572,7 @@ impl LighterAdapter {
                     };
                     let cloid = self
                         .orders
-                        .get_by_oid(&order_id)
+                        .get_by_account_oid(&self.account_id, &order_id)
                         .map(|o| o.client_order_id)
                         .unwrap_or_else(|| order_id.clone());
                     let symbol = t["symbol"]

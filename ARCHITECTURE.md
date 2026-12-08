@@ -149,7 +149,7 @@ PRAGMA foreign_keys=ON;
 | **accounts** (8) | `list_accounts` | sync | — | `Result<Vec<AccountView>, String>` | 列出所有账户元数据（不含密钥） |
 | | `create_account` | sync | `label`, `exchangeId`, `credentials`, `makerFeePct?`, `takerFeePct?` | `Result<AccountView, String>` | 校验凭证 → 写 Vault → 写 SQLite（失败自动回滚） |
 | | `update_account` | sync | `id`, `label`, `exchangeId`, `credentials?`, `makerFeePct?`, `takerFeePct?` | `Result<AccountView, String>` | 更新名称、费率或替换凭证（后端锁定 `exchangeId` 不可变） |
-| | `delete_account` | async | `id` | `Result<(), String>` | 先断开同步任务，再删 Vault 与 SQLite |
+| | `delete_account` | async | `id` | `Result<(), String>` | 拦截被策略引用的账户；断开同步并清理 Lighter 签名缓存/标签后再删 Vault 与 SQLite |
 | | `get_vault_status` | sync | — | `Result<Option<String>, String>` | 返回 Vault 初始化错误（`None` 表示正常） |
 | | `connect_account` | async | `id` | `Result<AccountLive, String>` | 建立账户连接并启动同步循环（带防重复连接锁） |
 | | `disconnect_account` | async | `id` | `Result<(), String>` | 中止同步任务并断开适配器 |
@@ -159,7 +159,7 @@ PRAGMA foreign_keys=ON;
 | | `refresh_quotes` | async | `exchangeIds`, `force` | `Result<Vec<QuoteVenueResult>, String>` | 并发批量刷新指定交易所实时报价（不写 SQLite） |
 | | `get_catalog_status` | sync | — | `CatalogStatus` | 各交易所目录条数、更新时间、最近错误与日志路径 |
 | | `get_venue_schemas` | sync | — | `Vec<VenueSchema>` | 6 所凭证表单定义与能力标志 |
-| | `set_stream_symbols` | sync | `keys: Vec<StreamKeyInput>` | `()` | 更新 Data 页按需 WS 订阅集合（不影响策略 `pinned`） |
+| | `set_stream_symbols` | sync | `keys: Vec<StreamKeyInput>`, `owner?: string` | `()` | 按页面 `owner`（`page:data` / `page:trading`）隔离更新按需 WS 订阅集合（不影响策略 `pinned`） |
 | | `rank_common_symbols` | sync | `exchangeA`, `exchangeB`, `kind` | `Result<Vec<CommonSymbolRank>, String>` | 跨所共有标的价差与杠杆排行（Auto 模式标的） |
 | **orders** (5) | `place_order` | async | `input: PlaceOrderInput` | `Result<OrderInfo, String>` | 经执行层硬校验与单次发送下单（含 `triggerIsMarket`） |
 | | `cancel_order` | async | `accountId`, `orderId`, `symbol` | `Result<OrderInfo, String>` | 撤单并更新 `OrderStore` |
@@ -167,11 +167,11 @@ PRAGMA foreign_keys=ON;
 | | `list_order_records` | sync | — | `Vec<OrderInfo>` | 返回全部订单记录（含历史回填，最新在前） |
 | | `list_order_fills` | sync | — | `Vec<TradeInfo>` | 返回内存成交明细（含启动回填最近 1000 条，最新在前） |
 | **strategy** (8) | `list_strategies` | sync | — | `Result<Vec<StrategyView>, String>` | 列出持久化策略实例及实时运行统计 |
-| | `save_strategy` | sync | `input: SaveStrategyInput` | `Result<SaveStrategyResult, String>` | 创建或更新策略实例（返回中线告警等提示） |
+| | `save_strategy` | sync | `input: SaveStrategyInput` | `Result<SaveStrategyResult, String>` | 串行原子创建或更新策略实例（进程级 `STRATEGY_CFG_LOCK` + Auto 锁币一致化） |
 | | `set_strategy_enabled` | sync | `id`, `enabled` | `Result<StrategyInstance, String>` | 启停单个策略（停用时检查残余仓位并释放 `pinned` 流） |
 | | `delete_strategy` | sync | `id` | `Result<StrategyInstance, String>` | 删除策略实例并释放其固定订阅 |
 | | `analyze_premium` | sync | `pairKey`, `hours`, `feesBps` | `Result<PremiumAnalysis, String>` | 基于 `premium_minutes` 计算均值回归中线与上下轨 |
-| | `disable_all_strategies` | async | — | `Result<usize, String>` | 一键停用全部策略、释放订阅并撤掉全部 `strategy:*` 挂单 |
+| | `disable_all_strategies` | async | — | `Result<usize, String>` | 一键停用全部策略、等待在途每策略轮次锁排空、释放订阅并撤掉全部 `strategy:*` 挂单 |
 | | `list_strategy_records` | sync | `limit?` | `Result<Vec<StrategyRecord>, String>` | 查询 `strategy_records` 策略平仓盈亏记录（交易页「策略记录」Tab） |
 | | `close_strategy_positions` | async | `strategyId` | `Result<String, String>` | 一键市价双腿平仓指定策略持仓并记录平仓结果 |
 

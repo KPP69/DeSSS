@@ -51,6 +51,13 @@ export function validateSpreadForm(
 
   if (!form.legA.accountId) errors.legA = "请选择 A 腿账户。";
   if (!form.legB.accountId) errors.legB = "请选择 B 腿账户。";
+  if (
+    form.legA.accountId &&
+    form.legB.accountId &&
+    form.legA.accountId === form.legB.accountId
+  ) {
+    errors.legB = "A/B 腿不能选择同一个账户。";
+  }
   if (!isAuto) {
     const sym = form.legA.symbol.trim();
     if (!sym) {
@@ -128,12 +135,6 @@ export function validateSpreadForm(
     (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
-  }
-  if (parsed.upperBps !== undefined && parsed.upperBps < 0) {
-    errors.upperBps = "上轨不能为负数。";
-  }
-  if (parsed.lowerBps !== undefined && parsed.lowerBps < 0) {
-    errors.lowerBps = "下轨不能为负数。";
   }
   if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
     errors.legSlippageBps = "滑点保护不能为负数。";

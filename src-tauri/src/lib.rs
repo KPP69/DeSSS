@@ -22,6 +22,8 @@ mod v4_props;
 mod v5_props;
 #[cfg(test)]
 mod v6_props;
+#[cfg(test)]
+mod v7_props;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,7 +96,9 @@ pub fn run() {
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let runner_shutdown = crate::core::types::ShutdownBarrier::new();
-    let open_rounds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let open_rounds = Arc::new(std::sync::Mutex::new(
+        crate::strategy::round_tracker::load_open_rounds(&db),
+    ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {

@@ -1,7 +1,21 @@
 use crate::AppState;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::State;
+
+static ACCOUNT_LIFECYCLE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn account_lifecycle_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = ACCOUNT_LIFECYCLE_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// In-flight `connect_account` guard: prevents two concurrent calls for the
 /// same account id from racing past `is_running(&id)` before `connect().await`
@@ -71,6 +85,8 @@ async fn connect_account_inner(
 ) -> Result<crate::core::types::AccountLive, String> {
     let _connect_guard =
         try_begin_connect(&id).ok_or_else(|| "该账户正在连接中".to_string())?;
+    let lc_lock = account_lifecycle_lock(&id);
+    let _lc_guard = lc_lock.lock().await;
     if state.sync.is_running(&id) {
         return Err("该账户已连接".to_string());
     }
@@ -101,7 +117,10 @@ async fn connect_account_inner(
     state
         .bus
         .log("info", "账户", format!("正在连接 {acct_tag}"));
-    adapter.connect().await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(15), adapter.connect())
+        .await
+        .map_err(|_| "账户连接超时（15 秒）".to_string())?
+        .map_err(|e| e.to_string())?;
     state.sync.insert(id.clone(), adapter.clone());
     // The account may have been deleted while the connect was in flight:
     // re-check the row before spawning the run loop, or a deleted account
@@ -164,13 +183,24 @@ async fn connect_account_inner(
 /// account. A disconnect failure is a warning, never a reason to block
 /// the delete.
 async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
+    let lc_lock = account_lifecycle_lock(id);
+    let _lc_guard = lc_lock.lock().await;
     state.sync.abort_task(id);
     if let Some(adapter) = state.sync.remove(id) {
-        if let Err(e) = adapter.disconnect().await {
-            let tag = state.bus.account_tag(id);
-            state
-                .bus
-                .log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
+        match tokio::time::timeout(Duration::from_secs(3), adapter.disconnect()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let tag = state.bus.account_tag(id);
+                state
+                    .bus
+                    .log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
+            }
+            Err(_) => {
+                let tag = state.bus.account_tag(id);
+                state
+                    .bus
+                    .log("warn", "账户", format!("断开 {tag} 超时（3 秒），已强制释放"));
+            }
         }
     }
     state.sync.remove_live(id);
@@ -246,13 +276,47 @@ pub fn update_account(
 
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    if let Ok(strategies) = crate::strategy::load_strategies(&state.db) {
+        if let Some(used_by) = strategies
+            .iter()
+            .find(|s| s.leg_a.account_id == id || s.leg_b.account_id == id)
+        {
+            return Err(format!(
+                "该账户正被策略 {} 使用，请先修改或删除该策略后再移除账户",
+                used_by.display_tag()
+            ));
+        }
+    }
+    let tag = state.bus.account_tag(&id);
+    // Capture Lighter client indices before deleting vault credentials so we can
+    // evict and zeroize the cached API key from `GLOBAL_DLL`.
+    let lighter_keys = state.vault.store().ok().and_then(|v| v.get(&id)).and_then(|c| {
+        let acc_idx = c
+            .get("accountIndex")
+            .or_else(|| c.get("account_index"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+        let key_idx = c
+            .get("apiKeyIndex")
+            .or_else(|| c.get("api_key_index"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?
+            as i32;
+        Some((acc_idx, key_idx))
+    });
     // Stop the sync first: abort any running connection / reconnect task
     // and drop the cached live state before the DB row and vault
     // credential disappear.
     stop_account_sync(state.inner(), &id).await;
     let vault = state.vault.store()?;
     crate::accounts::delete_account(&state.db, vault, &id)?;
-    let tag = state.bus.account_tag(&id);
+    if let Some((acc_idx, key_idx)) = lighter_keys {
+        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
+    }
+    state.bus.remove_account_label(&id);
+    if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
+        if let Ok(mut m) = locks.lock() {
+            m.remove(&id);
+        }
+    }
     state.bus.log("info", "账户", format!("已移除 {tag}"));
     Ok(())
 }

@@ -53,8 +53,8 @@
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`，含 `execution/maker.rs` 同步统一为 10 秒），无 1.5 秒盘口时间差、无策略层 5 秒持仓陈旧拦截；双账户已连接、`!degraded` 且 `ts > 0`（已完成首轮权威同步）。
 - **信号与执行闭环**：
   - 按真实挂单价计算净价差：做多 `long_px = maker_ask - tick`，做空 `short_px = maker_bid + tick`，扣减双边费率并校验对冲腿可吃深度 `>= size_base`；平仓阶段按当前完整持仓 `pos_a.abs()` 对齐下单，多组持仓平仓时按整仓量重走对冲腿深度 VWAP 校验，避免分拆平仓遗留残仓。
-  - 挂单后通过 `OrderStore::notifier_for(cloid)` 事件驱动等待成交，超时自动走第 2 层撤单并 REST 终态核实：0 成交直接放弃信号（绝不降级成市价单）；全成或部分成交按实际成交量对 B 腿发 IOC 对冲。
-  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即经 `rescue::check_holding_orphan` 触发双边 REST 权威复核与 **5 步粉尘闭环**（按策略 2 自有 `hedgeSlippageBps` 起始滑点执行，含轻腿补仓、持有期粉尘豁免与极端单次凑单全平），绝不遗漏。
+  - 挂单后通过 `OrderStore::notifier_for(cloid)` 事件驱动等待成交，超时自动走第 2 层撤单并 REST 终态核实：0 成交直接放弃信号（绝不降级成市价单）；部分成交若撤单返回非终态，先按已成交量对冲 B 腿再重试撤单，仍非终态则置 `Unresolved` 报错阻断；`MakerHedgeOutcome` 回传实际加权对冲均价 `hedge_avg_px` 用于准确记账。
+  - 若 B 腿对冲不足：先加宽 1 tick 补发 1 次 IOC；仍不足则对 A 腿剩余裸仓走 4 档阶梯滑点 `reduce_only` 止损，并在策略层立即经 `rescue::check_holding_orphan_immediate` 跳过 5s 宽限期即时触发双边 REST 权威复核与 **5 步粉尘闭环**（按策略 2 自有 `hedgeSlippageBps` 起始滑点执行，极端单次凑单全平失败即置 `paused` 显性告警），绝不遗漏。
 - **净敞口巡检**：
   - 常规每轮巡检沿用 `|pos_a + pos_b| > 2 × size_base` 触发双边 REST 复核与阶梯 `reduce_only` 补平；本轮明确对冲失败时不受 `2 × size_base` 限制直接复核补平；均不自动停用策略。
 
@@ -74,4 +74,4 @@
 ---
 
 ## 二、手动一键「策略平仓」与收益记账
-- 前端点击「策略平仓」调用 `close_strategy_positions`，并发阶梯 `reduce_only` IOC 平掉双腿仓位、解除自动模式标的锁定，并将净收益、手续费、持仓时长与结束方式写入 `strategy_records`，**不自动停用策略**。
+- 前端点击「策略平仓」调用 `close_strategy_positions`，先获取该策略的轮次排他锁 `STRATEGY_ROUND_LOCKS` 并经 `fetch_pair_positions_authoritative` 双边权威查仓，再并发阶梯 `reduce_only` IOC 平掉双腿仓位、解除自动模式标的锁定，并将净收益、手续费、持仓时长与结束方式写入 `strategy_records`（未平仓回合 `open_rounds` 持久化于 SQLite `settings`，重启不丢），**不自动停用策略**；停用任一策略时 `residual_position_warn` 覆盖双策略与对冲残仓提醒。

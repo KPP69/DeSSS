@@ -828,7 +828,7 @@ impl ArcusAdapter {
                 .flatten()
                 .or_else(|| {
                     self.orders
-                        .get_by_oid(&parsed.order_id)
+                        .get_by_account_oid(&self.account_id, &parsed.order_id)
                         .and_then(|o| self.orders.real_fill_vwap(&o.client_order_id))
                 });
             if let Some(px) = cached_vwap {

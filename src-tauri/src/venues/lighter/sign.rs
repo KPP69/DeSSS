@@ -559,6 +559,86 @@ impl LighterSigner {
     /// `accountInactiveOrders`). Deadline 0 → now + 7h (the
     /// wrapper's default). A fresh token per call: it is a local
     /// signing operation, no network, so no cache/expiry bookkeeping.
+    /// Evict a cached client entry from `GLOBAL_DLL` and zeroize its stored
+    /// API private key bytes in RAM (called when an account is deleted/rotated).
+    pub fn evict_client(account_index: i64, api_key_index: i32) {
+        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, mut key)) = state.active_clients.remove(&(account_index, api_key_index)) {
+            unsafe {
+                key.as_bytes_mut().fill(0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_create_order_async(
+        self: &std::sync::Arc<Self>,
+        market_index: i64,
+        client_order_index: i64,
+        base_amount: i64,
+        price: i32,
+        is_ask: bool,
+        order_type: u8,
+        time_in_force: u8,
+        reduce_only: bool,
+        trigger_price: i32,
+        order_expiry: i64,
+        nonce: i64,
+    ) -> Result<SignedTx, String> {
+        let signer = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            signer.sign_create_order(
+                market_index,
+                client_order_index,
+                base_amount,
+                price,
+                is_ask,
+                order_type,
+                time_in_force,
+                reduce_only,
+                trigger_price,
+                order_expiry,
+                nonce,
+            )
+        })
+        .await
+        .map_err(|e| format!("Lighter 签名任务异常：{e}"))?
+    }
+
+    pub async fn sign_cancel_order_async(
+        self: &std::sync::Arc<Self>,
+        market_index: i64,
+        order_index: i64,
+        nonce: i64,
+    ) -> Result<SignedTx, String> {
+        let signer = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || signer.sign_cancel_order(market_index, order_index, nonce))
+            .await
+            .map_err(|e| format!("Lighter 撤单签名任务异常：{e}"))?
+    }
+
+    pub async fn sign_update_leverage_async(
+        self: &std::sync::Arc<Self>,
+        market_index: i64,
+        fraction: i32,
+        margin_mode: i32,
+        nonce: i64,
+    ) -> Result<SignedTx, String> {
+        let signer = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            signer.sign_update_leverage(market_index, fraction, margin_mode, nonce)
+        })
+        .await
+        .map_err(|e| format!("Lighter 杠杆签名任务异常：{e}"))?
+    }
+
+    pub async fn auth_token_async(self: &std::sync::Arc<Self>) -> Result<String, String> {
+        let signer = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || signer.auth_token())
+            .await
+            .map_err(|e| format!("Lighter 认证令牌任务异常：{e}"))?
+    }
+
     pub fn auth_token(&self) -> Result<String, String> {
         let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
         let fns = self.ensure_client_ready(&mut state)?;

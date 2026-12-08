@@ -1226,7 +1226,7 @@ pub async fn cancel_order(
     // when callers pass a `cloid` directly (C2).
     let (found_in_store, cancel_id, info) = match deps
         .orders
-        .get_by_oid(order_id)
+        .get_by_account_oid(account_id, order_id)
         .or_else(|| deps.orders.get(order_id))
     {
         Some(stored) => (true, stored.client_order_id.clone(), stored),

@@ -644,8 +644,8 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     inst.active_symbol = Some("BTC".to_string());
     inst.params.fee_bps_a = 0.0;
     inst.params.fee_bps_b = 0.0;
-    inst.params.fee_a_bps = Some(0.0);
-    inst.params.fee_b_bps = Some(0.0);
+    inst.params.fee_bps_a = 0.0;
+    inst.params.fee_bps_b = 0.0;
 
     // Open 0.5, add 0.5 -> weighted avg entry 101 / 101, qty 1.0
     record_round_open(&h.deps, &inst, "sell", 0.5, 100.0, 100.0, now);

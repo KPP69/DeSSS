@@ -360,8 +360,8 @@ proptest! {
         p.order_slice_frac = slice_frac;
         p.upper_bps = 5.0;
         p.lower_bps = 5.0;
-        p.fee_a_bps = Some(0.0);
-        p.fee_b_bps = Some(0.0);
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
         p.persist_sec = 0.0;
         p.take_fraction = 1.0;
 

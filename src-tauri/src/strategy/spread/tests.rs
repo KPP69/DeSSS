@@ -477,8 +477,8 @@ async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
     auto_inst.params.persist_sec = 0.0;
     auto_inst.params.fee_bps_a = 0.0;
     auto_inst.params.fee_bps_b = 0.0;
-    auto_inst.params.fee_a_bps = Some(0.0);
-    auto_inst.params.fee_b_bps = Some(0.0);
+    auto_inst.params.fee_bps_a = 0.0;
+    auto_inst.params.fee_bps_b = 0.0;
     auto_inst.params.margin_per_leg_usd = 100.0;
 
     let resolved = spread::auto_pool::resolve_auto(&h.deps, &auto_inst, now)

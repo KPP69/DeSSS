@@ -102,13 +102,10 @@ pub struct SpreadParams {
     /// live cap is derived: per-order notional = margin * leverage,
     /// per-leg position cap = margin * leverage * pairs.
     pub max_notional_usd: f64,
+    #[serde(default, alias = "feeABps")]
     pub fee_bps_a: f64,
+    #[serde(default, alias = "feeBBps")]
     pub fee_bps_b: f64,
-    /// Optional unified fee aliases (fall back to `fee_bps_a`/`fee_bps_b`).
-    #[serde(default)]
-    pub fee_a_bps: Option<f64>,
-    #[serde(default)]
-    pub fee_b_bps: Option<f64>,
 
     /// Margin allocated per leg, in USD (one pair). Shared by both
     /// strategy kinds; the per-order notional is margin * leverage.
@@ -199,11 +196,11 @@ impl SpreadParams {
     }
 
     pub fn effective_fee_a(&self) -> f64 {
-        self.fee_a_bps.unwrap_or(self.fee_bps_a)
+        self.fee_bps_a
     }
 
     pub fn effective_fee_b(&self) -> f64 {
-        self.fee_b_bps.unwrap_or(self.fee_bps_b)
+        self.fee_bps_b
     }
 
     pub fn effective_max_price_diff_bps(&self) -> f64 {
@@ -385,6 +382,56 @@ pub struct StrategyView {
 
 const SETTINGS_KEY: &str = "strategies";
 
+/// Process-level mutex serializing all read-modify-write operations on the
+/// `settings(key="strategies")` JSON blob to prevent concurrent Lost Updates.
+static STRATEGY_CFG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+fn strategy_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
+    STRATEGY_CFG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pure reconciliation of `(active_symbol, leg_a.symbol, leg_b.symbol)` when
+/// saving/editing a strategy (B1):
+/// - `mode == "manual"`: `active_symbol` is always `None`.
+/// - `mode == "auto"`: preserves `(prev.active_symbol, prev.leg_a.symbol, prev.leg_b.symbol)`
+///   ONLY when editing an existing `auto` strategy whose exchanges and accounts
+///   did not change and whose prior lock was valid; otherwise clears all three
+///   so `active_symbol.is_some()` never coexists with empty leg symbols.
+pub fn reconcile_saved_leg_symbols(
+    prev: Option<&StrategyInstance>,
+    mode: &str,
+    leg_a: &mut LegRef,
+    leg_b: &mut LegRef,
+) -> Option<String> {
+    if mode != "auto" {
+        return None;
+    }
+    if let Some(p) = prev {
+        let same_legs = p.mode == "auto"
+            && p.leg_a.exchange_id == leg_a.exchange_id
+            && p.leg_a.account_id == leg_a.account_id
+            && p.leg_b.exchange_id == leg_b.exchange_id
+            && p.leg_b.account_id == leg_b.account_id;
+        if same_legs
+            && p.active_symbol.is_some()
+            && !p.leg_a.symbol.is_empty()
+            && !p.leg_b.symbol.is_empty()
+        {
+            if leg_a.symbol.is_empty() || leg_b.symbol.is_empty() {
+                leg_a.symbol = p.leg_a.symbol.clone();
+                leg_b.symbol = p.leg_b.symbol.clone();
+            }
+            return p.active_symbol.clone();
+        }
+    }
+    leg_a.symbol.clear();
+    leg_b.symbol.clear();
+    None
+}
+
 /// All persisted instances (empty when nothing was saved yet).
 /// One-time migration: configs saved before the margin model carry
 /// only `max_notional_usd`. Margin is back-derived as
@@ -392,6 +439,11 @@ const SETTINGS_KEY: &str = "strategies";
 /// pairs = 1, close = 100%. The migrated list is persisted once so
 /// later loads see the new fields.
 pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+    let _guard = strategy_cfg_lock();
+    load_strategies_unlocked(db)
+}
+
+fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     match db.get_setting(SETTINGS_KEY)? {
         None => Ok(Vec::new()),
         Some(raw) => {
@@ -466,13 +518,6 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
             return Err(format!("{name} 必须是有限数值"));
         }
     }
-    for (opt, name) in [(p.fee_a_bps, "A 腿费率"), (p.fee_b_bps, "B 腿费率")] {
-        if let Some(v) = opt {
-            if !v.is_finite() || v < 0.0 {
-                return Err(format!("{name} 必须为非负有限数值"));
-            }
-        }
-    }
     if p.max_price_diff_bps < 0.0 {
         return Err("最大价差保护不能小于 0".to_string());
     }
@@ -524,6 +569,9 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if p.auto_min_side_bps < 0.0 {
         return Err("单轨门槛不能小于 0".to_string());
     }
+    if p.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
+        return Err(format!("标的池上限不能超过 {MAX_AUTO_RECORDING_SYMBOLS}"));
+    }
     Ok(())
 }
 
@@ -561,6 +609,9 @@ fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
     }
     if p.max_position_base < 0.0 {
         return Err("最大仓位不能小于 0（0 表示按配对数自动计算）".to_string());
+    }
+    if p.size_base > 0.0 && p.max_position_base > 0.0 && p.size_base > p.max_position_base {
+        return Err("单笔数量不能大于最大仓位".to_string());
     }
     if p.enter_bps <= 0.0 {
         return Err("进场门槛必须大于 0".to_string());
@@ -672,38 +723,40 @@ pub fn save_strategy(
         }
         other => return Err(format!("未知策略类型：{other}")),
     }
+    if mode == "manual"
+        && (input.leg_a.symbol.trim().is_empty() || input.leg_b.symbol.trim().is_empty())
+    {
+        return Err("手动模式必须选择双腿标的".to_string());
+    }
     validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
-    let mut list = load_strategies(db)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
     let now = now_ms();
-    let (id, created_at, prev_active) = match &input.id {
+    let mut leg_a = input.leg_a;
+    let mut leg_b = input.leg_b;
+    let (id, created_at, active_symbol) = match &input.id {
         Some(id) if !id.is_empty() => {
             let prev = list.iter().find(|s| &s.id == id);
+            let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
             (
                 id.clone(),
                 prev.map(|s| s.created_at).unwrap_or(now),
-                prev.and_then(|s| s.active_symbol.clone()),
+                reconciled_active,
             )
         }
-        _ => (uuid::Uuid::new_v4().to_string(), now, None),
+        _ => {
+            let reconciled_active = reconcile_saved_leg_symbols(None, &mode, &mut leg_a, &mut leg_b);
+            (uuid::Uuid::new_v4().to_string(), now, reconciled_active)
+        }
     };
-    let fees = params.effective_fee_a() + params.effective_fee_b();
-    let warning = if mode == "manual"
-        && params.upper_bps > 0.0
-        && params.lower_bps > 0.0
-        && params.midline_bps == 0.0
-        && fees > 0.0
-    {
-        Some("midline 未标定，建议先录数据校准".to_string())
-    } else {
-        None
-    };
+    let warning = None;
     let instance = StrategyInstance {
         id,
         kind: input.kind,
         mode,
-        active_symbol: prev_active,
-        leg_a: input.leg_a,
-        leg_b: input.leg_b,
+        active_symbol,
+        leg_a,
+        leg_b,
         params,
         instant_params: input.instant_params,
         enabled: input.enabled,
@@ -728,36 +781,57 @@ pub fn residual_position_warn(
     catalog: &MarketCatalog,
     inst: &StrategyInstance,
 ) -> Option<String> {
-    if inst.kind != "spread_instant" {
+    if inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty() {
         return None;
     }
+    let live_states = sync.live_states();
     let signed = |account_id: &str, symbol: &str| -> f64 {
-        sync.live_states()
-            .into_iter()
+        if symbol.is_empty() {
+            return 0.0;
+        }
+        live_states
+            .iter()
             .find(|s| s.account_id == account_id)
-            .and_then(|live| {
-                live.positions.iter().find(|p| p.symbol == symbol).map(|p| {
-                    if p.side == "short" {
-                        -p.qty
-                    } else {
-                        p.qty
-                    }
-                })
+            .map(|live| {
+                live.positions
+                    .iter()
+                    .filter(|p| p.symbol == symbol)
+                    .map(|p| if p.side == "short" { -p.qty } else { p.qty })
+                    .sum()
             })
             .unwrap_or(0.0)
     };
-    let net = signed(&inst.leg_a.account_id, &inst.leg_a.symbol)
-        + signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
-    let step = catalog
-        .search(&inst.leg_a.symbol, std::slice::from_ref(&inst.leg_a.exchange_id))
-        .into_iter()
-        .find(|r| r.symbol == inst.leg_a.symbol)
+    let pos_a = signed(&inst.leg_a.account_id, &inst.leg_a.symbol);
+    let pos_b = signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
+    let step_a = catalog
+        .get_exact(&inst.leg_a.exchange_id, &inst.leg_a.symbol)
         .and_then(|r| r.step_size)
         .unwrap_or(0.0);
-    if net.abs() > step {
+    let step_b = catalog
+        .get_exact(&inst.leg_b.exchange_id, &inst.leg_b.symbol)
+        .and_then(|r| r.step_size)
+        .unwrap_or(0.0);
+    let open_a = !crate::core::precision::is_flat(pos_a, step_a);
+    let open_b = !crate::core::precision::is_flat(pos_b, step_b);
+    if open_a || open_b {
+        let label = if inst.kind == "spread_instant" {
+            "即时价差"
+        } else {
+            "价差回归"
+        };
+        let sym = inst
+            .active_symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if !inst.leg_a.symbol.is_empty() {
+                inst.leg_a.symbol.as_str()
+            } else {
+                inst.leg_b.symbol.as_str()
+            });
         Some(format!(
-            "即时价差停止时仍有未平仓位：{} {}，请在交易页平仓",
-            inst.leg_a.symbol, net
+            "{label}停止时仍有未平仓位：{sym}（A {} / B {}），请在交易页平仓",
+            crate::core::util::fmt_num(pos_a),
+            crate::core::util::fmt_num(pos_b)
         ))
     } else {
         None
@@ -772,7 +846,8 @@ pub fn update_active_symbol(
     leg_a_symbol: Option<String>,
     leg_b_symbol: Option<String>,
 ) -> Result<(), String> {
-    let mut list = load_strategies(db)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
     let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
         return Ok(());
     };
@@ -805,7 +880,8 @@ pub fn disable_all_strategies_in_db(
     db: &DataEngine,
     streams: &RealtimeEngine,
 ) -> Result<usize, String> {
-    let mut list = load_strategies(db)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
     let mut count = 0usize;
     let mut owners = Vec::new();
     for inst in &mut list {
@@ -831,7 +907,8 @@ pub fn set_strategy_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
-    let mut list = load_strategies(db)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
     let Some(mut candidate) = list.iter().find(|s| s.id == id).cloned() else {
         return Err(format!("策略不存在：{id}"));
     };
@@ -858,7 +935,8 @@ pub fn delete_strategy(
     streams: &RealtimeEngine,
     id: &str,
 ) -> Result<StrategyInstance, String> {
-    let mut list = load_strategies(db)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
     let Some(pos) = list.iter().position(|s| s.id == id) else {
         return Err(format!("策略不存在：{id}"));
     };
@@ -1024,32 +1102,6 @@ mod tests {
         let mut input = testkit::input();
         input.kind = "grid".to_string();
         assert!(save_strategy(&db, &sync, input).is_err());
-    }
-
-    #[test]
-    fn midline_zero_with_fees_warns_but_saves() {
-        let (db, _dir) = testkit::temp_db();
-        let sync = connected_sync(&db);
-        let mut input = testkit::input();
-        input.params.midline_bps = 0.0;
-        input.params.fee_bps_a = 2.0;
-        input.params.fee_bps_b = 3.0;
-        let saved = save_strategy(&db, &sync, input).expect("save with warning");
-        assert_eq!(
-            saved.warning.as_deref(),
-            Some("midline 未标定，建议先录数据校准")
-        );
-        assert_eq!(load_strategies(&db).unwrap().len(), 1);
-        // No fees, no warning; a non-zero midline, no warning.
-        let (db2, _dir2) = testkit::temp_db();
-        let sync2 = connected_sync(&db2);
-        let mut input = testkit::input();
-        input.params.fee_bps_a = 0.0;
-        input.params.fee_bps_b = 0.0;
-        assert!(save_strategy(&db2, &sync2, input)
-            .expect("save")
-            .warning
-            .is_none());
     }
 
     #[test]

@@ -450,7 +450,11 @@ impl LighterAdapter {
     /// carries a fresh auth token from the DLL. A token failure is
     /// pre-send (the read was never sent).
     pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
-        let token = self.signer.auth_token().map_err(VenueError::rejected)?;
+        let token = self
+            .signer
+            .auth_token_async()
+            .await
+            .map_err(VenueError::rejected)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp =
             crate::net::send_read(|| self.http.get(&url).header("Authorization", token.clone()))

@@ -530,7 +530,7 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_create_order(
+                .sign_create_order_async(
                     precision.market_id as i64,
                     client_order_index,
                     base_amount,
@@ -543,6 +543,7 @@ impl LighterAdapter {
                     order_expiry,
                     nonce,
                 )
+                .await
                 .map_err(VenueError::rejected)?;
             // sendTx returns only a tx_hash (queued, not executed). Save it so
             // we can poll `/api/v1/tx` for execution/rejection status.
@@ -721,7 +722,8 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
+                .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
+                .await
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(h) => {
@@ -776,7 +778,8 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_update_leverage(precision.market_id as i64, fraction, 0, nonce)
+                .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
+                .await
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),
@@ -912,7 +915,7 @@ impl LighterAdapter {
         self.check_cool()?;
         let cloid = self
             .orders
-            .get_by_oid(&oid.to_string())
+            .get_by_account_oid(&self.account_id, &oid.to_string())
             .map(|o| o.client_order_id)
             .unwrap_or_default();
         let active = self

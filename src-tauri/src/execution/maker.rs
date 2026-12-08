@@ -65,11 +65,13 @@ pub enum MakerHedgeOutcome {
     FilledAndHedged {
         maker_filled: Decimal,
         hedge_filled: Decimal,
+        hedge_avg_px: Option<f64>,
     },
     CanceledNoFill,
     CanceledPartial {
         maker_filled: Decimal,
         hedge_filled: Decimal,
+        hedge_avg_px: Option<f64>,
         /// Maker quantity that never filled.
         residual: Decimal,
     },
@@ -136,6 +138,7 @@ fn counter_price(
 
 struct IocOutcome {
     filled: Decimal,
+    avg_px: Option<f64>,
     settled: bool,
     status: OrderStatus,
 }
@@ -174,6 +177,7 @@ async fn place_ioc(
     let latest = deps.orders.get(&cloid).unwrap_or(info);
     Ok(IocOutcome {
         filled: to_decimal(latest.filled_quantity),
+        avg_px: latest.average_fill_price.or(latest.price),
         settled: latest.status.is_terminal(),
         status: latest.status,
     })
@@ -333,6 +337,7 @@ pub async fn place_maker_then_hedge(
     // second cancel is ever sent.
     let mut maker_filled = to_decimal(latest.filled_quantity);
     let mut cancel_err: Option<String> = None;
+    let mut unconfirmed_cancel: Option<(String, OrderStatus)> = None;
     if matches!(exit, WaitExit::Timeout) {
         let oid = if latest.order_id.is_empty() {
             cloid.clone()
@@ -341,17 +346,23 @@ pub async fn place_maker_then_hedge(
         };
         match cancel_order(deps, &params.maker.account_id, &oid, &params.maker.symbol).await {
             Ok(info) => {
-                maker_filled = to_decimal(info.filled_quantity);
-                if !info.status.is_terminal() && maker_filled <= qty_eps() {
-                    // H1: unconfirmed non-terminal cancel (`Open`/`Submitted`/`Unresolved`)
-                    // must NEVER be reported as `CanceledNoFill`.
-                    return failed(
-                        Stage::Cancel,
-                        format!(
-                            "撤单结果未确认（当前状态：{}），禁止按无成交跳过",
-                            info.status.label_zh()
-                        ),
-                    );
+                maker_filled = maker_filled.max(to_decimal(info.filled_quantity));
+                if !info.status.is_terminal() {
+                    if maker_filled <= qty_eps() {
+                        // H1: unconfirmed non-terminal cancel (`Open`/`Submitted`/`Unresolved`)
+                        // must NEVER be reported as `CanceledNoFill`.
+                        return failed(
+                            Stage::Cancel,
+                            format!(
+                                "撤单结果未确认（当前状态：{}），禁止按无成交跳过",
+                                info.status.label_zh()
+                            ),
+                        );
+                    }
+                    // Stage 1 (5.2): partial fill with non-terminal cancel — hedge
+                    // `maker_filled` first, then retry cancel and escalate to
+                    // `Unresolved` + `Failed` if the resting remainder is still live.
+                    unconfirmed_cancel = Some((oid.clone(), info.status));
                 }
             }
             Err(e) => {
@@ -376,6 +387,8 @@ pub async fn place_maker_then_hedge(
     // fall through to step 6 so `close_residual` still closes the
     // naked maker leg rather than leaving unhedged exposure.
     let mut hedge_filled = Decimal::ZERO;
+    let mut hedge_notional = 0.0f64;
+    let mut hedge_px_qty = 0.0f64;
     if let Some(price) = counter_price(
         deps,
         &params.hedge,
@@ -405,6 +418,13 @@ pub async fn place_maker_then_hedge(
                         out.filled
                     ),
                 );
+            }
+            if let Some(px) = out.avg_px.filter(|p| p.is_finite() && *p > 0.0) {
+                let q = out.filled.to_f64().unwrap_or(0.0);
+                if q > 0.0 {
+                    hedge_notional += px * q;
+                    hedge_px_qty += q;
+                }
             }
             hedge_filled += out.filled;
         }
@@ -444,6 +464,13 @@ pub async fn place_maker_then_hedge(
                         ),
                     );
                 }
+                if let Some(px) = out.avg_px.filter(|p| p.is_finite() && *p > 0.0) {
+                    let q = out.filled.to_f64().unwrap_or(0.0);
+                    if q > 0.0 {
+                        hedge_notional += px * q;
+                        hedge_px_qty += q;
+                    }
+                }
                 hedge_filled += out.filled;
             }
         }
@@ -482,21 +509,60 @@ pub async fn place_maker_then_hedge(
             format!("做市/对冲数量差超过一步长：做市 {maker_filled} vs 对冲 {hedge_filled}"),
         );
     }
+    if let Some((oid, first_status)) = unconfirmed_cancel {
+        match cancel_order(deps, &params.maker.account_id, &oid, &params.maker.symbol).await {
+            Ok(retry_info) if retry_info.status.is_terminal() => {
+                let final_filled = maker_filled.max(to_decimal(retry_info.filled_quantity));
+                if final_filled > maker_filled + qty_eps() {
+                    return failed(
+                        Stage::Hedge,
+                        format!(
+                            "二次撤单期间挂单新增成交（{} -> {}），转双边 REST 复核补平",
+                            maker_filled, final_filled
+                        ),
+                    );
+                }
+            }
+            retry_res => {
+                if let Some(mut rec) = deps.orders.get(&cloid) {
+                    if !rec.status.is_terminal() {
+                        rec.status = OrderStatus::Unresolved;
+                        rec.updated_at = crate::core::util::now_ms();
+                        deps.orders.apply_query(&rec);
+                    }
+                }
+                let detail = match retry_res {
+                    Ok(info) => format!("仍为非终态（{}）", info.status.label_zh()),
+                    Err(e) => format!("二次撤单失败：{e}"),
+                };
+                return failed(
+                    Stage::Cancel,
+                    format!(
+                        "挂单部分成交后撤单未确认（首次 {}，{detail}），已对冲 {hedge_filled}/{maker_filled}，剩余挂单已标为待确认",
+                        first_status.label_zh()
+                    ),
+                );
+            }
+        }
+    }
     if let Some(err) = cancel_err {
         return failed(
             Stage::Cancel,
             format!("撤单失败（{err}），但已对冲已成交部分 {hedge_filled}/{maker_filled}"),
         );
     }
+    let hedge_avg_px = (hedge_px_qty > 0.0).then_some(hedge_notional / hedge_px_qty);
     if maker_filled + qty_eps() >= qty {
         MakerHedgeOutcome::FilledAndHedged {
             maker_filled,
             hedge_filled,
+            hedge_avg_px,
         }
     } else {
         MakerHedgeOutcome::CanceledPartial {
             maker_filled,
             hedge_filled,
+            hedge_avg_px,
             residual: qty - maker_filled,
         }
     }
@@ -659,7 +725,8 @@ mod tests {
                 outcome,
                 MakerHedgeOutcome::FilledAndHedged {
                     maker_filled,
-                    hedge_filled
+                    hedge_filled,
+                    ..
                 } if maker_filled == Decimal::new(55, 3) && hedge_filled == Decimal::new(55, 3)
             ),
             "{outcome:?}"
@@ -733,7 +800,8 @@ mod tests {
                 MakerHedgeOutcome::CanceledPartial {
                     maker_filled,
                     hedge_filled,
-                    residual
+                    residual,
+                    ..
                 } if maker_filled == Decimal::new(25, 3)
                     && hedge_filled == Decimal::new(25, 3)
                     && residual == Decimal::new(25, 3)

@@ -529,17 +529,33 @@ pub async fn check_holding_orphan(
     leg_b: &LegRef,
     policy: RescuePolicy,
 ) -> bool {
-    check_holding_orphan_with_delay(
+    check_holding_orphan_with_policy(
         deps,
         inst,
         leg_a,
         leg_b,
         ORPHAN_CONFIRM_DELAY_MS,
         policy,
+        false,
     )
     .await
 }
 
+/// Immediate holding-period rescue after an explicit hedge / reduce-only failure
+/// or net-exposure breach: bypasses the 5s reconcile grace window and 500ms
+/// debounce delay so a naked single leg is verified via dual-leg REST and
+/// flattened immediately.
+pub async fn check_holding_orphan_immediate(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    policy: RescuePolicy,
+) -> bool {
+    check_holding_orphan_with_policy(deps, inst, leg_a, leg_b, 0, policy, true).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn check_holding_orphan_with_delay(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -547,6 +563,27 @@ async fn check_holding_orphan_with_delay(
     leg_b: &LegRef,
     confirm_delay_ms: u64,
     policy: RescuePolicy,
+) -> bool {
+    check_holding_orphan_with_policy(
+        deps,
+        inst,
+        leg_a,
+        leg_b,
+        confirm_delay_ms,
+        policy,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn check_holding_orphan_with_policy(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    confirm_delay_ms: u64,
+    policy: RescuePolicy,
+    bypass_grace: bool,
 ) -> bool {
     if inst.record_only || leg_a.symbol.is_empty() || leg_b.symbol.is_empty() {
         return false;
@@ -573,7 +610,9 @@ async fn check_holding_orphan_with_delay(
         return false;
     }
     let reconcile = deps.exec.sync.reconcile_state();
-    if reconcile.in_grace(&leg_a.account_id) || reconcile.in_grace(&leg_b.account_id) {
+    if !bypass_grace
+        && (reconcile.in_grace(&leg_a.account_id) || reconcile.in_grace(&leg_b.account_id))
+    {
         return false;
     }
 
@@ -626,7 +665,9 @@ async fn check_holding_orphan_with_delay(
     //    NEVER disable the strategy: on success keep running; on failure block
     //    new opens for this tick (`return true`) and keep retrying on next ticks
     //    until REST confirms both legs are flat.
-    tokio::time::sleep(Duration::from_millis(confirm_delay_ms)).await;
+    if confirm_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(confirm_delay_ms)).await;
+    }
 
     let (Some(adapter_a), Some(adapter_b)) = (
         deps.exec.sync.adapter(&leg_a.account_id),
@@ -670,8 +711,8 @@ async fn check_holding_orphan_with_delay(
         || live_b2.ts <= 0
         || has_inflight_order(&deps.exec, &inst.id)
         || fresh_unresolved(&deps.exec, &inst.id, now2).is_some()
-        || reconcile.in_grace(&leg_a.account_id)
-        || reconcile.in_grace(&leg_b.account_id)
+        || (!bypass_grace
+            && (reconcile.in_grace(&leg_a.account_id) || reconcile.in_grace(&leg_b.account_id)))
     {
         return false;
     }
@@ -833,14 +874,26 @@ async fn check_holding_orphan_with_delay(
                             Err(e2) => {
                                 adapter_a.wake_sync();
                                 adapter_b.wake_sync();
+                                let alert = format!(
+                                    "单边裸尾仓（A={}, B={}）凑单全平失败：{e2}，请手动平仓",
+                                    crate::core::util::fmt_num(net_a2),
+                                    crate::core::util::fmt_num(net_b2)
+                                );
+                                {
+                                    let mut stats = deps
+                                        .stats
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let entry = stats.entry(inst.id.clone()).or_default();
+                                    entry.status_phase = Some("paused".to_string());
+                                    entry.last_error = Some(alert.clone());
+                                }
                                 deps.exec.bus.log(
                                     "error",
                                     "策略",
                                     format!(
-                                        "[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）凑单全平失败：{e2}，已停手不再循环重试",
-                                        inst.display_tag(),
-                                        crate::core::util::fmt_num(net_a2),
-                                        crate::core::util::fmt_num(net_b2)
+                                        "[敞口补平] 策略 {} {alert}",
+                                        inst.display_tag()
                                     ),
                                 );
                             }

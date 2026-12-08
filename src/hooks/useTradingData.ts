@@ -382,9 +382,9 @@ export function useTradingData() {
     const keys = positions
       .filter((p) => tradable.has(p.adapterId))
       .map((p) => ({ exchangeId: p.adapterId, symbol: p.symbol }));
-    void api.setStreamSymbols(keys).catch(() => {});
+    void api.setStreamSymbols(keys, "page:trading").catch(() => {});
     return () => {
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:trading").catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);

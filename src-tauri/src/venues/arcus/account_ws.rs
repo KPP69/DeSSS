@@ -10,7 +10,7 @@ use crate::venues::common::AccountWsLifecycle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -194,7 +194,7 @@ impl ArcusAdapter {
             .await;
         }
         for sub in self.ws_subscriptions() {
-            ws.send(Message::Text(sub.into()))
+            crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
                 .await
                 .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
         }
@@ -218,12 +218,18 @@ impl ArcusAdapter {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(reply) = self.on_ws_text(&text) {
-                                let _ = ws.send(Message::Text(reply.into())).await;
+                                if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(reply.into())).await {
+                                    self.ws_rpc.detach("Arcus 私有 WS 心跳回复超时");
+                                    return Err(format!("账户 WS 心跳回复发送失败：{e}"));
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             self.note_ws_frame();
-                            let _ = ws.send(Message::Pong(payload)).await;
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                                self.ws_rpc.detach("Arcus 私有 WS Pong 发送超时");
+                                return Err(format!("账户 WS Pong 发送失败：{e}"));
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
@@ -235,13 +241,15 @@ impl ArcusAdapter {
                 }
                 outbound = rpc_rx.recv() => {
                     if let Some(frame) = outbound {
-                        ws.send(Message::Text(frame.into()))
-                            .await
-                            .map_err(|e| format!("账户 WS RPC 发送失败：{e}"))?;
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                            self.ws_rpc.detach("Arcus 私有 WS RPC 发送超时");
+                            return Err(format!("账户 WS RPC 发送失败：{e}"));
+                        }
                     }
                 }
                 _ = ping_tick.tick() => {
-                    if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Ping(Vec::new().into())).await {
+                        self.ws_rpc.detach("Arcus 私有 WS 心跳发送超时");
                         return Err(format!("账户 WS 心跳发送失败：{e}"));
                     }
                 }
@@ -253,17 +261,20 @@ impl ArcusAdapter {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_zombie_at(Instant::now());
                     if zombie {
-                        let _ = ws.close(None).await;
+                        self.ws_rpc.detach("Arcus 私有 WS 僵尸连接重连");
+                        crate::net::ws::ws_close_timeout(&mut ws).await;
                         return Err("账户 WS 50 秒无帧，主动重连".to_string());
                     }
                 }
                 _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
+                    self.ws_rpc.detach("Arcus 私有 WS 已停止");
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Ok(());
                 }
             }
             if !self.running.load(Ordering::SeqCst) {
-                let _ = ws.close(None).await;
+                self.ws_rpc.detach("Arcus 私有 WS 已停止");
+                crate::net::ws::ws_close_timeout(&mut ws).await;
                 return Ok(());
             }
         }
@@ -432,7 +443,9 @@ impl ArcusAdapter {
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
         for f in arr {
             if let Some(fill) = parse_ws_fill(f, &self.id, &self.account_id, &|oid| {
-                self.orders.get_by_oid(oid).map(|o| o.client_order_id)
+                self.orders
+                    .get_by_account_oid(&self.account_id, oid)
+                    .map(|o| o.client_order_id)
             }) {
                 match by_cloid.iter_mut().find(|(c, _)| *c == fill.client_order_id) {
                     Some((_, v)) => v.push(fill),

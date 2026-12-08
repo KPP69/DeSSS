@@ -37,18 +37,54 @@ const ROUND_MS: u64 = 200;
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
 /// event-driven hot path while keeping parallel test DBs isolated by `db_path`.
 static STRATEGY_CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<StrategyInstance>>>> = OnceLock::new();
+static STRATEGY_CFG_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+static STRATEGY_ROUND_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 
 fn strategy_cache() -> &'static RwLock<HashMap<PathBuf, Vec<StrategyInstance>>> {
     STRATEGY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn strategy_cfg_notify() -> &'static Arc<tokio::sync::Notify> {
+    STRATEGY_CFG_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+/// Wake the runtime Supervisor immediately (<1ms) after any strategy config write.
+pub fn notify_strategy_config_changed() {
+    strategy_cfg_notify().notify_waiters();
+}
+
+/// Per-strategy execution exclusion lock: serializes `run_one_instance`,
+/// `close_strategy_positions_core`, and `disable_all_strategies` for the same
+/// strategy so emergency stop / manual close never race an in-flight tick.
+pub fn strategy_round_lock(strategy_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = STRATEGY_ROUND_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(strategy_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Remove the per-strategy round lock entry when a strategy is deleted.
+pub fn remove_strategy_round_lock(strategy_id: &str) {
+    if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
+        if let Ok(mut map) = locks.lock() {
+            map.remove(strategy_id);
+        }
+    }
+}
+
 /// Invalidate the cached strategy list for `db` after any mutation
 /// (`save_strategy`, `set_strategy_enabled`, `delete_strategy`,
-/// `disable_all_strategies`, `disable_instance`, `update_active_symbol`).
+/// `disable_all_strategies`, `disable_instance`, `update_active_symbol`)
+/// and wake the Supervisor immediately.
 pub fn invalidate_strategy_cache(db: &DataEngine) {
     if let Ok(mut map) = strategy_cache().write() {
         map.remove(&db.paths.db_path);
     }
+    notify_strategy_config_changed();
 }
 
 pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
@@ -269,7 +305,6 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
                 ip.fee_maker_bps = bps;
             }
             inst.params.fee_bps_a = bps;
-            inst.params.fee_a_bps = Some(bps);
         }
         if let Some((_, taker_pct)) = fees_b {
             let bps = taker_pct * 100.0;
@@ -277,18 +312,15 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
                 ip.fee_taker_bps = bps;
             }
             inst.params.fee_bps_b = bps;
-            inst.params.fee_b_bps = Some(bps);
         }
     } else {
         if let Some((_, taker_pct)) = fees_a {
             let bps = taker_pct * 100.0;
             inst.params.fee_bps_a = bps;
-            inst.params.fee_a_bps = Some(bps);
         }
         if let Some((_, taker_pct)) = fees_b {
             let bps = taker_pct * 100.0;
             inst.params.fee_bps_b = bps;
-            inst.params.fee_b_bps = Some(bps);
         }
     }
 }
@@ -347,6 +379,17 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     let Some(_inflight) = deps.shutdown.enter() else {
         return;
     };
+    let round_lock = strategy_round_lock(&inst.id);
+    let _round_guard = round_lock.lock().await;
+    // Re-check enabled status after acquiring the round lock so a concurrent
+    // disable / emergency stop never starts a new trade cycle.
+    let still_enabled = cached_strategies(&deps.db)
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.id == inst.id))
+        .is_some_and(|s| s.enabled);
+    if !still_enabled {
+        return;
+    }
     let mut base = inst.clone();
     apply_account_fees(&deps.db, &mut base);
     match base.kind.as_str() {
@@ -393,6 +436,17 @@ async fn run_strategy_actor(
         } else {
             None
         };
+        // Stage 3 (H5): arm & enable `notified` BEFORE `run_one_instance` so
+        // any orderbook update arriving during execution is queued rather than lost.
+        let mut armed_a = notify_a.as_ref().map(|n| Box::pin(n.notified()));
+        if let Some(ref mut f) = armed_a {
+            f.as_mut().enable();
+        }
+        let mut armed_b = notify_b.as_ref().map(|n| Box::pin(n.notified()));
+        if let Some(ref mut f) = armed_b {
+            f.as_mut().enable();
+        }
+
         run_one_instance(&deps, &inst, now_ms()).await;
 
         let still_enabled = cached_strategies(&deps.db)
@@ -404,21 +458,15 @@ async fn run_strategy_actor(
         }
 
         let fut_a = async {
-            if let Some(ref n) = notify_a {
-                let notified = n.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                notified.await;
+            if let Some(f) = armed_a {
+                f.await;
             } else {
                 std::future::pending::<()>().await;
             }
         };
         let fut_b = async {
-            if let Some(ref n) = notify_b {
-                let notified = n.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                notified.await;
+            if let Some(f) = armed_b {
+                f.await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -448,11 +496,18 @@ pub async fn run(deps: RunnerDeps) {
         HashMap::new();
     let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let cfg_notify = strategy_cfg_notify().clone();
     loop {
         if deps.shutdown.is_stopping() {
             break;
         }
-        sync_tick.tick().await;
+        let cfg_notified = cfg_notify.notified();
+        tokio::pin!(cfg_notified);
+        cfg_notified.as_mut().enable();
+        tokio::select! {
+            _ = cfg_notified => {}
+            _ = sync_tick.tick() => {}
+        }
         if deps.shutdown.is_stopping() {
             break;
         }
@@ -862,6 +917,9 @@ pub async fn close_strategy_positions_core(
     db: &DataEngine,
     strategy_id: &str,
 ) -> Result<String, String> {
+    let round_lock = strategy_round_lock(strategy_id);
+    let _round_guard = round_lock.lock().await;
+
     let list = load_strategies(db)?;
     let inst = list
         .into_iter()
@@ -880,14 +938,38 @@ pub async fn close_strategy_positions_core(
     let step_a = spec_for(exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
     let step_b = spec_for(exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
 
-    let net_a = live_a
-        .as_ref()
-        .map(|l| net_qty(l, &leg_a.symbol))
-        .unwrap_or(0.0);
-    let net_b = live_b
-        .as_ref()
-        .map(|l| net_qty(l, &leg_b.symbol))
-        .unwrap_or(0.0);
+    let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> f64 {
+        positions
+            .iter()
+            .filter(|p| p.symbol == sym)
+            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+            .sum()
+    };
+    let auth_pos = match (
+        exec.sync.adapter(&leg_a.account_id),
+        exec.sync.adapter(&leg_b.account_id),
+    ) {
+        (Some(adapter_a), Some(adapter_b)) => {
+            crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await
+        }
+        _ => None,
+    };
+    let (net_a, net_b) = match auth_pos {
+        Some((pa, pb)) => (
+            signed_from_slice(&pa, &leg_a.symbol),
+            signed_from_slice(&pb, &leg_b.symbol),
+        ),
+        None => (
+            live_a
+                .as_ref()
+                .map(|l| net_qty(l, &leg_a.symbol))
+                .unwrap_or(0.0),
+            live_b
+                .as_ref()
+                .map(|l| net_qty(l, &leg_b.symbol))
+                .unwrap_or(0.0),
+        ),
+    };
 
     let open_a = !is_flat(net_a, step_a);
     let open_b = !is_flat(net_b, step_b);
