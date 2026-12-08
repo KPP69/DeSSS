@@ -72,6 +72,7 @@ pub(crate) fn resolve_auto(
                     .map(|s| format!("持仓锁定：{s}")),
             );
             set_status_phase(deps, &inst.id, "holding");
+            emit_holding_heartbeat(deps, &locked, now);
             return Some(ResolvedInstantAuto {
                 inst: locked,
                 precomputed: None,
@@ -128,6 +129,7 @@ pub(crate) fn resolve_auto(
                 Some(format!("持仓锁定：{}", existing.base_symbol)),
             );
             set_status_phase(deps, &inst.id, "holding");
+            emit_holding_heartbeat(deps, &locked, now);
             return Some(ResolvedInstantAuto {
                 inst: locked,
                 precomputed: None,
@@ -287,4 +289,33 @@ pub(crate) fn resolve_auto(
         inst: sel,
         precomputed: None,
     })
+}
+
+fn emit_holding_heartbeat(deps: &RunnerDeps, locked: &StrategyInstance, now: i64) {
+    let should_log_hold = {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = stats.entry(locked.id.clone()).or_default();
+        let due = entry
+            .last_ready_log_ms
+            .is_none_or(|t| now.saturating_sub(t) >= 60_000);
+        if due {
+            entry.last_ready_log_ms = Some(now);
+        }
+        due
+    };
+    if should_log_hold {
+        let sym_label = locked
+            .active_symbol
+            .as_deref()
+            .unwrap_or(locked.leg_a.symbol.as_str());
+        runtime::log(
+            deps,
+            "info",
+            format!(
+                "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待平仓条件）",
+                locked.display_tag(),
+                sym_label,
+            ),
+        );
+    }
 }

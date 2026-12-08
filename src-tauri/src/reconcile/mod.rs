@@ -577,22 +577,7 @@ pub async fn reconcile_unresolved_for_adapter(
                     )
                     .await;
                 }
-                log_reconcile(
-                    bus,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                        bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                        record.symbol,
-                        merged.status.label_zh(),
-                        crate::core::util::fmt_num(merged.filled_quantity),
-                        crate::core::util::fmt_num(merged.quantity),
-                        crate::core::util::fmt_num(
-                            merged.average_fill_price.or(merged.price).unwrap_or(0.0)
-                        ),
-                        crate::core::util::short_id(&record.client_order_id),
-                    ),
-                );
+                log_order_outcome(bus, "[REST]", &merged);
             }
             Ok(_) => {}
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
