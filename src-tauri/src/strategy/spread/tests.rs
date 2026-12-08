@@ -443,7 +443,7 @@ async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
                     "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                        premium_open, premium_high, premium_low, premium_close, premium_mean,
                        premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-                     VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 30)",
+                     VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 30)",
                     rusqlite::params![pk, ts],
                 )
                 .unwrap();

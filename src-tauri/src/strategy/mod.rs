@@ -924,7 +924,7 @@ mod tests {
         // cases share one type).
         type ParamCase = (fn(&mut SpreadParams), &'static str);
         let cases: [ParamCase; 10] = [
-            (|p: &mut SpreadParams| p.upper_bps = 0.0, "upper 0"),
+            (|p: &mut SpreadParams| p.upper_bps = -1.0, "upper -1"),
             (|p: &mut SpreadParams| p.lower_bps = -1.0, "lower -1"),
             (|p: &mut SpreadParams| p.persist_sec = -1.0, "persist -1"),
             (|p: &mut SpreadParams| p.take_fraction = 0.0, "take 0"),
@@ -945,10 +945,12 @@ mod tests {
             mutate(&mut input.params);
             assert!(save_strategy(&db, &sync, input).is_err(), "{why}");
         }
-        // take_fraction == 1 and persist_sec == 0 are legal.
+        // take_fraction == 1, persist_sec == 0, and 0/0 bands (24h auto-calibrated) are legal.
         let mut ok = testkit::input();
         ok.params.take_fraction = 1.0;
         ok.params.persist_sec = 0.0;
+        ok.params.upper_bps = 0.0;
+        ok.params.lower_bps = 0.0;
         assert!(save_strategy(&db, &sync, ok).is_ok());
     }
 
