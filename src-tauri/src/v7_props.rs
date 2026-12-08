@@ -140,8 +140,13 @@ proptest! {
                     inst.leg_b = leg_b;
                 }
                 AutoEditOp::EditDiffEx => {
+                    let next_ex = if inst.leg_a.exchange_id == "lighter" {
+                        "hyperliquid"
+                    } else {
+                        "lighter"
+                    };
                     let mut leg_a = LegRef {
-                        exchange_id: "lighter".into(),
+                        exchange_id: next_ex.into(),
                         symbol: String::new(),
                         ..inst.leg_a.clone()
                     };
@@ -156,8 +161,13 @@ proptest! {
                     inst.leg_b = leg_b;
                 }
                 AutoEditOp::EditDiffAccount => {
+                    let next_acc = if inst.leg_a.account_id == "acc-a-2" {
+                        "acc-a"
+                    } else {
+                        "acc-a-2"
+                    };
                     let mut leg_a = LegRef {
-                        account_id: "acc-a-2".into(),
+                        account_id: next_acc.into(),
                         symbol: String::new(),
                         ..inst.leg_a.clone()
                     };
