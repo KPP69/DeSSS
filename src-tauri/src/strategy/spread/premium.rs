@@ -58,11 +58,12 @@ const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 
 /// Qualification constants (aligned with Reference Manual §2.2, completely decoupled
 /// from IOC slippage protection and tick-size penalties):
-/// - Both sides must have >= `AUTO_MIN_SIDE_BPS` (1.0 bps) net room after fees.
-/// - Round-trip `raw_upper + raw_lower` must be >= `AUTO_MIN_ROUND_TRIP_BPS` (8.0 bps).
-/// - Auto-filled execution bands use raw p90 directly (no offset).
-pub const AUTO_MIN_SIDE_BPS: f64 = 1.0;
-pub const AUTO_MIN_ROUND_TRIP_BPS: f64 = 8.0;
+/// - Both sides must have >= `AUTO_MIN_SIDE_BPS` (3.0 bps) net room after fees.
+/// - Round-trip `raw_upper + raw_lower` must be >= `AUTO_MIN_ROUND_TRIP_BPS` (16.0 bps).
+/// - Auto-filled execution bands apply a `-0.3 bps` offset floored at `min_side` (`(raw - 0.3).max(min_side)`).
+pub const AUTO_MIN_SIDE_BPS: f64 = 3.0;
+pub const AUTO_MIN_ROUND_TRIP_BPS: f64 = 16.0;
+pub const AUTO_BAND_OFFSET_BPS: f64 = 0.3;
 
 /// Rolling 24h statistical profile for one pair (computed from recorded
 /// `premium_minutes`, cached in O(1) per minute bucket).
@@ -73,12 +74,12 @@ pub struct RollingProfile {
     pub raw_upper_bps: f64,
     /// Raw measured p90 lower net room (after `fees_bps`, unclamped).
     pub raw_lower_bps: f64,
-    /// Auto-filled upper band (raw p90 `raw_upper_bps`, >= 0.1 bps).
+    /// Auto-filled upper band (`(raw_upper_bps - 0.3).max(min_side)` bps).
     pub upper_bps: f64,
-    /// Auto-filled lower band (raw p90 `raw_lower_bps`, >= 0.1 bps).
+    /// Auto-filled lower band (`(raw_lower_bps - 0.3).max(min_side)` bps).
     pub lower_bps: f64,
     /// Whether this pair passes the historical qualification gate:
-    /// `raw_upper >= 1.0 && raw_lower >= 1.0 && (raw_upper + raw_lower) >= 8.0`.
+    /// `raw_upper >= 3.0 && raw_lower >= 3.0 && (raw_upper + raw_lower) >= 16.0`.
     pub qualified: bool,
     /// Expected daily net bps (`rt_per_day * (raw_upper + raw_lower)`, `0.0` when `!qualified`).
     pub hist_daily_bps: f64,
@@ -97,9 +98,9 @@ struct MidlineRing {
     /// hot-path `rolling_midline` / `recent_minute_count` run in O(1) with
     /// zero heap allocation and zero sorting between minute rollovers.
     cached_summary: Option<(i64, i64, f64, usize)>,
-    /// Cached `(cutoff_minute, window_ms, fees_bps_bits, RollingProfile)` so
-    /// hot-path `rolling_profile` runs in O(1) between minute rollovers.
-    cached_profile: Option<(i64, i64, u64, RollingProfile)>,
+    /// Cached `(cutoff_minute, window_ms, fees_bits, min_side_bits, min_rt_bits, RollingProfile)`
+    /// so hot-path `rolling_profile_with_thresholds` runs in O(1) between minute rollovers.
+    cached_profile: Option<(i64, i64, u64, u64, u64, RollingProfile)>,
 }
 
 /// Global per-DB in-memory ring cache for `rolling_midline` / `recent_minute_count`.
@@ -600,19 +601,58 @@ pub fn rolling_profile(
     min_minutes: usize,
     fees_bps: f64,
 ) -> Option<RollingProfile> {
+    rolling_profile_with_thresholds(
+        db,
+        pair_key,
+        window_hours,
+        min_minutes,
+        fees_bps,
+        AUTO_MIN_SIDE_BPS,
+        AUTO_MIN_ROUND_TRIP_BPS,
+    )
+}
+
+/// Same as [`rolling_profile`], using per-strategy configurable qualification
+/// thresholds `(min_side_bps, min_round_trip_bps)`.
+pub fn rolling_profile_with_thresholds(
+    db: &DataEngine,
+    pair_key: &str,
+    window_hours: i64,
+    min_minutes: usize,
+    fees_bps: f64,
+    min_side_bps: f64,
+    min_round_trip_bps: f64,
+) -> Option<RollingProfile> {
     let now = now_ms();
     let window_ms = window_hours.max(1) * 3_600_000;
     let cutoff = now - window_ms;
     let cutoff_min = cutoff / 60_000;
     let fees = if fees_bps.is_finite() { fees_bps.max(0.0) } else { 0.0 };
+    let min_side = if min_side_bps.is_finite() && min_side_bps > 0.0 {
+        min_side_bps
+    } else {
+        AUTO_MIN_SIDE_BPS
+    };
+    let min_rt = if min_round_trip_bps.is_finite() && min_round_trip_bps > 0.0 {
+        min_round_trip_bps
+    } else {
+        AUTO_MIN_ROUND_TRIP_BPS
+    };
     let fees_bits = fees.to_bits();
+    let min_side_bits = min_side.to_bits();
+    let min_rt_bits = min_rt.to_bits();
     ensure_ring_hydrated(db, pair_key, window_ms, now)?;
     let key = (db.paths.db_path.clone(), pair_key.to_string());
 
     if let Ok(map) = midline_cache().read() {
         if let Some(ring) = map.get(&key) {
-            if let Some((c_min, c_win, c_fees, prof)) = ring.cached_profile {
-                if c_min == cutoff_min && c_win == window_ms && c_fees == fees_bits {
+            if let Some((c_min, c_win, c_fees, c_side, c_rt, prof)) = ring.cached_profile {
+                if c_min == cutoff_min
+                    && c_win == window_ms
+                    && c_fees == fees_bits
+                    && c_side == min_side_bits
+                    && c_rt == min_rt_bits
+                {
                     return if prof.valid_minutes >= min_minutes {
                         Some(prof)
                     } else {
@@ -644,11 +684,11 @@ pub fn rolling_profile(
             let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
             let raw_upper_bps = round_half(quantile(&sell_rooms, 0.9));
             let raw_lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let upper_bps = raw_upper_bps.max(0.1);
-            let lower_bps = raw_lower_bps.max(0.1);
-            let qualified = raw_upper_bps >= AUTO_MIN_SIDE_BPS
-                && raw_lower_bps >= AUTO_MIN_SIDE_BPS
-                && (raw_upper_bps + raw_lower_bps) >= AUTO_MIN_ROUND_TRIP_BPS;
+            let upper_bps = (raw_upper_bps - AUTO_BAND_OFFSET_BPS).max(min_side);
+            let lower_bps = (raw_lower_bps - AUTO_BAND_OFFSET_BPS).max(min_side);
+            let qualified = raw_upper_bps >= min_side
+                && raw_lower_bps >= min_side
+                && (raw_upper_bps + raw_lower_bps) >= min_rt;
             let (triggers_per_day, hist_daily_bps) = if qualified {
                 let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
                 let mut sell_hits = 0usize;
@@ -683,7 +723,7 @@ pub fn rolling_profile(
                 triggers_per_day,
                 valid_minutes,
             };
-            ring.cached_profile = Some((cutoff_min, window_ms, fees_bits, prof));
+            ring.cached_profile = Some((cutoff_min, window_ms, fees_bits, min_side_bits, min_rt_bits, prof));
             return if valid_minutes >= min_minutes {
                 Some(prof)
             } else {
@@ -946,8 +986,8 @@ mod tests {
         let conn = db.lock();
         for i in 0..40 {
             let ts = now - (40 - i) * 60_000;
-            // 36 calm minutes (edge ~4 bps) + 4 spiky minutes (edge ~16 bps)
-            let edge = if i >= 36 { 16.0 } else { 4.0 };
+            // 36 calm minutes (edge ~8 bps) + 4 spiky minutes (edge ~24 bps)
+            let edge = if i >= 36 { 24.0 } else { 8.0 };
             conn.execute(
                 "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                    premium_open, premium_high, premium_low, premium_close, premium_mean,
@@ -960,16 +1000,16 @@ mod tests {
         drop(conn);
         let prof = rolling_profile(&db, pk, 24, 30, 0.0).expect("40 mins >= 30");
         assert!((prof.midline_bps - 1.0).abs() < 1e-6);
-        // With fees=0: raw_upper=4.0, raw_lower=4.0 => sum=8.0 >= 8.0 & both >= 1.0 => qualified!
-        // Auto-filled bands use raw p90 directly (no -0.3 offset).
+        // With fees=0: raw_upper=8.0, raw_lower=8.0 => sum=16.0 >= 16.0 & both >= 3.0 => qualified!
+        // Auto-filled bands subtract 0.3 bps from raw p90 on each side.
         assert!(prof.qualified);
-        assert!((prof.upper_bps - prof.raw_upper_bps).abs() < 1e-6);
-        assert!((prof.lower_bps - prof.raw_lower_bps).abs() < 1e-6);
+        assert!((prof.upper_bps - (prof.raw_upper_bps - AUTO_BAND_OFFSET_BPS)).abs() < 1e-6);
+        assert!((prof.lower_bps - (prof.raw_lower_bps - AUTO_BAND_OFFSET_BPS)).abs() < 1e-6);
         assert!(prof.triggers_per_day > 0.0);
         assert!(prof.hist_daily_bps > 0.0);
         assert_eq!(prof.valid_minutes, 40);
 
-        // With fees=1.0: raw_upper=3.0, raw_lower=3.0 => sum=6.0 < 8.0 => disqualified!
+        // With fees=1.0: raw_upper=7.0, raw_lower=7.0 => sum=14.0 < 16.0 => disqualified!
         let prof_narrow = rolling_profile(&db, pk, 24, 30, 1.0).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
         assert_eq!(prof_narrow.hist_daily_bps, 0.0);
@@ -1027,22 +1067,31 @@ mod tests {
         let conn = db.lock();
         for i in 0..35 {
             let ts = now - (35 - i) * 60_000;
-            // sell_room = 14 bps, buy_room = -2 bps => sum = 12 >= 8, but lower < 1.0 => unqualified!
+            // sell_room = 16 bps, buy_room = 2 bps => sum = 18 >= 16, but lower = 2.0 < 3.0 => unqualified!
             conn.execute(
                 "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                    premium_open, premium_high, premium_low, premium_close, premium_mean,
                    premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 0.0, 30)",
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 18.0, 4.0, 30)",
                 rusqlite::params![pk, ts],
             )
             .unwrap();
         }
         drop(conn);
         let prof = rolling_profile(&db, pk, 24, 30, 2.0).expect("35 mins >= 30");
-        assert!((prof.raw_upper_bps - 14.0).abs() < 1e-6);
-        assert!((prof.raw_lower_bps - (-2.0)).abs() < 1e-6);
-        assert!(!prof.qualified, "one-sided negative lower band must not qualify");
+        assert!((prof.raw_upper_bps - 16.0).abs() < 1e-6);
+        assert!((prof.raw_lower_bps - 2.0).abs() < 1e-6);
+        assert!(!prof.qualified, "one-sided lower band < 3.0 bps must not qualify");
         assert_eq!(prof.hist_daily_bps, 0.0);
+
+        // Relaxing per-strategy thresholds to (2.0, 16.0) makes the same pair qualify without stale cache hit,
+        // and lower_bps = (2.0 - 0.3).max(2.0) = 2.0 (floored at min_side).
+        let prof_relaxed = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 2.0, 16.0)
+            .expect("35 mins >= 30");
+        assert!(prof_relaxed.qualified, "custom min_side=2.0 must qualify");
+        assert!((prof_relaxed.upper_bps - 15.7).abs() < 1e-6);
+        assert!((prof_relaxed.lower_bps - 2.0).abs() < 1e-6);
+        assert!(prof_relaxed.hist_daily_bps > 0.0);
         let _ = std::fs::remove_dir_all(root);
     }
 }

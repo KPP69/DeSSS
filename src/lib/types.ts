@@ -249,6 +249,10 @@ export type SpreadParams = {
   maxPriceDiffBps?: number;
   /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
   autoPoolSize?: number;
+  /** Auto-mode minimum round-trip net space in bps (default 16; 0 falls back to 16). */
+  autoMinRoundTripBps?: number;
+  /** Auto-mode minimum per-side net space in bps (default 3; 0 falls back to 3). */
+  autoMinSideBps?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -286,11 +290,13 @@ export const DEFAULT_PARAMS: SpreadParams = {
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 10,
   inventoryFloorFrac: 0.5,
-  legSlippageBps: 10,
-  hedgeSlippageBps: 10,
+  legSlippageBps: 20,
+  hedgeSlippageBps: 20,
   cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
+  autoMinRoundTripBps: 16,
+  autoMinSideBps: 3,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

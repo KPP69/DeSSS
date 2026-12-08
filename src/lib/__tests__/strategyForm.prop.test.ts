@@ -50,7 +50,9 @@ describe("Stage 1 strategy form property tests (P10)", () => {
     expect(DEFAULT_PARAMS.autoPoolSize).toBe(200);
     expect(DEFAULT_PARAMS.upperBps).toBe(10);
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
-    expect(DEFAULT_PARAMS.legSlippageBps).toBe(10);
-    expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(10);
+    expect(DEFAULT_PARAMS.legSlippageBps).toBe(20);
+    expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
+    expect(DEFAULT_PARAMS.autoMinRoundTripBps).toBe(16);
+    expect(DEFAULT_PARAMS.autoMinSideBps).toBe(3);
   });
 });

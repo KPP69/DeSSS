@@ -370,6 +370,8 @@ pub fn params() -> SpreadParams {
         cooldown_sec: 0.0,
         max_price_diff_bps: crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS,
         auto_pool_size: 20,
+        auto_min_round_trip_bps: super::spread::premium::AUTO_MIN_ROUND_TRIP_BPS,
+        auto_min_side_bps: super::spread::premium::AUTO_MIN_SIDE_BPS,
         min_open_net_bps: 0.0,
     }
 }

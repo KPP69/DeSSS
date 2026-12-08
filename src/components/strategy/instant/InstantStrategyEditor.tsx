@@ -19,6 +19,7 @@ import {
  */
 export default function InstantStrategyEditor({
   instance,
+  instances = [],
   onSaved,
   onCancel,
   tradable,
@@ -64,8 +65,24 @@ export default function InstantStrategyEditor({
     [rankedSymbols],
   );
 
-  const accountsA = accounts.filter((a) => a.exchangeId === draft.exA);
-  const accountsB = accounts.filter((a) => a.exchangeId === draft.exB);
+  const usedAccountIds = useMemo(() => {
+    const used = new Set<string>();
+    for (const s of instances) {
+      if (s.id === editingId) continue;
+      if (s.legA.accountId) used.add(s.legA.accountId);
+      if (s.legB.accountId) used.add(s.legB.accountId);
+    }
+    return used;
+  }, [instances, editingId]);
+
+  const allAccountsA = accounts.filter((a) => a.exchangeId === draft.exA);
+  const allAccountsB = accounts.filter((a) => a.exchangeId === draft.exB);
+  const accountsA = allAccountsA.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accB) || a.id === draft.accA,
+  );
+  const accountsB = allAccountsB.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accA) || a.id === draft.accB,
+  );
   const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
   const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
   const availA = draft.accA ? live[draft.accA]?.availableUsd : undefined;
@@ -157,7 +174,13 @@ export default function InstantStrategyEditor({
                 options={accountsA.map((a) => ({ value: a.id, label: a.label }))}
                 value={draft.accA}
                 onChange={(v) => patchDraft({ accA: v })}
-                placeholder={accountsA.length === 0 ? "暂无账户" : "请选择账户"}
+                placeholder={
+                  allAccountsA.length === 0
+                    ? "暂无账户"
+                    : accountsA.length === 0
+                      ? "无可用账户"
+                      : "请选择账户"
+                }
               />
               {fieldErrors.legA && <p className="text-xs text-ds-down mt-1">{fieldErrors.legA}</p>}
             </div>
@@ -178,7 +201,13 @@ export default function InstantStrategyEditor({
                 options={accountsB.map((a) => ({ value: a.id, label: a.label }))}
                 value={draft.accB}
                 onChange={(v) => patchDraft({ accB: v })}
-                placeholder={accountsB.length === 0 ? "暂无账户" : "请选择账户"}
+                placeholder={
+                  allAccountsB.length === 0
+                    ? "暂无账户"
+                    : accountsB.length === 0
+                      ? "无可用账户"
+                      : "请选择账户"
+                }
               />
               {fieldErrors.legB && <p className="text-xs text-ds-down mt-1">{fieldErrors.legB}</p>}
             </div>

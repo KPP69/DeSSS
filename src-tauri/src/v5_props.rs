@@ -21,7 +21,7 @@ use crate::strategy::pool::{
 };
 use crate::strategy::round_tracker::{fmt_num, record_round_close, record_round_open};
 use crate::strategy::runtime::RunnerDeps;
-use crate::strategy::{check_strategy_symbol_conflict, LegRef, StrategyInstance};
+use crate::strategy::{check_strategy_account_conflict, LegRef, StrategyInstance};
 use crate::venues::hyperliquid::rest::{merge_perp, merge_spot, SpotBalance};
 use crate::venues::hyperliquid::Snapshot;
 
@@ -257,15 +257,14 @@ proptest! {
         prop_assert!((pure_spot.equity_usd - spot_total).abs() < 1e-6);
     }
 
-    /// I4a: `check_strategy_symbol_conflict` blocks any overlapping `(account_id, symbol)`
-    /// across enabled strategies, while ignoring disabled strategies, self, and
-    /// inactive auto strategies.
+    /// I4a: `check_strategy_account_conflict` enforces strict 1-account-1-strategy
+    /// exclusivity across all modes, enabled states, and symbols, while ignoring self.
     #[test]
-    fn p_i4_symbol_conflict_detection(
+    fn p_i4_account_conflict_detection(
         other_enabled in any::<bool>(),
         target_enabled in any::<bool>(),
         other_auto in any::<bool>(),
-        other_has_active in any::<bool>(),
+        target_auto in any::<bool>(),
         share_leg_a in any::<bool>(),
         share_leg_b in any::<bool>(),
     ) {
@@ -275,15 +274,15 @@ proptest! {
             "s-other",
             if other_auto { "auto" } else { "manual" },
             other_enabled,
-            if other_auto && other_has_active { Some("BTC") } else { None },
+            None,
             other_acc_a,
-            "BTC",
+            "ETH",
             other_acc_b,
-            "io:BTC",
+            "io:ETH",
         );
         let target = mk_inst(
             "s-target",
-            "manual",
+            if target_auto { "auto" } else { "manual" },
             target_enabled,
             None,
             "acc-1",
@@ -292,9 +291,8 @@ proptest! {
             "io:BTC",
         );
 
-        let res = check_strategy_symbol_conflict(&[other.clone(), target.clone()], &target);
-        let other_active = other_enabled && (!other_auto || other_has_active);
-        let should_conflict = target_enabled && other_active && (share_leg_a || share_leg_b);
+        let res = check_strategy_account_conflict(&[other.clone(), target.clone()], &target);
+        let should_conflict = share_leg_a || share_leg_b;
         prop_assert_eq!(res.is_err(), should_conflict);
     }
 

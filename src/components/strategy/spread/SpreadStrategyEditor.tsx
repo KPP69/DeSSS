@@ -19,6 +19,7 @@ import {
  */
 export default function SpreadStrategyEditor({
   instance,
+  instances = [],
   onSaved,
   onCancel,
   onAnalyze,
@@ -66,8 +67,24 @@ export default function SpreadStrategyEditor({
     [rankedSymbols],
   );
 
-  const accountsA = accounts.filter((a) => a.exchangeId === draft.exA);
-  const accountsB = accounts.filter((a) => a.exchangeId === draft.exB);
+  const usedAccountIds = useMemo(() => {
+    const used = new Set<string>();
+    for (const s of instances) {
+      if (s.id === editingId) continue;
+      if (s.legA.accountId) used.add(s.legA.accountId);
+      if (s.legB.accountId) used.add(s.legB.accountId);
+    }
+    return used;
+  }, [instances, editingId]);
+
+  const allAccountsA = accounts.filter((a) => a.exchangeId === draft.exA);
+  const allAccountsB = accounts.filter((a) => a.exchangeId === draft.exB);
+  const accountsA = allAccountsA.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accB) || a.id === draft.accA,
+  );
+  const accountsB = allAccountsB.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accA) || a.id === draft.accB,
+  );
   const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
   const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
   const availA = draft.accA ? live[draft.accA]?.availableUsd : undefined;
@@ -159,7 +176,13 @@ export default function SpreadStrategyEditor({
                 options={accountsA.map((a) => ({ value: a.id, label: a.label }))}
                 value={draft.accA}
                 onChange={(v) => patchDraft({ accA: v })}
-                placeholder={accountsA.length === 0 ? "暂无账户" : "请选择账户"}
+                placeholder={
+                  allAccountsA.length === 0
+                    ? "暂无账户"
+                    : accountsA.length === 0
+                      ? "无可用账户"
+                      : "请选择账户"
+                }
               />
               {fieldErrors.legA && <p className="text-xs text-ds-down mt-1">{fieldErrors.legA}</p>}
             </div>
@@ -180,7 +203,13 @@ export default function SpreadStrategyEditor({
                 options={accountsB.map((a) => ({ value: a.id, label: a.label }))}
                 value={draft.accB}
                 onChange={(v) => patchDraft({ accB: v })}
-                placeholder={accountsB.length === 0 ? "暂无账户" : "请选择账户"}
+                placeholder={
+                  allAccountsB.length === 0
+                    ? "暂无账户"
+                    : accountsB.length === 0
+                      ? "无可用账户"
+                      : "请选择账户"
+                }
               />
               {fieldErrors.legB && <p className="text-xs text-ds-down mt-1">{fieldErrors.legB}</p>}
             </div>
@@ -306,63 +335,30 @@ export default function SpreadStrategyEditor({
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-x-2.5 gap-y-2">
-            {draft.mode === "auto" ? (
-              <ReadonlyBadgeField
-                label="上轨"
-                unit="bps"
-                hint="价差高于中线加此值时卖 A 买 B"
-                badge="24h p90"
-                tone="info"
-              />
-            ) : (
-              <EditorField
-                label="上轨"
-                unit="bps"
-                hint="价差高于中线加此值时卖 A 买 B"
-                value={draft.params.upperBps}
-                onChange={(v) => setParam("upperBps", v)}
-                placeholder="默认 10"
-                error={fieldErrors.upperBps}
-              />
-            )}
-            {draft.mode === "auto" ? (
-              <ReadonlyBadgeField
-                label="下轨"
-                unit="bps"
-                hint="价差低于中线减此值时买 A 卖 B"
-                badge="24h p90"
-                tone="info"
-              />
-            ) : (
-              <EditorField
-                label="下轨"
-                unit="bps"
-                hint="价差低于中线减此值时买 A 卖 B"
-                value={draft.params.lowerBps}
-                onChange={(v) => setParam("lowerBps", v)}
-                placeholder="默认 10"
-                error={fieldErrors.lowerBps}
-              />
-            )}
-            {draft.mode === "auto" ? (
-              <ReadonlyBadgeField
-                label="中线"
-                unit="bps"
-                hint="价差回归到此基准附近触发平仓"
-                badge="24h 滚动中值"
-                tone="info"
-              />
-            ) : (
-              <EditorField
-                label="中线"
-                unit="bps"
-                hint="价差回归到此基准附近触发平仓"
-                value={draft.params.midlineBps}
-                onChange={(v) => setParam("midlineBps", v)}
-                placeholder="默认 0"
-                error={fieldErrors.midlineBps}
-              />
-            )}
+            <EditorField
+              label="来回门槛"
+              unit="bps"
+              hint="筛选标的的来回总净空间下限"
+              value={draft.params.autoMinRoundTripBps ?? ""}
+              onChange={(v) => setParam("autoMinRoundTripBps", v)}
+              placeholder="默认 16"
+              error={fieldErrors.autoMinRoundTripBps}
+            />
+            <EditorField
+              label="单轨门槛"
+              unit="bps"
+              hint="筛选标的的双边单程净空间下限"
+              value={draft.params.autoMinSideBps ?? ""}
+              onChange={(v) => setParam("autoMinSideBps", v)}
+              placeholder="默认 3"
+              error={fieldErrors.autoMinSideBps}
+            />
+            <ReadonlyBadgeField
+              label="轨线与中线"
+              hint="按近 24h 价差自动标定，上下轨各减 0.3"
+              badge="24h 自动标定"
+              tone="info"
+            />
             <EditorField
               label="持续秒数"
               unit="秒"
@@ -378,7 +374,7 @@ export default function SpreadStrategyEditor({
               hint="双腿 IOC 限价下单允许的最大滑点"
               value={draft.params.legSlippageBps ?? ""}
               onChange={(v) => setParam("legSlippageBps", v)}
-              placeholder="默认 10"
+              placeholder="默认 20"
               error={fieldErrors.legSlippageBps}
             />
             <EditorField
@@ -387,7 +383,7 @@ export default function SpreadStrategyEditor({
               hint="单腿成交后敞口补平的起始滑点"
               value={draft.params.hedgeSlippageBps ?? ""}
               onChange={(v) => setParam("hedgeSlippageBps", v)}
-              placeholder="默认 10"
+              placeholder="默认 20"
               error={fieldErrors.hedgeSlippageBps}
             />
             <EditorField

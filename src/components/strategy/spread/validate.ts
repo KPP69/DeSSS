@@ -76,17 +76,24 @@ export function validateSpreadForm(
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
     inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
-    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 10,
-    hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 10,
+    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 20,
+    hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
     autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
+    autoMinRoundTripBps: DEFAULT_PARAMS.autoMinRoundTripBps ?? 16,
+    autoMinSideBps: DEFAULT_PARAMS.autoMinSideBps ?? 3,
   };
 
   const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalDefaults) as Record<
     keyof SpreadParams,
     number
   >;
+  // Strategy 1 (both manual & auto) calibrates midline and upper/lower bands
+  // automatically from 24h history gated by `autoMinRoundTripBps`/`autoMinSideBps`.
+  parsed.midlineBps = 0;
+  parsed.upperBps = 0;
+  parsed.lowerBps = 0;
   if (isAuto) {
     parsed.leverageA = 0;
     parsed.leverageB = 0;
@@ -116,17 +123,23 @@ export function validateSpreadForm(
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
   }
-  if (!isAuto && parsed.upperBps !== undefined && parsed.upperBps <= 0) {
-    errors.upperBps = "上轨必须大于 0。";
+  if (parsed.upperBps !== undefined && parsed.upperBps < 0) {
+    errors.upperBps = "上轨不能为负数。";
   }
-  if (!isAuto && parsed.lowerBps !== undefined && parsed.lowerBps <= 0) {
-    errors.lowerBps = "下轨必须大于 0。";
+  if (parsed.lowerBps !== undefined && parsed.lowerBps < 0) {
+    errors.lowerBps = "下轨不能为负数。";
   }
   if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
     errors.legSlippageBps = "滑点保护不能为负数。";
   }
   if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps < 0) {
     errors.hedgeSlippageBps = "补平滑点不能为负数。";
+  }
+  if (parsed.autoMinRoundTripBps !== undefined && parsed.autoMinRoundTripBps < 0) {
+    errors.autoMinRoundTripBps = "来回门槛不能为负数。";
+  }
+  if (parsed.autoMinSideBps !== undefined && parsed.autoMinSideBps < 0) {
+    errors.autoMinSideBps = "单轨门槛不能为负数。";
   }
   if (
     parsed.takeFraction !== undefined &&

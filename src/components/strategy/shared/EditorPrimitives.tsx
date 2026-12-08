@@ -12,6 +12,7 @@ import type {
 
 export type StrategyEditorProps = {
   instance: StrategyView | null;
+  instances?: StrategyView[];
   onSaved: () => void;
   onCancel: () => void;
   onAnalyze?: (v: StrategyView) => void;

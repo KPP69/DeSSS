@@ -129,9 +129,9 @@ export default function StrategyList({
           const ruleText =
             v.kind === "spread_instant" && v.instantParams
               ? `门槛 ${v.instantParams.enterBps} bps`
-              : isAuto
-                ? "自动 24h 中线 / p90"
-                : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`;
+              : !isAuto && (v.params.upperBps > 0 || v.params.lowerBps > 0)
+                ? `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`
+                : `来回 ≥ ${v.params.autoMinRoundTripBps || 16} / 单轨 ≥ ${v.params.autoMinSideBps || 3} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dimCls = v.enabled ? "" : "opacity-60";

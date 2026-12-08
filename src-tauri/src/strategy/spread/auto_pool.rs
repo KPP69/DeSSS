@@ -92,7 +92,15 @@ fn sync_auto_spread_pool_and_sample(
             let mins = premium::recent_minute_count(&deps.db, &pk, 24);
             progress_map.insert(cand.base_symbol.clone(), mins);
             if mins >= 30 {
-                if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+                if let Some(prof) = premium::rolling_profile_with_thresholds(
+                    &deps.db,
+                    &pk,
+                    24,
+                    30,
+                    fees_bps,
+                    inst.params.effective_auto_min_side_bps(),
+                    inst.params.effective_auto_min_round_trip_bps(),
+                ) {
                     quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
                 }
             }
@@ -180,6 +188,133 @@ pub(crate) fn resolve_auto(
     now: i64,
 ) -> Option<ResolvedSpreadAuto> {
     if inst.mode != "auto" {
+        // Ensure both manual legs are pinned on public WS streams BEFORE
+        // sampling or returning early during warmup/threshold gating;
+        // otherwise `engine::check_ready` would never run to pin them!
+        if !inst.leg_a.symbol.is_empty() && !inst.leg_b.symbol.is_empty() {
+            let owner = format!("strategy:{}", inst.id);
+            let mut missing = Vec::new();
+            for leg in [&inst.leg_a, &inst.leg_b] {
+                let key = (leg.exchange_id.clone(), leg.symbol.clone());
+                if !deps.exec.streams.is_wanted(&key) {
+                    missing.push(key);
+                }
+            }
+            if !missing.is_empty() {
+                deps.exec.streams.ensure_wanted_for(&owner, missing);
+            }
+            if let (Some(ba), Some(bb)) = (
+                find_book(&deps.exec, &inst.leg_a),
+                find_book(&deps.exec, &inst.leg_b),
+            ) {
+                if guard::book_is_fresh(&deps.exec, &inst.leg_a, &ba, now)
+                    && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
+                {
+                    let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
+                    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+                }
+            }
+        }
+        // Unified auto-calibrated manual mode (`upper_bps == 0 || lower_bps == 0`):
+        // calibrate midline & p90 - 0.3 bands from 24h history and gate flat entries
+        // by per-strategy `auto_min_side_bps` / `auto_min_round_trip_bps`.
+        if inst.params.upper_bps <= 0.0 || inst.params.lower_bps <= 0.0 {
+            let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+            let min_side_bps = inst.params.effective_auto_min_side_bps();
+            let min_rt_bps = inst.params.effective_auto_min_round_trip_bps();
+            let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
+            let prof_opt = premium::rolling_profile_with_thresholds(
+                &deps.db,
+                &pk,
+                24,
+                30,
+                fees_bps,
+                min_side_bps,
+                min_rt_bps,
+            );
+            let holding = match (
+                live_of(&deps.exec, &inst.leg_a.account_id),
+                live_of(&deps.exec, &inst.leg_b.account_id),
+            ) {
+                (Some(la), Some(lb)) => {
+                    let step_a = spec_for(&deps.exec, &inst.leg_a)
+                        .map(|s| s.step_size)
+                        .unwrap_or(0.0);
+                    let step_b = spec_for(&deps.exec, &inst.leg_b)
+                        .map(|s| s.step_size)
+                        .unwrap_or(0.0);
+                    !is_flat(net_qty(&la, &inst.leg_a.symbol), step_a)
+                        || !is_flat(net_qty(&lb, &inst.leg_b.symbol), step_b)
+                }
+                _ => false,
+            };
+            if holding {
+                let mut out = inst.clone();
+                if let Some(prof) = prof_opt {
+                    out.params.midline_bps = prof.midline_bps;
+                    out.params.upper_bps = prof.upper_bps;
+                    out.params.lower_bps = prof.lower_bps;
+                    out.params.min_open_net_bps = 0.0;
+                } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
+                    out.params.midline_bps = mid;
+                    out.params.upper_bps = out.params.upper_bps.max(min_side_bps);
+                    out.params.lower_bps = out.params.lower_bps.max(min_side_bps);
+                    out.params.min_open_net_bps = 0.0;
+                } else {
+                    out.params.upper_bps = out.params.upper_bps.max(min_side_bps);
+                    out.params.lower_bps = out.params.lower_bps.max(min_side_bps);
+                }
+                set_status_phase(deps, &inst.id, "holding");
+                set_status_note(
+                    deps,
+                    &inst.id,
+                    Some(format!("持仓监控：中 {:.1} bps", out.params.midline_bps)),
+                );
+                return Some(ResolvedSpreadAuto {
+                    inst: out,
+                    precomputed: None,
+                });
+            }
+            let Some(prof) = prof_opt else {
+                let mins = premium::recent_minute_count(&deps.db, &pk, 24);
+                set_status_phase(deps, &inst.id, "recording");
+                set_status_note(deps, &inst.id, Some(format!("预热 {mins}/30m")));
+                skip(deps, inst, &format!("预热 {mins}/30m"));
+                return None;
+            };
+            if !prof.qualified {
+                set_status_phase(deps, &inst.id, "monitoring");
+                set_status_note(deps, &inst.id, Some("未达门槛".to_string()));
+                skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "未达门槛（测得 上 {:.1}/下 {:.1}，要求单轨 ≥ {:.1} / 来回 ≥ {:.1} bps）",
+                        prof.raw_upper_bps, prof.raw_lower_bps, min_side_bps, min_rt_bps
+                    ),
+                );
+                return None;
+            }
+            let mut out = inst.clone();
+            out.params.midline_bps = prof.midline_bps;
+            out.params.upper_bps = prof.upper_bps;
+            out.params.lower_bps = prof.lower_bps;
+            out.params.min_open_net_bps = 0.0;
+            set_status_phase(deps, &inst.id, "monitoring");
+            set_status_note(
+                deps,
+                &inst.id,
+                Some(format!(
+                    "轨 {:.1}/+{:.1}/-{:.1}",
+                    prof.midline_bps, prof.upper_bps, prof.lower_bps
+                )),
+            );
+            return Some(ResolvedSpreadAuto {
+                inst: out,
+                precomputed: None,
+            });
+        }
         return Some(ResolvedSpreadAuto {
             inst: inst.clone(),
             precomputed: None,
@@ -230,7 +365,15 @@ pub(crate) fn resolve_auto(
                 now,
             );
             let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-            if let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) {
+            if let Some(prof) = premium::rolling_profile_with_thresholds(
+                &deps.db,
+                &pk,
+                24,
+                30,
+                fees_bps,
+                locked.params.effective_auto_min_side_bps(),
+                locked.params.effective_auto_min_round_trip_bps(),
+            ) {
                 locked.params.midline_bps = prof.midline_bps;
                 locked.params.upper_bps = prof.upper_bps;
                 locked.params.lower_bps = prof.lower_bps;
@@ -328,7 +471,15 @@ pub(crate) fn resolve_auto(
                 "{}|{}|{}|{}",
                 inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
             );
-            let prof = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps);
+            let prof = premium::rolling_profile_with_thresholds(
+                &deps.db,
+                &pk,
+                24,
+                30,
+                fees_bps,
+                inst.params.effective_auto_min_side_bps(),
+                inst.params.effective_auto_min_round_trip_bps(),
+            );
             let locked = apply_candidate(inst, existing, prof);
             let _ = update_active_symbol(
                 &deps.db,
@@ -467,7 +618,15 @@ pub(crate) fn resolve_auto(
             symbol: cand.symbol_b.clone(),
         };
         let pk = premium::pair_key(&la, &lb);
-        let Some(prof) = premium::rolling_profile(&deps.db, &pk, 24, 30, fees_bps) else {
+        let Some(prof) = premium::rolling_profile_with_thresholds(
+            &deps.db,
+            &pk,
+            24,
+            30,
+            fees_bps,
+            inst.params.effective_auto_min_side_bps(),
+            inst.params.effective_auto_min_round_trip_bps(),
+        ) else {
             continue;
         };
         ready_count += 1;
