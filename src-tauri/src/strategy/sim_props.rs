@@ -15,10 +15,10 @@ use crate::core::symbol::normalize_base_symbol;
 use crate::core::types::{OrderBook, PriceLevel};
 use crate::core::util::now_ms;
 use crate::market::catalog::MarketCatalog;
-use crate::market::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
+use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 
 use super::instant::{self, InstantParams};
-use super::premium;
+use super::spread::premium;
 use super::rescue::{aggressive_rescue_price, RESCUE_SLIPPAGE_LADDER_BPS};
 use super::spread::{self, BookSnapshot, MarketSpec, SpreadState};
 use super::testkit;

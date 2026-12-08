@@ -234,12 +234,142 @@ async fn record_fill_delta_and_wake(
 
 /// Reconcile a single order against the exchange, recording real or synthetic
 /// fills, applying deduped position delta, and waking post-grace REST sync.
+/// Unified closed-loop order outcome log for all 6 venues (sync, WS-confirmed,
+/// short-poll-confirmed, or background-reconciled). Uses `Decimal` normalization
+/// so fill quantities and prices never show IEEE 754 float tails.
+pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInfo) {
+    let tag = bus.account_tag_with_exchange(&info.account_id, &info.exchange_id);
+    let side = if info.side == "buy" { "买入" } else { "卖出" };
+    let order_key = if !info.order_id.is_empty() {
+        info.order_id.as_str()
+    } else {
+        info.client_order_id.as_str()
+    };
+    let sid = crate::core::util::short_id(order_key);
+    let fmt_dec = |v: f64| crate::core::precision::to_decimal(v).normalize();
+    let px = info.average_fill_price.or(info.price).unwrap_or(0.0);
+    match info.status {
+        OrderStatus::Filled => {
+            let filled = if info.filled_quantity > 0.0 {
+                info.filled_quantity
+            } else {
+                info.quantity
+            };
+            log_reconcile(
+                bus,
+                "info",
+                format!(
+                    "{transport} {tag} {} [已成交] {side} {} @ {}（{sid}）",
+                    info.symbol,
+                    fmt_dec(filled),
+                    fmt_dec(px),
+                ),
+            );
+        }
+        OrderStatus::Canceled | OrderStatus::Expired if info.filled_quantity > 0.0 => {
+            log_reconcile(
+                bus,
+                "info",
+                format!(
+                    "{transport} {tag} {} [部分成交已撤余量] {side} {}/{} @ {}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.filled_quantity),
+                    fmt_dec(info.quantity),
+                    fmt_dec(px),
+                ),
+            );
+        }
+        OrderStatus::Canceled | OrderStatus::Expired => {
+            log_reconcile(
+                bus,
+                "info",
+                format!(
+                    "{transport} {tag} {} [未成交已撤] {side} {}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.quantity),
+                ),
+            );
+        }
+        OrderStatus::PartiallyFilled => {
+            log_reconcile(
+                bus,
+                "info",
+                format!(
+                    "{transport} {tag} {} [部分成交] {side} {}/{} @ {}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.filled_quantity),
+                    fmt_dec(info.quantity),
+                    fmt_dec(px),
+                ),
+            );
+        }
+        OrderStatus::Open => {
+            log_reconcile(
+                bus,
+                "info",
+                format!(
+                    "{transport} {tag} {} [已挂单] {side} {} @ {}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.quantity),
+                    fmt_dec(px),
+                ),
+            );
+        }
+        OrderStatus::Rejected => {
+            let reason = info.error.as_deref().unwrap_or("交易所拒单");
+            log_reconcile(
+                bus,
+                "warn",
+                format!(
+                    "{transport} {tag} {} [被拒] {side} {}：{reason}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.quantity),
+                ),
+            );
+        }
+        OrderStatus::Failed => {
+            let reason = info.error.as_deref().unwrap_or("委托失败");
+            log_reconcile(
+                bus,
+                "warn",
+                format!(
+                    "{transport} {tag} {} [失败] {side} {}：{reason}（{sid}）",
+                    info.symbol,
+                    fmt_dec(info.quantity),
+                ),
+            );
+        }
+        OrderStatus::Submitted | OrderStatus::Unresolved | OrderStatus::Pending => {
+            log_reconcile(
+                bus,
+                "warn",
+                format!(
+                    "{transport} {tag} {} [待对账] {side} {}（{sid}，已交后台持续核对）",
+                    info.symbol,
+                    fmt_dec(info.quantity),
+                ),
+            );
+        }
+    }
+}
+
 pub async fn reconcile_order(
     adapter: &dyn ExchangeAdapter,
     orders: &OrderStore,
     sync: Option<&SyncManager>,
     bus: &EventBus,
     info: &OrderInfo,
+) -> OrderInfo {
+    reconcile_order_inner(adapter, orders, sync, bus, info, true).await
+}
+
+async fn reconcile_order_inner(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+    emit_log: bool,
 ) -> OrderInfo {
     let prev_filled = orders
         .get(&info.client_order_id)
@@ -253,36 +383,11 @@ pub async fn reconcile_order(
             if delta > 0.0 {
                 record_fill_delta_and_wake(adapter, orders, sync, bus, info, &merged, query_at)
                     .await;
-                log_reconcile(
-                    bus,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                        bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                        info.symbol,
-                        merged.status.label_zh(),
-                        crate::core::util::fmt_num(merged.filled_quantity),
-                        crate::core::util::fmt_num(merged.quantity),
-                        crate::core::util::fmt_num(
-                            merged.average_fill_price.or(merged.price).unwrap_or(0.0)
-                        ),
-                        crate::core::util::short_id(&info.client_order_id),
-                    ),
-                );
-            } else if merged.status.is_terminal() && merged.status != info.status {
-                log_reconcile(
-                    bus,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{}（{}）",
-                        bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                        info.symbol,
-                        merged.status.label_zh(),
-                        crate::core::util::fmt_num(merged.filled_quantity),
-                        crate::core::util::fmt_num(merged.quantity),
-                        crate::core::util::short_id(&info.client_order_id),
-                    ),
-                );
+                if emit_log {
+                    log_order_outcome(bus, "[REST]", &merged);
+                }
+            } else if emit_log && merged.status.is_terminal() && merged.status != info.status {
+                log_order_outcome(bus, "[REST]", &merged);
             }
             merged
         }
@@ -354,6 +459,7 @@ pub async fn confirm_order_after_submit(
             latest = cur;
             if is_settled(&latest.status) {
                 adapter.wake_sync();
+                log_order_outcome(bus, "[私有 WS]", &latest);
                 return latest;
             }
         }
@@ -367,6 +473,7 @@ pub async fn confirm_order_after_submit(
             latest = cur;
             if is_settled(&latest.status) {
                 adapter.wake_sync();
+                log_order_outcome(bus, "[私有 WS]", &latest);
                 return latest;
             }
         }
@@ -375,13 +482,15 @@ pub async fn confirm_order_after_submit(
             continue;
         }
 
-        latest = reconcile_order(adapter, orders, sync, bus, &latest).await;
+        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false).await;
         if is_settled(&latest.status) {
             adapter.wake_sync();
+            log_order_outcome(bus, "[REST]", &latest);
             return latest;
         }
     }
     adapter.wake_sync();
+    log_order_outcome(bus, "[REST]", &latest);
     latest
 }
 
@@ -468,22 +577,7 @@ pub async fn reconcile_unresolved_for_adapter(
                     )
                     .await;
                 }
-                log_reconcile(
-                    bus,
-                    "info",
-                    format!(
-                        "[REST] {} {} [对账完成] {} {}/{} @ {}（{}）",
-                        bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                        record.symbol,
-                        merged.status.label_zh(),
-                        crate::core::util::fmt_num(merged.filled_quantity),
-                        crate::core::util::fmt_num(merged.quantity),
-                        crate::core::util::fmt_num(
-                            merged.average_fill_price.or(merged.price).unwrap_or(0.0)
-                        ),
-                        crate::core::util::short_id(&record.client_order_id),
-                    ),
-                );
+                log_order_outcome(bus, "[REST]", &merged);
             }
             Ok(_) => {}
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {

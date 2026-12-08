@@ -46,6 +46,10 @@ pub struct FakeStrategyAdapter {
     /// Real oids are unique per order; the fake is too.
     next_oid: Mutex<u64>,
     pub rest_positions: Mutex<Option<Result<Vec<LivePosition>, String>>>,
+    /// Optional simulated exchange min-notional rejection threshold (USD).
+    pub min_notional_usd: Mutex<Option<f64>>,
+    /// Counter of authoritative `fetch_positions_rest` invocations (for zero-REST assertions).
+    pub rest_position_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeStrategyAdapter {
@@ -60,6 +64,8 @@ impl FakeStrategyAdapter {
             ioc_miss_canceled: std::sync::atomic::AtomicBool::new(false),
             next_oid: Mutex::new(1001),
             rest_positions: Mutex::new(None),
+            min_notional_usd: Mutex::new(None),
+            rest_position_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -145,6 +151,14 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .contains(&req.account_id)
         {
             return Err(VenueError::rejected("模拟拒单".to_string()));
+        }
+        if let Some(min_usd) = *self.min_notional_usd.lock().unwrap_or_else(|e| e.into_inner()) {
+            let notional = req.quantity * req.price.unwrap_or(0.0);
+            if notional < min_usd {
+                return Err(VenueError::rejected(format!(
+                    "Order must have minimum value of ${min_usd}"
+                )));
+            }
         }
         let fraction = self.fraction(&req.account_id);
         // A fill is reported by the return itself (D10): the
@@ -286,6 +300,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         ))
     }
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<LivePosition>>, String> {
+        self.rest_position_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.rest_positions.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(Ok(pos)) => Ok(Some(pos)),
             Some(Err(e)) => Err(e),
@@ -345,15 +361,18 @@ pub fn params() -> SpreadParams {
         leverage_a: 1.0,
         leverage_b: 1.0,
         pairs: 1.0,
+        order_slice_frac: 1.0,
 
         max_consecutive_failures: 3,
         inventory_scale_bps: 10.0,
-        inventory_floor_frac: 0.5,
+        inventory_floor_frac: 0.0,
         leg_slippage_bps: 2.0,
         hedge_slippage_bps: 20.0,
         cooldown_sec: 0.0,
         max_price_diff_bps: crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS,
         auto_pool_size: 20,
+        auto_min_round_trip_bps: super::spread::premium::AUTO_MIN_ROUND_TRIP_BPS,
+        auto_min_side_bps: super::spread::premium::AUTO_MIN_SIDE_BPS,
         min_open_net_bps: 0.0,
     }
 }

@@ -22,19 +22,17 @@ use crate::store::orders::OrderStore;
 use instant::InstantParams;
 
 pub mod guard;
-pub mod pool;
-pub mod round_tracker;
 pub mod instant;
-pub mod premium;
+pub mod pool;
 pub mod rescue;
-pub mod runner;
+pub mod round_tracker;
+pub mod runtime;
 #[cfg(test)]
 mod sim_props;
+pub mod spread;
 #[cfg(test)]
 pub(crate) mod testkit;
-pub mod instant_engine;
-pub mod spread;
-pub mod spread_engine;
+
 
 pub use crate::core::types::LegRef;
 
@@ -49,19 +47,27 @@ fn default_mode() -> String {
 
 
 fn default_inventory_scale_bps() -> f64 {
-    10.0
+    5.0
 }
 
 fn default_inventory_floor_frac() -> f64 {
+    0.0
+}
+
+fn default_order_slice_frac() -> f64 {
     0.5
 }
 
 fn default_leg_slippage_bps() -> f64 {
-    8.0
+    20.0
 }
 
 fn default_hedge_slippage_bps() -> f64 {
-    8.0
+    20.0
+}
+
+fn default_cooldown_sec() -> f64 {
+    10.0
 }
 
 fn default_max_price_diff_bps() -> f64 {
@@ -73,6 +79,14 @@ pub const MAX_AUTO_RECORDING_SYMBOLS: usize = 200;
 
 fn default_auto_pool_size() -> usize {
     MAX_AUTO_RECORDING_SYMBOLS
+}
+
+fn default_auto_min_round_trip_bps() -> f64 {
+    spread::premium::AUTO_MIN_ROUND_TRIP_BPS
+}
+
+fn default_auto_min_side_bps() -> f64 {
+    spread::premium::AUTO_MIN_SIDE_BPS
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
@@ -106,9 +120,12 @@ pub struct SpreadParams {
     /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// How many pairs may be open at once (>= 1).
+    /// How many pairs may be open at once (>= 1; used by Strategy 2 `spread_instant`, kept on `SpreadParams` for backward compatibility).
     #[serde(default)]
     pub pairs: f64,
+    /// Strategy 1 (`spread`) single-order opening/adding fraction of total position cap (`margin * eff_lev`), (0, 1], default 0.5.
+    #[serde(default = "default_order_slice_frac")]
+    pub order_slice_frac: f64,
 
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
@@ -119,14 +136,14 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 8.0).
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 20.0).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.
     #[serde(default = "default_hedge_slippage_bps")]
     pub hedge_slippage_bps: f64,
-    /// Minimum seconds between filled rounds (0 = no cooldown).
-    #[serde(default)]
+    /// Auto-cooldown seconds after 3 consecutive misses or single-leg rescues (default 10s, 0 = off).
+    #[serde(default = "default_cooldown_sec")]
     pub cooldown_sec: f64,
     /// Hard upper bound on cross-venue price deviation in bps (default 500 bps = 5%).
     /// Protects against mismatched contracts or abnormal quotes (e.g. $48 vs $143).
@@ -135,17 +152,50 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto mode (default 200, clamped 1..=200).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
+    /// Auto-mode minimum round-trip net space `raw_upper + raw_lower` (bps, 0 falls back to 16.0).
+    #[serde(default = "default_auto_min_round_trip_bps")]
+    pub auto_min_round_trip_bps: f64,
+    /// Auto-mode minimum per-side net space for both `raw_upper` and `raw_lower` (bps, 0 falls back to 3.0).
+    #[serde(default = "default_auto_min_side_bps")]
+    pub auto_min_side_bps: f64,
 
     /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
-    /// (0.0 = disabled; Auto mode uses `raw - 0.3` bands directly without extra floor).
+    /// (0.0 = disabled; Auto mode uses raw p90 bands directly without extra floor).
     #[serde(skip)]
     pub min_open_net_bps: f64,
 }
 
 impl SpreadParams {
-    /// Per-order notional cap for one leg (one pair): margin * leverage.
+    /// Per-order notional cap for one leg (one pair): margin * leverage (used by Strategy 2 `spread_instant`).
     pub fn per_order_notional(&self, leverage: f64) -> f64 {
         self.margin_per_leg_usd * leverage
+    }
+
+    /// Strategy 1 (`spread`) effective single-order slice fraction in (0, 1], defaulting to 0.5.
+    pub fn effective_order_slice_frac(&self) -> f64 {
+        if self.order_slice_frac.is_finite()
+            && self.order_slice_frac > 0.0
+            && self.order_slice_frac <= 1.0
+        {
+            self.order_slice_frac
+        } else {
+            default_order_slice_frac()
+        }
+    }
+
+    /// Strategy 1 (`spread`) total position notional cap per leg: `margin_per_leg_usd * min(lev_a, lev_b)`.
+    pub fn spread_max_pos_usd(&self) -> f64 {
+        let eff_lev = if self.leverage_b > 0.0 {
+            self.leverage_a.min(self.leverage_b)
+        } else {
+            self.leverage_a
+        };
+        self.margin_per_leg_usd * eff_lev
+    }
+
+    /// Strategy 1 (`spread`) single-order opening/adding notional cap: `spread_max_pos_usd() * effective_order_slice_frac()`.
+    pub fn spread_single_order_usd(&self) -> f64 {
+        self.spread_max_pos_usd() * self.effective_order_slice_frac()
     }
 
     pub fn effective_fee_a(&self) -> f64 {
@@ -185,6 +235,22 @@ impl SpreadParams {
             self.hedge_slippage_bps
         } else {
             default_hedge_slippage_bps()
+        }
+    }
+
+    pub fn effective_auto_min_round_trip_bps(&self) -> f64 {
+        if self.auto_min_round_trip_bps.is_finite() && self.auto_min_round_trip_bps > 0.0 {
+            self.auto_min_round_trip_bps
+        } else {
+            default_auto_min_round_trip_bps()
+        }
+    }
+
+    pub fn effective_auto_min_side_bps(&self) -> f64 {
+        if self.auto_min_side_bps.is_finite() && self.auto_min_side_bps > 0.0 {
+            self.auto_min_side_bps
+        } else {
+            default_auto_min_side_bps()
         }
     }
 }
@@ -372,7 +438,7 @@ fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), St
     db.set_setting(SETTINGS_KEY, &raw)
 }
 
-fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
+fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), String> {
     for (v, name) in [
         (p.midline_bps, "中线"),
         (p.upper_bps, "上轨"),
@@ -386,12 +452,15 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.leverage_a, "A 腿杠杆"),
         (p.leverage_b, "B 腿杠杆"),
         (p.pairs, "配对"),
-        (p.inventory_scale_bps, "库存偏移"),
+        (p.order_slice_frac, "单笔比例"),
+        (p.inventory_scale_bps, "加仓步进"),
         (p.inventory_floor_frac, "偏移起点"),
         (p.leg_slippage_bps, "滑点保护"),
         (p.hedge_slippage_bps, "补平滑点"),
         (p.cooldown_sec, "冷却时间"),
         (p.max_price_diff_bps, "最大价差保护"),
+        (p.auto_min_round_trip_bps, "来回门槛"),
+        (p.auto_min_side_bps, "单轨门槛"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
@@ -407,17 +476,17 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if p.max_price_diff_bps < 0.0 {
         return Err("最大价差保护不能小于 0".to_string());
     }
-    if mode != "auto" && p.upper_bps <= 0.0 {
-        return Err("上轨必须大于 0".to_string());
+    if p.upper_bps < 0.0 {
+        return Err("上轨不能小于 0".to_string());
     }
-    if mode != "auto" && p.lower_bps <= 0.0 {
-        return Err("下轨必须大于 0".to_string());
+    if p.lower_bps < 0.0 {
+        return Err("下轨不能小于 0".to_string());
     }
     if p.persist_sec < 0.0 {
         return Err("持续秒数不能小于 0".to_string());
     }
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
-        return Err("吃深度比例必须在 (0, 1] 之间".to_string());
+        return Err("吃深度比例必须大于 0 且不超过 1".to_string());
     }
     // max_notional_usd is legacy (migration source only); the live
     // cap is margin * leverage, so it is no longer required > 0.
@@ -431,20 +500,29 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
         return Err("杠杆必须大于等于 1".to_string());
     }
-    if p.pairs < 1.0 {
+    if kind == "spread_instant" && p.pairs < 1.0 {
         return Err("配对必须大于等于 1".to_string());
     }
+    if kind == "spread" && !(p.order_slice_frac > 0.0 && p.order_slice_frac <= 1.0) {
+        return Err("单笔比例必须大于 0 且不超过 1".to_string());
+    }
     if p.inventory_scale_bps < 0.0 {
-        return Err("库存偏移不能小于 0".to_string());
+        return Err("加仓步进不能小于 0".to_string());
     }
     if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
-        return Err("偏移起点必须在 [0, 1] 之间".to_string());
+        return Err("偏移起点必须在 0 到 1 之间".to_string());
     }
     if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
         return Err("滑点保护不能小于 0".to_string());
     }
     if p.cooldown_sec < 0.0 {
         return Err("冷却时间不能小于 0".to_string());
+    }
+    if p.auto_min_round_trip_bps < 0.0 {
+        return Err("来回门槛不能小于 0".to_string());
+    }
+    if p.auto_min_side_bps < 0.0 {
+        return Err("单轨门槛不能小于 0".to_string());
     }
     Ok(())
 }
@@ -531,39 +609,30 @@ fn validate_legs(
     Ok(())
 }
 
-/// Create or replace one instance, after validation. The midline
-/// warning (midline 0 with non-zero fees) does not reject the save.
-/// Reject enabling a manual strategy whose `(account_id, symbol)` on either leg
-/// collides with another already-enabled strategy's active legs (I4).
-pub fn check_strategy_symbol_conflict(
+/// Enforce strict 1-account-1-strategy exclusivity (I4): each account may
+/// participate in at most one strategy across all kinds (`spread` /
+/// `spread_instant`), modes (`manual` / `auto`), and enabled states.
+pub fn check_strategy_account_conflict(
     existing: &[StrategyInstance],
     target: &StrategyInstance,
 ) -> Result<(), String> {
-    if !target.enabled || target.mode != "manual" {
-        return Ok(());
-    }
     let target_legs = [
-        (&target.leg_a.account_id, &target.leg_a.symbol),
-        (&target.leg_b.account_id, &target.leg_b.symbol),
+        (&target.leg_a.account_id, "A 腿"),
+        (&target.leg_b.account_id, "B 腿"),
     ];
     for other in existing {
-        if other.id == target.id || !other.enabled {
+        if other.id == target.id {
             continue;
         }
-        if other.mode == "auto" && other.active_symbol.is_none() {
-            continue;
-        }
-        let other_legs = [
-            (&other.leg_a.account_id, &other.leg_a.symbol),
-            (&other.leg_b.account_id, &other.leg_b.symbol),
-        ];
-        for (acc, sym) in &target_legs {
-            if sym.is_empty() {
+        let other_accounts = [&other.leg_a.account_id, &other.leg_b.account_id];
+        for (acc, leg_name) in &target_legs {
+            if acc.is_empty() {
                 continue;
             }
-            if other_legs.iter().any(|(oa, os)| oa == acc && os == sym) {
+            if other_accounts.contains(acc) {
                 return Err(format!(
-                    "标的冲突：同一账户已存在启用中的策略占用 {sym}，请先停用冲突策略或更换标的"
+                    "账户冲突：{leg_name}账户已被其他策略（{}）占用，每个账户只能参加一个策略",
+                    other.display_tag()
                 ));
             }
         }
@@ -590,12 +659,12 @@ pub fn save_strategy(
         params.leverage_b = 0.0;
     }
     match input.kind.as_str() {
-        "spread" => validate_params(&params, &mode)?,
+        "spread" => validate_params(&params, "spread", &mode)?,
         "spread_instant" => {
             // The shared left-column fields (margin / leverage /
             // pairs / profit) live in `params` for both kinds; the
             // spread-only fields sit at their defaults for instant.
-            validate_params(&params, &mode)?;
+            validate_params(&params, "spread_instant", &mode)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -618,7 +687,12 @@ pub fn save_strategy(
         _ => (uuid::Uuid::new_v4().to_string(), now, None),
     };
     let fees = params.effective_fee_a() + params.effective_fee_b();
-    let warning = if mode == "manual" && params.midline_bps == 0.0 && fees > 0.0 {
+    let warning = if mode == "manual"
+        && params.upper_bps > 0.0
+        && params.lower_bps > 0.0
+        && params.midline_bps == 0.0
+        && fees > 0.0
+    {
         Some("midline 未标定，建议先录数据校准".to_string())
     } else {
         None
@@ -636,7 +710,7 @@ pub fn save_strategy(
         record_only: input.record_only,
         created_at,
     };
-    check_strategy_symbol_conflict(&list, &instance)?;
+    check_strategy_account_conflict(&list, &instance)?;
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
@@ -763,7 +837,7 @@ pub fn set_strategy_enabled(
     };
     candidate.enabled = enabled;
     if enabled {
-        check_strategy_symbol_conflict(&list, &candidate)?;
+        check_strategy_account_conflict(&list, &candidate)?;
     }
     let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
         return Err(format!("策略不存在：{id}"));
@@ -804,7 +878,7 @@ pub fn list_strategy_views(
     stats: &StrategyStatsMap,
 ) -> Result<Vec<StrategyView>, String> {
     // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
-    let list = runner::cached_strategies(db)?;
+    let list = runtime::cached_strategies(db)?;
     let counts = orders.counts_by_origin();
     let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
     Ok(list
@@ -888,7 +962,7 @@ mod tests {
         // cases share one type).
         type ParamCase = (fn(&mut SpreadParams), &'static str);
         let cases: [ParamCase; 10] = [
-            (|p: &mut SpreadParams| p.upper_bps = 0.0, "upper 0"),
+            (|p: &mut SpreadParams| p.upper_bps = -1.0, "upper -1"),
             (|p: &mut SpreadParams| p.lower_bps = -1.0, "lower -1"),
             (|p: &mut SpreadParams| p.persist_sec = -1.0, "persist -1"),
             (|p: &mut SpreadParams| p.take_fraction = 0.0, "take 0"),
@@ -901,7 +975,7 @@ mod tests {
             ),
             (|p: &mut SpreadParams| p.leverage_a = 0.5, "lev A 0.5"),
             (|p: &mut SpreadParams| p.leverage_b = 0.0, "lev B 0"),
-            (|p: &mut SpreadParams| p.pairs = 0.0, "pairs 0"),
+            (|p: &mut SpreadParams| p.order_slice_frac = 0.0, "order_slice_frac 0"),
 
         ];
         for (mutate, why) in cases {
@@ -909,10 +983,12 @@ mod tests {
             mutate(&mut input.params);
             assert!(save_strategy(&db, &sync, input).is_err(), "{why}");
         }
-        // take_fraction == 1 and persist_sec == 0 are legal.
+        // take_fraction == 1, persist_sec == 0, and 0/0 bands (24h auto-calibrated) are legal.
         let mut ok = testkit::input();
         ok.params.take_fraction = 1.0;
         ok.params.persist_sec = 0.0;
+        ok.params.upper_bps = 0.0;
+        ok.params.lower_bps = 0.0;
         assert!(save_strategy(&db, &sync, ok).is_ok());
     }
 
@@ -1124,11 +1200,21 @@ mod tests {
     async fn disable_all_strategies_disables_and_releases_streams() {
         let (db, _dir) = testkit::temp_db();
         let sync = connected_sync(&db);
+        for (id, exchange) in [("acc-c", "hyperliquid"), ("acc-d", "entropy")] {
+            db.insert_account(&testkit::account_row(id, exchange))
+                .expect("insert account");
+            sync.insert(
+                id.to_string(),
+                Arc::new(testkit::FakeStrategyAdapter::new(exchange)),
+            );
+        }
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
         save_strategy(&db, &sync, testkit::input()).unwrap();
         let mut second = testkit::instant_input();
+        second.leg_a.account_id = "acc-c".to_string();
+        second.leg_b.account_id = "acc-d".to_string();
         second.leg_a.symbol = "ETH".to_string();
         second.leg_b.symbol = "io:ETH".to_string();
         save_strategy(&db, &sync, second).unwrap();
@@ -1138,23 +1224,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_conflicting_enabled_symbol_on_same_account() {
+    async fn rejects_account_already_used_by_another_strategy() {
         let (db, _dir) = testkit::temp_db();
         let sync = connected_sync(&db);
-        save_strategy(&db, &sync, testkit::input()).unwrap();
-        let err = save_strategy(&db, &sync, testkit::instant_input()).unwrap_err();
-        assert!(err.contains("标的冲突"), "unexpected error: {err}");
+        let saved = save_strategy(&db, &sync, testkit::input()).unwrap();
+
+        // Even with a different symbol and disabled state, sharing any account is rejected.
+        let mut second = testkit::instant_input();
+        second.enabled = false;
+        second.leg_a.symbol = "ETH".to_string();
+        second.leg_b.symbol = "io:ETH".to_string();
+        let err = save_strategy(&db, &sync, second).unwrap_err();
+        assert!(err.contains("账户冲突"), "unexpected error: {err}");
+
+        // Updating the same strategy in place is allowed.
+        let mut edit_self = testkit::input();
+        edit_self.id = Some(saved.instance.id);
+        assert!(save_strategy(&db, &sync, edit_self).is_ok());
     }
 
     #[test]
-    fn auto_mode_allows_zero_upper_and_lower_bands() {
+    fn manual_and_auto_modes_allow_zero_upper_and_lower_bands() {
         let mut p = testkit::params();
         p.upper_bps = 0.0;
         p.lower_bps = 0.0;
         p.leverage_a = 0.0;
         p.leverage_b = 0.0;
-        assert!(validate_params(&p, "auto").is_ok());
-        assert!(validate_params(&p, "manual").is_err());
+        assert!(validate_params(&p, "spread", "auto").is_ok());
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        assert!(validate_params(&p, "spread", "manual").is_ok());
+        p.upper_bps = -1.0;
+        assert!(validate_params(&p, "spread", "manual").is_err());
     }
 
     #[test]

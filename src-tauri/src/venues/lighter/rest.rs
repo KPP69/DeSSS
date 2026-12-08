@@ -1,6 +1,5 @@
-//! Lighter account reads (PR-1.3 commit 1): REST polling only, no
-//! market WS is opened for an account. Moved verbatim from
-//! `adapters/lighter.rs` except for the PnL fix (see `parse_account`).
+//! Lighter / RH Lighter account REST sync, balance/position parsing, and
+//! fallback polling (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -581,7 +580,7 @@ impl ExchangeAdapter for LighterAdapter {
     }
     fn name(&self) -> &str {
         if self.network == LighterNetwork::Robinhood {
-            "Lighter RH"
+            "RH Lighter"
         } else {
             "Lighter"
         }
@@ -683,7 +682,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
 
     #[test]
     fn network_endpoints_are_distinct() {

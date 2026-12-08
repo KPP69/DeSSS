@@ -39,7 +39,7 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
 };
 
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS = ["16%", "17%", "17%", "14%", "14%", "22%"];
+const COL_WIDTHS = ["8%", "20%", "18%", "15%", "15%", "24%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -261,9 +261,6 @@ export default function AccountPage() {
                     )}
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
                       <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
-                    )}
-                    {lv && lv.degraded && lv.status === "connected" && (
-                      <Badge tone="warn">降级</Badge>
                     )}
                   </div>
                 </td>

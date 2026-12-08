@@ -51,7 +51,11 @@ pub struct AppState {
     /// Shared active trade rounds so manual `close_strategy_positions` clears
     /// the strategy's open-round state atomically (I2).
     pub open_rounds:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runner::OpenRound>>>,
+        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runtime::OpenRound>>>,
+    /// Shared holding-period dust imbalance exemptions cleared on manual close.
+    pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
+    /// Shared single-shot naked-dust bump guard cleared on manual close.
+    pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -91,6 +95,8 @@ pub fn run() {
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let runner_shutdown = crate::core::types::ShutdownBarrier::new();
     let open_rounds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -103,6 +109,8 @@ pub fn run() {
         strategy_stats,
         runner_shutdown,
         open_rounds,
+        dust_exempt,
+        dust_bump_tried,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -117,7 +125,7 @@ pub fn run() {
                 let prune_db = s2.db.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::strategy::premium::prune_old(&prune_db);
+                        let _ = crate::strategy::spread::premium::prune_old(&prune_db);
                         prune_db.prune_order_history(90);
                         let _ = prune_db.prune_strategy_records(90);
                     })
@@ -170,13 +178,12 @@ pub fn run() {
                     }
                 });
             }
-            // Strategy runner (Phase 3.1): one task, 200ms rounds
-            // over the enabled spread instances. Same spawn rule as
-            // the sampler above.
+            // Strategy runtime supervisor: spawns one event-driven Actor
+            // per enabled strategy instance with isolated spread/instant engines.
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut deps = crate::strategy::runner::RunnerDeps::new(
+                    let mut deps = crate::strategy::runtime::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
@@ -189,7 +196,9 @@ pub fn run() {
                     );
                     deps.shutdown = state.runner_shutdown.clone();
                     deps.open_rounds = state.open_rounds.clone();
-                    crate::strategy::runner::run(deps).await;
+                    deps.dust_exempt = state.dust_exempt.clone();
+                    deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    crate::strategy::runtime::run(deps).await;
                 });
             }
             Ok(())

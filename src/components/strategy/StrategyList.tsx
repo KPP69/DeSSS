@@ -109,7 +109,7 @@ export default function StrategyList({
       <DataTable
         headers={["启用", "状态", "双腿通道", "策略与标的", "执行", "操作"]}
         minWidth={860}
-        colWidths={[56, "21%", "18%", "27%", "11%", "17%"]}
+        colWidths={[56, "19%", "18%", "29%", "10%", "18%"]}
         rows={instances.map((v) => {
           const pm = phaseMeta(v);
           const isAuto = v.mode === "auto";
@@ -129,9 +129,9 @@ export default function StrategyList({
           const ruleText =
             v.kind === "spread_instant" && v.instantParams
               ? `门槛 ${v.instantParams.enterBps} bps`
-              : isAuto
-                ? "自动 24h 中线 / p90"
-                : `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`;
+              : !isAuto && (v.params.upperBps > 0 || v.params.lowerBps > 0)
+                ? `中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps} bps`
+                : `来回 ≥ ${v.params.autoMinRoundTripBps || 16} / 单轨 ≥ ${v.params.autoMinSideBps || 3} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dimCls = v.enabled ? "" : "opacity-60";
@@ -148,12 +148,14 @@ export default function StrategyList({
                 else setPendingDisable(v);
               }}
             />,
-            <div key="st" className={`space-y-1 min-w-0 ${dimCls}`}>
-              <Badge tone={pm.tone}>{pm.label}</Badge>
+            <div key="st" className={`flex items-center gap-2 min-w-0 ${dimCls}`}>
+              <span className="shrink-0">
+                <Badge tone={pm.tone}>{pm.label}</Badge>
+              </span>
               {pm.sub && (
                 <Tooltip content={pm.sub}>
                   <span
-                    className={`block truncate text-xs ${
+                    className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-[11px] ${
                       pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
                     }`}
                   >

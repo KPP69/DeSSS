@@ -20,7 +20,7 @@
 | 层级 | 源码路径 | 核心职责 |
 | --- | --- | --- |
 | **前端展示层** | `src/pages/{AccountPage, StrategyPage, TradingPage, DataPage, SystemPage}.tsx`、`src/store/*`、`src/components/ui/*` | 5 个业务页面、Zustand 状态管理、全站 100% 左对齐 `DataTable` + `<SplitPair>`、订阅 5 个后端事件与调用 32 个 IPC 命令；详阅 [docs/FRONTEND.md](./docs/FRONTEND.md)。 |
-| **策略插件层** | `src-tauri/src/strategy/{mod, guard, rescue, runner, spread, spread_engine, instant, instant_engine, premium, pool, round_tracker}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）、手动/自动标的、24h 内存环形中线缓存、平仓防残仓尾差、内置敞口补平（4 档滑点阶梯 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
+| **策略插件层** | `src-tauri/src/strategy/{mod, runtime, guard, rescue, pool, round_tracker}.rs`、`strategy/spread/{mod, signal, auto_pool, engine, premium}.rs`、`strategy/instant/{mod, signal, auto_pool, engine}.rs` | `spread`（价差均值回归）与 `spread_instant`（即时价差套利）目录级物理隔离、手动/自动标的、24h 内存环形中线缓存、平仓防残仓尾差、内置敞口补平（4 档滑点阶梯 + 5 步粉尘不等量闭环 + 同向裸仓检测）、策略平仓与回合收益落盘；详阅 [docs/STRATEGIES.md](./docs/STRATEGIES.md)。 |
 | **执行路由层** | `src-tauri/src/execution/{mod, maker}.rs` | 统一收口手动与策略下单：`place_order` / `cancel_order` / `ensure_leverage` 及 `maker::place_maker_then_hedge`（`OrderStore` `Notify` <0.1ms 唤醒）；内联执行硬安全不变量与 Taker/Maker 方向精度对齐。 |
 | **统一核对层** | `src-tauri/src/reconcile/mod.rs` | 全仓唯一账本裁决与对账中心：动作后短轮询确认、双边权威 REST 查仓、私有 WS 健康 20s 全量对账 / 断线 1s（Lighter 1.05s）接管与 5 轮挂单核对、5s 成交宽限期与 `NaN` 安全底线。 |
 | **交易所插件层** | `src-tauri/src/venues/{mod, common, hyperliquid, lighter, asterdex, arcus}` | 统一 `Venue` 与 `ExchangeAdapter` trait 注册表（`venues::all()`），6 家交易所全面支持开平仓、原生止盈止损触发单与调杠杆；详阅 [docs/VENUES.md](./docs/VENUES.md)。 |
@@ -46,7 +46,7 @@
 1. **连接与防并发竞态**：`commands/accounts.rs::connect_account` 通过 RAII `ConnectGuard` 防止同一账户并发重复连接；读取 SQLite `accounts` 元数据与 `VaultStore` 凭证，经 `market::sync::build_adapter` 构造适配器，执行 `adapter.connect().await` 后在 `SyncManager` 中注册并启动 `adapter.run()`。
 2. **WS / REST 同步（统一 `reconcile::run_account_reconcile_loop`）**：
    - **全部 6 所（Hyperliquid / Entropy / Lighter / RH Lighter / AsterDEX / Arcus）**均已接入私有账户 WS 实时推单/推成交/推持仓（20s 心跳、30s 降级、50s 静默断线、0.5s→1s→2s→4s→10s 退避重连），并由 `reconcile/mod.rs::run_account_reconcile_loop` 统一执行 **WS 健康 20s 全量对账（余额/持仓 + 挂单/未决单）/ WS 断线降级 1s（Lighter 1.05s）接管（每 5 轮约 5s 同步挂单）**；WS 重连基线带 `force: true` 绕过 5s 宽限期并同步挂单，成交后 `wake_sync()` 在轮询器内自然合并为宽限期满后 1 次 `force = true` 权威 REST 同步。
-3. **5 秒成交宽限期与权益去重**：成交后 `SyncManager::apply_fill` 立即做本地持仓估算并启动 5s `ReconcileState`（`reconcile/mod.rs`，`market/reconcile.rs` 兼容重导出）宽限期，避免尚未结算的 REST 轮询覆盖最新成交；`SyncManager::total_equity` 通过 `wallet_key` 去重（Hyperliquid 主网与 Entropy 共用同一主钱包资金池，不重复计入，常规轮询共享 3s 钱包快照，`force=true` 与敞口补平查仓强制穿透）。每次状态更新通过 `AppEvent::AccountLive` → **`account://live`** 推送至前端。
+3. **5 秒成交宽限期与权益去重**：成交后 `SyncManager::apply_fill` 立即做本地持仓估算并启动 5s `ReconcileState`（`reconcile/mod.rs`）宽限期，避免尚未结算的 REST 轮询覆盖最新成交；`SyncManager::total_equity` 通过 `wallet_key` 去重（Hyperliquid 主网与 Entropy 共用同一主钱包资金池，不重复计入，常规轮询共享 3s 钱包快照，`force=true` 与敞口补平查仓强制穿透）。每次状态更新通过 `AppEvent::AccountLive` → **`account://live`** 推送至前端。
 
 ### 2.3 订单与成交流
 
@@ -85,17 +85,17 @@ pub struct VenueCapabilities {
 
 ### 3.2 策略插件（`StrategyInstance` + 策略完全独立 + `statusPhase` 4 态展示）
 
-- **策略模型与持久化**：`strategy/mod.rs` 定义 `StrategyInstance` / `SpreadParams` / `InstantParams` / `StrategyView`，持久化于 `settings["strategies"]`（通过 `list_strategies` / `save_strategy` / `set_strategy_enabled` / `delete_strategy` 管理，前端 `StrategyEditor.tsx` 渲染两套参数面板），当前内置两种策略：
-  - `spread`（价差均值回归，`strategy/spread.rs` + `strategy/premium.rs`）
-  - `spread_instant`（即时价差套利，`strategy/instant.rs`）
+- **策略模型与持久化**：`strategy/mod.rs` 定义 `StrategyInstance` / `SpreadParams` / `InstantParams` / `StrategyView`，持久化于 `settings["strategies"]`（通过 `list_strategies` / `save_strategy` / `set_strategy_enabled` / `delete_strategy` 管理；前端 `StrategyEditor.tsx` 为极薄分发路由，分别加载独立编辑页 `strategy/spread/SpreadStrategyEditor.tsx` 与 `strategy/instant/InstantStrategyEditor.tsx` 及独立校验模块），当前内置两种策略：
+  - `spread`（价差均值回归，`strategy/spread/{mod, signal, auto_pool, engine, premium}.rs`）
+  - `spread_instant`（即时价差套利，`strategy/instant/{mod, signal, auto_pool, engine}.rs`）
 - **手动 / 自动模式**：
   - `mode = "manual"`：交易用户指定的 `leg_a` / `leg_b` 合约。
   - `mode = "auto"`：调用 `MarketCatalog::rank_common_symbols(exchange_a, exchange_b, kind)` 按 `normalize_base_symbol` 匹配双所共有标的、计算跨所价差 `spread_bps` 与有效最大杠杆 `min(max_leverage_a, max_leverage_b)`（杠杆填 `0`/`None` 时自动采用有效最大杠杆）。
   - **持仓锁标**：一旦在某标的开仓，`active_symbol` 锁定该标的直至双腿平仓归零，防止持仓期间切换标的。
-  - **24h 永久全量录制、三条件门槛与三级稳定收益排序**：`spread` 自动模式按 `autoPoolSize`（默认/填 0 按上限 200，可配 1–200）永久录制全部共有标的 WS（永不轮换驱逐已入池标的）并写入 `premium_minutes`；`strategy/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），满 **≥ 30 分钟** 后严格满足 3 条件（`raw_upper ≥ 1.0 && raw_lower ≥ 1.0`、`raw_upper + raw_lower ≥ 6.0 bps`、实时盘口深度吃得下单笔名义额，完全与 IOC 保护滑点及单格跳动解耦）才标为合格，自动回填 `upper/lower = (raw - 0.3).max(0.1)`；合格标的按「24h 双向稳定闭环日化净收益 → 实时吃深扣费 `exec_net_bps` → `raw_upper + raw_lower`」三级排序；开/补/平统一按配置滑点双腿并发 IOC 执行，平仓回归轨即平（无时间衰减保本护栏）。
+  - **24h 永久全量录制、三条件门槛与三级稳定收益排序**：`spread` 自动模式按 `autoPoolSize`（默认/填 0 按上限 200，可配 1–200）永久录制全部共有标的 WS（永不轮换驱逐已入池标的）并写入 `premium_minutes`；`strategy/spread/premium.rs` 维护 24h 内存环形缓存（零热路径 SQLite 扫描），满 **≥ 30 分钟** 后严格满足 3 条件（`raw_upper ≥ 1.0 && raw_lower ≥ 1.0`、`raw_upper + raw_lower ≥ 6.0 bps`、实时盘口深度吃得下单笔名义额，完全与 IOC 保护滑点及单格跳动解耦）才标为合格，自动回填 `upper/lower = (raw - 0.3).max(0.1)`；合格标的按「24h 双向稳定闭环日化净收益 → 实时吃深扣费 `exec_net_bps` → `raw_upper + raw_lower`」三级排序；开/补/平统一按配置滑点双腿并发 IOC 执行，平仓回归轨即平（无时间衰减保本护栏）。
 - **内置安全与敞口补平**：
-  - **单策略连续失败停用（`strategy/runner.rs::record_strategy_outcome`）**：每策略独立配置 `max_consecutive_failures`（默认 3，0 为关闭），达阈值仅自动停用该策略，不影响其他策略。
-  - **内置敞口补平（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan_with_base`）或持仓巡检发现单腿残留/同向双倍裸仓（`check_holding_orphan`，`net_a * net_b > 0`），经 `reconcile` 双边 REST 权威复核后按 **4 档滑点阶梯（`base → +10 → +20 → 80 bps`）** IOC 减仓补平，绝不自动停用策略。
+  - **单策略连续失败停用（`strategy/runtime.rs::record_strategy_outcome`）**：每策略独立配置 `max_consecutive_failures`（默认 3，0 为关闭），达阈值仅自动停用该策略，不影响其他策略。
+  - **内置敞口补平与 5 步粉尘闭环（`strategy/rescue.rs`）**：开/平仓双腿若出现单边成交（`rescue_orphan_with_base`）或持仓巡检发现单腿残留/不等量/同向双倍裸仓（`check_holding_orphan`），经 `reconcile` 双边 REST 权威复核后按各策略自有补平滑点（`spread` 默认 `10 bps`、`spread_instant` 默认 `20 bps`）执行 **4 档滑点阶梯**与 **5 步粉尘闭环**（双腿持仓先减重腿 → 最小名义拒单则试补轻腿 → 双边不可执行则前置豁免并在正常全平时按各自实仓清零；单边裸尾仓直接 `reduce_only` 全平 → 仍遇最小名义拒单则执行最多 1 次小额凑单归零），绝不自动停用策略。
   - **一键急停**：`disable_all_strategies` 停用所有策略实例、释放全部策略 WS 固定计数并撤掉全部 `strategy:*` 挂单（不强制平掉现有持仓）。
 
 ---

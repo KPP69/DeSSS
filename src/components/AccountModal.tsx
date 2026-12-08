@@ -249,7 +249,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
                     ))}
                   </dd>
                 </div>
-                <div className="text-right">
+                <div className="text-left">
                   <dt className="text-ds-text-3">凭证状态</dt>
                   <dd className="text-ds-text-2 mt-0.5 whitespace-nowrap">
                     {editing.credentialConfigured ? "已配置" : "未配置"}

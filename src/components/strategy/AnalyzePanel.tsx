@@ -5,11 +5,10 @@ import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 type AnalyzePanelProps = {
   analysis: AnalyzeTarget;
   onBack: () => void;
-  onFillParams: () => void;
 };
 
 /** In-page 24h calibration analysis view (no right-side Drawer). */
-export default function AnalyzePanel({ analysis, onBack, onFillParams }: AnalyzePanelProps) {
+export default function AnalyzePanel({ analysis, onBack }: AnalyzePanelProps) {
   return (
     <div className="rounded-[10px] border border-ds-line bg-ds-panel p-5 shadow-card space-y-4">
       <div className="flex items-center justify-between pb-3 border-b border-ds-line">
@@ -70,14 +69,11 @@ export default function AnalyzePanel({ analysis, onBack, onFillParams }: Analyze
 
       <div className="pt-3 border-t border-ds-line flex items-center justify-between gap-3">
         <span className="text-xs text-ds-text-3">
-          点击「填入中线 / 上下轨」将进入编辑页，确认并点击保存才生效。
+          价差均值回归已启用 24h 自动标定（上下轨各减 0.3 bps 且不低于单轨门槛），无需手动填入。
         </span>
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" onClick={onBack}>
-            返回列表
-          </Button>
-          <Button onClick={onFillParams}>填入中线 / 上下轨</Button>
-        </div>
+        <Button variant="secondary" onClick={onBack}>
+          返回列表
+        </Button>
       </div>
     </div>
   );

@@ -154,6 +154,7 @@ export default function StrategyPage() {
       {view === "edit" && (
         <StrategyEditor
           instance={editingInstance}
+          instances={s.instances}
           onSaved={backToList}
           onCancel={backToList}
           onAnalyze={(v) => void handleAnalyze(v)}
@@ -170,23 +171,7 @@ export default function StrategyPage() {
       )}
 
       {view === "analyze" && analyzeTarget && (
-        <AnalyzePanel
-          analysis={analyzeTarget}
-          onBack={backToList}
-          onFillParams={() => {
-            const v = s.instances.find((x) => x.id === analyzeTarget.id);
-            if (v) {
-              s.resetSymbols();
-              openEdit(v, {
-                midlineBps: String(analyzeTarget.result.midline),
-                upperBps: String(analyzeTarget.result.upper),
-                lowerBps: String(analyzeTarget.result.lower),
-              });
-            } else {
-              backToList();
-            }
-          }}
-        />
+        <AnalyzePanel analysis={analyzeTarget} onBack={backToList} />
       )}
 
       <ConfirmDialog

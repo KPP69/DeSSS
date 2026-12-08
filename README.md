@@ -35,7 +35,7 @@
 
 - **价差均值回归 (`spread`)**：监控两所同一标的价差偏离中线时开仓、回归时平仓；自动模式支持滚动窗口溢价录制与 24h 标定分析。
 - **即时价差套利 (`spread_instant`)**：A 腿挂单成交后 B 腿即时市价对冲，捕捉跨所瞬时价差。
-- **安全与敞口机制**：单策略独立配置每腿保证金（USD）、两腿杠杆、最大配对数、演练（只录不下单）与连续失败停用（双腿费率自动取自账户设置）；内置 **敞口补平**（一腿成交另一腿失败或持仓失衡时按 4 档滑点阶梯 IOC 补平，绝不自动停用策略）。
+- **安全与敞口机制**：两种策略在前后端均按独立目录物理隔离、互不混写；单策略独立配置每腿保证金（USD）、两腿杠杆、最大价差保护、单笔比例（策略 1）/ 配对数（策略 2）、演练（只录不下单）与连续失败停用（双腿费率自动取自账户设置）；内置 **敞口补平与 5 步粉尘不等量闭环**（双腿持仓失衡先平重腿 → 最小名义拒单试补轻腿 → 仍不可执行则持有期豁免并在正常全平时按各自实仓清零；单边裸尾仓直接 `reduce_only` 全平 → 极端拒单触发最多 1 次小额凑单归零，绝不自动停用策略）。
 
 ---
 
@@ -84,7 +84,7 @@ cargo test --manifest-path src-tauri/Cargo.toml                                 
 ### CI 便携版产物
 
 推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
-- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 18 组 `proptest!` / 63 个属性测试）。
+- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 20 组 `proptest!` 属性测试）。
 - **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO`），自动下载并校验 `lighter-signer-windows-amd64.dll` `v1.0.12`（SHA256 + `scripts/test_lighter_dll.py` 冒烟测试），上传 Artifact **`DeSSS-windows-portable`**。
 
 ---

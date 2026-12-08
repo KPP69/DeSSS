@@ -34,7 +34,7 @@ use rust_decimal::Decimal;
 use crate::bus::EventBus;
 use crate::core::error::VenueError;
 use crate::core::precision::{
-    align_down, align_price_for_order_type, align_price_for_side, is_aligned, to_decimal,
+    align_down, align_price_for_order_type, align_price_for_side, align_up, is_aligned, to_decimal,
 };
 use crate::core::signing;
 use crate::core::types::{OrderInfo, OrderRequest, OrderStatus};
@@ -519,8 +519,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             } else {
                                 "卖出"
                             },
-                            info.filled_quantity,
-                            info.average_fill_price.unwrap_or(0.0),
+                            crate::core::precision::to_decimal(info.filled_quantity).normalize(),
+                            crate::core::precision::to_decimal(info.average_fill_price.unwrap_or(0.0)).normalize(),
                             crate::core::util::short_id(&info.order_id)
                         ),
                     );
@@ -838,6 +838,24 @@ pub fn aggressive_flatten_price(
     }
 }
 
+/// True when an order rejection error is a deterministic minimum-notional
+/// rejection from any supported venue or the local execution check.
+pub fn is_min_notional_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("minimum value")
+        || lower.contains("min notional")
+        || lower.contains("min_notional")
+        || lower.contains("notional too small")
+        || lower.contains("-4164")
+        || lower.contains("notional must be no smaller than")
+        || lower.contains("min_quote_amount")
+        || lower.contains("min quote amount")
+        || lower.contains("order value")
+        || lower.contains("minordernotional")
+        || lower.contains("below minimum")
+        || err.contains("订单名义价值低于")
+}
+
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
 /// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
@@ -864,7 +882,7 @@ pub async fn flatten_leg_ladder(
     let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
         base_slippage_bps.min(80.0)
     } else {
-        8.0
+        10.0
     };
     let ladder = [
         base,
@@ -924,6 +942,9 @@ pub async fn flatten_leg_ladder(
                 }
             }
             Err(e) => {
+                if is_min_notional_rejection(&e) {
+                    return Err(e);
+                }
                 last_err = Some(e);
             }
         }
@@ -939,6 +960,206 @@ pub async fn flatten_leg_ladder(
         crate::core::util::fmt_num(remaining),
         last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
     ))
+}
+
+/// Step 2 of the 5-step dust closure: when reducing the heavier leg fails with a
+/// minimum-notional rejection, attempt ONE same-direction IOC top-up on the
+/// lighter leg strictly aligned DOWN to `step_size` (never rounding up) with a
+/// 1.05x available-margin safety check.
+#[allow(clippy::too_many_arguments)]
+pub async fn top_up_lighter_leg(
+    exec: &ExecDeps,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    lighter_side: &str,
+    excess: f64,
+    fallback_px: f64,
+    leverage: f64,
+    origin: &str,
+    slippage_bps: f64,
+) -> Result<(OrderInfo, f64), String> {
+    let step_size = exec
+        .catalog
+        .get_exact(exchange_id, symbol)
+        .and_then(|i| i.step_size)
+        .filter(|s| *s > 0.0)
+        .ok_or_else(|| "较轻腿标的规格缺少有效步长".to_string())?;
+    let aligned_qty = align_down(to_decimal(excess), to_decimal(step_size))
+        .to_f64()
+        .unwrap_or(0.0);
+    if aligned_qty <= 0.0 {
+        return Err("较轻腿差额补仓数量小于最小步长".to_string());
+    }
+    let slip = if slippage_bps > 0.0 && slippage_bps.is_finite() {
+        slippage_bps.min(80.0)
+    } else {
+        10.0
+    };
+    let book_key = (exchange_id.to_string(), symbol.to_string());
+    let now_ms = crate::core::util::now_ms();
+    let alive = exec.streams.last_update_at(&book_key).unwrap_or(0);
+    let latest_book = exec.bus.get_book(exchange_id, symbol).filter(|b| {
+        now_ms - b.ts.max(alive) <= crate::data_engine::realtime::STREAM_STALE_MS
+    });
+    let price = aggressive_flatten_price(latest_book.as_deref(), lighter_side, fallback_px, slip);
+    if !(price > 0.0 && price.is_finite()) {
+        return Err("较轻腿补仓缺少有效参考价".to_string());
+    }
+    let eff_lev = if leverage.is_finite() && leverage > 0.0 {
+        leverage
+    } else {
+        1.0
+    };
+    let req_margin = aligned_qty * price / eff_lev * 1.05;
+    let avail = exec
+        .sync
+        .get_live(account_id)
+        .and_then(|l| l.available_usd);
+    match avail {
+        Some(a) if a >= req_margin => {}
+        Some(a) => {
+            return Err(format!(
+                "较轻腿可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
+            ));
+        }
+        None => return Err("无法获取较轻腿可用保证金".to_string()),
+    }
+    let info = place_order(
+        exec,
+        PlaceIntent {
+            account_id: account_id.to_string(),
+            symbol: symbol.to_string(),
+            side: lighter_side.to_string(),
+            order_type: "ioc".to_string(),
+            quantity: aligned_qty,
+            price,
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+        },
+    )
+    .await?;
+    Ok((info, aligned_qty))
+}
+
+/// Step 5 extreme fallback for a naked dust leg whose direct `reduce_only` full
+/// close was rejected for minimum notional:
+/// 1) Place ONE same-direction IOC bump order (`target = max(min_notional, 10) * 1.15`,
+///    aligned UP to `step_size`) after verifying 1.05x available margin;
+/// 2) Only if the bump order reaches terminal state with `filled_quantity > 0`,
+///    immediately flatten `naked_qty + bump_info.filled_quantity` via `reduce_only`
+///    `flatten_leg_ladder`. Never loops.
+#[allow(clippy::too_many_arguments)]
+pub async fn bump_and_flatten_leg(
+    exec: &ExecDeps,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    original_side: &str,
+    naked_qty: f64,
+    fallback_px: f64,
+    leverage: f64,
+    origin: &str,
+    base_slippage_bps: f64,
+) -> Result<OrderInfo, String> {
+    let ins = exec
+        .catalog
+        .get_exact(exchange_id, symbol)
+        .ok_or_else(|| "凑单清仓缺少标的目录规格".to_string())?;
+    let step_size = ins
+        .step_size
+        .filter(|s| *s > 0.0)
+        .ok_or_else(|| "凑单清仓缺少有效步长".to_string())?;
+    let slip = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
+        base_slippage_bps.min(80.0)
+    } else {
+        10.0
+    };
+    let book_key = (exchange_id.to_string(), symbol.to_string());
+    let now_ms = crate::core::util::now_ms();
+    let alive = exec.streams.last_update_at(&book_key).unwrap_or(0);
+    let latest_book = exec.bus.get_book(exchange_id, symbol).filter(|b| {
+        now_ms - b.ts.max(alive) <= crate::data_engine::realtime::STREAM_STALE_MS
+    });
+    let bump_px = aggressive_flatten_price(latest_book.as_deref(), original_side, fallback_px, slip);
+    if !(bump_px > 0.0 && bump_px.is_finite()) {
+        return Err("凑单清仓缺少有效参考价".to_string());
+    }
+    let target_notional = ins.min_notional.unwrap_or(10.0).max(10.0) * 1.15;
+    let raw_bump_qty = target_notional / bump_px;
+    let bump_qty = align_up(to_decimal(raw_bump_qty), to_decimal(step_size))
+        .to_f64()
+        .unwrap_or(0.0);
+    if bump_qty <= 0.0 {
+        return Err("凑单数量对齐后为 0".to_string());
+    }
+    let eff_lev = if leverage.is_finite() && leverage > 0.0 {
+        leverage
+    } else {
+        1.0
+    };
+    let req_margin = bump_qty * bump_px / eff_lev * 1.05;
+    let avail = exec
+        .sync
+        .get_live(account_id)
+        .and_then(|l| l.available_usd);
+    match avail {
+        Some(a) if a >= req_margin => {}
+        Some(a) => {
+            return Err(format!(
+                "凑单清仓可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
+            ));
+        }
+        None => return Err("无法获取凑单清仓可用保证金".to_string()),
+    }
+
+    let bump_info = place_order(
+        exec,
+        PlaceIntent {
+            account_id: account_id.to_string(),
+            symbol: symbol.to_string(),
+            side: original_side.to_string(),
+            order_type: "ioc".to_string(),
+            quantity: bump_qty,
+            price: bump_px,
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+        },
+    )
+    .await?;
+
+    if !bump_info.status.is_terminal() || bump_info.filled_quantity <= 0.0 {
+        if let Some(adapter) = exec.sync.adapter(account_id) {
+            adapter.wake_sync();
+        }
+        return Err(format!(
+            "凑单未成交或状态未决（{}，成交量 {}），中止放大平仓并等待对账",
+            bump_info.status.label_zh(),
+            crate::core::util::fmt_num(bump_info.filled_quantity)
+        ));
+    }
+
+    let total_qty = naked_qty + bump_info.filled_quantity;
+    flatten_leg_ladder(
+        exec,
+        account_id,
+        exchange_id,
+        symbol,
+        original_side,
+        total_qty,
+        fallback_px,
+        origin,
+        slip,
+    )
+    .await
 }
 
 /// Short active confirmation cadence after a non-terminal (`Submitted` /
@@ -1284,7 +1505,7 @@ mod tests {
     /// Cold-start order (incident 2026-11-26): the user opened the app
     /// and ordered BTC on Hyperliquid without ever visiting the Data
     /// page, so the catalog was empty and `place_order` failed with
-    /// "BTC 不在 hyperliquid 的品种目录中". The order path must now
+    /// "BTC 不在 hyperliquid 的标的目录中". The order path must now
     /// load just that one exchange's catalog on demand first.
     ///
     /// The test does one real Hyperliquid `meta` fetch (the scratch

@@ -1,6 +1,5 @@
-//! Arcus account reads (PR-1.3 commit 2): REST polling only, no
-//! market WS is opened for an account. Moved verbatim from
-//! `adapters/arcus.rs`.
+//! Arcus account REST sync, balance/position parsing, and fallback polling
+//! (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -153,6 +152,13 @@ impl ArcusAdapter {
         let resp = crate::net::send_read(|| self.http.get(&url))
             .await
             .map_err(|e| format!("Arcus 账户请求失败：{e}"))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -258,6 +264,13 @@ impl ArcusAdapter {
         let resp = crate::net::send_write(req)
             .await
             .map_err(|e| format!("Arcus {path} 请求失败：{}", crate::net::http_error(&e)))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
@@ -419,6 +432,13 @@ impl ArcusAdapter {
                     crate::net::http_error(&e)
                 ))
             })?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 429 || status.is_server_error() {
@@ -630,7 +650,7 @@ mod tests {
     }
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
     use crate::venues::arcus::sign::ArcusSigner;
     use std::collections::HashMap;

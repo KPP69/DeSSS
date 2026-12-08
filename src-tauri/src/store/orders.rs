@@ -490,12 +490,20 @@ impl OrderStore {
     /// userFills channel sends a snapshot on subscribe and then
     /// live fills, so the same fill can arrive twice — a second
     /// copy must never duplicate the record (Phase 3.3).
+    /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
+    pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
+        let m = self.fills.read().ok()?;
+        let entry = m.get(cloid)?;
+        vwap_of_real_fills(entry)
+    }
+
     pub fn append_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
         if fills.is_empty() {
             return;
         }
         let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let mut added = Vec::new();
+        let mut real_vwap: Option<f64> = None;
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
             if has_real {
@@ -507,10 +515,28 @@ impl OrderStore {
                     entry.push(f);
                 }
             }
+            if has_real {
+                real_vwap = vwap_of_real_fills(entry);
+            }
         }
         if !added.is_empty() {
             if let Some(db) = &self.db {
                 db.save_trade_fills(cloid, has_real, &added);
+            }
+        }
+        if let Some(vwap) = real_vwap {
+            let updated = if let Ok(mut orders) = self.orders.write() {
+                orders.get_mut(cloid).map(|o| {
+                    o.average_fill_price = Some(vwap);
+                    o.clone()
+                })
+            } else {
+                None
+            };
+            if let Some(order) = updated {
+                if let Some(db) = &self.db {
+                    db.save_order_history(&order);
+                }
             }
         }
     }
@@ -752,6 +778,25 @@ impl OrderStore {
             self.after_order_change(&result);
         }
         result
+    }
+}
+
+fn vwap_of_real_fills(fills: &[TradeInfo]) -> Option<f64> {
+    let mut notional = 0.0;
+    let mut qty = 0.0;
+    for f in fills {
+        if f.trade_id.starts_with("local:") {
+            continue;
+        }
+        if f.price.is_finite() && f.price > 0.0 && f.quantity.is_finite() && f.quantity > 0.0 {
+            notional += f.price * f.quantity;
+            qty += f.quantity;
+        }
+    }
+    if qty > 0.0 {
+        Some(notional / qty)
+    } else {
+        None
     }
 }
 

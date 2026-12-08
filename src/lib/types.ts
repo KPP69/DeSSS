@@ -234,8 +234,10 @@ export type SpreadParams = {
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** How many pairs may be open at once (>= 1). */
+  /** How many pairs may be open at once (>= 1; Strategy 2 `spread_instant`). */
   pairs: number;
+  /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
+  orderSliceFrac?: number;
 
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
@@ -249,6 +251,10 @@ export type SpreadParams = {
   maxPriceDiffBps?: number;
   /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
   autoPoolSize?: number;
+  /** Auto-mode minimum round-trip net space in bps (default 16; 0 falls back to 16). */
+  autoMinRoundTripBps?: number;
+  /** Auto-mode minimum per-side net space in bps (default 3; 0 falls back to 3). */
+  autoMinSideBps?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -282,15 +288,18 @@ export const DEFAULT_PARAMS: SpreadParams = {
   leverageA: 1,
   leverageB: 1,
   pairs: 1,
+  orderSliceFrac: 0.5,
 
   maxConsecutiveFailures: 3,
-  inventoryScaleBps: 10,
-  inventoryFloorFrac: 0.5,
-  legSlippageBps: 8,
-  hedgeSlippageBps: 8,
-  cooldownSec: 0,
+  inventoryScaleBps: 5,
+  inventoryFloorFrac: 0,
+  legSlippageBps: 20,
+  hedgeSlippageBps: 20,
+  cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
+  autoMinRoundTripBps: 16,
+  autoMinSideBps: 3,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];

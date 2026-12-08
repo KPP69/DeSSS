@@ -13,7 +13,8 @@ DeSSS/
 ├── src/                          # React 18 + TypeScript + Tailwind + Zustand 前端
 │   ├── pages/                    # 5 个业务页：AccountPage / DataPage / TradingPage / StrategyPage / SystemPage
 │   ├── components/ui/            # 唯一允许原生 <button>/<input> 的基础组件库（含 Icon.tsx / Skeleton.tsx / useFloatingPosition.ts / SplitPair.tsx 等）
-│   ├── components/{strategy,trading}/
+│   ├── components/strategy/      # 策略列表与独立编辑页：StrategyEditor(薄路由) / shared/ / spread/ / instant/
+│   ├── components/trading/       # 交易页子表与弹窗
 │   ├── hooks/                    # useInvoke / useLiveStream / useMarketSearch / useStrategies / useTradingData / useVenueSchemas
 │   ├── store/                    # Zustand 状态（含 UI 草稿持久化：useAccountUiStore / useDataUiStore / useStrategyUiStore 等）
 │   └── lib/                      # format.ts / tauri.ts / types.ts / symbol.ts / venues.ts / virtualWindow.ts / escapeStack.ts
@@ -23,13 +24,13 @@ DeSSS/
     ├── bus/                      # 内存事件总线（两级 latest_books + book_notifiers + 33ms 合并推送）
     ├── accounts/                 # 账户元数据 CRUD 与凭证校验辅助
     ├── venues/                   # 交易所适配层：mod.rs / common.rs / {hyperliquid, lighter, asterdex, arcus}/
-    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs / reconcile.rs（兼容重导出）
+    ├── market/                   # catalog.rs（含 rank_common_symbols）/ sync.rs
     ├── reconcile/                # mod.rs（统一对账中心：20s 健康全量对账 / 1s 断线接管 / 下单短轮询 / 双边权威查仓）
     ├── data_engine/              # mod.rs（SQLite WAL + desss-order-history 后台写线程）/ realtime.rs（公共 WS 聚合）
     ├── store/                    # accounts.rs / instruments.rs / orders.rs（内存 + order_history 持久化 + 推送）
     ├── vault/                    # ./data/vault.key + vault.enc（AES-256-GCM 便携加密库）
     ├── execution/                # mod.rs（唯一写路径）/ maker.rs（Post-Only + IOC 对冲）
-    ├── strategy/                 # mod.rs / guard.rs / rescue.rs / runner.rs / spread.rs / spread_engine.rs / instant.rs / instant_engine.rs / premium.rs / pool.rs / round_tracker.rs
+    ├── strategy/                 # runtime.rs（公共调度底座）/ guard.rs / rescue.rs（参数无关 5 步粉尘闭环）/ pool.rs / round_tracker.rs / spread/{mod,signal,premium,auto_pool,engine}.rs / instant/{mod,signal,auto_pool,engine}.rs
     ├── commands/                 # Tauri IPC 薄封装：{accounts, market, orders, strategy, system}.rs
     └── {lib, main, logging, portable}.rs
 ```
@@ -67,12 +68,12 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 5. **无全局 `risk/` 模块**：
    - 已彻底移除全局 `risk/` 与风控页。不可配置的底层硬安全不变量（账户已连接、非 reduce-only 盘口未过期、正数且 Decimal 对齐、`min_notional`、未确认重复单拦截）直接内联在 `execution/mod.rs`；业务级限额（保证金、杠杆、配对数、连续失败自动停用）归各策略实例自有（`strategy/`）。
 6. **策略完全独立与净敞口补平红线**：
-   - 每个策略（如 `spread_engine.rs`、`instant_engine.rs`）**必须完全独立维护**各自的前置校验、信号、净敞口阈值与补平策略，**严禁跨策略共用业务规则**，确保改一个策略绝不影响另一个。
+   - 每个策略（`strategy/spread/`、`strategy/instant/`）**必须完全独立维护**各自的前置校验、自动池、信号、执行、净敞口阈值与补平参数，**严禁跨策略互相引用或共用业务规则**，`rescue.rs` 绝不读取 `inst.params`/`inst.instant_params`（改一个策略绝不影响另一个）。
    - 不在策略层设 1.5s 盘口时间差与 5s 持仓陈旧拦截；账户就绪统一看第 1 层「已连接 + `!degraded`（非 `NaN`）+ 已完成首轮权威 REST 同步（`ts > 0`）」。
    - 异常补平必须先做双边 REST 权威查仓二次确认（失败/超时按 `NaN` 中止）；无论异常补平还是手动平仓均**绝不自动停用策略**。
    - **控制台日志必须过统一清洗器**（`core::util::sanitize_error` / `sanitize_console_message`），严禁打印原始 URL 或裸 Rust 堆栈；业务术语统一使用「标的」（禁止写「选币」）。
 7. **便携目录 `./data` 存储与非阻塞落盘规范**：
-   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 7 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘并在退出时 `flush_order_history`）、`trade_fills`（成交明细，保留 90 天）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
+   - 所有持久化数据位于可执行文件同级 `./data`：SQLite 开启 `WAL` 模式，共 7 张表：`order_history`（保留 90 天，经独立后台线程 `desss-order-history` 非阻塞落盘并在退出时 `flush_order_history`）、`trade_fills`（成交明细，保留 90 天）、`strategy_records`（保留 90 天）、`premium_minutes`（保留 90 天，策略热路径走 `strategy/spread/premium.rs` 24h 内存环形缓存 `rolling_midline`）、`instruments`、`accounts`、`settings`；凭证通过 `vault`（AES-256-GCM）加密落盘，绝不写系统钥匙串或全局目录。
 8. **IPC 对齐、运行时性能与静态门禁**：
    - 跨 IPC 的 Rust DTO 必须标注 `#[serde(rename_all = "camelCase")]`；订单状态更新由 `OrderStore` 经 `EventBus` 自动推送 `order://update` 至前端。
    - 全局分配器使用 `mimalloc`，TLS 统一走 `ring` + `webpki-roots`（禁止混入重复 TLS provider）；所有提交必须通过 CI 的 `cargo clippy --lib -- -D warnings` 零警告门禁。
@@ -97,7 +98,7 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 5. **系统页（`SystemPage.tsx`）**：
    - **无顶部工具栏**，直接展示代理配置、日志与关于信息（版本号与 `./data` 路径取自 `getAppInfo()`）。
 6. **成对数值对齐、全左对齐表格与极简表单规范**：
-   - 所有 `A / B` 成对数值单元格（如买一/卖一、开仓价/标记价、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中 `/` + `tabular-nums`），确保 `/` 永不左右跳动且贴紧单元格左缘。
+   - 所有成对数值单元格（如买一/卖一、开仓价 `→` 标记价（`separator="→"`）、未实现/已实现盈亏、止盈/止损）**必须**使用 `<SplitPair>`（左对齐固定左槽宽 + 居中分隔符 + `tabular-nums`），确保分隔符永不左右跳动且贴紧单元格左缘。
    - **禁止**在页面底部或弹窗内堆砌冗长的多行说明段落；默认值与输入提示一律放进输入框 `placeholder`。
    - **全站表格 100% 左对齐（编译期锁死）**：`DataTable` 已彻底删除 `aligns` 参数，禁止重新引入右对齐/居中混排或表头拖拽调列宽。
    - **严禁渲染未打通后端的假开关/伪选项**（如市价/限价切换等），所有 UI 控件必须端到端贯穿至交易所适配器生效。
@@ -115,5 +116,5 @@ CI 流水线见 `.github/workflows/build.yml`（含 Windows 便携包与 Linux `
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态切片中注册该 `Venue`（1 行）；前端账户表单、能力标签与标的搜索自动通过 `get_venue_schemas` 生效。
 
 ### 4.2 新增策略（2 步）
-1. 在 `src-tauri/src/strategy/<name>.rs` 中实现纯评估函数（输入双腿盘口/规格/参数，输出下单意图）及对应单元测试 / `proptest`。
-2. 新建独立引擎模块 `src-tauri/src/strategy/<name>_engine.rs` 实现该策略专属的前置校验与敞口补平（严禁跨策略共用业务门控），在 `runner.rs` 注册调度分支并在前端 `StrategyEditor.tsx` 暴露参数面板。
+1. 在后端新建独立目录 `src-tauri/src/strategy/<name>/{mod, signal, auto_pool, engine, tests}.rs`，完整承载该策略专属的信号评估、自动池、执行引擎、补平滑点策略与单元测试（严禁跨策略混写或互相引用），并在 `strategy/runtime.rs` 注册 1 行分发分支。
+2. 在前端新建独立目录 `src/components/strategy/<name>/`（含独立编辑页组件与独立表单校验 `validate.ts`），在 `StrategyPage.tsx` 选择卡片、`StrategyEditor.tsx` 路由与 `useStrategies.ts` 校验分发中各注册 1 行。

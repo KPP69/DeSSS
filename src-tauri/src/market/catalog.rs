@@ -20,7 +20,7 @@
 //!   true BBO comes only from the per-hit `POST l2Book` fill (coin =
 //!   native symbol, `io:NVDA` works for Entropy); a failed fill leaves
 //!   bid/ask `None`, never a proxy number.
-//! - Lighter / Lighter RH: `GET orderBookDetails` (all markets) +
+//! - Lighter / RH Lighter: `GET orderBookDetails` (all markets) +
 //!   `GET funding-rates` (filter `exchange == "lighter"`). The funding rate
 //!   is an **8h-equivalent quote** (settlement itself is hourly); divide by
 //!   8 for the hourly rate. No bid/ask in bulk REST — the BBO is filled
@@ -270,7 +270,7 @@ impl MarketCatalog {
     /// True when the exchange has cached catalog rows. The order path
     /// uses this to detect a cold start: a user who never visited the
     /// Data page has an empty catalog, and ordering must not fail with
-    /// "不在品种目录中" before even trying to load it.
+    /// "不在标的目录中" before even trying to load it.
     pub fn has_rows_for(&self, exchange_id: &str) -> bool {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.values().any(|row| row.exchange_id == exchange_id)
@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     /// Cold-start detection (incident 2026-11-26: ordering without
-    /// visiting the Data page failed with "不在品种目录中" because the
+    /// visiting the Data page failed with "不在标的目录中" because the
     /// catalog was empty): `has_rows_for` reports a cold exchange, and
     /// `ensure_exchange_loaded` short-circuits without any fetch once
     /// rows are present. This test uses injected rows, so it never

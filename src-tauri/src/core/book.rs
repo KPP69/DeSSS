@@ -12,6 +12,9 @@
 
 use crate::core::types::{OrderBook, PriceLevel};
 
+/// Maximum price levels retained per side to prevent unbounded stale-level buildup.
+const MAX_BOOK_LEVELS: usize = 200;
+
 /// One side of the book, kept sorted best-first after every mutation.
 #[derive(Clone, Debug, Default)]
 struct Side {
@@ -50,6 +53,9 @@ impl Side {
         if !already_sorted {
             self.sort();
         }
+        if self.levels.len() > MAX_BOOK_LEVELS {
+            self.levels.truncate(MAX_BOOK_LEVELS);
+        }
     }
 
     fn apply(&mut self, levels: &[(f64, f64)]) {
@@ -78,6 +84,9 @@ impl Side {
                     }
                 }
             }
+        }
+        if self.levels.len() > MAX_BOOK_LEVELS {
+            self.levels.truncate(MAX_BOOK_LEVELS);
         }
     }
 
@@ -152,10 +161,11 @@ impl BookState {
     }
 
     /// Incremental frame (Lighter order_book). Continuity is checked with
-    /// `begin_nonce` only: it must equal the previous frame's `nonce`.
-    /// While `AwaitingSnapshot`, deltas are silently discarded without mutating
-    /// the book. A mismatch while synced returns `Err(BookGap)` so the caller
-    /// clears and resubscribes for a fresh snapshot.
+    /// `begin_nonce` (must equal previous frame's `nonce`) AND post-update
+    /// book integrity (`best_bid < best_ask`). While `AwaitingSnapshot`, deltas
+    /// are silently discarded without mutating the book. A nonce mismatch or
+    /// crossed book while synced returns `Err(BookGap)` so the caller clears
+    /// and resubscribes for a fresh snapshot.
     pub fn apply_delta(
         &mut self,
         bids: &[(f64, f64)],
@@ -169,7 +179,7 @@ impl BookState {
         };
         if let (Some(begin), Some(prev)) = (begin_nonce, last_nonce) {
             if begin != prev {
-                return Err(BookGap {
+                return Err(BookGap::NonceGap {
                     expected: prev,
                     got: begin,
                 });
@@ -179,6 +189,13 @@ impl BookState {
         self.asks.apply(asks);
         if nonce.is_some() {
             self.sync = SyncState::Synced { last_nonce: nonce };
+        }
+        if let (Some(&(best_bid, _)), Some(&(best_ask, _))) =
+            (self.bids.levels.first(), self.asks.levels.first())
+        {
+            if best_bid >= best_ask {
+                return Err(BookGap::Crossed { best_bid, best_ask });
+            }
         }
         Ok(())
     }
@@ -207,21 +224,28 @@ impl BookState {
     }
 }
 
-/// Incremental `begin_nonce` does not match the previous frame's nonce:
-/// the local book is stale.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BookGap {
-    pub expected: u64,
-    pub got: u64,
+/// Incremental order-book integrity failure: either `begin_nonce` skipped
+/// past the previous frame's `nonce`, or a stale level caused `best_bid >= best_ask`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BookGap {
+    NonceGap { expected: u64, got: u64 },
+    Crossed { best_bid: f64, best_ask: f64 },
 }
 
 impl std::fmt::Display for BookGap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "order book nonce gap: expected begin_nonce == {}, got {}",
-            self.expected, self.got
-        )
+        match self {
+            BookGap::NonceGap { expected, got } => write!(
+                f,
+                "order book nonce gap: expected begin_nonce == {}, got {}",
+                expected, got
+            ),
+            BookGap::Crossed { best_bid, best_ask } => write!(
+                f,
+                "order book crossed: best_bid {} >= best_ask {}",
+                best_bid, best_ask
+            ),
+        }
     }
 }
 
@@ -314,5 +338,22 @@ mod tests {
         let book2 = b.to_book("hl", "BTC", 10, 0);
         assert!(book2.bids.is_empty());
         assert_eq!(book2.asks.len(), 1);
+    }
+
+    #[test]
+    fn delta_detects_crossed_book_even_when_nonce_is_contiguous() {
+        let mut b = state();
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        // Server pushes a lower ask (99.5) without deleting stale bid (100.0).
+        let err = b
+            .apply_delta(&[], &[(99.5, 2.0)], Some(10), Some(11))
+            .expect_err("crossed book must trigger resync");
+        assert_eq!(
+            err,
+            BookGap::Crossed {
+                best_bid: 100.0,
+                best_ask: 99.5
+            }
+        );
     }
 }

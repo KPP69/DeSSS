@@ -1,5 +1,5 @@
-//! AsterDEX account reads (PR-1.3 commit 2): V3 EIP-712 agent
-//! wallets only. Moved verbatim from `adapters/asterdex.rs`.
+//! AsterDEX account REST sync and balance/position parsing (V3 EIP-712 agent
+//! wallets; private account WS lives in `account_ws.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

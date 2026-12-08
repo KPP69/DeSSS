@@ -393,6 +393,14 @@ pub(crate) fn build_order_action<'a>(
 /// (recorded verbatim, no wrapper), anything else is an unknown
 /// outcome — never guessed. Returns (oid, status, filled_qty,
 /// avg_px); the filled pair is (0, 0) unless the status is Filled.
+/// Hyperliquid / Entropy official `IocCancel` response: an IOC order that
+/// could not immediately match any resting orders is a normal zero-fill cancel,
+/// NOT a hard exchange rejection.
+pub(crate) fn is_ioc_no_match_error(err: &str) -> bool {
+    err.to_ascii_lowercase()
+        .contains("order could not immediately match")
+}
+
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
     if let Some(resting) = first.get("resting") {
         Ok((
@@ -409,7 +417,11 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
             f64_from(&filled["avgPx"]),
         ))
     } else if let Some(err) = first.get("error").and_then(|e| e.as_str()) {
-        Err(VenueError::rejected(err.to_string()))
+        if is_ioc_no_match_error(err) {
+            Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
+        } else {
+            Err(VenueError::rejected(err.to_string()))
+        }
     } else {
         Err(VenueError::UnknownOutcome(
             "下单响应状态无法识别，订单状态未知".to_string(),

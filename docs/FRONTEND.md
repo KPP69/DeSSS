@@ -9,14 +9,14 @@
 
 1. **5 页面单栏结构，零抽屉**：全站仅保留 **账户 / 策略 / 交易 / 数据 / 系统** 5 个页面；无独立风控页，无右侧 `Drawer` 抽屉。
    - **账户新增/编辑**：居中 `Modal`，非密码草稿持久化于 `useAccountUiStore`（密码/私钥字段严格保存在组件局部 state，关闭或切页即清空）。
-   - **策略新建/编辑**：页内双栏视图 `StrategyEditor`，草稿持久化于 `useStrategyUiStore`，切页返回零丢失。
+   - **策略新建/编辑**：页内双栏视图，由极薄路由 `StrategyEditor` 按类型分发至完全独立的 `spread/SpreadStrategyEditor.tsx` 与 `instant/InstantStrategyEditor.tsx`（纯 UI 原语在 `shared/EditorPrimitives.tsx`），草稿持久化于 `useStrategyUiStore`，切页返回零丢失。
    - **系统页**：无顶部工具栏。
 2. **表格全站 100% 左对齐（编译期强制）**：
    - `DataTable` 已彻底删除 `aligns` 参数——所有表头 `<th>` 与单元格 `<td>` 强制 `text-left`，遵循“去掉线框但保留表格左缘对齐”的原理，彻底消灭“左右混排撞字”与“列间大黑洞”。
    - 表格统一单密度：`36px` 行高（`h-9`）、`px-2.5 py-2` 内边距、`13px` 正文；纯数字值使用 `.num`（`tabular-nums` 等宽数字），绝不把 `.num` 误套到中文文本。
    - 不做表头鼠标拖拽调列宽，靠合理列宽比例与 `truncate` + `Tooltip` 保证默认 `1280×800`（内容区净宽 `1040px`）下零溢出、零叠行。
 3. **成对数值防跳动（`<SplitPair>`）**：
-   - 全站所有 `A / B` 组合数值（数据页 `买/卖`、持仓页 `开仓价 / 标记价`、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中 `/` + 右值，小数位变化时 `/` 绝不左右跳动。
+   - 全站所有成对组合数值（数据页 `买/卖` 与 `资金费/年化`、持仓页 `开仓价 → 标记价`（传入 `separator="→"` 区分汇总行）、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中分隔符（默认 `/`）+ 右值，小数位变化时分隔符绝不左右跳动。
 4. **控件高度与视觉统一**：
    - **顶部工具栏所有控件一律 `h-8`（`32px`、`text-[13px]`）**：`Button (md)`、`RefreshButton`（默认 `size="md"`，无 hover 悬浮提示）、`SegmentedControl`、`Input`、`SelectDropdown`。
    - **表格行内操作按钮一律 `size="sm"`（`h-7 px-2.5 text-xs`，`28px`）**。
@@ -51,7 +51,7 @@
 | 页面 | 路径 | 核心交互与不变量 |
 |---|---|---|
 | **账户** | `src/pages/AccountPage.tsx` | 工具栏：`添加账户` → `刷新`。共享 `walletKey` 账户聚合权益置换不变（合并非空 `availableUsd`）；无 `walletKey` 按 `account.id` 隔离防碰撞。 |
-| **策略** | `src/pages/StrategyPage.tsx` | 顶部工具栏左侧依次排列 `新建策略` / `刷新` / `全部停止`。双卡选类型 → 页内双栏 `StrategyEditor`（全量参数直展无折叠区，默认值统一放 `placeholder`，自动模式只读字段单行胶囊）。 |
+| **策略** | `src/pages/StrategyPage.tsx` | 顶部工具栏左侧依次排列 `新建策略` / `刷新` / `全部停止`。双卡选类型 → 独立编辑页（`SpreadStrategyEditor` / `InstantStrategyEditor`，全量参数直展无折叠区，两行简明标注 + 默认值统一放 `placeholder`，账户迷你信息条与全站表格 100% 左对齐）。 |
 | **交易** | `src/pages/TradingPage.tsx` | 4 子标签：**持仓 / 委托 / 策略记录 / 成交**；顶部 3 张统计卡（今日成交额、今日已实现盈亏、今日手续费）。持仓为**单表按策略分组**：双腿策略组放一键「策略平仓」（不自动停用策略），手动组展开标题为 `保护单`（含真「市价/限价」止盈止损弹窗）；手动平仓默认 `20 bps` IOC，盘口新鲜度 `10s` 与后端一致。 |
 | **数据** | `src/pages/DataPage.tsx` | 工具栏：`刷新` → `重置`。手动提交搜索（`Input` + `搜索` + `交易所`）；搜索/点表头时锁定排序，实时跳价绝不重排（冷启动全空价首帧到达后自动重锁一次）；WS 空帧不覆盖已缓存盘口（价格永不闪 `—`）；价格格用 `React.memo` 细粒度订阅。 |
 | **系统** | `src/pages/SystemPage.tsx` | 无工具栏；代理配置、便携目录信息（与侧边栏共享 `useAppStore` 单例 `appInfo`）、主题切换与日志控制台。 |

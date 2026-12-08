@@ -4,7 +4,7 @@ use crate::core::types::AccountLive;
 use crate::data_engine::StrategyRecord;
 
 use super::guard::live_of;
-use super::runner::RunnerDeps;
+use super::runtime::RunnerDeps;
 use super::StrategyInstance;
 
 /// Open trade round tracked per strategy instance for Phase 4

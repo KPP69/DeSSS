@@ -5,7 +5,7 @@
 //! Command names are the function names: `list_strategies`,
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
-use crate::strategy::premium::PremiumAnalysis;
+use crate::strategy::spread::premium::PremiumAnalysis;
 use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use tauri::State;
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     // Give any mid-flight `run_round` a brief window to finish recording
     // newly submitted orders in `OrderStore` before sweeping cancels.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -73,13 +73,13 @@ pub fn save_strategy(
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
     let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
 
-/// Flip one instance's enabled flag. The runner picks the change up
-/// within one 200ms round. Disabling an instant instance with a
-/// residual position warns once (v1 never auto-closes).
+/// Flip one instance's enabled flag. The runtime supervisor picks up
+/// the change immediately on its next wake cycle. Disabling an instance
+/// with a residual position warns once without auto-closing.
 #[tauri::command]
 pub fn set_strategy_enabled(
     state: State<'_, Arc<AppState>>,
@@ -87,7 +87,7 @@ pub fn set_strategy_enabled(
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
     let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     if !enabled {
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
@@ -106,7 +106,7 @@ pub fn delete_strategy(
     id: String,
 ) -> Result<StrategyInstance, String> {
     let res = crate::strategy::delete_strategy(&state.db, &state.streams, &id)?;
-    crate::strategy::runner::invalidate_strategy_cache(&state.db);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
 
@@ -135,11 +135,17 @@ pub async fn close_strategy_positions(
         bus: state.bus.clone(),
     };
     let res =
-        crate::strategy::runner::close_strategy_positions_core(&deps, &state.db, &strategy_id)
+        crate::strategy::runtime::close_strategy_positions_core(&deps, &state.db, &strategy_id)
             .await;
     if res.is_ok() {
         if let Ok(mut rounds) = state.open_rounds.lock() {
             rounds.remove(&strategy_id);
+        }
+        if let Ok(mut exempt) = state.dust_exempt.lock() {
+            exempt.remove(&strategy_id);
+        }
+        if let Ok(mut tried) = state.dust_bump_tried.lock() {
+            tried.remove(&strategy_id);
         }
     }
     res
@@ -155,5 +161,5 @@ pub fn analyze_premium(
     hours: f64,
     fees_bps: f64,
 ) -> Result<PremiumAnalysis, String> {
-    crate::strategy::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
+    crate::strategy::spread::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
 }

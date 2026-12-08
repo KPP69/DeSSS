@@ -1208,11 +1208,18 @@ impl RealtimeEngine {
                                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
                             }
                             Err(gap) => {
-                                self.bus.log(
-                                    "warn",
-                                    "行情",
-                                    format!("[公共 WS] {} {} 盘口跳号（{gap}），重新订阅", crate::core::util::exchange_label(&key.0), key.1),
-                                );
+                                let label = crate::core::util::exchange_label(&key.0);
+                                let msg = match gap {
+                                    crate::core::book::BookGap::NonceGap { expected, got } => format!(
+                                        "[公共 WS] {label} {} 盘口跳号（期望 {expected}，收到 {got}），重新订阅",
+                                        key.1
+                                    ),
+                                    crate::core::book::BookGap::Crossed { best_bid, best_ask } => format!(
+                                        "[公共 WS] {label} {} 盘口交叉（买一 {best_bid} >= 卖一 {best_ask}），重新订阅",
+                                        key.1
+                                    ),
+                                };
+                                self.bus.log("warn", "行情", msg);
                                 FrameAction::Resubscribe
                             }
                         }

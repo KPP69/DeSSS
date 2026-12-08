@@ -1,16 +1,77 @@
 //! Low-level read-only helpers for strategy modules.
 //!
-//! Each strategy (`spread_engine`, `instant_engine`) owns its own
-//! independent readiness gate and exposure policy so editing one strategy
+//! Each strategy (`spread`, `instant`) owns its own independent readiness gate,
+//! auto-pool, signal, execution, and exposure policy so editing one strategy
 //! can never affect another.
 
 use std::sync::Arc;
 
+use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, OrderBook};
 use crate::execution::ExecDeps;
 
-use super::spread::MarketSpec;
 use super::LegRef;
+
+/// One side of the book the evaluator reads: levels best-first plus
+/// the receipt time of the last frame.
+#[derive(Clone, Debug)]
+pub struct BookSnapshot {
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+    pub last_update_ms: i64,
+}
+
+impl BookSnapshot {
+    pub fn from_order_book(book: &OrderBook) -> Self {
+        Self::from_order_book_with_ts(book, book.ts)
+    }
+
+    pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
+        Self {
+            bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
+            asks: book.asks.iter().map(|l| (l.0, l.1)).collect(),
+            last_update_ms,
+        }
+    }
+
+    pub fn best_bid(&self) -> Option<f64> {
+        self.bids.first().map(|l| l.0)
+    }
+
+    pub fn best_ask(&self) -> Option<f64> {
+        self.asks.first().map(|l| l.0)
+    }
+
+    pub fn mid(&self) -> Option<f64> {
+        match (self.best_bid(), self.best_ask()) {
+            (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some(0.5 * (b + a)),
+            (Some(b), None) if b > 0.0 => Some(b),
+            (None, Some(a)) if a > 0.0 => Some(a),
+            _ => None,
+        }
+    }
+}
+
+/// Static contract facts the evaluator needs, from the catalog row.
+/// `None` when the row has no usable step — without a step the
+/// quantity cannot be aligned, so the runner skips the round.
+#[derive(Clone, Debug)]
+pub struct MarketSpec {
+    pub tick_size: f64,
+    pub step_size: f64,
+    pub min_notional: Option<f64>,
+}
+
+impl MarketSpec {
+    pub fn from_row(row: &MarketInfo) -> Option<Self> {
+        let step = row.step_size.filter(|s| *s > 0.0)?;
+        Some(Self {
+            tick_size: row.tick_size.unwrap_or(0.0),
+            step_size: step,
+            min_notional: row.min_notional,
+        })
+    }
+}
 
 /// A book older than this (when connection has no heartbeat) is stale (10s).
 pub const BOOK_STALE_MS: i64 = 10_000;
@@ -95,7 +156,7 @@ pub fn fresh_unresolved(exec: &ExecDeps, inst_id: &str, now: i64) -> Option<(Str
 mod tests {
     use super::*;
     use crate::core::util::now_ms;
-    use crate::strategy::{instant_engine, spread_engine, testkit, StrategyInstance};
+    use crate::strategy::{instant, spread, testkit, StrategyInstance};
 
     fn setup(now: i64) -> (ExecDeps, StrategyInstance) {
         let env = testkit::pair_env(now, testkit::instant_input());
@@ -108,24 +169,24 @@ mod tests {
         let (exec, mut inst) = setup(now);
 
         assert!(matches!(
-            spread_engine::check_ready(&exec, &inst, now, None),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Ready(_)
         ));
         assert!(matches!(
-            instant_engine::check_ready(&exec, &inst, now, None),
+            instant::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Ready(_)
         ));
 
         // Even 8s after last live.ts, connected + !degraded + ts > 0 stays Ready
         // (no redundant 5s position staleness gate in strategy layer).
         assert!(matches!(
-            spread_engine::check_ready(&exec, &inst, now + 8_000, None),
+            spread::engine::check_ready(&exec, &inst, now + 8_000, None),
             ReadyResult::Ready(_)
         ));
 
         inst.record_only = true;
         assert!(matches!(
-            spread_engine::check_ready(&exec, &inst, now, None),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::RecordOnly { .. }
         ));
         inst.record_only = false;
@@ -136,11 +197,11 @@ mod tests {
             map.write().unwrap().get_mut(&inst.leg_a.account_id).unwrap().ts = 0;
         }
         assert!(matches!(
-            spread_engine::check_ready(&exec, &inst, now, None),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
         assert!(matches!(
-            instant_engine::check_ready(&exec, &inst, now, None),
+            instant::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
 
@@ -153,11 +214,11 @@ mod tests {
             l.degraded = true;
         }
         assert!(matches!(
-            spread_engine::check_ready(&exec, &inst, now, None),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
         assert!(matches!(
-            instant_engine::check_ready(&exec, &inst, now, None),
+            instant::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
     }

@@ -342,13 +342,14 @@ proptest! {
     }
 
     /// Adding orders must NEVER push total position notional above
-    /// `max_pos_usd = margin_per_leg_usd * min(leverage_a, leverage_b) * pairs`.
+    /// `max_pos_usd = margin_per_leg_usd * min(leverage_a, leverage_b)`,
+    /// and single-order adding never exceeds `max_pos_usd * order_slice_frac`.
     #[test]
     fn prop_spread_adding_never_exceeds_max_pos_usd(
         margin in 10.0f64..500.0,
         lev_a in 1.0f64..20.0,
         lev_b in 1.0f64..20.0,
-        pairs in 1.0f64..5.0,
+        slice_frac in 0.1f64..=1.0,
         fill_frac in 0.0f64..0.95,
         px in 20.0f64..200.0,
     ) {
@@ -356,7 +357,7 @@ proptest! {
         p.margin_per_leg_usd = margin;
         p.leverage_a = lev_a;
         p.leverage_b = lev_b;
-        p.pairs = pairs;
+        p.order_slice_frac = slice_frac;
         p.upper_bps = 5.0;
         p.lower_bps = 5.0;
         p.fee_a_bps = Some(0.0);
@@ -365,7 +366,7 @@ proptest! {
         p.take_fraction = 1.0;
 
         let eff_lev = lev_a.min(lev_b);
-        let max_pos_usd = margin * eff_lev * pairs;
+        let max_pos_usd = margin * eff_lev;
         let open_qty = (max_pos_usd * fill_frac) / px;
 
         let book_a = BookSnapshot {
@@ -565,5 +566,285 @@ proptest! {
             prop_assert!(is_aligned(qd, to_decimal(step_a)), "qty {qty} not aligned to step_a {step_a}");
             prop_assert!(is_aligned(qd, to_decimal(step_b)), "qty {qty} not aligned to step_b {step_b}");
         }
+    }
+
+    /// V7-P1: Lighter / RH Lighter crossed-book invariant & 200-level cap.
+    /// Any delta resulting in `best_bid >= best_ask` MUST return `Err(BookGap::Crossed)`
+    /// even when `begin_nonce` is strictly contiguous; any valid book MUST stay <= 200 levels/side.
+    #[test]
+    fn prop_lighter_crossed_book_always_detected_and_capped(
+        mid in 10.0f64..10_000.0,
+        n_levels in 210usize..280,
+        cross_bump in 0.0f64..5.0,
+        nonce in 1u64..100_000,
+    ) {
+        use crate::core::book::{BookGap, BookState};
+        let mut st = BookState::new();
+        let bids: Vec<(f64, f64)> = (1..=n_levels)
+            .map(|i| (mid - i as f64 * 0.01, 1.0))
+            .collect();
+        let asks: Vec<(f64, f64)> = (1..=n_levels)
+            .map(|i| (mid + i as f64 * 0.01, 1.0))
+            .collect();
+        st.apply_snapshot_with_nonce(Some(nonce), &bids, &asks);
+        let snap = st.to_book("lighter", "BTC", 500, 1000);
+        prop_assert!(snap.bids.len() <= 200, "bids exceeded 200 cap: {}", snap.bids.len());
+        prop_assert!(snap.asks.len() <= 200, "asks exceeded 200 cap: {}", snap.asks.len());
+        let best_ask = snap.asks[0].0;
+        let res = st.apply_delta(
+            &[(best_ask + cross_bump, 2.0)],
+            &[],
+            Some(nonce),
+            Some(nonce + 1),
+        );
+        prop_assert!(
+            matches!(res, Err(BookGap::Crossed { .. })),
+            "contiguous delta crossing best_bid >= best_ask must return BookGap::Crossed, got {res:?}"
+        );
+    }
+
+    /// V7-P2: Arcus real-fill VWAP invariant — `OrderStore::append_fills` computes
+    /// exact real-fill VWAP and is NEVER polluted by `local:*` synthetic fills.
+    #[test]
+    fn prop_arcus_vwap_ignores_local_synthetic_fills(
+        real_fills in proptest::collection::vec((0.01f64..100.0, 1.0f64..50_000.0), 1..8),
+        bogus_limit_px in 60_000.0f64..90_000.0,
+    ) {
+        use crate::core::types::{OrderInfo, TradeInfo};
+        let store = OrderStore::new();
+        let cloid = "arcus-cloid-1";
+        let ord = OrderInfo {
+            order_id: "ord-arcus-1".to_string(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "arcus".to_string(),
+            account_id: "acc-arcus".to_string(),
+            symbol: "BTC-USD".to_string(),
+            side: "buy".to_string(),
+            order_type: "ioc".to_string(),
+            quantity: 1000.0,
+            price: Some(bogus_limit_px),
+            trigger_px: None,
+            tpsl: None,
+            status: OrderStatus::Filled,
+            filled_quantity: real_fills.iter().map(|(q, _)| *q).sum(),
+            remaining_quantity: 0.0,
+            average_fill_price: None,
+            error: None,
+            origin: "strategy:s1".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        store.insert(ord);
+        // Inject a bogus local synthetic fill first, then real fills.
+        store.append_fills(
+            cloid,
+            vec![TradeInfo {
+                trade_id: "local:0".to_string(),
+                exchange_id: "arcus".to_string(),
+                order_id: "ord-arcus-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-arcus".to_string(),
+                symbol: "BTC-USD".to_string(),
+                side: "buy".to_string(),
+                price: bogus_limit_px,
+                quantity: 10.0,
+                fee: Some(0.0),
+                fee_currency: None,
+                timestamp: 1000,
+            }],
+        );
+        let trades: Vec<TradeInfo> = real_fills
+            .iter()
+            .enumerate()
+            .map(|(i, &(q, px))| TradeInfo {
+                trade_id: format!("fill-{i}"),
+                exchange_id: "arcus".to_string(),
+                order_id: "ord-arcus-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-arcus".to_string(),
+                symbol: "BTC-USD".to_string(),
+                side: "buy".to_string(),
+                price: px,
+                quantity: q,
+                fee: Some(0.0),
+                fee_currency: None,
+                timestamp: 1001 + i as i64,
+            })
+            .collect();
+        store.append_fills(cloid, trades);
+        let expected_num: f64 = real_fills.iter().map(|(q, px)| q * px).sum();
+        let expected_den: f64 = real_fills.iter().map(|(q, _)| *q).sum();
+        let expected_vwap = expected_num / expected_den;
+        let got = store
+            .get(cloid)
+            .and_then(|o| o.average_fill_price)
+            .expect("real fills must backfill average_fill_price");
+        prop_assert!(
+            (got - expected_vwap).abs() <= expected_vwap * 1e-9 + 1e-9,
+            "VWAP mismatch: got={got}, expected={expected_vwap}"
+        );
+    }
+
+    /// V7-P3: Sliding 60s order budget counts exact sends in `(now - 60_000, now]`,
+    /// isolates exchanges, and recovers cleanly after 60s.
+    #[test]
+    fn prop_spread_guard_60s_sliding_budget_and_recovery(
+        ex in prop_oneof![
+            Just("hyperliquid"),
+            Just("entropy"),
+            Just("lighter"),
+            Just("lighter_robinhood"),
+            Just("asterdex"),
+            Just("arcus"),
+        ],
+        offsets in proptest::collection::vec(0i64..59_999, 1..40),
+    ) {
+        use crate::strategy::spread::rate_guard::{exchange_order_limit, SpreadGuard, ORDER_BUDGET_WINDOW_MS};
+        let mut g = SpreadGuard::default();
+        let base = 1_000_000i64;
+        let mut sorted = offsets;
+        sorted.sort_unstable();
+        for &off in &sorted {
+            g.record_send(ex, base + off);
+        }
+        let max_ts = base + *sorted.last().unwrap();
+        let (used, limit) = g.budget_usage(ex, max_ts);
+        prop_assert_eq!(used, sorted.len());
+        prop_assert_eq!(limit, exchange_order_limit(ex));
+        // Unrelated exchange has 0 usage.
+        let other = if ex == "lighter" { "hyperliquid" } else { "lighter" };
+        prop_assert_eq!(g.budget_usage(other, max_ts).0, 0);
+        // After 60s from the last send, usage strictly drops to 0.
+        prop_assert_eq!(g.budget_usage(ex, max_ts + ORDER_BUDGET_WINDOW_MS).0, 0);
+    }
+
+    /// V7-P4: 3-strike symbol cooldown triggers ONLY on the 3rd consecutive miss,
+    /// resets on clean fill, isolates symbols, and disables cleanly when `cooldown_sec == 0`.
+    #[test]
+    fn prop_spread_guard_three_strike_cooldown_and_symbol_isolation(
+        cooldown_sec in 1.0f64..120.0,
+        now in 100_000i64..10_000_000,
+    ) {
+        use crate::strategy::spread::rate_guard::SpreadGuard;
+        let mut g = SpreadGuard::default();
+        // 0 sec disables cooldown completely.
+        for i in 0..5 {
+            prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", 0.0, now + i), None);
+        }
+        // 1st and 2nd strikes never trigger.
+        prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now), None);
+        prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 10), None);
+        prop_assert_eq!(g.symbol_cooldown_remaining_ms("s1", "BTC", now + 20), None);
+        // Clean fill resets strikes.
+        g.reset_strikes("s1", "BTC");
+        prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 30), None);
+        prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 40), None);
+        // 3rd consecutive strike triggers exact duration and isolates other symbol.
+        let expected_ms = (cooldown_sec * 1000.0).round() as i64;
+        prop_assert_eq!(
+            g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 50),
+            Some(expected_ms)
+        );
+        prop_assert_eq!(
+            g.symbol_cooldown_remaining_ms("s1", "BTC", now + 50),
+            Some(expected_ms)
+        );
+        prop_assert_eq!(g.symbol_cooldown_remaining_ms("s1", "ETH", now + 50), None);
+        prop_assert_eq!(
+            g.symbol_cooldown_remaining_ms("s1", "BTC", now + 50 + expected_ms),
+            None
+        );
+    }
+
+    /// V7-P5: Margin-shortfall classifier counterexample guard — permanent config
+    /// errors containing the word "margin" must NEVER be misclassified as transient shortfalls.
+    #[test]
+    fn prop_spread_guard_margin_error_never_misclassifies_config_errors(
+        config_err in prop_oneof![
+            Just("invalid margin mode"),
+            Just("cross margin not supported for this asset"),
+            Just("failed to update isolated margin leverage"),
+            Just("margin tier mismatch"),
+        ],
+        shortfall_err in prop_oneof![
+            Just("Insufficient margin to open position"),
+            Just("HTTP 400: insufficient balance"),
+            Just("not enough margin available"),
+            Just("账户保证金不足"),
+            Just("余额不足"),
+        ],
+    ) {
+        use crate::strategy::spread::rate_guard::is_margin_error;
+        prop_assert!(!is_margin_error(config_err), "config error misclassified: {config_err}");
+        prop_assert!(is_margin_error(shortfall_err), "real shortfall missed: {shortfall_err}");
+    }
+
+    /// V7-P6: Per-`(inst_id, pair_key)` `last_send_book_ts` isolation ensures
+    /// sending on symbol A in Auto mode never blocks a fresh symbol B.
+    #[test]
+    fn prop_spread_guard_last_send_book_ts_isolated_across_pairs(
+        ts_a in 1_000i64..10_000_000,
+        ts_b in 1_000i64..10_000_000,
+    ) {
+        use crate::strategy::spread::rate_guard::SpreadGuard;
+        let mut g = SpreadGuard::default();
+        g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a);
+        prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+        prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), None);
+        g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_b);
+        prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+        prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some(ts_b));
+    }
+
+    /// V7-P7: Hyperliquid / Entropy official `IocCancel` message is always
+    /// recognized as a normal zero-fill cancel (never a hard failure).
+    #[test]
+    fn prop_hl_ioc_no_match_classified_as_cancel(asset_id in 0u32..500_000) {
+        use crate::venues::hyperliquid::order::is_ioc_no_match_error;
+        let msg = format!(
+            "Order could not immediately match against any resting orders. asset={asset_id}"
+        );
+        prop_assert!(is_ioc_no_match_error(&msg));
+        prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
+        prop_assert!(!is_ioc_no_match_error("Invalid signature"));
+    }
+
+    /// V7-P8: Arcus HTTP `Date` clock-offset calibration accurately recovers
+    /// arbitrary PC clock drift (±5 minutes) so `local + offset == server`.
+    #[test]
+    fn prop_arcus_clock_offset_recovers_arbitrary_drift(
+        server_sec in 1_700_000_000i64..1_900_000_000,
+        drift_sec in -300i64..300,
+    ) {
+        use crate::venues::arcus::sign::compute_http_date_offset_ns;
+        let dt = chrono::DateTime::from_timestamp(server_sec, 0).unwrap();
+        let hdr = dt.to_rfc2822();
+        let local_ns = (server_sec + drift_sec) * 1_000_000_000;
+        let offset = compute_http_date_offset_ns(&hdr, local_ns).expect("valid rfc2822");
+        prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000);
+    }
+
+    /// V7-P9: Official symbol-level exchange restrictions are classified as
+    /// symbol-scoped (never account/auth outages).
+    #[test]
+    fn prop_symbol_limit_error_classifier(
+        sym_err in prop_oneof![
+            Just("Order price too far from oracle."),
+            Just("Order would increase open interest while open interest is capped."),
+            Just("Order must have minimum value of $10."),
+            Just("21753: order price is too far from the index price"),
+            Just("21638: order book is frozen"),
+            Just("-4164: Order's notional must be no smaller than 5"),
+        ],
+        hard_err in prop_oneof![
+            Just("Invalid signature"),
+            Just("21108: invalid PublicKey"),
+            Just("HTTP 502 Bad Gateway"),
+            Just("AuthenticationError"),
+        ],
+    ) {
+        use crate::strategy::spread::rate_guard::is_symbol_limit_error;
+        prop_assert!(is_symbol_limit_error(sym_err), "missed symbol limit: {sym_err}");
+        prop_assert!(!is_symbol_limit_error(hard_err), "misclassified hard err: {hard_err}");
     }
 }

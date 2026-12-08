@@ -373,7 +373,7 @@ mod tests {
         let wake = Arc::new(tokio::sync::Notify::new());
         let stop = Arc::new(tokio::sync::Notify::new());
         let last_poll = Arc::new(Mutex::new(None));
-        let reconcile = Arc::new(crate::market::reconcile::ReconcileState::new());
+        let reconcile = Arc::new(crate::reconcile::ReconcileState::new());
         let polls = Arc::new(AtomicUsize::new(0));
 
         // Put `acc-1` near the end of its 5s grace (4.92s ago => ~80ms left).
@@ -446,7 +446,7 @@ pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
     wake: &tokio::sync::Notify,
     stop: &tokio::sync::Notify,
     last_poll: &Mutex<Option<Instant>>,
-    reconcile: &crate::market::reconcile::ReconcileState,
+    reconcile: &crate::reconcile::ReconcileState,
     ws_healthy: H,
     mut poll_once: F,
 ) where

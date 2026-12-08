@@ -13,7 +13,7 @@ use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
 use crate::core::stream_kind::StreamKind;
 use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::market::reconcile::ReconcileState;
+use crate::reconcile::ReconcileState;
 
 pub mod arcus;
 pub mod asterdex;
