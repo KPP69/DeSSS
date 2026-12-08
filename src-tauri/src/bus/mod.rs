@@ -136,6 +136,19 @@ impl EventBus {
                 by_sym.remove(symbol);
             }
         }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                if by_sym
+                    .get(symbol)
+                    .is_some_and(|n| Arc::strong_count(n) == 1)
+                {
+                    by_sym.remove(symbol);
+                }
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
     }
 
     /// C9: Clear every cached orderbook for an exchange (used on public WS
@@ -143,6 +156,14 @@ impl EventBus {
     pub fn clear_exchange_books(&self, adapter_id: &str) {
         if let Ok(mut m) = self.latest_books.write() {
             m.remove(adapter_id);
+        }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                by_sym.retain(|_, n| Arc::strong_count(n) > 1);
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
         }
     }
 

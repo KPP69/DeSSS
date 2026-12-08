@@ -16,20 +16,19 @@ use tauri::State;
 /// `strategy:*` orders (leaving existing positions untouched).
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
-    let ids: Vec<String> = crate::strategy::load_strategies(&state.db)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.id)
-        .collect();
-    let count = crate::strategy::disable_all_strategies_in_db(&state.db, &state.streams)?;
+    // 1. Persist disabled flags & immediately wake Supervisor (keep streams alive while draining).
+    let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
+    let count = ids.len();
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    // Drain any in-flight `run_one_instance` per strategy via its round lock
-    // instead of a blind 50ms sleep before sweeping open strategy orders.
-    for id in ids {
-        let lock = crate::strategy::runtime::strategy_round_lock(&id);
-        let _guard = lock.lock().await;
-    }
+    // 2. Concurrently drain in-flight rounds with a strict 3s cap (never block emergency stop).
+    let drain_futs = ids.iter().map(|id| {
+        let lock = crate::strategy::runtime::strategy_round_lock(id);
+        async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+        }
+    });
+    futures_util::future::join_all(drain_futs).await;
+    // 3. Concurrently cancel all open `strategy:*` orders (O(1*RTT) emergency stop).
     let deps = crate::execution::ExecDeps {
         orders: state.orders.clone(),
         sync: state.sync.clone(),
@@ -37,7 +36,6 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         catalog: state.catalog.clone(),
         bus: state.bus.clone(),
     };
-    // P6: cancel all open `strategy:*` orders concurrently (O(1*RTT) emergency stop).
     let cancel_futs: Vec<_> = state
         .orders
         .list_open()
@@ -58,6 +56,10 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         })
         .collect();
     futures_util::future::join_all(cancel_futs).await;
+    // 4. Release pinned market streams only after rounds drained and orders canceled.
+    for id in &ids {
+        state.streams.release_all_for(&format!("strategy:{id}"));
+    }
     state.bus.log(
         "warn",
         "策略",
@@ -90,7 +92,7 @@ pub fn save_strategy(
 /// the change immediately on its next wake cycle. Disabling an instance
 /// with a residual position warns once without auto-closing.
 #[tauri::command]
-pub fn set_strategy_enabled(
+pub async fn set_strategy_enabled(
     state: State<'_, Arc<AppState>>,
     id: String,
     enabled: bool,
@@ -98,6 +100,8 @@ pub fn set_strategy_enabled(
     let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     if !enabled {
+        let lock = crate::strategy::runtime::strategy_round_lock(&id);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
             state.bus.log("warn", "策略", w);
@@ -160,17 +164,14 @@ pub async fn close_strategy_positions(
         catalog: state.catalog.clone(),
         bus: state.bus.clone(),
     };
-    let res =
-        crate::strategy::runtime::close_strategy_positions_core(&deps, &state.db, &strategy_id)
-            .await;
+    let res = crate::strategy::runtime::close_strategy_positions_with_rounds(
+        &deps,
+        &state.db,
+        &strategy_id,
+        Some(&state.open_rounds),
+    )
+    .await;
     if res.is_ok() {
-        if let Ok(mut rounds) = state.open_rounds.lock() {
-            if rounds.remove(&strategy_id).is_some() {
-                let snapshot = rounds.clone();
-                drop(rounds);
-                crate::strategy::round_tracker::persist_open_rounds(&state.db, &snapshot);
-            }
-        }
         if let Ok(mut exempt) = state.dust_exempt.lock() {
             exempt.remove(&strategy_id);
         }

@@ -874,28 +874,46 @@ pub fn update_active_symbol(
     Ok(())
 }
 
+/// Return the display tag of the first strategy (enabled or disabled) that
+/// references `account_id`, or `None` if the account is unreferenced.
+pub fn strategy_referencing_account(db: &DataEngine, account_id: &str) -> Option<String> {
+    load_strategies(db).ok().and_then(|strategies| {
+        strategies
+            .iter()
+            .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
+            .map(|s| s.display_tag())
+    })
+}
+
+/// Disable all enabled strategy instances in SQLite without releasing streams
+/// yet (so callers can drain in-flight rounds before unsubscribing). Returns
+/// the IDs of all newly disabled strategies.
+pub fn disable_all_strategies_db_only(db: &DataEngine) -> Result<Vec<String>, String> {
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
+    let mut ids = Vec::new();
+    for inst in &mut list {
+        if inst.enabled {
+            inst.enabled = false;
+            ids.push(inst.id.clone());
+        }
+    }
+    if !ids.is_empty() {
+        store_strategies(db, &list)?;
+    }
+    Ok(ids)
+}
+
 /// Disable all enabled strategy instances in SQLite and release their
 /// pinned streams. Returns the number of instances disabled.
 pub fn disable_all_strategies_in_db(
     db: &DataEngine,
     streams: &RealtimeEngine,
 ) -> Result<usize, String> {
-    let _cfg_guard = strategy_cfg_lock();
-    let mut list = load_strategies_unlocked(db)?;
-    let mut count = 0usize;
-    let mut owners = Vec::new();
-    for inst in &mut list {
-        if inst.enabled {
-            inst.enabled = false;
-            count += 1;
-            owners.push(format!("strategy:{}", inst.id));
-        }
-    }
-    if count > 0 {
-        store_strategies(db, &list)?;
-        for owner in owners {
-            streams.release_all_for(&owner);
-        }
+    let ids = disable_all_strategies_db_only(db)?;
+    let count = ids.len();
+    for id in ids {
+        streams.release_all_for(&format!("strategy:{id}"));
     }
     Ok(count)
 }

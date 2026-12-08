@@ -482,6 +482,26 @@ pub(crate) fn insert_minutes_batch(
 
 /// Cold-start batch hydration: loads all unhydrated `pair_keys` in a single
 /// `WHERE pair_key IN (...)` query instead of up to 200 individual SELECTs.
+/// Pure-RAM check returning all `pair_keys` whose ring is not yet hydrated for `hours`.
+pub(crate) fn unhydrated_pair_keys(
+    db: &DataEngine,
+    pair_keys: &[String],
+    hours: i64,
+) -> Vec<String> {
+    let window_ms = hours.max(1) * 3_600_000;
+    let Ok(map) = midline_cache().read() else {
+        return pair_keys.to_vec();
+    };
+    pair_keys
+        .iter()
+        .filter(|pk| {
+            !map.get(&(db.paths.db_path.clone(), (*pk).clone()))
+                .is_some_and(|ring| ring.window_ms >= window_ms)
+        })
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: i64) {
     let window_ms = (hours.max(1) * 3_600_000).max(DEFAULT_CACHE_WINDOW_MS);
     let missing: Vec<String> = {

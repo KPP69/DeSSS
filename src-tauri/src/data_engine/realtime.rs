@@ -794,12 +794,77 @@ impl RealtimeEngine {
 
         let (mut write, mut read) = stream.split();
         let alive_handle = self.exchange_alive_handle(exchange_id);
-        let mut req_id: u64 = 1;
-        let mut subscribed: HashSet<String> = HashSet::new();
-        let mut pending_lighter: HashSet<String> = HashSet::new();
-        let mut lighter_id_to_sym: HashMap<u64, String> = HashMap::new();
-        let mut lighter_sym_to_id: HashMap<String, u64> = HashMap::new();
-        let mut aster_lower_to_sym: HashMap<String, String> = HashMap::new();
+        struct MuxSubCtx<'a> {
+            kind: StreamKind,
+            exchange_id: &'a str,
+            catalog: &'a MarketCatalog,
+            req_id: u64,
+            subscribed: HashSet<String>,
+            pending_lighter: HashSet<String>,
+            lighter_id_to_sym: HashMap<u64, String>,
+            lighter_sym_to_id: HashMap<String, u64>,
+            aster_lower_to_sym: HashMap<String, String>,
+        }
+        impl<'a> MuxSubCtx<'a> {
+            fn build_sub(&mut self, sym: &str) -> Option<String> {
+                let market_id = if self.kind == StreamKind::Lighter {
+                    let mid = self
+                        .catalog
+                        .get_exact(self.exchange_id, sym)
+                        .and_then(|r| r.market_id);
+                    if let Some(id) = mid {
+                        self.lighter_id_to_sym.insert(id, sym.to_string());
+                        self.lighter_sym_to_id.insert(sym.to_string(), id);
+                        self.pending_lighter.remove(sym);
+                    } else {
+                        self.pending_lighter.insert(sym.to_string());
+                        return None;
+                    }
+                    mid
+                } else {
+                    if self.kind == StreamKind::Asterdex {
+                        self.aster_lower_to_sym
+                            .insert(sym.to_lowercase(), sym.to_string());
+                    }
+                    None
+                };
+                let id = self.req_id;
+                self.req_id += 1;
+                build_subscribe_msg(self.kind, sym, market_id, id)
+            }
+
+            async fn try_subscribe<S>(
+                &mut self,
+                write: &mut S,
+                sym: &str,
+                err_prefix: &str,
+            ) -> Result<bool, (String, bool)>
+            where
+                S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+                    + Unpin,
+            {
+                let Some(msg) = self.build_sub(sym) else {
+                    return Ok(false);
+                };
+                crate::net::ws::ws_send_timeout(write, Message::Text(msg.into()))
+                    .await
+                    .map_err(|e| (format!("{err_prefix}：{e}"), false))?;
+                self.subscribed.insert(sym.to_string());
+                Ok(true)
+            }
+        }
+
+        let mut sub_ctx = MuxSubCtx {
+            kind,
+            exchange_id,
+            catalog: &self.catalog,
+            req_id: 1,
+            subscribed: HashSet::new(),
+            pending_lighter: HashSet::new(),
+            lighter_id_to_sym: HashMap::new(),
+            lighter_sym_to_id: HashMap::new(),
+            aster_lower_to_sym: HashMap::new(),
+        };
         let mut books: HashMap<String, BookState> = HashMap::new();
 
         // Snapshot current wanted symbols for this exchange and subscribe all of them.
@@ -812,36 +877,6 @@ impl RealtimeEngine {
             return Ok(());
         }
 
-        let subscribe_sym = |sym: &str,
-                             catalog: &MarketCatalog,
-                             req_id: &mut u64,
-                             lighter_id_to_sym: &mut HashMap<u64, String>,
-                             lighter_sym_to_id: &mut HashMap<String, u64>,
-                             aster_lower_to_sym: &mut HashMap<String, String>,
-                             pending_lighter: &mut HashSet<String>|
-         -> Option<String> {
-            let market_id = if kind == StreamKind::Lighter {
-                let mid = catalog.get_exact(exchange_id, sym).and_then(|r| r.market_id);
-                if let Some(id) = mid {
-                    lighter_id_to_sym.insert(id, sym.to_string());
-                    lighter_sym_to_id.insert(sym.to_string(), id);
-                    pending_lighter.remove(sym);
-                } else {
-                    pending_lighter.insert(sym.to_string());
-                    return None;
-                }
-                mid
-            } else {
-                if kind == StreamKind::Asterdex {
-                    aster_lower_to_sym.insert(sym.to_lowercase(), sym.to_string());
-                }
-                None
-            };
-            let id = *req_id;
-            *req_id += 1;
-            build_subscribe_msg(kind, sym, market_id, id)
-        };
-
         if kind == StreamKind::Asterdex {
             // Pack up to 30 streams per SUBSCRIBE frame to respect Binance-style WS inbound rate limits.
             for (batch_idx, chunk) in initial_syms.chunks(30).enumerate() {
@@ -849,39 +884,29 @@ impl RealtimeEngine {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 for sym in chunk {
-                    aster_lower_to_sym.insert(sym.to_lowercase(), sym.clone());
+                    sub_ctx
+                        .aster_lower_to_sym
+                        .insert(sym.to_lowercase(), sym.clone());
                 }
-                let id = req_id;
-                req_id += 1;
+                let id = sub_ctx.req_id;
+                sub_ctx.req_id += 1;
                 let msg = build_asterdex_batch_subscribe(chunk, id);
                 crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into()))
                     .await
                     .map_err(|e| (format!("批量订阅发送失败：{e}"), false))?;
                 for sym in chunk {
-                    subscribed.insert(sym.clone());
+                    sub_ctx.subscribed.insert(sym.clone());
                 }
             }
         } else {
             // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
             let mut sent_in_chunk = 0usize;
             for sym in &initial_syms {
-                if let Some(msg) = subscribe_sym(
-                    sym,
-                    &self.catalog,
-                    &mut req_id,
-                    &mut lighter_id_to_sym,
-                    &mut lighter_sym_to_id,
-                    &mut aster_lower_to_sym,
-                    &mut pending_lighter,
-                ) {
-                    if sent_in_chunk >= 15 {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        sent_in_chunk = 0;
-                    }
-                    crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into()))
-                        .await
-                        .map_err(|e| (format!("订阅发送失败：{e}"), false))?;
-                    subscribed.insert(sym.clone());
+                if sent_in_chunk >= 15 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    sent_in_chunk = 0;
+                }
+                if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
                     sent_in_chunk += 1;
                 }
             }
@@ -893,7 +918,7 @@ impl RealtimeEngine {
             format!(
                 "[公共 WS] {} 复用流已连接（{} 个标的）",
                 crate::core::util::exchange_label(exchange_id),
-                subscribed.len()
+                sub_ctx.subscribed.len()
             ),
         );
         if let Ok(mut last) = self.last_failed.lock() {
@@ -924,23 +949,10 @@ impl RealtimeEngine {
                         return Err((format!("心跳发送失败：{e}"), false));
                     }
                 }
-                _ = pending_tick.tick(), if !pending_lighter.is_empty() => {
-                    let retries: Vec<String> = pending_lighter.iter().cloned().collect();
+                _ = pending_tick.tick(), if !sub_ctx.pending_lighter.is_empty() => {
+                    let retries: Vec<String> = sub_ctx.pending_lighter.iter().cloned().collect();
                     for sym in retries {
-                        if let Some(msg) = subscribe_sym(
-                            &sym,
-                            &self.catalog,
-                            &mut req_id,
-                            &mut lighter_id_to_sym,
-                            &mut lighter_sym_to_id,
-                            &mut aster_lower_to_sym,
-                            &mut pending_lighter,
-                        ) {
-                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into())).await {
-                                return Err((format!("补订阅发送失败：{e}"), false));
-                            }
-                            subscribed.insert(sym);
-                        }
+                        sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await?;
                     }
                 }
                 cmd = cmd_rx.recv() => {
@@ -949,35 +961,22 @@ impl RealtimeEngine {
                     };
                     match cmd {
                         MuxCmd::Subscribe(sym) => {
-                            if subscribed.contains(&sym) {
+                            if sub_ctx.subscribed.contains(&sym) {
                                 continue;
                             }
-                            if let Some(msg) = subscribe_sym(
-                                &sym,
-                                &self.catalog,
-                                &mut req_id,
-                                &mut lighter_id_to_sym,
-                                &mut lighter_sym_to_id,
-                                &mut aster_lower_to_sym,
-                                &mut pending_lighter,
-                            ) {
-                                if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into())).await {
-                                    return Err((format!("动态订阅发送失败：{e}"), false));
-                                }
-                                subscribed.insert(sym);
-                            }
+                            sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await?;
                         }
                         MuxCmd::Unsubscribe(sym) => {
-                            pending_lighter.remove(&sym);
+                            sub_ctx.pending_lighter.remove(&sym);
                             books.remove(&sym);
-                            if subscribed.remove(&sym) {
-                                let mid = lighter_sym_to_id.remove(&sym);
+                            if sub_ctx.subscribed.remove(&sym) {
+                                let mid = sub_ctx.lighter_sym_to_id.remove(&sym);
                                 if let Some(id) = mid {
-                                    lighter_id_to_sym.remove(&id);
+                                    sub_ctx.lighter_id_to_sym.remove(&id);
                                 }
-                                aster_lower_to_sym.remove(&sym.to_lowercase());
-                                let id = req_id;
-                                req_id += 1;
+                                sub_ctx.aster_lower_to_sym.remove(&sym.to_lowercase());
+                                let id = sub_ctx.req_id;
+                                sub_ctx.req_id += 1;
                                 if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, id) {
                                     if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
                                         return Err((format!("退订发送失败：{e}"), false));
@@ -1012,8 +1011,8 @@ impl RealtimeEngine {
                             let Some(sym) = route_mux_symbol(
                                 kind,
                                 &v,
-                                &lighter_id_to_sym,
-                                &aster_lower_to_sym,
+                                &sub_ctx.lighter_id_to_sym,
+                                &sub_ctx.aster_lower_to_sym,
                             ) else {
                                 if let Some(err) = v.get("error") {
                                     self.bus.log(
@@ -1033,9 +1032,9 @@ impl RealtimeEngine {
                                     // C9: clear primed state + cached book on nonce gap so
                                     // `touch_alive_all` cannot keep a corrupted book "fresh".
                                     self.clear_stream_state(&key);
-                                    let mid = lighter_sym_to_id.get(&sym).copied();
-                                    let id = req_id;
-                                    req_id += 1;
+                                    let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
+                                    let id = sub_ctx.req_id;
+                                    sub_ctx.req_id += 1;
                                     if let Some(sub) = build_subscribe_msg(kind, &sym, mid, id) {
                                         if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
                                             return Err((format!("重订阅发送失败：{e}"), false));

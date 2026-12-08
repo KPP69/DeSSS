@@ -917,6 +917,15 @@ pub async fn close_strategy_positions_core(
     db: &DataEngine,
     strategy_id: &str,
 ) -> Result<String, String> {
+    close_strategy_positions_with_rounds(exec, db, strategy_id, None).await
+}
+
+pub async fn close_strategy_positions_with_rounds(
+    exec: &ExecDeps,
+    db: &DataEngine,
+    strategy_id: &str,
+    open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
+) -> Result<String, String> {
     let round_lock = strategy_round_lock(strategy_id);
     let _round_guard = round_lock.lock().await;
 
@@ -1036,26 +1045,32 @@ pub async fn close_strategy_positions_core(
     let mut closed_legs = 0usize;
     let mut errors: Vec<String> = Vec::new();
     let mut notional_usd = 0.0_f64;
-    let mut fee_usd = 0.0_f64;
+    let mut exit_fee_usd = 0.0_f64;
     let mut realized_pnl = 0.0_f64;
+    let mut exit_px_a = mark_a;
+    let mut exit_px_b = mark_b;
+    let fee_rate_a = db
+        .cached_account_fees(&leg_a.account_id)
+        .map(|(_, t)| t / 100.0)
+        .unwrap_or_else(|| inst.params.effective_fee_a() / 10_000.0);
+    let fee_rate_b = db
+        .cached_account_fees(&leg_b.account_id)
+        .map(|(_, t)| t / 100.0)
+        .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0);
 
     if let Some(res) = ra {
         match res {
             Ok(info) => {
                 closed_legs += 1;
                 let px = info.average_fill_price.or(info.price).unwrap_or(mark_a);
+                exit_px_a = px;
                 let qty = if info.filled_quantity > 0.0 {
                     info.filled_quantity
                 } else {
                     net_a.abs()
                 };
                 notional_usd += qty * px;
-                fee_usd += qty
-                    * px
-                    * (db
-                        .cached_account_fees(&leg_a.account_id)
-                        .map(|(_, t)| t / 100.0)
-                        .unwrap_or_else(|| inst.params.effective_fee_a() / 10_000.0));
+                exit_fee_usd += qty * px * fee_rate_a;
                 realized_pnl += upnl_a;
             }
             Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
@@ -1066,18 +1081,14 @@ pub async fn close_strategy_positions_core(
             Ok(info) => {
                 closed_legs += 1;
                 let px = info.average_fill_price.or(info.price).unwrap_or(mark_b);
+                exit_px_b = px;
                 let qty = if info.filled_quantity > 0.0 {
                     info.filled_quantity
                 } else {
                     net_b.abs()
                 };
                 notional_usd += qty * px;
-                fee_usd += qty
-                    * px
-                    * (db
-                        .cached_account_fees(&leg_b.account_id)
-                        .map(|(_, t)| t / 100.0)
-                        .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0));
+                exit_fee_usd += qty * px * fee_rate_b;
                 realized_pnl += upnl_b;
             }
             Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
@@ -1089,29 +1100,91 @@ pub async fn close_strategy_positions_core(
         invalidate_strategy_cache(db);
     }
 
+    // Consume persisted `open_rounds` only when no leg failed; if one leg
+    // failed, keep `open_rounds` intact so accounting is never lost.
+    let open_round: Option<OpenRound> = open_rounds.and_then(|map| {
+        let mut guard = map.lock().ok()?;
+        if errors.is_empty() {
+            let removed = guard.remove(strategy_id);
+            if removed.is_some() {
+                let snapshot = guard.clone();
+                drop(guard);
+                crate::strategy::round_tracker::persist_open_rounds(db, &snapshot);
+            }
+            removed
+        } else {
+            guard.get(strategy_id).cloned()
+        }
+    });
+
     if closed_legs > 0 {
         let now = now_ms();
-        let net_pnl_usd = realized_pnl - fee_usd;
-        let return_pct = if notional_usd > 0.0 {
-            net_pnl_usd / notional_usd * 100.0
+        let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
+            if let Some(open) = open_round {
+                let px_a = if exit_px_a > 0.0 {
+                    exit_px_a
+                } else {
+                    open.entry_px_a
+                };
+                let px_b = if exit_px_b > 0.0 {
+                    exit_px_b
+                } else {
+                    open.entry_px_b
+                };
+                let pnl_a = if open.side_a == "buy" {
+                    (px_a - open.entry_px_a) * open.qty
+                } else {
+                    (open.entry_px_a - px_a) * open.qty
+                };
+                let pnl_b = if open.side_a == "buy" {
+                    (open.entry_px_b - px_b) * open.qty
+                } else {
+                    (px_b - open.entry_px_b) * open.qty
+                };
+                let calc_exit_fee = open.qty * px_a * fee_rate_a + open.qty * px_b * fee_rate_b;
+                let total_fee = open.entry_fee_usd + calc_exit_fee;
+                let net_pnl = pnl_a + pnl_b - total_fee;
+                let rec_notional = if open.notional_usd > 0.0 {
+                    open.notional_usd
+                } else {
+                    notional_usd
+                };
+                (
+                    open.opened_at.min(now),
+                    open.symbol,
+                    rec_notional,
+                    total_fee,
+                    net_pnl,
+                )
+            } else {
+                let symbol = inst
+                    .active_symbol
+                    .clone()
+                    .unwrap_or_else(|| leg_a.symbol.clone());
+                (
+                    inst.created_at.min(now),
+                    symbol,
+                    notional_usd,
+                    exit_fee_usd,
+                    realized_pnl - exit_fee_usd,
+                )
+            };
+        let return_pct = if rec_notional > 0.0 {
+            net_pnl_usd / rec_notional * 100.0
         } else {
             0.0
         };
-        let symbol = inst
-            .active_symbol
-            .clone()
-            .unwrap_or_else(|| leg_a.symbol.clone());
         let rec = StrategyRecord {
             id: uuid::Uuid::new_v4().to_string(),
             strategy_id: inst.id.clone(),
             strategy_kind: inst.kind.clone(),
-            symbol,
+            symbol: rec_symbol,
             exchange_a: leg_a.exchange_id.clone(),
             exchange_b: leg_b.exchange_id.clone(),
-            opened_at: inst.created_at.min(now),
+            opened_at,
             closed_at: now,
-            notional_usd,
-            fee_usd,
+            notional_usd: rec_notional,
+            fee_usd: rec_fee,
             net_pnl_usd,
             return_pct,
             close_reason: "manual_strategy_close".to_string(),

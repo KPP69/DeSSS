@@ -251,46 +251,8 @@ pub fn create_account(
     )
 }
 
-#[tauri::command]
-pub fn update_account(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-    label: String,
-    exchange_id: String,
-    credentials: Option<serde_json::Map<String, serde_json::Value>>,
-    maker_fee_pct: Option<f64>,
-    taker_fee_pct: Option<f64>,
-) -> Result<crate::accounts::AccountView, String> {
-    let vault = state.vault.store()?;
-    crate::accounts::update_account(
-        &state.db,
-        vault,
-        &id,
-        &label,
-        &exchange_id,
-        credentials,
-        maker_fee_pct,
-        taker_fee_pct,
-    )
-}
-
-#[tauri::command]
-pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    if let Ok(strategies) = crate::strategy::load_strategies(&state.db) {
-        if let Some(used_by) = strategies
-            .iter()
-            .find(|s| s.leg_a.account_id == id || s.leg_b.account_id == id)
-        {
-            return Err(format!(
-                "该账户正被策略 {} 使用，请先修改或删除该策略后再移除账户",
-                used_by.display_tag()
-            ));
-        }
-    }
-    let tag = state.bus.account_tag(&id);
-    // Capture Lighter client indices before deleting vault credentials so we can
-    // evict and zeroize the cached API key from `GLOBAL_DLL`.
-    let lighter_keys = state.vault.store().ok().and_then(|v| v.get(&id)).and_then(|c| {
+fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
+    state.vault.store().ok().and_then(|v| v.get(id)).and_then(|c| {
         let acc_idx = c
             .get("accountIndex")
             .or_else(|| c.get("account_index"))
@@ -301,7 +263,53 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
             .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?
             as i32;
         Some((acc_idx, key_idx))
-    });
+    })
+}
+
+#[tauri::command]
+pub fn update_account(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    label: String,
+    exchange_id: String,
+    credentials: Option<serde_json::Map<String, serde_json::Value>>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
+) -> Result<crate::accounts::AccountView, String> {
+    let rotating_creds = credentials.as_ref().is_some_and(|c| !c.is_empty());
+    let prev_lighter_keys = if rotating_creds {
+        extract_lighter_indices(state.inner(), &id)
+    } else {
+        None
+    };
+    let vault = state.vault.store()?;
+    let res = crate::accounts::update_account(
+        &state.db,
+        vault,
+        &id,
+        &label,
+        &exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )?;
+    if let Some((acc_idx, key_idx)) = prev_lighter_keys {
+        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id) {
+        return Err(format!(
+            "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
+        ));
+    }
+    let tag = state.bus.account_tag(&id);
+    // Capture Lighter client indices before deleting vault credentials so we can
+    // evict and zeroize the cached API key from `GLOBAL_DLL`.
+    let lighter_keys = extract_lighter_indices(state.inner(), &id);
     // Stop the sync first: abort any running connection / reconnect task
     // and drop the cached live state before the DB row and vault
     // credential disappear.

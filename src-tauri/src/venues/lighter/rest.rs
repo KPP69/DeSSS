@@ -605,6 +605,7 @@ impl ExchangeAdapter for LighterAdapter {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
         self.stop.notify_waiters();
+        super::sign::LighterSigner::evict_client(self.account_index as i64, self.api_key_index);
         Ok(())
     }
 

@@ -129,13 +129,31 @@ impl OrderStore {
     /// B1: return (or create) a `Notify` for `cloid`. Call BEFORE checking
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
-        let mut m = self
-            .order_notifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        m.entry(cloid.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-            .clone()
+        let notify = {
+            let mut m = self
+                .order_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.entry(cloid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                .clone()
+        };
+        // Drop `order_notifiers` before reading `self.orders` (never nest locks).
+        let already_terminal = self
+            .orders
+            .read()
+            .ok()
+            .and_then(|m| m.get(cloid).map(|o| o.status.is_terminal()))
+            .unwrap_or(false);
+        if already_terminal {
+            if let Ok(mut m) = self.order_notifiers.lock() {
+                if let Some(n) = m.remove(cloid) {
+                    n.notify_waiters();
+                }
+            }
+            notify.notify_waiters();
+        }
+        notify
     }
 
     /// Emit `OrderUpdate` on the bus, wake any `notifier_for(cloid)` waiters,

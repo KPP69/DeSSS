@@ -565,8 +565,12 @@ impl LighterSigner {
         let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, mut key)) = state.active_clients.remove(&(account_index, api_key_index)) {
             unsafe {
-                key.as_bytes_mut().fill(0);
+                let bytes = key.as_bytes_mut();
+                for b in bytes.iter_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
             }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
     }
 

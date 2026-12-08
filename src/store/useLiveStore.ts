@@ -36,6 +36,9 @@ export function mergeBookUpdate(
   prev: OrderBook | undefined,
   next: OrderBook,
 ): OrderBook {
+  if (prev != null && prev.ts > 0 && next.ts > 0 && next.ts < prev.ts) {
+    return prev;
+  }
   if (
     next.bids.length === 0 &&
     next.asks.length === 0 &&

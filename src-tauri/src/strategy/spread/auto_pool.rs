@@ -207,6 +207,42 @@ fn sync_auto_spread_pool_and_sample(
     top5
 }
 
+/// Offload cold-start SQLite ring hydration off Tokio worker threads before
+/// entering synchronous `resolve_auto`. Hot path is 100% RAM-only.
+pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyInstance) {
+    if inst.mode != "auto" {
+        return;
+    }
+    let pool_cap = inst.params.effective_auto_pool_size();
+    let ranked = deps.exec.catalog.rank_common_symbols(
+        &inst.leg_a.exchange_id,
+        &inst.leg_b.exchange_id,
+        "spread",
+    );
+    if ranked.is_empty() {
+        return;
+    }
+    let pair_keys: Vec<String> = ranked
+        .iter()
+        .take(pool_cap)
+        .map(|cand| {
+            format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+            )
+        })
+        .collect();
+    let missing = premium::unhydrated_pair_keys(&deps.db, &pair_keys, 24);
+    if missing.is_empty() {
+        return;
+    }
+    let db = deps.db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        premium::hydrate_rings_batch(&db, &missing, 24);
+    })
+    .await;
+}
+
 pub(crate) fn resolve_auto(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
