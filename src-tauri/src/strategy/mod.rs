@@ -47,7 +47,7 @@ fn default_mode() -> String {
 
 
 fn default_inventory_scale_bps() -> f64 {
-    3.0
+    5.0
 }
 
 fn default_inventory_floor_frac() -> f64 {

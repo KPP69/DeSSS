@@ -18,7 +18,7 @@
   - 双账户已连接、`!degraded`（非降级/非 `NaN`），且已完成至少 1 次权威 REST 持仓同步（`ts > 0`）；不设策略层冗余 5 秒持仓陈旧拦截。
   - 无在途策略单与 60s 内 `Unresolved` 未决单。
 - **信号、统一滑点与双腿并发执行**：
-  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓叠加 `inv_add`（库存偏斜附加，平仓不加），平仓达到回归轨即执行（已移除时间衰减平仓保本护栏）；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `20.0 bps`）发单。
+  - 实时计算溢价与多档 VWAP 扣费净空间 `exec_net_bps`；开仓/补仓叠加 `inv_add`（加仓步进，每多持仓一份抬升默认 `5 bps`，平仓不加），平仓达到回归轨即执行（已移除时间衰减平仓保本护栏）；开仓、补仓、平仓统一使用完整配置的「滑点保护」（`leg_slippage_bps`，默认/填 `0` 按 `20.0 bps`）发单。
   - 经 `walk_depth` 双指针深度校验与 `persist_sec` 持续确认后，并发双腿 IOC 下单（平仓自动带 `reduce_only`；反向持仓触发全平时双腿分别按各自实仓 `|net_a|` / `|net_b|` 对齐清零，持有期豁免的粉尘差额随整仓一笔归零）。
 - **净敞口检查与粉尘不等量 5 步闭环**：
   - 平仓方向不受 `cap_a/cap_b` 单笔名义上限截断，并内置**防残仓尾差保护**（部分平仓通过 `align_up` 确保剩余仓位双边 ≥ `min_notional`，否则跳过等待深度够一次全平）与**残仓全平放行**（联动执行层 `!intent.reduce_only` 放行）。
@@ -37,7 +37,7 @@
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例（大于 0 且不超过 1） |
 | `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
-| `inventoryScaleBps` / `inventoryFloorFrac` | `3.0` / `0` | 加仓步进（每多持仓一份额外抬升的 bps，默认 3）与偏移起点（0 全程 1 关闭，仅加仓方向生效） |
+| `inventoryScaleBps` / `inventoryFloorFrac` | `5.0` / `0` | 加仓步进（每多持仓一份额外抬升的 bps，默认 5）与偏移起点（0 全程 1 关闭，仅加仓方向生效） |
 | `legSlippageBps` / `hedgeSlippageBps` | `20.0` / `20.0` | 开平仓与补平起始保护滑点（bps） |
 | `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
 | `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps） |

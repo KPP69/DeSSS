@@ -291,7 +291,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   orderSliceFrac: 0.5,
 
   maxConsecutiveFailures: 3,
-  inventoryScaleBps: 3,
+  inventoryScaleBps: 5,
   inventoryFloorFrac: 0,
   legSlippageBps: 20,
   hedgeSlippageBps: 20,

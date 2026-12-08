@@ -400,7 +400,7 @@ export default function SpreadStrategyEditor({
               hint="每加仓一份多抬的门槛，0 为不抬高"
               value={draft.params.inventoryScaleBps ?? ""}
               onChange={(v) => setParam("inventoryScaleBps", v)}
-              placeholder="默认 3"
+              placeholder="默认 5"
               error={fieldErrors.inventoryScaleBps}
             />
             <EditorField

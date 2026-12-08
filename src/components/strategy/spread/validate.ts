@@ -75,7 +75,7 @@ export function validateSpreadForm(
     maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
     feeBpsA: DEFAULT_PARAMS.feeBpsA,
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
-    inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 3,
+    inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 5,
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0,
     legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 20,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
