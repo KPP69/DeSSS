@@ -268,7 +268,7 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="每腿保证金"
               unit="USD"
-              hint="单组仓位在每条腿投入的保证金本金"
+              hint="每条腿投入的最大保证金本金"
               value={draft.params.marginPerLegUsd}
               onChange={(v) => setParam("marginPerLegUsd", v)}
               placeholder="默认 10"
@@ -395,21 +395,29 @@ export default function SpreadStrategyEditor({
               error={fieldErrors.takeFraction}
             />
             <EditorField
-              label="库存偏移"
+              label="加仓步进"
               unit="bps"
-              hint="持仓增加时额外提高的开仓门槛，0 为关闭"
+              hint="每加仓一份多抬的门槛，0 为不抬高"
               value={draft.params.inventoryScaleBps ?? ""}
               onChange={(v) => setParam("inventoryScaleBps", v)}
-              placeholder="默认 10"
+              placeholder="默认 3"
               error={fieldErrors.inventoryScaleBps}
             />
             <EditorField
               label="偏移起点"
-              hint="仓位达上限该比例后叠加偏移，0 到 1"
+              hint="持仓超该比例起抬门槛，0 全程 1 关"
               value={draft.params.inventoryFloorFrac ?? ""}
               onChange={(v) => setParam("inventoryFloorFrac", v)}
-              placeholder="默认 0.5"
+              placeholder="默认 0"
               error={fieldErrors.inventoryFloorFrac}
+            />
+            <EditorField
+              label="单笔比例"
+              hint="单笔开仓占总仓上限比例，大于 0 不超 1"
+              value={draft.params.orderSliceFrac ?? ""}
+              onChange={(v) => setParam("orderSliceFrac", v)}
+              placeholder="默认 0.5"
+              error={fieldErrors.orderSliceFrac}
             />
             <EditorField
               label="冷却时间"
@@ -423,15 +431,6 @@ export default function SpreadStrategyEditor({
               onChange={(v) => setParam("cooldownSec", v)}
               placeholder="默认 10"
               error={fieldErrors.cooldownSec}
-            />
-            <EditorField
-              label="配对"
-              unit="对"
-              hint="允许同时持有的最大对冲仓位组数"
-              value={draft.params.pairs}
-              onChange={(v) => setParam("pairs", v)}
-              placeholder="默认 1"
-              error={fieldErrors.pairs}
             />
             <EditorField
               label="连续失败停用"

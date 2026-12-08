@@ -27,9 +27,9 @@
 
 | 参数（`SpreadParams`） | 默认值 | 说明 |
 |---|---|---|
-| `marginPerLegUsd` | `10.0` | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
+| `marginPerLegUsd` | `10.0` | 每腿投入的最大保证金本金（USD），总仓名义上限 = `margin × min(lev_a, lev_b)` |
 | `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动统一杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)` |
-| `pairs` | `1` | 最大同时持仓组数 |
+| `orderSliceFrac` | `0.5` | 单笔比例（大于 0 且不超过 1），单笔开仓/加仓上限 = `总仓上限 × orderSliceFrac` |
 | `autoPoolSize` | `200` | 自动模式标的录制池上限（`1..=200`，填 `0` 按 `200` 全量永久录制不驱逐） |
 | `autoMinRoundTripBps` / `autoMinSideBps` | `16.0` / `3.0` | 筛选标的的来回总净空间与双边单程净空间下限（bps，手动与自动均生效，填 `0` 用默认） |
 | `midlineBps` | `0`（24h 自动） | 价差中线（满 30 分钟自动滚动计算） |
@@ -37,7 +37,7 @@
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例（大于 0 且不超过 1） |
 | `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |
-| `inventoryScaleBps` / `inventoryFloorFrac` | `10.0` / `0.5` | 库存偏斜附加斜坡（仅加仓方向生效） |
+| `inventoryScaleBps` / `inventoryFloorFrac` | `3.0` / `0` | 加仓步进（每多持仓一份额外抬升的 bps，默认 3）与偏移起点（0 全程 1 关闭，仅加仓方向生效） |
 | `legSlippageBps` / `hedgeSlippageBps` | `20.0` / `20.0` | 开平仓与补平起始保护滑点（bps） |
 | `maxConsecutiveFailures` | `3` | 单策略连续下单/对冲失败自动停用阈值（`0` 为关闭） |
 | `maxPriceDiffBps` | `500.0` | 跨所异常价差过滤上限（bps） |

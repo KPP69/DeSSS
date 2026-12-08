@@ -54,5 +54,8 @@ describe("Stage 1 strategy form property tests (P10)", () => {
     expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
     expect(DEFAULT_PARAMS.autoMinRoundTripBps).toBe(16);
     expect(DEFAULT_PARAMS.autoMinSideBps).toBe(3);
+    expect(DEFAULT_PARAMS.orderSliceFrac).toBe(0.5);
+    expect(DEFAULT_PARAMS.inventoryFloorFrac).toBe(0);
+    expect(DEFAULT_PARAMS.inventoryScaleBps).toBe(3);
   });
 });

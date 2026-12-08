@@ -622,18 +622,28 @@ pub(crate) async fn top_up_isolated_legs_after_open(
     px_a: f64,
     px_b: f64,
 ) {
-    let eff_lev = if inst.params.leverage_b > 0.0 {
-        inst.params.leverage_a.min(inst.params.leverage_b)
+    let remaining_pairs = if inst.kind == "spread" {
+        let max_pos_usd = inst.params.spread_max_pos_usd();
+        let used_frac = if max_pos_usd > 0.0 && px_a > 0.0 {
+            (new_abs_qty * px_a / max_pos_usd).min(1.0)
+        } else {
+            1.0
+        };
+        (1.0 - used_frac).max(0.0)
     } else {
-        inst.params.leverage_a
+        let eff_lev = if inst.params.leverage_b > 0.0 {
+            inst.params.leverage_a.min(inst.params.leverage_b)
+        } else {
+            inst.params.leverage_a
+        };
+        let per_pair = inst.params.margin_per_leg_usd * eff_lev;
+        let pairs_open = if per_pair > 0.0 && px_a > 0.0 {
+            (new_abs_qty * px_a / per_pair).min(inst.params.pairs)
+        } else {
+            inst.params.pairs
+        };
+        (inst.params.pairs - pairs_open).max(0.0)
     };
-    let per_pair = inst.params.margin_per_leg_usd * eff_lev;
-    let pairs_open = if per_pair > 0.0 && px_a > 0.0 {
-        (new_abs_qty * px_a / per_pair).min(inst.params.pairs)
-    } else {
-        inst.params.pairs
-    };
-    let remaining_pairs = (inst.params.pairs - pairs_open).max(0.0);
     for (leg, side, _px) in [(&inst.leg_a, side_a, px_a), (&inst.leg_b, side_b, px_b)] {
         let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
             continue;

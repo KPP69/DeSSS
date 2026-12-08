@@ -47,10 +47,14 @@ fn default_mode() -> String {
 
 
 fn default_inventory_scale_bps() -> f64 {
-    10.0
+    3.0
 }
 
 fn default_inventory_floor_frac() -> f64 {
+    0.0
+}
+
+fn default_order_slice_frac() -> f64 {
     0.5
 }
 
@@ -116,9 +120,12 @@ pub struct SpreadParams {
     /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// How many pairs may be open at once (>= 1).
+    /// How many pairs may be open at once (>= 1; used by Strategy 2 `spread_instant`, kept on `SpreadParams` for backward compatibility).
     #[serde(default)]
     pub pairs: f64,
+    /// Strategy 1 (`spread`) single-order opening/adding fraction of total position cap (`margin * eff_lev`), (0, 1], default 0.5.
+    #[serde(default = "default_order_slice_frac")]
+    pub order_slice_frac: f64,
 
     /// Consecutive order failures that auto-disable this strategy (0 = off).
     #[serde(default = "default_max_failures")]
@@ -159,9 +166,36 @@ pub struct SpreadParams {
 }
 
 impl SpreadParams {
-    /// Per-order notional cap for one leg (one pair): margin * leverage.
+    /// Per-order notional cap for one leg (one pair): margin * leverage (used by Strategy 2 `spread_instant`).
     pub fn per_order_notional(&self, leverage: f64) -> f64 {
         self.margin_per_leg_usd * leverage
+    }
+
+    /// Strategy 1 (`spread`) effective single-order slice fraction in (0, 1], defaulting to 0.5.
+    pub fn effective_order_slice_frac(&self) -> f64 {
+        if self.order_slice_frac.is_finite()
+            && self.order_slice_frac > 0.0
+            && self.order_slice_frac <= 1.0
+        {
+            self.order_slice_frac
+        } else {
+            default_order_slice_frac()
+        }
+    }
+
+    /// Strategy 1 (`spread`) total position notional cap per leg: `margin_per_leg_usd * min(lev_a, lev_b)`.
+    pub fn spread_max_pos_usd(&self) -> f64 {
+        let eff_lev = if self.leverage_b > 0.0 {
+            self.leverage_a.min(self.leverage_b)
+        } else {
+            self.leverage_a
+        };
+        self.margin_per_leg_usd * eff_lev
+    }
+
+    /// Strategy 1 (`spread`) single-order opening/adding notional cap: `spread_max_pos_usd() * effective_order_slice_frac()`.
+    pub fn spread_single_order_usd(&self) -> f64 {
+        self.spread_max_pos_usd() * self.effective_order_slice_frac()
     }
 
     pub fn effective_fee_a(&self) -> f64 {
@@ -404,7 +438,7 @@ fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), St
     db.set_setting(SETTINGS_KEY, &raw)
 }
 
-fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
+fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), String> {
     for (v, name) in [
         (p.midline_bps, "中线"),
         (p.upper_bps, "上轨"),
@@ -418,7 +452,8 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
         (p.leverage_a, "A 腿杠杆"),
         (p.leverage_b, "B 腿杠杆"),
         (p.pairs, "配对"),
-        (p.inventory_scale_bps, "库存偏移"),
+        (p.order_slice_frac, "单笔比例"),
+        (p.inventory_scale_bps, "加仓步进"),
         (p.inventory_floor_frac, "偏移起点"),
         (p.leg_slippage_bps, "滑点保护"),
         (p.hedge_slippage_bps, "补平滑点"),
@@ -465,11 +500,14 @@ fn validate_params(p: &SpreadParams, mode: &str) -> Result<(), String> {
     if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
         return Err("杠杆必须大于等于 1".to_string());
     }
-    if p.pairs < 1.0 {
+    if kind == "spread_instant" && p.pairs < 1.0 {
         return Err("配对必须大于等于 1".to_string());
     }
+    if kind == "spread" && !(p.order_slice_frac > 0.0 && p.order_slice_frac <= 1.0) {
+        return Err("单笔比例必须大于 0 且不超过 1".to_string());
+    }
     if p.inventory_scale_bps < 0.0 {
-        return Err("库存偏移不能小于 0".to_string());
+        return Err("加仓步进不能小于 0".to_string());
     }
     if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
         return Err("偏移起点必须在 0 到 1 之间".to_string());
@@ -621,12 +659,12 @@ pub fn save_strategy(
         params.leverage_b = 0.0;
     }
     match input.kind.as_str() {
-        "spread" => validate_params(&params, &mode)?,
+        "spread" => validate_params(&params, "spread", &mode)?,
         "spread_instant" => {
             // The shared left-column fields (margin / leverage /
             // pairs / profit) live in `params` for both kinds; the
             // spread-only fields sit at their defaults for instant.
-            validate_params(&params, &mode)?;
+            validate_params(&params, "spread_instant", &mode)?;
             let Some(p) = input.instant_params.as_ref() else {
                 return Err("即时价差缺少参数".to_string());
             };
@@ -937,7 +975,7 @@ mod tests {
             ),
             (|p: &mut SpreadParams| p.leverage_a = 0.5, "lev A 0.5"),
             (|p: &mut SpreadParams| p.leverage_b = 0.0, "lev B 0"),
-            (|p: &mut SpreadParams| p.pairs = 0.0, "pairs 0"),
+            (|p: &mut SpreadParams| p.order_slice_frac = 0.0, "order_slice_frac 0"),
 
         ];
         for (mutate, why) in cases {
@@ -1212,12 +1250,12 @@ mod tests {
         p.lower_bps = 0.0;
         p.leverage_a = 0.0;
         p.leverage_b = 0.0;
-        assert!(validate_params(&p, "auto").is_ok());
+        assert!(validate_params(&p, "spread", "auto").is_ok());
         p.leverage_a = 1.0;
         p.leverage_b = 1.0;
-        assert!(validate_params(&p, "manual").is_ok());
+        assert!(validate_params(&p, "spread", "manual").is_ok());
         p.upper_bps = -1.0;
-        assert!(validate_params(&p, "manual").is_err());
+        assert!(validate_params(&p, "spread", "manual").is_err());
     }
 
     #[test]

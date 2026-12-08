@@ -305,7 +305,7 @@ async fn spread_margin_unknown_rejects_as_unavailable() {
 async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
     let now = now_ms();
     let h = harness(now).await;
-    set_margin_params(&h.deps, &h.inst_id, 5000.0, 1.0, 1.0, 2.0);
+    set_margin_params(&h.deps, &h.inst_id, 10000.0, 1.0, 1.0, 1.0);
     // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
     // The wide books fire SellA, which would add to the short.
     set_position(&h.deps, "acc-a", "BTC", "short", 0.11);

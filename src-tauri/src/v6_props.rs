@@ -342,13 +342,14 @@ proptest! {
     }
 
     /// Adding orders must NEVER push total position notional above
-    /// `max_pos_usd = margin_per_leg_usd * min(leverage_a, leverage_b) * pairs`.
+    /// `max_pos_usd = margin_per_leg_usd * min(leverage_a, leverage_b)`,
+    /// and single-order adding never exceeds `max_pos_usd * order_slice_frac`.
     #[test]
     fn prop_spread_adding_never_exceeds_max_pos_usd(
         margin in 10.0f64..500.0,
         lev_a in 1.0f64..20.0,
         lev_b in 1.0f64..20.0,
-        pairs in 1.0f64..5.0,
+        slice_frac in 0.1f64..=1.0,
         fill_frac in 0.0f64..0.95,
         px in 20.0f64..200.0,
     ) {
@@ -356,7 +357,7 @@ proptest! {
         p.margin_per_leg_usd = margin;
         p.leverage_a = lev_a;
         p.leverage_b = lev_b;
-        p.pairs = pairs;
+        p.order_slice_frac = slice_frac;
         p.upper_bps = 5.0;
         p.lower_bps = 5.0;
         p.fee_a_bps = Some(0.0);
@@ -365,7 +366,7 @@ proptest! {
         p.take_fraction = 1.0;
 
         let eff_lev = lev_a.min(lev_b);
-        let max_pos_usd = margin * eff_lev * pairs;
+        let max_pos_usd = margin * eff_lev;
         let open_qty = (max_pos_usd * fill_frac) / px;
 
         let book_a = BookSnapshot {

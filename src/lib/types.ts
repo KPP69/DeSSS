@@ -234,8 +234,10 @@ export type SpreadParams = {
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** How many pairs may be open at once (>= 1). */
+  /** How many pairs may be open at once (>= 1; Strategy 2 `spread_instant`). */
   pairs: number;
+  /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
+  orderSliceFrac?: number;
 
   /** Auto-disable this strategy after N consecutive order failures (0 = off). */
   maxConsecutiveFailures?: number;
@@ -286,10 +288,11 @@ export const DEFAULT_PARAMS: SpreadParams = {
   leverageA: 1,
   leverageB: 1,
   pairs: 1,
+  orderSliceFrac: 0.5,
 
   maxConsecutiveFailures: 3,
-  inventoryScaleBps: 10,
-  inventoryFloorFrac: 0.5,
+  inventoryScaleBps: 3,
+  inventoryFloorFrac: 0,
   legSlippageBps: 20,
   hedgeSlippageBps: 20,
   cooldownSec: 10,

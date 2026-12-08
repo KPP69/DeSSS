@@ -71,11 +71,12 @@ export function validateSpreadForm(
     leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
     leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
     pairs: DEFAULT_PARAMS.pairs,
+    orderSliceFrac: DEFAULT_PARAMS.orderSliceFrac ?? 0.5,
     maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
     feeBpsA: DEFAULT_PARAMS.feeBpsA,
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
-    inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 10,
-    inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0.5,
+    inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 3,
+    inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0,
     legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 20,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
@@ -110,8 +111,13 @@ export function validateSpreadForm(
       errors.leverageB = "杠杆必须大于等于 1。";
     }
   }
-  if (parsed.pairs !== undefined && parsed.pairs < 1) {
-    errors.pairs = "配对数必须大于等于 1。";
+  // Strategy 1 locks total position cap to `marginPerLegUsd * effLev` (never multiplied by `pairs`).
+  parsed.pairs = 1;
+  if (
+    parsed.orderSliceFrac !== undefined &&
+    (parsed.orderSliceFrac <= 0 || parsed.orderSliceFrac > 1)
+  ) {
+    errors.orderSliceFrac = "单笔比例必须大于 0 且不超过 1。";
   }
   if (parsed.maxPriceDiffBps !== undefined && parsed.maxPriceDiffBps < 0) {
     errors.maxPriceDiffBps = "最大价差保护不能为负数。";

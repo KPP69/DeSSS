@@ -283,29 +283,22 @@ pub fn evaluate_detailed(
         (None, Some(ask)) => ask,
         (None, None) => 0.0,
     };
-    // N16a: cap per-pair notional by the tighter of both legs' leverages.
-    let eff_lev = if p.leverage_b > 0.0 {
-        p.leverage_a.min(p.leverage_b)
-    } else {
-        p.leverage_a
-    };
-    let per_pair = p.margin_per_leg_usd * eff_lev;
-    let pairs_open = if per_pair > 0.0 && mid_a > 0.0 {
-        net_qty.abs() * mid_a / per_pair
-    } else {
-        0.0
-    };
-    let max_pos_usd = per_pair * p.pairs;
+    // Total position notional cap is strictly locked to `margin_per_leg_usd * min(lev_a, lev_b)`
+    // (never multiplied by `pairs`), while single-order opening/adding notional is capped at
+    // `max_pos_usd * order_slice_frac` (default 0.5).
+    let max_pos_usd = p.spread_max_pos_usd();
+    let pos_usd = if mid_a > 0.0 { net_qty.abs() * mid_a } else { 0.0 };
     let util = if max_pos_usd > 0.0 && mid_a > 0.0 {
-        (net_qty.abs() * mid_a / max_pos_usd).clamp(0.0, 1.0)
+        (pos_usd / max_pos_usd).clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let slice_frac = p.effective_order_slice_frac();
     let inv_ramp = if util > p.inventory_floor_frac
         && p.inventory_floor_frac < 1.0
         && p.inventory_scale_bps > 0.0
     {
-        p.inventory_scale_bps * (util - p.inventory_floor_frac) / (1.0 - p.inventory_floor_frac)
+        p.inventory_scale_bps * ((util - p.inventory_floor_frac) / slice_frac)
     } else {
         0.0
     };
@@ -353,9 +346,9 @@ pub fn evaluate_detailed(
     let allowed = if is_flat_pos {
         true
     } else if net_qty < 0.0 {
-        dir == Dir::BuyA || (dir == Dir::SellA && pairs_open + 1e-9 < p.pairs)
+        dir == Dir::BuyA || (dir == Dir::SellA && pos_usd + 1e-6 < max_pos_usd)
     } else {
-        dir == Dir::SellA || (dir == Dir::BuyA && pairs_open + 1e-9 < p.pairs)
+        dir == Dir::SellA || (dir == Dir::BuyA && pos_usd + 1e-6 < max_pos_usd)
     };
     if !allowed {
         st.clear();
@@ -401,11 +394,12 @@ pub fn evaluate_detailed(
         // and always clamp unconditionally to `net_qty.abs()` (fixing M7).
         (accum * p.take_fraction).min(net_qty.abs())
     } else {
-        let cap_a = p.per_order_notional(p.leverage_a) / worst_px_a;
-        let cap_b = p.per_order_notional(p.leverage_b) / worst_px_b;
+        let slice_usd = p.spread_single_order_usd();
+        let cap_a = slice_usd / worst_px_a;
+        let cap_b = slice_usd / worst_px_b;
         let mut q = (accum * p.take_fraction).min(cap_a).min(cap_b);
         if max_pos_usd > 0.0 {
-            // Never overshoot `margin * eff_lev * pairs` on opening/adding orders.
+            // Never overshoot `margin * eff_lev` on opening/adding orders.
             let rem_a = (max_pos_usd - net_qty.abs() * worst_px_a).max(0.0) / worst_px_a;
             let rem_b = (max_pos_usd - net_qty.abs() * worst_px_b).max(0.0) / worst_px_b;
             q = q.min(rem_a).min(rem_b);
@@ -964,9 +958,10 @@ mod tests {
         let a = book(&[(10025.0, 2.0)], &[(10030.0, 2.0)], 1000);
         let b = book(&[(9995.0, 2.0)], &[(10000.0, 2.0)], 1000);
         let mut p = params();
-        p.margin_per_leg_usd = 5000.0;
+        p.margin_per_leg_usd = 10000.0;
         p.leverage_a = 1.0;
-        p.pairs = 2.0; // max_pos = $10,000
+        p.leverage_b = 1.0;
+        p.order_slice_frac = 0.5; // max_pos = $10,000, single slice = $5,000
         p.upper_bps = 20.0;
         p.inventory_scale_bps = 20.0;
         p.inventory_floor_frac = 0.5;
@@ -1010,10 +1005,10 @@ mod tests {
         p.fee_bps_a = 0.0;
         p.fee_bps_b = 0.0;
         p.min_open_net_bps = 5.0;
-        p.margin_per_leg_usd = 500.0;
+        p.margin_per_leg_usd = 1000.0;
         p.leverage_a = 1.0;
         p.leverage_b = 1.0;
-        p.pairs = 2.0;
+        p.order_slice_frac = 0.5;
 
         // Opening from flat: 3.0 < 5.0 -> blocked
         let mut st_open = SpreadState::default();
@@ -1128,6 +1123,64 @@ mod tests {
             detail.exec_net_bps > 12.0 && detail.exec_net_bps < 14.0,
             "VWAP net bps should be ~13, got {}",
             detail.exec_net_bps
+        );
+    }
+
+    #[test]
+    fn order_slice_frac_caps_single_order_and_ramps_from_zero_floor() {
+        // Total cap = $100 * 10 = $1,000; order_slice_frac = 0.3 -> single order <= $300.
+        // inventory_floor_frac = 0.0, inventory_scale_bps = 3.0 -> +3 bps per slice (+3 at 30%, +6 at 60%).
+        let mut p = params();
+        p.margin_per_leg_usd = 100.0;
+        p.leverage_a = 10.0;
+        p.leverage_b = 10.0;
+        p.order_slice_frac = 0.3;
+        p.upper_bps = 10.0;
+        p.lower_bps = 10.0;
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
+        p.inventory_scale_bps = 3.0;
+        p.inventory_floor_frac = 0.0;
+        p.take_fraction = 1.0;
+
+        // Slice 1 from flat: +12 bps (> 10 bps) -> opens <= $300.
+        let a1 = book(&[(100.12, 20.0)], &[(100.14, 20.0)], 1000);
+        let b1 = book(&[(99.98, 20.0)], &[(100.00, 20.0)], 1000);
+        let mut st1 = SpreadState::default();
+        let intents1 = evaluate(&a1, &b1, &spec(0.01, None), &spec(0.01, None), &p, &mut st1, 0.0, 1000)
+            .expect("slice 1 fires");
+        assert!(
+            intents1[0].quantity * 100.12 <= 300.0 + 1e-6,
+            "slice 1 must be capped at $300, got {}",
+            intents1[0].quantity * 100.12
+        );
+
+        // Slice 2 at 30% short (-3.0 @ 100 = $300): needs > 10 + 3 = 13 bps.
+        // +12 bps must NOT fire.
+        let mut st2 = SpreadState::default();
+        assert!(
+            evaluate(&a1, &b1, &spec(0.01, None), &spec(0.01, None), &p, &mut st2, -3.0, 1000)
+                .is_none()
+        );
+        // +14 bps (> 13 bps) MUST fire.
+        let a2 = book(&[(100.14, 20.0)], &[(100.16, 20.0)], 2000);
+        let b2 = book(&[(99.98, 20.0)], &[(100.00, 20.0)], 2000);
+        let mut st3 = SpreadState::default();
+        let intents2 = evaluate(&a2, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st3, -3.0, 2000)
+            .expect("slice 2 fires at +14 bps");
+        assert!(intents2[0].quantity * 100.14 <= 300.0 + 1e-4);
+
+        // Slice 3 at 60% short (-6.0 @ 100 = $600): needs > 10 + 6 = 16 bps -> +14 bps blocked, +17 bps fires.
+        let mut st4 = SpreadState::default();
+        assert!(
+            evaluate(&a2, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st4, -6.0, 2000)
+                .is_none()
+        );
+        let a3 = book(&[(100.17, 20.0)], &[(100.19, 20.0)], 3000);
+        let mut st5 = SpreadState::default();
+        assert!(
+            evaluate(&a3, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st5, -6.0, 3000)
+                .is_some()
         );
     }
 }

@@ -673,12 +673,7 @@ pub(crate) fn resolve_auto(
                 }
             }
         }
-        let eff_lev = candidate_inst
-            .params
-            .leverage_a
-            .min(candidate_inst.params.leverage_b)
-            .max(1.0);
-        let target_notional = candidate_inst.params.per_order_notional(eff_lev);
+        let target_notional = candidate_inst.params.spread_single_order_usd();
         if !signal::has_live_depth_for_notional(&sa, &sb, target_notional) {
             continue;
         }

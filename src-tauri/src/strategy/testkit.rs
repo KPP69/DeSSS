@@ -361,10 +361,11 @@ pub fn params() -> SpreadParams {
         leverage_a: 1.0,
         leverage_b: 1.0,
         pairs: 1.0,
+        order_slice_frac: 1.0,
 
         max_consecutive_failures: 3,
         inventory_scale_bps: 10.0,
-        inventory_floor_frac: 0.5,
+        inventory_floor_frac: 0.0,
         leg_slippage_bps: 2.0,
         hedge_slippage_bps: 20.0,
         cooldown_sec: 0.0,
