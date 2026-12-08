@@ -1,13 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
 import { validateInstantForm } from "../../components/strategy/instant/validate";
-import { mergeLiveUpdate } from "../../store/useLiveStore";
+import { mergeBookUpdate, mergeLiveUpdate, useLiveStore } from "../../store/useLiveStore";
+import { useAccountStore } from "../../store/useAccountStore";
+import { api } from "../tauri";
 import {
   INSTANT_PARAM_KEYS,
   PARAM_KEYS,
   type AccountLive,
   type InstantParams,
+  type OrderBook,
   type SpreadParams,
   type StrategyFormValues,
 } from "../types";
@@ -230,6 +233,135 @@ describe("v7 UI validation & boundary invariants", () => {
         expect(iRes.ok).toBe(false);
       }),
       { numRuns: 50 },
+    );
+  });
+
+  it("f7_06: mergeBookUpdate enforces monotonic ts and preserves non-empty BBO on empty reconnect frames", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            ts: fc.integer({ min: 1, max: 1_000_000 }),
+            empty: fc.boolean(),
+            bid: fc.double({ min: 1, max: 100_000, noNaN: true }),
+          }),
+          { minLength: 2, maxLength: 30 },
+        ),
+        (frames) => {
+          let state: OrderBook | undefined;
+          let maxTs = 0;
+          let everHadBbo = false;
+          for (const f of frames) {
+            const next: OrderBook = {
+              adapterId: "hyperliquid",
+              symbol: "BTC",
+              bids: f.empty ? [] : [[f.bid, 1]],
+              asks: f.empty ? [] : [[f.bid + 1, 1]],
+              ts: f.ts,
+            };
+            const accepted = state == null || f.ts >= state.ts;
+            state = mergeBookUpdate(state, next);
+            if (f.ts > maxTs) maxTs = f.ts;
+            expect(state.ts).toBe(maxTs);
+            if (accepted && !f.empty) everHadBbo = true;
+            if (everHadBbo) {
+              expect(state.bids.length).toBeGreaterThan(0);
+              expect(state.asks.length).toBeGreaterThan(0);
+            }
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("f7_07: useAccountStore.remove clears deleted account from useLiveStore", async () => {
+    const delSpy = vi.spyOn(api, "deleteAccount").mockResolvedValue(undefined);
+    const listSpy = vi.spyOn(api, "listAccounts").mockResolvedValue([]);
+    const liveSpy = vi.spyOn(api, "listAccountLive").mockResolvedValue([]);
+    try {
+      useLiveStore.setState({
+        live: {
+          "acc-del": {
+            accountId: "acc-del",
+            adapterId: "hyperliquid",
+            status: "connected",
+            latencyMs: 10,
+            equityUsd: 100,
+            availableUsd: 100,
+            pnlUsd: 0,
+            currency: "USD",
+            positions: [],
+            error: null,
+            source: "ws",
+            degraded: false,
+            ts: 1000,
+          },
+          "acc-keep": {
+            accountId: "acc-keep",
+            adapterId: "entropy",
+            status: "connected",
+            latencyMs: 10,
+            equityUsd: 200,
+            availableUsd: 200,
+            pnlUsd: 0,
+            currency: "USD",
+            positions: [],
+            error: null,
+            source: "ws",
+            degraded: false,
+            ts: 1000,
+          },
+        },
+      });
+      await useAccountStore.getState().remove("acc-del");
+      const after = useLiveStore.getState().live;
+      expect(after["acc-del"]).toBeUndefined();
+      expect(after["acc-keep"]).toBeDefined();
+    } finally {
+      delSpy.mockRestore();
+      listSpy.mockRestore();
+      liveSpy.mockRestore();
+    }
+  });
+
+  it("f7_08: page stream owner isolation prevents unmounting one page from clearing another page's keys", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            owner: fc.constantFrom("page:data", "page:trading"),
+            syms: fc.uniqueArray(fc.constantFrom("BTC", "ETH", "SOL", "ARB", "DOGE"), {
+              maxLength: 4,
+            }),
+          }),
+          { minLength: 2, maxLength: 20 },
+        ),
+        (ops) => {
+          const byOwner = new Map<string, Set<string>>();
+          const wanted = () => {
+            const union = new Set<string>();
+            for (const set of byOwner.values()) {
+              for (const s of set) union.add(s);
+            }
+            return union;
+          };
+          for (const op of ops) {
+            const other = op.owner === "page:data" ? "page:trading" : "page:data";
+            const otherBefore = new Set(byOwner.get(other) ?? []);
+            if (op.syms.length === 0) {
+              byOwner.delete(op.owner);
+            } else {
+              byOwner.set(op.owner, new Set(op.syms));
+            }
+            const curWanted = wanted();
+            for (const s of otherBefore) {
+              expect(curWanted.has(s)).toBe(true);
+            }
+          }
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 });

@@ -60,7 +60,7 @@
 GitHub Actions `.github/workflows/build.yml` 每次推送自动执行：
 1. `cargo check --all-targets`（编译全部库与测试）；
 2. `cargo clippy --locked --lib -- -D warnings`（零警告静态门禁）；
-3. `cargo test`（450+ 单元测试 + `v6_props.rs` / `v7_props.rs` 硬化与状态机属性测试 + 纯 Rust L2 撮合状态机 `strategy/sim_props.rs`）；
+3. `cargo test`（470+ 单元测试 + `v6_props.rs` / `v7_props.rs` 硬化与状态机属性测试 + 纯 Rust L2 撮合状态机 `strategy/sim_props.rs`，不变量总账见 `docs/INVARIANTS.md`）；
 4. `build-windows`（打包无安装器便携目录 `DeSSS-windows-portable`，并自动校验 `lighter-signer-windows-amd64.dll` `v1.0.12`）。
 
 ---

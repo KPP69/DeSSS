@@ -50,6 +50,9 @@ pub struct FakeStrategyAdapter {
     pub min_notional_usd: Mutex<Option<f64>>,
     /// Counter of authoritative `fetch_positions_rest` invocations (for zero-REST assertions).
     pub rest_position_calls: std::sync::atomic::AtomicUsize,
+    /// Optional override status returned after `cancel_order` (simulates non-terminal
+    /// cancel responses such as `Open` / `PartiallyFilled` / `Unresolved`).
+    pub cancel_status_override: Mutex<Option<OrderStatus>>,
 }
 
 impl FakeStrategyAdapter {
@@ -66,6 +69,7 @@ impl FakeStrategyAdapter {
             rest_positions: Mutex::new(None),
             min_notional_usd: Mutex::new(None),
             rest_position_calls: std::sync::atomic::AtomicUsize::new(0),
+            cancel_status_override: Mutex::new(None),
         }
     }
 
@@ -168,8 +172,15 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         // — it never fills at once, whatever the fraction says
         // (filling one would also corrupt the live position
         // snapshot via the reconcile path).
+        let has_cancel_override = self
+            .cancel_status_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let status = if req.trigger_px.is_some() {
             OrderStatus::Open
+        } else if has_cancel_override && fraction > 0.0 && fraction < 1.0 {
+            OrderStatus::PartiallyFilled
         } else if fraction > 0.0 {
             OrderStatus::Filled
         } else if req.order_type.eq_ignore_ascii_case("ioc")
@@ -212,10 +223,12 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             tpsl: req.tpsl.clone(),
             filled_quantity: if status == OrderStatus::Filled {
                 quantity
+            } else if status == OrderStatus::PartiallyFilled {
+                req.quantity * fraction
             } else {
                 0.0
             },
-            average_fill_price: if status == OrderStatus::Filled {
+            average_fill_price: if matches!(status, OrderStatus::Filled | OrderStatus::PartiallyFilled) {
                 req.price
             } else {
                 None
@@ -256,7 +269,11 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|(id, _)| id == cloid || id == "1001");
+            .any(|(id, _)| id == cloid || id.parse::<u64>().is_ok());
+        let cancel_override = *self
+            .cancel_status_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let status = if req.trigger_px.is_some() {
             if was_canceled {
                 OrderStatus::Canceled
@@ -266,7 +283,7 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         } else if fraction >= 1.0 {
             OrderStatus::Filled
         } else if was_canceled {
-            OrderStatus::Canceled
+            cancel_override.unwrap_or(OrderStatus::Canceled)
         } else if fraction > 0.0 {
             OrderStatus::PartiallyFilled
         } else {

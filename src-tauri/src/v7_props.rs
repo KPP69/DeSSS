@@ -396,53 +396,80 @@ async fn p7_04_instant_hedge_fail_bypasses_grace_for_rescue() {
     assert_eq!(placed_a[0].side, "sell");
 }
 
-/// p7_05 (5.2): Exhaustive finite-state matrix over
-/// `maker_filled ∈ {Zero, Partial, Full} × cancel_status × retry_terminal`:
-/// verifies that non-terminal cancel outcomes NEVER silently report
-/// `CanceledNoFill` or `CanceledPartial` while a resting remainder may still be live.
+/// p7_05 (5.2): Real `place_maker_then_hedge` property test over
+/// `partial_frac ∈ [0.1, 0.9] × non_terminal ∈ {Open, PartiallyFilled, Unresolved}`:
+/// verifies that non-terminal cancel responses NEVER silently succeed as
+/// `CanceledPartial`/`CanceledNoFill`, ALWAYS hedge the filled slice, and ALWAYS
+/// upgrade the maker order to `OrderStatus::Unresolved` while returning `Failed(Stage::Cancel)`.
 #[test]
-fn p7_05_maker_cancel_non_terminal_state_matrix() {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FillBucket {
-        Zero,
-        Partial,
-        Full,
-    }
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum ExpectedAction {
-        NoFill,
-        FailCancelImmediate,
-        HedgeThenDone,
-        HedgeThenRetryCancelAndFailIfStillOpen,
-    }
+fn p7_05_maker_partial_fill_non_terminal_cancel_never_silently_succeeds() {
+    use crate::execution::maker::{place_maker_then_hedge, MakerHedgeOutcome, MakerHedgeParams, Stage};
+    use rust_decimal::Decimal;
+    use std::time::Duration;
 
-    let statuses = [
-        OrderStatus::Canceled,
-        OrderStatus::Expired,
-        OrderStatus::Filled,
-        OrderStatus::Rejected,
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let non_terminals = [
         OrderStatus::Open,
-        OrderStatus::Submitted,
         OrderStatus::PartiallyFilled,
         OrderStatus::Unresolved,
     ];
-    let buckets = [FillBucket::Zero, FillBucket::Partial, FillBucket::Full];
+    let fracs = [0.1_f64, 0.25, 0.5, 0.75, 0.9];
 
-    for fill in buckets {
-        for status in statuses {
-            let action = match (fill, status.is_terminal()) {
-                (FillBucket::Zero, true) => ExpectedAction::NoFill,
-                (FillBucket::Zero, false) => ExpectedAction::FailCancelImmediate,
-                (FillBucket::Partial | FillBucket::Full, true) => ExpectedAction::HedgeThenDone,
-                (FillBucket::Partial | FillBucket::Full, false) => {
-                    ExpectedAction::HedgeThenRetryCancelAndFailIfStillOpen
+    for &nt in &non_terminals {
+        for &frac in &fracs {
+            rt.block_on(async {
+                let now = now_ms();
+                let env = testkit::pair_env(now, testkit::input());
+                env.fake_a
+                    .fill_fraction
+                    .lock()
+                    .unwrap()
+                    .insert("acc-a".into(), frac);
+                *env.fake_a.cancel_status_override.lock().unwrap() = Some(nt);
+                env.fake_b
+                    .fill_fraction
+                    .lock()
+                    .unwrap()
+                    .insert("acc-b".into(), 1.0);
+
+                let params = MakerHedgeParams {
+                    maker: env.instance.leg_a.clone(),
+                    hedge: env.instance.leg_b.clone(),
+                    qty: Decimal::new(10, 2), // +0.10 BTC (step=0.001)
+                    maker_price: Decimal::new(89999, 0),
+                    hedge_protection_bps: 20.0,
+                    fill_timeout: Duration::from_millis(20),
+                    reduce_only: false,
+                };
+                let outcome = place_maker_then_hedge(&env.exec, params, "strategy:p7-05").await;
+                match outcome {
+                    MakerHedgeOutcome::Failed { stage, .. } => {
+                        assert_eq!(stage, Stage::Cancel, "expected Stage::Cancel for {nt:?}/{frac}");
+                    }
+                    other => panic!(
+                        "non-terminal cancel ({nt:?}, frac={frac}) must NEVER return {other:?}"
+                    ),
                 }
-            };
-            // Invariant: non-terminal status NEVER maps to silent NoFill or HedgeThenDone.
-            if !status.is_terminal() {
-                assert_ne!(action, ExpectedAction::NoFill);
-                assert_ne!(action, ExpectedAction::HedgeThenDone);
-            }
+                // Hedge leg MUST have placed an IOC order covering maker_filled.
+                let hedged = env.fake_b.placed.lock().unwrap().clone();
+                assert!(!hedged.is_empty(), "partial maker fill must be hedged before failing cancel");
+                assert_eq!(hedged[0].side, "sell");
+                // Original maker order MUST be upgraded to OrderStatus::Unresolved.
+                let maker_cloid = env.fake_a.placed.lock().unwrap()[0]
+                    .client_order_id
+                    .clone()
+                    .unwrap();
+                let stored = env.exec.orders.get(&maker_cloid).unwrap();
+                assert_eq!(
+                    stored.status,
+                    OrderStatus::Unresolved,
+                    "lingering non-terminal maker order must be marked Unresolved"
+                );
+            });
         }
     }
 }
@@ -594,45 +621,292 @@ fn p7_08_premium_batch_write_and_batch_hydration() {
     }
 }
 
-/// p7_09 (Stage 3 open_rounds persistence):
-/// Persisting and reloading `open_rounds` through SQLite `settings` preserves
-/// all fields losslessly across restarts.
-#[test]
-fn p7_09_open_rounds_persist_and_reload_roundtrip() {
-    use crate::strategy::round_tracker::{load_open_rounds, persist_open_rounds, OpenRound};
+// p7_09 (Stage 3 open_rounds persistence — proptest!):
+// Persisting and reloading arbitrary multi-strategy `open_rounds` maps through
+// SQLite `settings` preserves all fields losslessly across restarts.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn p7_09_open_rounds_persist_and_reload_roundtrip(
+        entries in prop::collection::vec(
+            (
+                "[a-z0-9]{4,10}",
+                1_600_000_000_000i64..1_900_000_000_000i64,
+                prop::sample::select(vec!["BTC", "ETH", "SOL"]),
+                100.0f64..100_000.0f64,
+                100.0f64..100_000.0f64,
+                0.001f64..10.0f64,
+                prop::bool::ANY,
+            ),
+            0..6,
+        )
+    ) {
+        use crate::strategy::round_tracker::{load_open_rounds, persist_open_rounds, OpenRound};
 
-    let env = testkit::pair_env(now_ms(), testkit::input());
-    let mut map = HashMap::new();
-    map.insert(
-        "strat-1".to_string(),
-        OpenRound {
-            opened_at: 1_700_000_000_000,
-            symbol: "BTC".into(),
-            exchange_a: "hyperliquid".into(),
-            exchange_b: "entropy".into(),
-            entry_px_a: 90_000.5,
-            entry_px_b: 89_980.25,
-            qty: 0.25,
-            side_a: "sell".into(),
-            notional_usd: 22_497.59,
-            entry_fee_usd: 4.5,
-        },
-    );
-    persist_open_rounds(&env.db, &map);
-    let reloaded = load_open_rounds(&env.db);
-    assert_eq!(reloaded, map);
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut map = HashMap::new();
+        for (id, opened_at, sym, px_a, px_b, qty, is_buy) in entries {
+            map.insert(
+                id,
+                OpenRound {
+                    opened_at,
+                    symbol: sym.into(),
+                    exchange_a: "hyperliquid".into(),
+                    exchange_b: "entropy".into(),
+                    entry_px_a: px_a,
+                    entry_px_b: px_b,
+                    qty,
+                    side_a: if is_buy { "buy" } else { "sell" }.into(),
+                    notional_usd: qty * (px_a + px_b) * 0.5,
+                    entry_fee_usd: qty * 0.1,
+                },
+            );
+        }
+        persist_open_rounds(&env.db, &map);
+        let reloaded = load_open_rounds(&env.db);
+        prop_assert_eq!(reloaded, map);
+    }
 }
 
-/// p7_10 (Stage 4 B4): `residual_position_warn` covers BOTH `spread` and
-/// `spread_instant`, and still warns when A/B legs are hedged (`pos_a + pos_b == 0`).
-#[test]
-fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs() {
-    use crate::strategy::residual_position_warn;
+// p7_10 (Stage 4 B4 — proptest!): `residual_position_warn` covers BOTH `spread`
+// and `spread_instant` across arbitrary `(pos_a, pos_b)` including hedged pairs (`net == 0`).
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs(
+        is_instant in prop::bool::ANY,
+        pos_a in -1.0f64..1.0f64,
+        pos_b in -1.0f64..1.0f64,
+    ) {
+        use crate::core::precision::is_flat;
+        use crate::strategy::residual_position_warn;
+
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let step_a = env.exec.catalog.get_exact("hyperliquid", "BTC").and_then(|r| r.step_size).unwrap_or(0.0);
+        let step_b = env.exec.catalog.get_exact("entropy", "BTC").and_then(|r| r.step_size).unwrap_or(0.0);
+
+        let mk_pos = |q: f64| -> Vec<LivePosition> {
+            if q.abs() < 1e-12 {
+                vec![]
+            } else {
+                vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: if q > 0.0 { "long" } else { "short" }.into(),
+                    qty: q.abs(),
+                    entry_price: 90000.0,
+                    mark_price: 90000.0,
+                    unrealized_pnl: 0.0,
+                }]
+            }
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", mk_pos(pos_a), now));
+            m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", mk_pos(pos_b), now));
+        }
+
+        let mut inst = env.instance.clone();
+        inst.kind = if is_instant { "spread_instant" } else { "spread" }.into();
+        let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
+        let expect_warn = !is_flat(pos_a, step_a) || !is_flat(pos_b, step_b);
+        prop_assert_eq!(warn.is_some(), expect_warn);
+    }
+}
+
+// p7_11 (Stage 4 account deletion guard — proptest!):
+// `strategy_referencing_account` blocks deleting ANY account referenced by ANY
+// strategy (enabled or disabled, manual or auto) and allows unreferenced accounts.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+    #[test]
+    fn p7_11_delete_account_blocked_while_referenced_by_any_strategy(
+        enabled in prop::bool::ANY,
+        is_auto in prop::bool::ANY,
+        query_idx in 0usize..4usize,
+    ) {
+        use crate::strategy::strategy_referencing_account;
+
+        let (db, _dir) = testkit::temp_db();
+        let mut s = testkit::pair_env(now_ms(), testkit::input()).instance;
+        s.id = "s-ref-1".into();
+        s.enabled = enabled;
+        s.mode = if is_auto { "auto" } else { "manual" }.into();
+        s.leg_a.account_id = "acc-0".into();
+        s.leg_b.account_id = "acc-1".into();
+        let blob = serde_json::to_string(&vec![s]).unwrap();
+        db.set_setting("strategies", &blob).unwrap();
+
+        let target = format!("acc-{query_idx}");
+        let blocked = strategy_referencing_account(&db, &target).is_some();
+        prop_assert_eq!(blocked, query_idx == 0 || query_idx == 1);
+    }
+}
+
+/// p7_12 (Stage 4 naked dust bump failure):
+/// When step-5 `bump_and_flatten_leg` fails (adapter rejects orders),
+/// `check_holding_orphan_immediate` transitions `status_phase` to `"paused"` and sets `last_error`.
+#[tokio::test]
+async fn p7_12_naked_dust_bump_failure_sets_paused_and_last_error() {
+    let now = now_ms();
+    let env = testkit::pair_env(now, testkit::input());
+    let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
+
+    // Configure fake_a to reject all orders so direct flatten AND step-5 bump both fail.
+    env.fake_a.fail_accounts.lock().unwrap().insert("acc-a".into());
+    env.fake_a.min_notional_usd.lock().unwrap().replace(10.0);
+
+    // Leg A holds naked dust (0.001 BTC @ $90k = $90; force min_notional rejection via fail_accounts),
+    // Leg B is flat.
+    {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        m.insert(
+            "acc-a".into(),
+            testkit::live_account(
+                "acc-a",
+                "hyperliquid",
+                vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: "long".into(),
+                    qty: 0.001,
+                    entry_price: 90000.0,
+                    mark_price: 90000.0,
+                    unrealized_pnl: 0.0,
+                }],
+                now,
+            ),
+        );
+        m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
+    }
+
+    let policy = RescuePolicy {
+        base_slippage_bps: 20.0,
+        leverage_a: 1.0,
+        leverage_b: 1.0,
+    };
+    let _ = check_holding_orphan_immediate(
+        &deps,
+        &env.instance,
+        &env.instance.leg_a,
+        &env.instance.leg_b,
+        policy,
+    )
+    .await;
+
+    let stats = deps.stats.lock().unwrap();
+    let st = stats.get(&env.instance.id).expect("strategy stats created");
+    assert_eq!(
+        st.status_phase.as_deref(),
+        Some("paused"),
+        "naked dust bump failure must transition status_phase to paused"
+    );
+    assert!(
+        st.last_error.is_some(),
+        "naked dust bump failure must populate last_error"
+    );
+}
+
+// p7_13 (Stage 4 Auto existing-position dust filter — proptest!):
+// Against real `spread::auto_pool::resolve_auto` & `instant::auto_pool::resolve_auto`,
+// dust (`|qty| < 0.5 * step_size`) does NOT trigger recovery lock, while real positions
+// (`|qty| >= step_size`) ALWAYS lock the existing symbol.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn p7_13_auto_existing_position_filters_dust_but_locks_real_pos(
+        is_dust in prop::bool::ANY,
+        mult in 1.0f64..10.0f64,
+    ) {
+        use crate::strategy::{instant, spread};
+
+        let now = now_ms();
+        let mut inp = testkit::input();
+        inp.mode = "auto".into();
+        inp.leg_a.symbol = String::new();
+        inp.leg_b.symbol = String::new();
+        let env = testkit::pair_env(now, inp);
+        let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
+
+        // Step size in testkit for BTC is 0.001.
+        let step = deps
+            .exec
+            .catalog
+            .get_exact("hyperliquid", "BTC")
+            .and_then(|r| r.step_size)
+            .unwrap_or(0.001);
+        let qty = if is_dust { step * 0.25 } else { step * mult };
+
+        {
+            let map = deps.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".into(),
+                testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty,
+                        entry_price: 90000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 0.0,
+                    }],
+                    now,
+                ),
+            );
+            m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
+        }
+
+        // 1. Spread auto_pool: dust must NOT lock; real position MUST lock BTC.
+        let mut s_inst = env.instance.clone();
+        s_inst.kind = "spread".into();
+        s_inst.mode = "auto".into();
+        s_inst.active_symbol = None;
+        s_inst.leg_a.symbol.clear();
+        s_inst.leg_b.symbol.clear();
+        let s_res = spread::auto_pool::resolve_auto(&deps, &s_inst, now);
+        if is_dust {
+            prop_assert!(s_res.is_none(), "dust must not trigger spread auto recovery lock");
+        } else {
+            let r = s_res.expect("real existing position must trigger spread auto lock");
+            prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
+        }
+
+        // 2. Instant auto_pool: reset active_symbol and verify identical dust vs real invariant.
+        let mut i_inst = env.instance.clone();
+        i_inst.kind = "spread_instant".into();
+        i_inst.mode = "auto".into();
+        i_inst.active_symbol = None;
+        i_inst.leg_a.symbol.clear();
+        i_inst.leg_b.symbol.clear();
+        let _ = crate::strategy::update_active_symbol(&deps.db, &i_inst.id, None, None, None);
+        let i_res = instant::auto_pool::resolve_auto(&deps, &i_inst, now);
+        if !is_dust {
+            let r = i_res.expect("real existing position must trigger instant auto lock");
+            prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
+        } else if let Some(r) = i_res {
+            // If instant picked a candidate normally, it must NOT have been locked by dust recovery
+            // (in testkit without instant_params it returns None anyway).
+            prop_assert!(r.precomputed.is_some());
+        }
+    }
+}
+
+/// p7_14 (Fix 1 & Fix 2): Per-strategy round lock serializes `close_strategy_positions_with_rounds`
+/// against in-flight rounds, and manual close records `opened_at` & PnL from persisted `open_rounds`.
+#[tokio::test]
+async fn p7_14_round_lock_and_close_uses_persisted_open_round() {
+    use crate::strategy::round_tracker::OpenRound;
+    use crate::strategy::runtime::{close_strategy_positions_with_rounds, strategy_round_lock};
+    use std::time::{Duration, Instant};
 
     let now = now_ms();
     let env = testkit::pair_env(now, testkit::input());
-
-    // Hedged pair: Leg A +0.1 BTC, Leg B -0.1 BTC (net == 0, both legs open).
+    env.fake_a.fill_fraction.lock().unwrap().insert("acc-a".into(), 1.0);
+    env.fake_b.fill_fraction.lock().unwrap().insert("acc-b".into(), 1.0);
     {
         let map = env.exec.sync.live_map();
         let mut m = map.write().unwrap();
@@ -645,9 +919,9 @@ fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs() {
                     symbol: "BTC".into(),
                     side: "long".into(),
                     qty: 0.1,
-                    entry_price: 90000.0,
+                    entry_price: 89000.0,
                     mark_price: 90000.0,
-                    unrealized_pnl: 0.0,
+                    unrealized_pnl: 100.0,
                 }],
                 now,
             ),
@@ -661,35 +935,190 @@ fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs() {
                     symbol: "BTC".into(),
                     side: "short".into(),
                     qty: 0.1,
-                    entry_price: 90000.0,
+                    entry_price: 90500.0,
                     mark_price: 90000.0,
-                    unrealized_pnl: 0.0,
+                    unrealized_pnl: 50.0,
                 }],
                 now,
             ),
         );
     }
 
-    for kind in ["spread", "spread_instant"] {
-        let mut inst = env.instance.clone();
-        inst.kind = kind.into();
-        let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
-        assert!(
-            warn.is_some(),
-            "kind={kind} must warn on hedged residual positions even when net==0"
-        );
+    let open_ts = now - 600_000;
+    let open_rounds = Arc::new(Mutex::new(HashMap::new()));
+    open_rounds.lock().unwrap().insert(
+        env.instance.id.clone(),
+        OpenRound {
+            opened_at: open_ts,
+            symbol: "BTC".into(),
+            exchange_a: "hyperliquid".into(),
+            exchange_b: "entropy".into(),
+            entry_px_a: 89000.0,
+            entry_px_b: 90500.0,
+            qty: 0.1,
+            side_a: "buy".into(),
+            notional_usd: 8975.0,
+            entry_fee_usd: 1.5,
+        },
+    );
+
+    // Hold the strategy round lock for 80ms to verify close waits cleanly.
+    let lock = strategy_round_lock(&env.instance.id);
+    let guard = lock.lock_owned().await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(guard);
+    });
+
+    let t0 = Instant::now();
+    let res = close_strategy_positions_with_rounds(
+        &env.exec,
+        &env.db,
+        &env.instance.id,
+        Some(&open_rounds),
+    )
+    .await;
+    assert!(res.is_ok(), "manual close should succeed: {res:?}");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(70),
+        "close must wait for in-flight strategy round lock"
+    );
+
+    // Persisted open_rounds must be cleared after full close.
+    assert!(open_rounds.lock().unwrap().is_empty());
+
+    // Saved StrategyRecord must carry the true `open_round.opened_at`.
+    let recs = env.db.list_strategy_records(10).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].opened_at, open_ts);
+    assert_eq!(recs[0].close_reason, "manual_strategy_close");
+}
+
+/// p7_15 (Fix 5 exhaustive proof):
+/// 1) Exhaustively checks all 9x9 `OrderStatus` transitions (5 terminal states have 0 outgoing edges,
+///    `Unresolved` never regresses to `Pending`/`Submitted`).
+/// 2) Verifies `OrderStore::notifier_for` never leaks entries for already-terminal orders.
+/// 3) Verifies `EventBus::remove_book` / `clear_exchange_books` reclaim idle `book_notifiers`
+///    while preserving handles still held by active subscribers (`strong_count > 1`).
+#[test]
+fn p7_15_exhaustive_invariants_order_status_and_notifiers() {
+    use crate::bus::{AppEvent, EventBus};
+    use crate::core::types::{OrderBook, OrderInfo, PriceLevel};
+
+    let all_statuses = [
+        OrderStatus::Pending,
+        OrderStatus::Submitted,
+        OrderStatus::Open,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Rejected,
+        OrderStatus::Expired,
+        OrderStatus::Failed,
+        OrderStatus::Unresolved,
+    ];
+    for &from in &all_statuses {
+        for &to in &all_statuses {
+            let mut o = OrderInfo {
+                order_id: "1".into(),
+                client_order_id: "c1".into(),
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-a".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                status: from,
+                price: Some(100.0),
+                quantity: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
+                average_fill_price: None,
+                error: None,
+                trigger_px: None,
+                tpsl: None,
+                origin: "manual".into(),
+                created_at: 0,
+                updated_at: 0,
+            };
+            let res = o.transition(to, 1000);
+            if from.is_terminal() && to != from {
+                assert!(res.is_err(), "terminal state {from:?} must never transition to {to:?}");
+                assert_eq!(o.status, from);
+            }
+            if from == OrderStatus::Unresolved
+                && matches!(to, OrderStatus::Pending | OrderStatus::Submitted)
+            {
+                assert!(res.is_err(), "Unresolved must never regress to {to:?}");
+            }
+        }
     }
 
-    // When both legs are flat, neither kind warns.
-    {
-        let map = env.exec.sync.live_map();
-        let mut m = map.write().unwrap();
-        m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", vec![], now));
-        m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
-    }
-    for kind in ["spread", "spread_instant"] {
-        let mut inst = env.instance.clone();
-        inst.kind = kind.into();
-        assert!(residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst).is_none());
-    }
+    // OrderStore::notifier_for must not leak an entry for an already-terminal order.
+    let store = OrderStore::new();
+    store.insert(OrderInfo {
+        order_id: "oid-term".into(),
+        client_order_id: "cloid-term".into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-a".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "ioc".into(),
+        status: OrderStatus::Filled,
+        price: Some(100.0),
+        quantity: 1.0,
+        filled_quantity: 1.0,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(100.0),
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        origin: "manual".into(),
+        created_at: 0,
+        updated_at: 0,
+    });
+    let n1 = store.notifier_for("cloid-term");
+    let n2 = store.notifier_for("cloid-term");
+    // Because terminal notifier is immediately evicted, two consecutive calls return distinct Arcs.
+    assert!(!Arc::ptr_eq(&n1, &n2), "terminal order must not retain notifier in map");
+
+    // EventBus book_notifiers reclamation: idle entries evicted, active handles preserved.
+    let bus = EventBus::new(16);
+    let book = OrderBook {
+        adapter_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        bids: vec![PriceLevel(100.0, 1.0)],
+        asks: vec![PriceLevel(101.0, 1.0)],
+        ts: 1000,
+    };
+    bus.publish(AppEvent::Book(book.clone()));
+    let active_handle = bus.book_notify("hyperliquid", "BTC");
+    // While `active_handle` is held (strong_count == 2), remove_book MUST keep the same Arc.
+    bus.remove_book("hyperliquid", "BTC");
+    let still_same = bus.book_notify("hyperliquid", "BTC");
+    assert!(Arc::ptr_eq(&active_handle, &still_same));
+    drop(still_same);
+    drop(active_handle);
+    // Once all external handles are dropped (strong_count == 1), remove_book reclaims the entry.
+    let weak_btc = {
+        let h = bus.book_notify("hyperliquid", "BTC");
+        Arc::downgrade(&h)
+    };
+    bus.remove_book("hyperliquid", "BTC");
+    assert!(
+        weak_btc.upgrade().is_none(),
+        "idle book_notifier must be dropped on remove_book"
+    );
+
+    // clear_exchange_books preserves held notifier and reclaims unheld ones.
+    let held_eth = bus.book_notify("hyperliquid", "ETH");
+    let weak_sol = {
+        let h = bus.book_notify("hyperliquid", "SOL");
+        Arc::downgrade(&h)
+    };
+    bus.clear_exchange_books("hyperliquid");
+    assert!(Arc::ptr_eq(&held_eth, &bus.book_notify("hyperliquid", "ETH")));
+    assert!(
+        weak_sol.upgrade().is_none(),
+        "idle book_notifier must be dropped on clear_exchange_books"
+    );
 }

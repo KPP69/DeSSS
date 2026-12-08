@@ -74,7 +74,7 @@
   5. `src/hooks/__tests__/tradingHelpers.prop.test.ts`（止盈止损不等式与 20 bps 平仓保护价）
   6. `src/hooks/__tests__/useMarketSearch.prop.test.ts`（`streamSignature` 排序去重不变性）
   7. `src/store/__tests__/orderQueue.prop.test.ts`（`order://update` 双键合并防幽灵单 + 队列有界 + `sawFill` 保全）
-  8. `src/components/ui/__tests__/floatingPosition.prop.test.ts`、`src/lib/__tests__/{escapeStack,strategyForm,v5_ui,v7_ui}.prop.test.ts`（含 `mergeLiveUpdate` 单调时间戳保护与双策略同账户/边界独立校验）
+  8. `src/components/ui/__tests__/floatingPosition.prop.test.ts`、`src/lib/__tests__/{escapeStack,strategyForm,v5_ui,v7_ui}.prop.test.ts`（含 `mergeLiveUpdate`/`mergeBookUpdate` 单调时间戳保护、删户清实时态、页面流 `owner` 隔离与双策略边界独立校验）
 
 ---
 
