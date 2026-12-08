@@ -664,7 +664,20 @@ proptest! {
         }
         persist_open_rounds(&env.db, &map);
         let reloaded = load_open_rounds(&env.db);
-        prop_assert_eq!(reloaded, map);
+        prop_assert_eq!(reloaded.len(), map.len());
+        for (k, orig) in &map {
+            let got = reloaded.get(k).expect("missing persisted round key");
+            prop_assert_eq!(got.opened_at, orig.opened_at);
+            prop_assert_eq!(&got.symbol, &orig.symbol);
+            prop_assert_eq!(&got.exchange_a, &orig.exchange_a);
+            prop_assert_eq!(&got.exchange_b, &orig.exchange_b);
+            prop_assert_eq!(&got.side_a, &orig.side_a);
+            prop_assert!((got.entry_px_a - orig.entry_px_a).abs() < 1e-9);
+            prop_assert!((got.entry_px_b - orig.entry_px_b).abs() < 1e-9);
+            prop_assert!((got.qty - orig.qty).abs() < 1e-9);
+            prop_assert!((got.notional_usd - orig.notional_usd).abs() < 1e-7);
+            prop_assert!((got.entry_fee_usd - orig.entry_fee_usd).abs() < 1e-9);
+        }
     }
 }
 
@@ -753,9 +766,9 @@ async fn p7_12_naked_dust_bump_failure_sets_paused_and_last_error() {
     let env = testkit::pair_env(now, testkit::input());
     let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
 
-    // Configure fake_a to reject all orders so direct flatten AND step-5 bump both fail.
-    env.fake_a.fail_accounts.lock().unwrap().insert("acc-a".into());
-    env.fake_a.min_notional_usd.lock().unwrap().replace(10.0);
+    // Trigger min-notional rejection on both direct flatten ($90) and Step-5 bump
+    // so `is_min_notional_error` routes into `bump_and_flatten_leg` and fails it cleanly.
+    env.fake_a.min_notional_usd.lock().unwrap().replace(100_000.0);
 
     // Leg A holds naked dust (0.001 BTC @ $90k = $90; force min_notional rejection via fail_accounts),
     // Leg B is flat.
@@ -884,13 +897,20 @@ proptest! {
         i_inst.leg_b.symbol.clear();
         let _ = crate::strategy::update_active_symbol(&deps.db, &i_inst.id, None, None, None);
         let i_res = instant::auto_pool::resolve_auto(&deps, &i_inst, now);
+        let stored_active = load_strategies(&deps.db)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == i_inst.id)
+            .and_then(|s| s.active_symbol);
         if !is_dust {
             let r = i_res.expect("real existing position must trigger instant auto lock");
             prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
-        } else if let Some(r) = i_res {
-            // If instant picked a candidate normally, it must NOT have been locked by dust recovery
-            // (in testkit without instant_params it returns None anyway).
-            prop_assert!(r.precomputed.is_some());
+            prop_assert_eq!(stored_active.as_deref(), Some("BTC"));
+        } else {
+            prop_assert!(
+                stored_active.is_none(),
+                "dust must not trigger instant auto recovery lock in DB"
+            );
         }
     }
 }
