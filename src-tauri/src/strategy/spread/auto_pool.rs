@@ -213,18 +213,17 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
     if inst.mode != "auto" {
         return;
     }
-    let pool_cap = inst.params.effective_auto_pool_size();
-    let ranked = deps.exec.catalog.rank_common_symbols(
+    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
         "spread",
+        inst.params.effective_max_price_diff_bps(),
     );
     if ranked.is_empty() {
         return;
     }
     let pair_keys: Vec<String> = ranked
         .iter()
-        .take(pool_cap)
         .map(|cand| {
             format!(
                 "{}|{}|{}|{}",

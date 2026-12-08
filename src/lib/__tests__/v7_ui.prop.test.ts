@@ -325,43 +325,4 @@ describe("v7 UI validation & boundary invariants", () => {
     }
   });
 
-  it("f7_08: page stream owner isolation prevents unmounting one page from clearing another page's keys", () => {
-    fc.assert(
-      fc.property(
-        fc.array(
-          fc.record({
-            owner: fc.constantFrom("page:data", "page:trading"),
-            syms: fc.uniqueArray(fc.constantFrom("BTC", "ETH", "SOL", "ARB", "DOGE"), {
-              maxLength: 4,
-            }),
-          }),
-          { minLength: 2, maxLength: 20 },
-        ),
-        (ops) => {
-          const byOwner = new Map<string, Set<string>>();
-          const wanted = () => {
-            const union = new Set<string>();
-            for (const set of byOwner.values()) {
-              for (const s of set) union.add(s);
-            }
-            return union;
-          };
-          for (const op of ops) {
-            const other = op.owner === "page:data" ? "page:trading" : "page:data";
-            const otherBefore = new Set(byOwner.get(other) ?? []);
-            if (op.syms.length === 0) {
-              byOwner.delete(op.owner);
-            } else {
-              byOwner.set(op.owner, new Set(op.syms));
-            }
-            const curWanted = wanted();
-            for (const s of otherBefore) {
-              expect(curWanted.has(s)).toBe(true);
-            }
-          }
-        },
-      ),
-      { numRuns: 100 },
-    );
-  });
 });

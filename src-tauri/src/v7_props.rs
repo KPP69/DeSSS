@@ -1015,7 +1015,7 @@ async fn p7_14_round_lock_and_close_uses_persisted_open_round() {
 }
 
 /// p7_15 (Fix 5 exhaustive proof):
-/// 1) Exhaustively checks all 9x9 `OrderStatus` transitions (5 terminal states have 0 outgoing edges,
+/// 1) Exhaustively checks all 10x10 `OrderStatus` transitions (5 terminal states have 0 outgoing edges,
 ///    `Unresolved` never regresses to `Pending`/`Submitted`).
 /// 2) Verifies `OrderStore::notifier_for` never leaks entries for already-terminal orders.
 /// 3) Verifies `EventBus::remove_book` / `clear_exchange_books` reclaim idle `book_notifiers`
@@ -1141,4 +1141,75 @@ fn p7_15_exhaustive_invariants_order_status_and_notifiers() {
         weak_sol.upgrade().is_none(),
         "idle book_notifier must be dropped on clear_exchange_books"
     );
+}
+
+// p7_16 (Stage 4 page stream owner isolation — real RealtimeEngine proptest!):
+// Interleaving `replace_wanted_for` and `release_all_for` across `"page:data"` and
+// `"page:trading"` never drops symbols still owned by the other active page.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn p7_16_realtime_engine_page_owner_isolation(
+        ops in prop::collection::vec(
+            (
+                prop::bool::ANY,
+                prop::collection::hash_set(
+                    prop::sample::select(vec!["BTC", "ETH", "SOL", "ARB", "DOGE"]),
+                    0..4,
+                ),
+            ),
+            2..20,
+        )
+    ) {
+        use crate::bus::EventBus;
+        use crate::data_engine::realtime::RealtimeEngine;
+        use crate::market::catalog::MarketCatalog;
+        use std::collections::HashSet;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+        // Use a non-network exchange id so `RealtimeEngine` exercises full owner
+        // registry accounting without opening external WS sockets.
+        let ex = "test_owner_iso";
+        let mut model: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
+
+        for (is_data, syms) in ops {
+            let owner = if is_data { "page:data" } else { "page:trading" };
+            let other = if is_data { "page:trading" } else { "page:data" };
+            let other_before: HashSet<&'static str> =
+                model.get(other).cloned().unwrap_or_default();
+
+            if syms.is_empty() {
+                streams.release_all_for(owner);
+                model.remove(owner);
+            } else {
+                let keys: Vec<(String, String)> =
+                    syms.iter().map(|s| (ex.to_string(), (*s).to_string())).collect();
+                streams.replace_wanted_for(owner, keys);
+                model.insert(owner, syms);
+            }
+
+            // Every symbol owned by the OTHER page must remain wanted.
+            for s in &other_before {
+                let key = (ex.to_string(), (*s).to_string());
+                prop_assert!(
+                    streams.is_wanted(&key),
+                    "updating {owner} must never drop {s} still owned by {other}"
+                );
+            }
+            // Exact set equality: wanted iff owned by at least one page.
+            for s in ["BTC", "ETH", "SOL", "ARB", "DOGE"] {
+                let key = (ex.to_string(), s.to_string());
+                let expected = model.values().any(|set| set.contains(s));
+                prop_assert_eq!(streams.is_wanted(&key), expected);
+            }
+        }
+    }
 }
