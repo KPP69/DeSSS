@@ -109,7 +109,7 @@ export default function StrategyList({
       <DataTable
         headers={["启用", "状态", "双腿通道", "策略与标的", "执行", "操作"]}
         minWidth={860}
-        colWidths={[56, "18%", "18%", "30%", "10%", "18%"]}
+        colWidths={[56, "19%", "18%", "29%", "10%", "18%"]}
         rows={instances.map((v) => {
           const pm = phaseMeta(v);
           const isAuto = v.mode === "auto";
@@ -148,12 +148,14 @@ export default function StrategyList({
                 else setPendingDisable(v);
               }}
             />,
-            <div key="st" className={`flex flex-col items-start gap-1 min-w-0 ${dimCls}`}>
-              <Badge tone={pm.tone}>{pm.label}</Badge>
+            <div key="st" className={`flex items-center gap-2 min-w-0 ${dimCls}`}>
+              <span className="shrink-0">
+                <Badge tone={pm.tone}>{pm.label}</Badge>
+              </span>
               {pm.sub && (
                 <Tooltip content={pm.sub}>
                   <span
-                    className={`block whitespace-normal break-words line-clamp-2 leading-snug text-xs ${
+                    className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-[11px] ${
                       pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
                     }`}
                   >

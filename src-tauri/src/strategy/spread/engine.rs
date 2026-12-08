@@ -816,6 +816,13 @@ pub(crate) async fn execute(
     // cancels or single-leg rescue rounds (closing rounds excluded); reset on
     // clean two-leg fills.
     let zero_fill_miss = ra.is_ok() && rb.is_ok() && fill_a == 0.0 && fill_b == 0.0;
+    if zero_fill_miss {
+        log(
+            deps,
+            "info",
+            format!("[未成交] 策略 {} 本轮双腿均未成交", inst.display_tag()),
+        );
+    }
     if !had_transient_pause && !is_closing && (zero_fill_miss || triggered_rescue) {
         record_miss_strike(deps, inst, &symbol_key, now);
     } else if fill_a > 0.0 && fill_b > 0.0 && !triggered_rescue {
@@ -869,8 +876,47 @@ pub(crate) async fn execute(
                 Some(&live_a),
                 Some(&live_b),
             );
+            let rem = (net.abs() - matched).max(0.0);
+            if rem < 0.5 * spec_a.step_size {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}（双腿归零，恢复监控）",
+                        inst.display_tag(),
+                        fmt_num(matched),
+                        fmt_num(px_a),
+                        fmt_num(px_b),
+                    ),
+                );
+            } else {
+                log(
+                    deps,
+                    "info",
+                    format!(
+                        "[已平仓] 策略 {} 减仓完成：A/B 各成交 {} @ A {} / B {}（剩余持仓 {}）",
+                        inst.display_tag(),
+                        fmt_num(matched),
+                        fmt_num(px_a),
+                        fmt_num(px_b),
+                        fmt_num(rem),
+                    ),
+                );
+            }
         } else {
             record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
+            log(
+                deps,
+                "info",
+                format!(
+                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归中线 {:.1} bps）",
+                    inst.display_tag(),
+                    fmt_num(matched),
+                    fmt_num(px_a),
+                    fmt_num(px_b),
+                    inst.params.midline_bps,
+                ),
+            );
         }
         if !closing {
             let new_abs_qty = if is_flat(net, spec_a.step_size) {

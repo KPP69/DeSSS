@@ -61,7 +61,6 @@ export default function PositionsSection({
   positions,
   openOrders,
   tradable,
-  degraded,
   venueName,
   strategyFor,
   expandedKey,
@@ -76,7 +75,6 @@ export default function PositionsSection({
   positions: PositionRow[];
   openOrders: OrderInfo[];
   tradable: Set<string>;
-  degraded: boolean;
   venueName: (id: string) => string;
   strategyFor: (accountId: string, symbol: string) => StrategyView | null;
   expandedKey: string | null;
@@ -131,9 +129,6 @@ export default function PositionsSection({
 
   return (
     <div>
-      {degraded && (
-        <div className="text-xs text-ds-text-3 mb-2">数据降级：REST 兜底</div>
-      )}
       <DataTable
         headers={HEADERS}
         minWidth={820}

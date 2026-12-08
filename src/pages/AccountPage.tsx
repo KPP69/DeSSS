@@ -262,9 +262,6 @@ export default function AccountPage() {
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
                       <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
                     )}
-                    {lv && lv.degraded && lv.status === "connected" && (
-                      <Badge tone="warn">降级</Badge>
-                    )}
                   </div>
                 </td>
                 <td className={`${tdClsCompactLeft} num`}>

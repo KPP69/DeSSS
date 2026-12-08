@@ -363,6 +363,19 @@ pub(crate) async fn execute(
     } else {
         p.slippage_bps
     };
+    let dir_label = if is_long { "买A卖B" } else { "卖A买B" };
+    log(
+        deps,
+        "info",
+        format!(
+            "[交易中] 策略 {} 挂单：{dir_label} {} @ A {} / B {}（{}）",
+            inst.display_tag(),
+            fmt_num(order_size),
+            fmt_num(maker_price),
+            fmt_num(hedge_price),
+            if is_closing { "平仓" } else { "开仓" },
+        ),
+    );
     let outcome = maker::place_maker_then_hedge(
         &deps.exec,
         MakerHedgeParams {
@@ -404,8 +417,30 @@ pub(crate) async fn execute(
                         Some(&live_a),
                         Some(&live_b),
                     );
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}",
+                            inst.display_tag(),
+                            fmt_num(filled_f),
+                            fmt_num(maker_price),
+                            fmt_num(hedge_price),
+                        ),
+                    );
                 } else {
                     record_round_open(deps, inst, side_a, filled_f, maker_price, hedge_price, now);
+                    log(
+                        deps,
+                        "info",
+                        format!(
+                            "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}",
+                            inst.display_tag(),
+                            fmt_num(filled_f),
+                            fmt_num(maker_price),
+                            fmt_num(hedge_price),
+                        ),
+                    );
                 }
                 if !closing {
                     let side_b = if is_long { "sell" } else { "buy" };
@@ -442,6 +477,14 @@ pub(crate) async fn execute(
             }
         }
         MakerHedgeOutcome::CanceledNoFill => {
+            log(
+                deps,
+                "info",
+                format!(
+                    "[未成交] 策略 {} A 腿挂单超时未成交，已撤单放弃本轮",
+                    inst.display_tag()
+                ),
+            );
             skip(deps, inst, "挂单未成交，已放弃本轮信号");
         }
         MakerHedgeOutcome::Failed {
