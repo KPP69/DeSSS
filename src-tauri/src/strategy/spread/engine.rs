@@ -670,19 +670,27 @@ pub(crate) async fn execute(
         return;
     }
     let mut matched = fill_a.min(fill_b);
+    let diff_dec = |leg_fill: f64| -> f64 {
+        (to_decimal(leg_fill) - to_decimal(matched))
+            .max(rust_decimal::Decimal::ZERO)
+            .to_f64()
+            .unwrap_or(0.0)
+    };
+    let excess_a = diff_dec(fill_a);
+    let excess_b = diff_dec(fill_b);
     let mut triggered_rescue = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
     let rescue_plan: [(bool, &LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
         [
-            (false, &inst.leg_b, flip(&ib.side), fill_a - matched, ib.price, &spec_b),
-            (true, &inst.leg_a, flip(&ia.side), fill_b - matched, ia.price, &spec_a),
+            (false, &inst.leg_b, flip(&ib.side), excess_a, ib.price, &spec_b),
+            (true, &inst.leg_a, flip(&ia.side), excess_b, ia.price, &spec_a),
         ]
     } else {
         [
-            (true, &inst.leg_a, ia.side.as_str(), fill_a - matched, ia.price, &spec_a),
-            (false, &inst.leg_b, ib.side.as_str(), fill_b - matched, ib.price, &spec_b),
+            (true, &inst.leg_a, ia.side.as_str(), excess_a, ia.price, &spec_a),
+            (false, &inst.leg_b, ib.side.as_str(), excess_b, ib.price, &spec_b),
         ]
     };
     for (is_leg_a, leg, orig_side, excess, fallback_px, spec) in rescue_plan {
