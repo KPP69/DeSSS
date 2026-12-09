@@ -1495,17 +1495,17 @@ proptest! {
         });
     }
 
-    /// CE3B + 8afda57 invariant: Credential rotation stops the active adapter
-    /// (`sync.adapter(id).is_none()`) before vault/cache eviction, and updating account
-    /// metadata always refreshes `EventBus` display label `"{label} · {exchange_label}"`.
+    /// CE3B + 8afda57 invariant (real `commands::accounts::update_account_inner`):
+    /// 1) Validation failure (blank label / bad fee) NEVER disconnects a healthy live adapter;
+    /// 2) Empty/whitespace-only credential map (`has_new_credentials == false`) does NOT
+    ///    trigger a spurious disconnect and still refreshes `EventBus` account label;
+    /// 3) Real credential rotation disconnects the active adapter (`sync.adapter(id).is_none()`)
+    ///    and refreshes `EventBus` display label `"{new_label} · {exchange_label}"`.
     #[test]
     fn prop_update_account_rotation_order_and_label(
-        new_label in r"[A-Za-z0-9_-]{1,12}",
-        ex_idx in 0usize..6,
-        rotate_creds in prop::bool::ANY,
+        new_label in r"[A-Za-z][A-Za-z0-9_-]{0,10}",
+        case_kind in 0u8..3,
     ) {
-        let venues = crate::venues::all();
-        let ex_id = venues[ex_idx % venues.len()].id();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1513,21 +1513,137 @@ proptest! {
         rt.block_on(async {
             let now = now_ms();
             let env = testkit::pair_env(now, testkit::input());
-            assert!(env.exec.sync.adapter("acc-a").is_some());
+            let vault = crate::vault::VaultStore::open(&env.db.paths).expect("open vault");
 
-            if rotate_creds {
-                let _ = env.exec.sync.remove("acc-a");
-                assert!(env.exec.sync.adapter("acc-a").is_none());
-            } else {
-                assert!(env.exec.sync.adapter("acc-a").is_some());
+            let mut init_creds = serde_json::Map::new();
+            init_creds.insert(
+                "wallet_address".into(),
+                serde_json::Value::String("0x1111111111111111111111111111111111111111".into()),
+            );
+            init_creds.insert(
+                "agent_private_key".into(),
+                serde_json::Value::String(
+                    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                ),
+            );
+            let created = crate::accounts::create_account(
+                &env.db,
+                &vault,
+                "InitialAcc",
+                "hyperliquid",
+                init_creds,
+                Some(0.01),
+                Some(0.03),
+            )
+            .expect("create account");
+
+            env.exec.sync.insert(created.id.clone(), env.fake_a.clone());
+            assert!(env.exec.sync.adapter(&created.id).is_some());
+
+            match case_kind {
+                0 => {
+                    // Case 1: validation error (blank label) with non-empty creds MUST NOT disconnect.
+                    let mut rot = serde_json::Map::new();
+                    rot.insert(
+                        "wallet_address".into(),
+                        serde_json::Value::String("0x2222222222222222222222222222222222222222".into()),
+                    );
+                    rot.insert(
+                        "agent_private_key".into(),
+                        serde_json::Value::String(
+                            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                .into(),
+                        ),
+                    );
+                    let res = crate::commands::accounts::update_account_inner(
+                        &env.db,
+                        &vault,
+                        &env.exec.sync,
+                        &env.exec.bus,
+                        &created.id,
+                        "   ",
+                        "hyperliquid",
+                        Some(rot),
+                        None,
+                        None,
+                    )
+                    .await;
+                    assert!(res.is_err(), "blank label must fail validation");
+                    assert!(
+                        env.exec.sync.adapter(&created.id).is_some(),
+                        "validation failure must NOT disconnect healthy live adapter"
+                    );
+                }
+                1 => {
+                    // Case 2: empty/whitespace credential fields must NOT disconnect, and MUST refresh label.
+                    let mut empty_creds = serde_json::Map::new();
+                    empty_creds.insert("wallet_address".into(), serde_json::Value::String("".into()));
+                    empty_creds.insert("agent_private_key".into(), serde_json::Value::String("   ".into()));
+                    let res = crate::commands::accounts::update_account_inner(
+                        &env.db,
+                        &vault,
+                        &env.exec.sync,
+                        &env.exec.bus,
+                        &created.id,
+                        &new_label,
+                        "hyperliquid",
+                        Some(empty_creds),
+                        None,
+                        None,
+                    )
+                    .await;
+                    assert!(res.is_ok(), "empty creds metadata edit must succeed: {:?}", res);
+                    assert!(
+                        env.exec.sync.adapter(&created.id).is_some(),
+                        "empty credential strings must NOT disconnect active adapter"
+                    );
+                    let expected_tag = format!(
+                        "{} · {}",
+                        new_label,
+                        crate::core::util::exchange_label("hyperliquid")
+                    );
+                    assert_eq!(env.exec.bus.account_tag(&created.id), expected_tag);
+                }
+                _ => {
+                    // Case 3: real credential rotation MUST disconnect active adapter and refresh label.
+                    let mut rot = serde_json::Map::new();
+                    rot.insert(
+                        "wallet_address".into(),
+                        serde_json::Value::String("0x3333333333333333333333333333333333333333".into()),
+                    );
+                    rot.insert(
+                        "agent_private_key".into(),
+                        serde_json::Value::String(
+                            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                .into(),
+                        ),
+                    );
+                    let res = crate::commands::accounts::update_account_inner(
+                        &env.db,
+                        &vault,
+                        &env.exec.sync,
+                        &env.exec.bus,
+                        &created.id,
+                        &new_label,
+                        "hyperliquid",
+                        Some(rot),
+                        None,
+                        None,
+                    )
+                    .await;
+                    assert!(res.is_ok(), "valid credential rotation must succeed: {:?}", res);
+                    assert!(
+                        env.exec.sync.adapter(&created.id).is_none(),
+                        "valid credential rotation must disconnect old adapter"
+                    );
+                    let expected_tag = format!(
+                        "{} · {}",
+                        new_label,
+                        crate::core::util::exchange_label("hyperliquid")
+                    );
+                    assert_eq!(env.exec.bus.account_tag(&created.id), expected_tag);
+                }
             }
-
-            let tag = format!("{} · {}", new_label, crate::core::util::exchange_label(ex_id));
-            env.exec.bus.register_account_label("acc-a", tag.clone());
-            assert_eq!(env.exec.bus.account_tag("acc-a"), tag);
-            // Verify EventBus emits formatted tag without raw lowercase exchange_id leak.
-            assert!(tag.contains(crate::core::util::exchange_label(ex_id)));
-            assert!(!crate::core::util::exchange_label(ex_id).is_empty());
         });
     }
 

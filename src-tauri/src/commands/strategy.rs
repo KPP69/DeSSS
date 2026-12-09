@@ -89,13 +89,19 @@ pub async fn set_strategy_enabled(
     Ok(inst)
 }
 
-/// Delete one instance. Positions and protection orders already on
-/// the exchange are unaffected.
+/// Delete one instance. Disables first, waits for any in-flight round lock,
+/// and cancels this strategy's open orders before removing the DB row so
+/// deleting a running strategy never leaves orphaned resting orders.
 #[tauri::command]
-pub fn delete_strategy(
+pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
+    let _ = crate::strategy::set_strategy_enabled(&state.db, &id, false);
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    let lock = crate::strategy::runtime::strategy_round_lock(&id);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+    cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
     let res = crate::strategy::delete_strategy(&state.db, &state.streams, &id)?;
     crate::strategy::runtime::remove_strategy_round_lock(&id);
     if let Ok(mut st) = state.strategy_stats.lock() {

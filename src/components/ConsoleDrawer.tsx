@@ -72,7 +72,6 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     return DEFAULT_HEIGHT;
   });
 
-  const dragRef = useRef<{ startY: number; startH: number } | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => {
@@ -82,14 +81,12 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const onDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     dragCleanupRef.current?.();
-    dragRef.current = { startY: e.clientY, startH: height };
     dragCleanupRef.current = attachConsoleDragListeners(
       window,
       e.clientY,
       height,
       (h) => setHeight(h),
       (finalH) => {
-        dragRef.current = null;
         dragCleanupRef.current = null;
         try {
           localStorage.setItem(HEIGHT_KEY, String(finalH));
@@ -98,7 +95,6 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
         }
       },
       () => {
-        dragRef.current = null;
         dragCleanupRef.current = null;
       },
     );

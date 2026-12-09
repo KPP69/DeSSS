@@ -182,28 +182,32 @@ async fn connect_account_inner(
 /// credential disappear, or the adapter would keep syncing a deleted
 /// account. A disconnect failure is a warning, never a reason to block
 /// the delete.
-async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
+async fn stop_account_sync_parts(
+    sync: &crate::market::sync::SyncManager,
+    bus: &crate::bus::EventBus,
+    id: &str,
+) {
     let lc_lock = account_lifecycle_lock(id);
     let _lc_guard = lc_lock.lock().await;
-    state.sync.abort_task(id);
-    if let Some(adapter) = state.sync.remove(id) {
+    sync.abort_task(id);
+    if let Some(adapter) = sync.remove(id) {
         match tokio::time::timeout(Duration::from_secs(3), adapter.disconnect()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let tag = state.bus.account_tag(id);
-                state
-                    .bus
-                    .log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
+                let tag = bus.account_tag(id);
+                bus.log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
             }
             Err(_) => {
-                let tag = state.bus.account_tag(id);
-                state
-                    .bus
-                    .log("warn", "账户", format!("断开 {tag} 超时（3 秒），已强制释放"));
+                let tag = bus.account_tag(id);
+                bus.log("warn", "账户", format!("断开 {tag} 超时（3 秒），已强制释放"));
             }
         }
     }
-    state.sync.remove_live(id);
+    sync.remove_live(id);
+}
+
+async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
+    stop_account_sync_parts(&state.sync, &state.bus, id).await;
 }
 
 #[tauri::command]
@@ -251,8 +255,8 @@ pub fn create_account(
     )
 }
 
-fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
-    state.vault.store().ok().and_then(|v| v.get(id)).and_then(|c| {
+fn extract_lighter_indices_from_vault(vault: &crate::vault::VaultStore, id: &str) -> Option<(i64, i32)> {
+    vault.get(id).and_then(|c| {
         let acc_idx = c
             .get("accountIndex")
             .or_else(|| c.get("account_index"))
@@ -266,6 +270,63 @@ fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
     })
 }
 
+fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
+    state
+        .vault
+        .store()
+        .ok()
+        .and_then(|v| extract_lighter_indices_from_vault(v, id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_account_inner(
+    db: &crate::data_engine::DataEngine,
+    vault: &crate::vault::VaultStore,
+    sync: &crate::market::sync::SyncManager,
+    bus: &crate::bus::EventBus,
+    id: &str,
+    label: &str,
+    exchange_id: &str,
+    credentials: Option<serde_json::Map<String, serde_json::Value>>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
+) -> Result<crate::accounts::AccountView, String> {
+    let rotating_creds = credentials
+        .as_ref()
+        .is_some_and(crate::accounts::has_new_credentials);
+    let prev_lighter_keys = if rotating_creds {
+        extract_lighter_indices_from_vault(vault, id)
+    } else {
+        None
+    };
+    // Validate and persist FIRST so validation errors never disconnect a healthy live account.
+    let res = crate::accounts::update_account(
+        db,
+        vault,
+        id,
+        label,
+        exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )?;
+    // Stop active adapter AFTER persistence succeeds and BEFORE evicting Lighter GLOBAL_DLL
+    // so an in-flight signature on the old adapter cannot re-populate the evicted key.
+    if rotating_creds && sync.adapter(id).is_some() {
+        stop_account_sync_parts(sync, bus, id).await;
+    }
+    if let Some((acc_idx, key_idx)) = prev_lighter_keys {
+        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
+    }
+    let acct_tag = format!(
+        "{} · {}",
+        res.label,
+        crate::core::util::exchange_label(&res.exchange_id)
+    );
+    bus.register_account_label(&res.id, acct_tag);
+    Ok(res)
+}
+
 #[tauri::command]
 pub async fn update_account(
     state: State<'_, Arc<AppState>>,
@@ -276,40 +337,20 @@ pub async fn update_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<crate::accounts::AccountView, String> {
-    let rotating_creds = credentials.as_ref().is_some_and(|c| !c.is_empty());
-    let prev_lighter_keys = if rotating_creds {
-        extract_lighter_indices(state.inner(), &id)
-    } else {
-        None
-    };
-    // Stop active adapter BEFORE evicting Lighter GLOBAL_DLL so an in-flight
-    // signature on the old adapter cannot re-populate the evicted key.
-    if rotating_creds && state.sync.adapter(&id).is_some() {
-        stop_account_sync(state.inner(), &id).await;
-    }
-    let res = {
-        let vault = state.vault.store()?;
-        crate::accounts::update_account(
-            &state.db,
-            vault,
-            &id,
-            &label,
-            &exchange_id,
-            credentials,
-            maker_fee_pct,
-            taker_fee_pct,
-        )?
-    };
-    if let Some((acc_idx, key_idx)) = prev_lighter_keys {
-        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
-    }
-    let acct_tag = format!(
-        "{} · {}",
-        res.label,
-        crate::core::util::exchange_label(&res.exchange_id)
-    );
-    state.bus.register_account_label(&res.id, acct_tag);
-    Ok(res)
+    let vault = state.vault.store()?;
+    update_account_inner(
+        &state.db,
+        vault,
+        &state.sync,
+        &state.bus,
+        &id,
+        &label,
+        &exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )
+    .await
 }
 
 #[tauri::command]

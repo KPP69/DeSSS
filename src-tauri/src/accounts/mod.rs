@@ -132,7 +132,7 @@ fn validate_label(label: &str) -> Result<String, String> {
 
 /// True when the map carries at least one non-empty credential value,
 /// i.e. the user actually typed new credentials in the edit form.
-fn has_new_credentials(creds: &Map<String, Value>) -> bool {
+pub(crate) fn has_new_credentials(creds: &Map<String, Value>) -> bool {
     creds.values().any(|v| match v {
         Value::String(s) => !s.trim().is_empty(),
         Value::Number(n) => n.as_i64().is_some() || n.as_f64().is_some(),
