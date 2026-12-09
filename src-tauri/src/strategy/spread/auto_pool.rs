@@ -525,11 +525,16 @@ pub(crate) fn resolve_auto(
         out.active_symbol = Some(cand.base_symbol.clone());
         out.leg_a.symbol = cand.symbol_a.clone();
         out.leg_b.symbol = cand.symbol_b.clone();
+        let min_upper = base.params.effective_auto_min_upper_bps();
+        let min_lower = base.params.effective_auto_min_lower_bps();
         if let Some(prof) = profile {
             out.params.midline_bps = prof.midline_bps;
-            out.params.upper_bps = prof.upper_bps;
-            out.params.lower_bps = prof.lower_bps;
+            out.params.upper_bps = prof.upper_bps.max(min_upper);
+            out.params.lower_bps = prof.lower_bps.max(min_lower);
             out.params.min_open_net_bps = 0.0;
+        } else {
+            out.params.upper_bps = out.params.upper_bps.max(min_upper);
+            out.params.lower_bps = out.params.lower_bps.max(min_lower);
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;

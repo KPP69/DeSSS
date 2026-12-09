@@ -84,6 +84,9 @@ pub fn save_strategy(
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
     let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
+    if let Ok(mut pools) = state.auto_pools.lock() {
+        pools.remove(&res.instance.id);
+    }
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
@@ -135,6 +138,9 @@ pub fn delete_strategy(
     }
     if let Ok(mut tr) = state.dust_bump_tried.lock() {
         tr.remove(&id);
+    }
+    if let Ok(mut pools) = state.auto_pools.lock() {
+        pools.remove(&id);
     }
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)

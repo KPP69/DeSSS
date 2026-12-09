@@ -177,7 +177,7 @@ export default function StrategyList({
                 <span
                   className={
                     isLockedSymbol
-                      ? "num text-xs font-semibold text-ds-brand truncate"
+                      ? "num text-xs font-semibold text-ds-accent truncate"
                       : "text-xs font-medium text-ds-text-2 truncate"
                   }
                 >
