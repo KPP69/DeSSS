@@ -85,9 +85,6 @@ pub struct RollingProfile {
     pub buy_min_per_day: f64,
     /// Bidirectional min trigger minutes per day (`min(sell_min_per_day, buy_min_per_day)`).
     pub min_freq_per_day: f64,
-    /// Expected daily net bps (`min_freq_per_day * (raw_upper + raw_lower).max(0.0)`).
-    pub hist_daily_bps: f64,
-    pub triggers_per_day: f64,
     pub valid_minutes: usize,
 }
 
@@ -897,7 +894,7 @@ pub fn rolling_midline(
 /// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
 /// Zero-allocation fast path off the in-memory ring.
 /// Compute the rolling 24h statistical profile (`midline_bps`, p90 `upper_bps`
-/// and `lower_bps` net of `fees_bps`, and `hist_daily_bps` expected daily net
+/// and `lower_bps` net of `fees_bps`, and `min_freq_per_day` bidirectional trigger
 /// yield) in O(1) when cached for the current minute bucket. Returns `None`
 /// until at least `min_minutes` qualifying minutes are recorded.
 pub fn rolling_profile(
@@ -1008,8 +1005,6 @@ pub fn rolling_profile_with_thresholds(
             let sell_min_per_day = sell_hits as f64 / days;
             let buy_min_per_day = buy_hits as f64 / days;
             let min_freq_per_day = sell_min_per_day.min(buy_min_per_day);
-            let net_per_rt = (raw_upper_bps + raw_lower_bps).max(0.0);
-            let hist_daily_bps = min_freq_per_day * net_per_rt;
 
             let prof = RollingProfile {
                 midline_bps,
@@ -1021,8 +1016,6 @@ pub fn rolling_profile_with_thresholds(
                 sell_min_per_day,
                 buy_min_per_day,
                 min_freq_per_day,
-                hist_daily_bps,
-                triggers_per_day: min_freq_per_day,
                 valid_minutes,
             };
             ring.cached_profile = Some((
@@ -1539,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn rolling_profile_computes_p90_bands_and_hist_daily_bps() {
+    fn rolling_profile_computes_p90_bands_and_min_freq_per_day() {
         let (db, root) = temp_db();
         let pk = "hyperliquid|BTC|entropy|io:BTC";
         let now = now_ms() / 60_000 * 60_000;
@@ -1565,12 +1558,13 @@ mod tests {
         assert!(prof.qualified);
         assert!((prof.upper_bps - prof.raw_upper_bps).abs() < 1e-6);
         assert!((prof.lower_bps - prof.raw_lower_bps).abs() < 1e-6);
-        assert!(prof.triggers_per_day > 0.0);
-        assert!(prof.hist_daily_bps > 0.0);
+        assert!(prof.sell_min_per_day > 0.0);
+        assert!(prof.buy_min_per_day > 0.0);
+        assert!(prof.min_freq_per_day > 0.0);
         assert_eq!(prof.valid_minutes, 40);
 
         // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => both < 4.0 => disqualified!
-        // Frequency/hist_daily_bps are still computed for whole-pool 50/50 ranking.
+        // Bidirectional frequency is still computed for whole-pool 50/50 ranking.
         let prof_narrow = rolling_profile(&db, pk, 24, 30, 5.0).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
         assert!(prof_narrow.min_freq_per_day > 0.0);
@@ -1611,10 +1605,10 @@ mod tests {
         let p_one = rolling_profile(&db, pk_one, 24, 30, 0.0).expect("one");
         assert!(p_sym.qualified);
         assert!(
-            p_sym.hist_daily_bps > p_one.hist_daily_bps,
-            "steady bidirectional pair ({}) must outrank sparse/one-sided ({})",
-            p_sym.hist_daily_bps,
-            p_one.hist_daily_bps
+            p_sym.min_freq_per_day > p_one.min_freq_per_day,
+            "steady bidirectional pair ({}) must have higher min_freq_per_day than sparse/one-sided ({})",
+            p_sym.min_freq_per_day,
+            p_one.min_freq_per_day
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1650,7 +1644,7 @@ mod tests {
         assert!(prof_relaxed.qualified, "custom min_lower=2.0 must qualify");
         assert!((prof_relaxed.upper_bps - 16.0).abs() < 1e-6);
         assert!((prof_relaxed.lower_bps - 2.0).abs() < 1e-6);
-        assert!(prof_relaxed.hist_daily_bps > 0.0);
+        assert!(prof_relaxed.min_freq_per_day > 0.0);
         let _ = std::fs::remove_dir_all(root);
     }
 
