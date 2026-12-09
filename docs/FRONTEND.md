@@ -16,7 +16,7 @@
    - 表格统一单密度：`36px` 行高（`h-9`）、`px-2.5 py-2` 内边距、`13px` 正文；纯数字值使用 `.num`（`tabular-nums` 等宽数字），绝不把 `.num` 误套到中文文本。
    - 不做表头鼠标拖拽调列宽，靠合理列宽比例与 `truncate` + `Tooltip` 保证默认 `1280×800`（内容区净宽 `1040px`）下零溢出、零叠行。
 3. **成对数值防跳动（`<SplitPair>`）**：
-   - 全站所有成对组合数值（数据页 `买/卖` 与 `资金费/年化`、持仓页 `开仓价 → 标记价`（传入 `separator="→"` 区分汇总行）、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：左对齐固定左槽宽 `minmax(4.75rem, max-content)` + 居中分隔符（默认 `/`）+ 右值，小数位变化时分隔符绝不左右跳动。
+   - 全站所有成对组合数值（数据页 `买/卖` 与 `资金费/年化`、持仓页 `开仓价 → 标记价`（传入 `separator="→"` 区分汇总行）、`盈亏`、`保护`）统一使用 `src/components/ui/SplitPair.tsx`：紧凑 `inline-flex items-baseline gap-1 num whitespace-nowrap` 排版，默认 `/` 分隔，消除短数字右侧大空隙。
 4. **控件高度与视觉统一**：
    - **顶部工具栏所有控件一律 `h-8`（`32px`、`text-[13px]`）**：`Button (md)`、`RefreshButton`（默认 `size="md"`，无 hover 悬浮提示）、`SegmentedControl`、`Input`、`SelectDropdown`。
    - **表格行内操作按钮一律 `size="sm"`（`h-7 px-2.5 text-xs`，`28px`）**。
@@ -36,9 +36,8 @@
 
 | 语义 | 暗色默认 Token | 用途 |
 |---|---|---|
-| 背景 / 面板 / 次级面板 | `#0B1214` / `#0F1A1D` / `#152429` | 极低对比层级，长时间盯盘不刺眼 |
-| 涨 / 多 / 盈利 (`--ds-up`) | `#20B286` | 买一价、多头徽章、正盈亏 |
-| 跌 / 空 / 亏损 (`--ds-down`) | `#EA5E6C` | 卖一价、空头徽章、负盈亏、错误 |
+| 背景 / 面板 / 次级面板 | `#0B0E11` / `#11161B` / `#181F26` | Obsidian Graphite 中性冷炭灰层级，去青偏置 |
+| 主色 / 涨 / 跌 / 信息 | `#2EC4B6` / `#22C58B` / `#EF5B6C` / `#5EA8F7` | 四语义色相彻底分离，全色全线 WCAG AA ≥ 4.7:1 |
 | 边框 / 强调线 | `--ds-line` / `--ds-line-strong` | 仅保留横线分隔，无竖线噪点 |
 | 间距节奏 | `mb-4`（区段） / `gap-3`（统计卡） / `gap-4`（双栏表单与卡片） | 全站统一 |
 
@@ -51,7 +50,7 @@
 | 页面 | 路径 | 核心交互与不变量 |
 |---|---|---|
 | **账户** | `src/pages/AccountPage.tsx` | 工具栏：`添加账户` → `刷新`。共享 `walletKey` 账户聚合权益置换不变（合并非空 `availableUsd`）；无 `walletKey` 按 `account.id` 隔离防碰撞。 |
-| **策略** | `src/pages/StrategyPage.tsx` | 顶部工具栏左侧依次排列 `新建策略` / `刷新` / `全部停止`。双卡选类型 → 独立编辑页（`SpreadStrategyEditor` / `InstantStrategyEditor`，全量参数直展无折叠区，两行简明标注 + 默认值统一放 `placeholder`，账户迷你信息条与全站表格 100% 左对齐）。 |
+| **策略** | `src/pages/StrategyPage.tsx` | 顶栏左侧排列 `新建策略` / `刷新`，右侧独立放置危险操作 `全部停止`。双卡选类型 → 独立编辑页（`SpreadStrategyEditor` / `InstantStrategyEditor`，全量参数直展无折叠区，两行简明标注 + 默认值统一放 `placeholder`，账户迷你信息条与全站表格 100% 左对齐）。 |
 | **交易** | `src/pages/TradingPage.tsx` | 4 子标签：**持仓 / 委托 / 策略记录 / 成交**；顶部 3 张统计卡（今日成交额、今日已实现盈亏、今日手续费）。持仓为**单表按策略分组**：双腿策略组放一键「策略平仓」（不自动停用策略），手动组展开标题为 `保护单`（含真「市价/限价」止盈止损弹窗）；手动平仓默认 `20 bps` IOC，盘口新鲜度 `10s` 与后端一致。 |
 | **数据** | `src/pages/DataPage.tsx` | 工具栏：`刷新` → `重置`。手动提交搜索（`Input` + `搜索` + `交易所`）；搜索/点表头时锁定排序，实时跳价绝不重排（冷启动全空价首帧到达后自动重锁一次）；WS 空帧不覆盖已缓存盘口（价格永不闪 `—`）；价格格用 `React.memo` 细粒度订阅。 |
 | **系统** | `src/pages/SystemPage.tsx` | 无工具栏；代理配置、便携目录信息（与侧边栏共享 `useAppStore` 单例 `appInfo`）、主题切换与日志控制台。 |
@@ -85,7 +84,7 @@
 ### 5.1 设计定位与硬性禁令（Operate 高密度桌面终端）
 - **零新增重型依赖**：吸收 `shadcn/ui`、`Radix UI`、`Tailwind CSS`、`Lucide` 思想，保持 `package.json` 零新增第三方 UI/动效/图标运行时依赖。
 - **严格零卡片套卡片（Zero Card-in-Card）**：已带边框/底色的容器内严禁再嵌圆角边框或虚线 `EmptyState` 盒，统一使用 1px 横向分割线、凹陷底色带（`bg-ds-bg-2`）或留白分组（`DataTable` 空态、`PositionsSection` 展开保护单子表、`StrategyPage` 选型页、`AccountModal` 只读信息区、`SystemPage` 内嵌 `PageState` 均已去嵌套）。
-- **禁止侧边单边色条与营销化居中卡**：`Sidebar` 已移除左侧 `w-0.5` 单边竖条，采用背景浅染 + 前置 `16px` 图标 + 语义字重；`StatCard` 统一为左对齐紧凑指标卡（与表格左缘严格齐平）。
+- **禁止侧边单边色条与营销化居中卡**：`Sidebar` 采用左侧 `2px` `bg-ds-accent` 竖条 + 背景浅染 + 前置 `16px` 图标；`StatCard` 统一为左对齐紧凑指标卡（盈利/亏损带左侧 2px 语义边线）。
 - **零 Unicode 图标与严禁 `.num` 误用**：全仓禁止用 `▾`/`▴`/`×`/`↑`/`↓` 等 Unicode 符号充当 UI 图标；`.num` 严格仅包裹数值/路径/地址，禁止套在中文标签上。
 
 ### 5.2 Token 体系与浏览器原生表面（`tokens.css` / `tailwind.config.js` / `index.css`）
@@ -97,7 +96,7 @@
 - **浏览器原生表面与无障碍**：`src/index.css` 完整配置 `color-scheme`、`caret-color`、`::selection`、标准 `scrollbar-color` + WebKit 悬停态、统一 `.ds-focus-ring`、`@media (prefers-reduced-motion: reduce)` 与 `@media (prefers-contrast: more)`。
 
 ### 5.3 布局规格与自托管核心原语
-- **AppShell 紧凑骨架**：`Sidebar` `w-48`（`192px`，1280×800 内容净宽 `1040px`），顶栏 `h-12`（`48px`），工具栏 `h-11`（`44px`）；`DataPage` 资金费/年化列已接入 `<SplitPair>`。
+- **AppShell 紧凑骨架**：`Sidebar` `w-40`（`160px`，支持折叠至 `w-14` `56px` 并持久化于 `localStorage`），合并为单行 `52px`（`min-h-[52px]`）顶栏，`ConsoleDrawer` 内嵌于右侧栏底部且支持拖拽调高（`160–520px`）；`DataPage` 资金费/年化列已接入 `<SplitPair>`。
 - **自托管核心原语（`src/components/ui/`）**：
   1. `Icon.tsx`：统一 `1.5px` 线宽几何 SVG 图标集（`chevron-down` / `chevron-up` / `close` / `refresh` / `arrow-up` / `arrow-down` / `check` / `terminal` / `wallet` / `layers` / `activity` / `database` / `settings` / `alert-circle` / `info` / `plus`）。
   2. `useFloatingPosition.ts`：统一 `createPortal` + 底部/顶部视口碰撞翻转（Flip & Clamp）与 `transform-origin` 锚定，供 `Tooltip`、`SelectDropdown`、`MultiSelectDropdown` 复用。

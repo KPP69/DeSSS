@@ -267,7 +267,7 @@ fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
 }
 
 #[tauri::command]
-pub fn update_account(
+pub async fn update_account(
     state: State<'_, Arc<AppState>>,
     id: String,
     label: String,
@@ -282,19 +282,30 @@ pub fn update_account(
     } else {
         None
     };
-    let vault = state.vault.store()?;
-    let res = crate::accounts::update_account(
-        &state.db,
-        vault,
-        &id,
-        &label,
-        &exchange_id,
-        credentials,
-        maker_fee_pct,
-        taker_fee_pct,
-    )?;
+    let res = {
+        let vault = state.vault.store()?;
+        crate::accounts::update_account(
+            &state.db,
+            vault,
+            &id,
+            &label,
+            &exchange_id,
+            credentials,
+            maker_fee_pct,
+            taker_fee_pct,
+        )?
+    };
     if let Some((acc_idx, key_idx)) = prev_lighter_keys {
         crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
+    }
+    let acct_tag = format!(
+        "{} · {}",
+        res.label,
+        crate::core::util::exchange_label(&res.exchange_id)
+    );
+    state.bus.register_account_label(&res.id, acct_tag);
+    if rotating_creds && state.sync.adapter(&id).is_some() {
+        stop_account_sync(state.inner(), &id).await;
     }
     Ok(res)
 }
