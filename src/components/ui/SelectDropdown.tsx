@@ -94,7 +94,7 @@ export default function SelectDropdown({
 
   useEffect(() => {
     if (!open || !showSearch) return;
-    const id = requestAnimationFrame(() => searchRef.current?.focus());
+    const id = requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(id);
   }, [open, showSearch]);
 

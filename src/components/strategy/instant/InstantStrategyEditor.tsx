@@ -161,7 +161,10 @@ export default function InstantStrategyEditor({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  useEffect(() => pushEscape(requestCancel), [requestCancel]);
+  const requestCancelRef = useRef(requestCancel);
+  requestCancelRef.current = requestCancel;
+
+  useEffect(() => pushEscape(() => requestCancelRef.current()), []);
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
@@ -217,8 +220,8 @@ export default function InstantStrategyEditor({
                       ? "无可用账户"
                       : "请选择账户"
                 }
+                error={fieldErrors.legA}
               />
-              {fieldErrors.legA && <p className="text-xs text-ds-down mt-1">{fieldErrors.legA}</p>}
             </div>
           </div>
 
@@ -244,8 +247,8 @@ export default function InstantStrategyEditor({
                       ? "无可用账户"
                       : "请选择账户"
                 }
+                error={fieldErrors.legB}
               />
-              {fieldErrors.legB && <p className="text-xs text-ds-down mt-1">{fieldErrors.legB}</p>}
             </div>
           </div>
 
@@ -276,10 +279,8 @@ export default function InstantStrategyEditor({
                         ? "两所无共同标的"
                         : "请选择共同标的（按价差排序）"
                   }
+                  error={fieldErrors.symbol}
                 />
-                {fieldErrors.symbol && (
-                  <p className="text-xs text-ds-down mt-1">{fieldErrors.symbol}</p>
-                )}
               </>
             )}
           </div>

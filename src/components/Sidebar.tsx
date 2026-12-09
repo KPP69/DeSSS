@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Icon, Tooltip, type IconName } from "./ui";
 import { api } from "../lib/tauri";
 import { useAppStore, type PageKey } from "../store/useAppStore";
@@ -22,24 +22,23 @@ export default function Sidebar() {
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const theme = useThemeStore((s) => s.theme);
   const setTheme = useThemeStore((s) => s.setTheme);
-  const live = useLiveStore((s) => s.live);
-  const [strategyAlert, setStrategyAlert] = useState(false);
-
-  const { accountAlert, tradingCount } = useMemo(() => {
-    let accAlert = false;
-    let posCount = 0;
-    for (const lv of Object.values(live)) {
-      if (lv.status === "error" || lv.status === "disconnected" || lv.degraded) {
-        accAlert = true;
-      }
+  const accountAlert = useLiveStore((s) =>
+    Object.values(s.live).some(
+      (lv) => lv.status === "error" || lv.status === "disconnected" || lv.degraded,
+    ),
+  );
+  const tradingCount = useLiveStore((s) => {
+    let count = 0;
+    for (const lv of Object.values(s.live)) {
       if (lv.positions?.length) {
         for (const p of lv.positions) {
-          if (Math.abs(p.qty) > 0) posCount += 1;
+          if (Math.abs(p.qty) > 0) count += 1;
         }
       }
     }
-    return { accountAlert: accAlert, tradingCount: posCount };
-  }, [live]);
+    return count;
+  });
+  const [strategyAlert, setStrategyAlert] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -49,7 +48,7 @@ export default function Sidebar() {
         .then((rows) => {
           if (cancelled) return;
           setStrategyAlert(
-            rows.some((r) => r.statusPhase === "paused" || Boolean(r.lastError)),
+            rows.some((r) => r.enabled && (r.statusPhase === "paused" || Boolean(r.lastError))),
           );
         })
         .catch(() => {});
