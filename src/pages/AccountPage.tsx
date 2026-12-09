@@ -114,6 +114,20 @@ export default function AccountPage() {
   const [pendingDelete, setPendingDelete] = useState<AccountView | null>(null);
   const [busyById, setBusyById] = useState<Record<string, "connect" | "disconnect">>({});
   const [refreshing, setRefreshing] = useState(false);
+  const [connectingAll, setConnectingAll] = useState(false);
+
+  const connectableAccounts = useMemo(
+    () =>
+      accounts.filter((a) => {
+        const lv = live[a.id];
+        return (
+          syncable.has(a.exchangeId) &&
+          a.credentialConfigured &&
+          !(lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting"))
+        );
+      }),
+    [accounts, live, syncable],
+  );
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -124,6 +138,16 @@ export default function AccountPage() {
     }
   };
 
+  const onConnectAll = async () => {
+    if (connectingAll || connectableAccounts.length === 0) return;
+    setConnectingAll(true);
+    try {
+      await Promise.allSettled(connectableAccounts.map((a) => onConnect(a)));
+    } finally {
+      setConnectingAll(false);
+    }
+  };
+
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
   useLayoutEffect(() => {
@@ -131,13 +155,23 @@ export default function AccountPage() {
       left: (
         <>
           <Button onClick={openAdd}>添加账户</Button>
+          {(connectableAccounts.length > 0 || connectingAll) && (
+            <Button
+              variant="secondary"
+              loading={connectingAll}
+              disabled={connectingAll}
+              onClick={() => void onConnectAll()}
+            >
+              全部连接
+            </Button>
+          )}
           <RefreshButton onClick={() => void onRefresh()} loading={refreshing} />
         </>
       ),
     });
     return () => unregister("account");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, openAdd, refreshing]);
+  }, [register, unregister, openAdd, refreshing, connectableAccounts.length, connectingAll]);
 
   const summary = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
 
@@ -245,7 +279,7 @@ export default function AccountPage() {
                 </td>
                 <td className={`${tdClsCompact} leading-tight`}>
                   <span className="block">{venueName(a.exchangeId)}</span>
-                  <span className="block text-xs text-ds-text-3 font-mono num mt-0.5">
+                  <span className="block text-xs text-ds-text-3 num mt-0.5">
                     M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
                   </span>
                 </td>
@@ -320,6 +354,7 @@ export default function AccountPage() {
                     <Button
                       variant="ghost-danger"
                       size="sm"
+                      className="!text-ds-text-3 hover:!text-ds-down"
                       disabled={Boolean(rowBusy)}
                       onClick={() => setPendingDelete(a)}
                     >

@@ -35,7 +35,7 @@ function Row({ log }: { log: LogEntry }) {
 
   return (
     <div className="group flex items-baseline gap-2 px-3 py-1.5 text-xs leading-snug border-b border-ds-line/50 hover:bg-ds-hover/60">
-      <span className="font-mono num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
+      <span className="num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
       <span className="shrink-0 w-11 flex items-center gap-1.5 text-ds-text-2">
         <span className={`inline-block w-1.5 h-1.5 rounded-full ${levelDot(log.level)}`} />
         {log.level === "error" ? "错误" : log.level === "warn" ? "警告" : "信息"}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Icon from "./Icon";
 import { useFloatingPosition } from "./useFloatingPosition";
@@ -8,7 +8,9 @@ export type SelectOption = { value: string; label: string };
 
 /**
  * Portal-mounted SelectDropdown with automatic viewport collision flip,
- * `z-ds-popover`, rotating `chevron-down` Icon, `error` state, and disabled tokens.
+ * `z-ds-popover`, rotating `chevron-down` Icon, optional search filter
+ * (auto-enabled for >= 12 options), keyboard scroll-into-view, and external
+ * scroll auto-close.
  */
 export default function SelectDropdown({
   options,
@@ -17,6 +19,7 @@ export default function SelectDropdown({
   disabled = false,
   placeholder = "请选择",
   error,
+  searchable,
 }: {
   options: SelectOption[];
   value: string;
@@ -24,23 +27,40 @@ export default function SelectDropdown({
   disabled?: boolean;
   placeholder?: string;
   error?: string;
+  searchable?: boolean;
 }) {
   const errId = useId();
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
+  const [query, setQuery] = useState("");
 
+  const showSearch = searchable ?? options.length >= 12;
   const selected = options.find((o) => o.value === value);
+
+  const visibleOptions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!showSearch || !q) return options;
+    return options.filter(
+      (o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q),
+    );
+  }, [options, query, showSearch]);
 
   const openMenu = useCallback(() => {
     if (disabled) return;
+    setQuery("");
     const idx = options.findIndex((o) => o.value === value);
     setHighlight(idx >= 0 ? idx : 0);
     setOpen(true);
   }, [disabled, options, value]);
 
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    setOpen(false);
+    setQuery("");
+  }, []);
 
   const { style } = useFloatingPosition({
     open,
@@ -57,13 +77,52 @@ export default function SelectDropdown({
       const t = e.target as Node;
       if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
     };
+    const onScroll = (e: Event) => {
+      const t = e.target as Node | null;
+      if (t && menuRef.current?.contains(t)) return;
+      close();
+    };
     const popEscape = pushEscape(close);
     window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       popEscape();
       window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, close]);
+
+  useEffect(() => {
+    if (!open || !showSearch) return;
+    const id = requestAnimationFrame(() => searchRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, [open, showSearch]);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[highlight]?.scrollIntoView?.({ block: "nearest" });
+  }, [open, highlight, visibleOptions.length]);
+
+  const handleNavKey = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (visibleOptions.length > 0) {
+        setHighlight((h) => Math.min(h + 1, visibleOptions.length - 1));
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (visibleOptions.length > 0) {
+        setHighlight((h) => Math.max(h - 1, 0));
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const opt = visibleOptions[highlight];
+      if (opt) {
+        onChange(opt.value);
+        close();
+      }
+    }
+  };
 
   const onTriggerKey = (e: React.KeyboardEvent) => {
     if (disabled) return;
@@ -73,20 +132,7 @@ export default function SelectDropdown({
       return;
     }
     if (!open) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setHighlight((h) => Math.min(h + 1, options.length - 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setHighlight((h) => Math.max(h - 1, 0));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      const opt = options[highlight];
-      if (opt) {
-        onChange(opt.value);
-        close();
-      }
-    }
+    handleNavKey(e);
   };
 
   return (
@@ -135,31 +181,57 @@ export default function SelectDropdown({
             ref={menuRef}
             role="listbox"
             style={style}
-            className="fixed z-ds-popover max-h-56 overflow-y-auto bg-ds-panel-2 border border-ds-line-strong rounded-ds-md shadow-ds-popover py-1"
+            className="fixed z-ds-popover bg-ds-panel-2 border border-ds-line-strong rounded-ds-md shadow-ds-popover overflow-hidden flex flex-col"
           >
-            {options.map((o, i) => (
-              <button
-                key={o.value}
-                type="button"
-                role="option"
-                tabIndex={-1}
-                aria-selected={o.value === value}
-                onMouseEnter={() => setHighlight(i)}
-                onClick={() => {
-                  onChange(o.value);
-                  close();
-                }}
-                className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
-                  i === highlight
-                    ? "bg-ds-hover"
-                    : o.value === value
-                      ? "bg-ds-accent-soft/10"
-                      : ""
-                } ${o.value === value ? "font-medium" : ""}`}
-              >
-                {o.label}
-              </button>
-            ))}
+            {showSearch && (
+              <div className="shrink-0 p-1.5 border-b border-ds-line">
+                <input
+                  ref={searchRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setHighlight(0);
+                  }}
+                  onKeyDown={handleNavKey}
+                  placeholder="搜索…"
+                  aria-label="筛选选项"
+                  className="w-full h-7 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
+                />
+              </div>
+            )}
+            <div className="max-h-56 overflow-y-auto py-1">
+              {visibleOptions.length === 0 ? (
+                <div className="px-3 py-2 text-xs text-ds-text-3">无匹配项</div>
+              ) : (
+                visibleOptions.map((o, i) => (
+                  <button
+                    key={o.value}
+                    ref={(el) => {
+                      optionRefs.current[i] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={o.value === value}
+                    onMouseEnter={() => setHighlight(i)}
+                    onClick={() => {
+                      onChange(o.value);
+                      close();
+                    }}
+                    className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
+                      i === highlight
+                        ? "bg-ds-hover"
+                        : o.value === value
+                          ? "bg-ds-accent-soft/10"
+                          : ""
+                    } ${o.value === value ? "font-medium" : ""}`}
+                  >
+                    {o.label}
+                  </button>
+                ))
+              )}
+            </div>
           </div>,
           document.body,
         )}

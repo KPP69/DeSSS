@@ -132,7 +132,9 @@ export default function StrategyList({
           const ruleText =
             v.kind === "spread_instant" && v.instantParams
               ? `门槛 ${v.instantParams.enterBps} bps`
-              : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
+              : !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
+                ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
+                : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dim = !v.enabled;
@@ -242,7 +244,12 @@ export default function StrategyList({
               <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
                 编辑
               </Button>
-              <Button size="sm" variant="ghost-danger" onClick={() => setPendingDelete(v)}>
+              <Button
+                size="sm"
+                variant="ghost-danger"
+                className="!text-ds-text-3 hover:!text-ds-down"
+                onClick={() => setPendingDelete(v)}
+              >
                 删除
               </Button>
             </span>,

@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Icon, Tooltip, type IconName } from "./ui";
+import { api } from "../lib/tauri";
 import { useAppStore, type PageKey } from "../store/useAppStore";
+import { useLiveStore } from "../store/useLiveStore";
 import { useThemeStore } from "../store/useThemeStore";
 
 const COLLAPSE_KEY = "desss:sidebar-collapsed";
@@ -20,6 +22,45 @@ export default function Sidebar() {
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const theme = useThemeStore((s) => s.theme);
   const setTheme = useThemeStore((s) => s.setTheme);
+  const live = useLiveStore((s) => s.live);
+  const [strategyAlert, setStrategyAlert] = useState(false);
+
+  const { accountAlert, tradingCount } = useMemo(() => {
+    let accAlert = false;
+    let posCount = 0;
+    for (const lv of Object.values(live)) {
+      if (lv.status === "error" || lv.status === "disconnected" || lv.degraded) {
+        accAlert = true;
+      }
+      if (lv.positions?.length) {
+        for (const p of lv.positions) {
+          if (Math.abs(p.qty) > 0) posCount += 1;
+        }
+      }
+    }
+    return { accountAlert: accAlert, tradingCount: posCount };
+  }, [live]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const poll = () => {
+      api
+        .listStrategies()
+        .then((rows) => {
+          if (cancelled) return;
+          setStrategyAlert(
+            rows.some((r) => r.statusPhase === "paused" || Boolean(r.lastError)),
+          );
+        })
+        .catch(() => {});
+    };
+    poll();
+    const t = setInterval(poll, 15_000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [page]);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -88,6 +129,38 @@ export default function Sidebar() {
                 className={active ? "text-ds-accent shrink-0" : "text-ds-text-3 shrink-0"}
               />
               {!collapsed && <span className="truncate">{i.label}</span>}
+              {i.key === "account" && accountAlert && (
+                <span
+                  aria-label="存在异常或断开的账户"
+                  className={
+                    collapsed
+                      ? "absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-down"
+                      : "ml-auto w-1.5 h-1.5 rounded-full bg-ds-down shrink-0"
+                  }
+                />
+              )}
+              {i.key === "strategy" && strategyAlert && (
+                <span
+                  aria-label="存在暂停或异常的策略"
+                  className={
+                    collapsed
+                      ? "absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-warn"
+                      : "ml-auto w-1.5 h-1.5 rounded-full bg-ds-warn shrink-0"
+                  }
+                />
+              )}
+              {i.key === "trading" && tradingCount > 0 && (
+                collapsed ? (
+                  <span
+                    aria-label={`${tradingCount} 个活跃持仓`}
+                    className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-accent"
+                  />
+                ) : (
+                  <span className="ml-auto text-[11px] num text-ds-text-3 bg-ds-bg-2 px-1.5 py-0.5 rounded-ds-pill leading-none shrink-0">
+                    {tradingCount}
+                  </span>
+                )
+              )}
             </button>
           );
           return collapsed ? (

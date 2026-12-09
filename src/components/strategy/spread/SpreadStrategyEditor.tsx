@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Badge, Button, SegmentedControl, SelectDropdown, Switch } from "../../ui";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, ConfirmDialog, SegmentedControl, SelectDropdown, Switch } from "../../ui";
+import { pushEscape } from "../../../lib/escapeStack";
 import { fmtBps } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import type { SpreadParams } from "../../../lib/types";
@@ -44,6 +45,10 @@ export default function SpreadStrategyEditor({
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formWarning, setFormWarning] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const formBodyRef = useRef<HTMLDivElement>(null);
+  const initialSnapRef = useRef<string>(JSON.stringify(draft));
+  const isDirty = useMemo(() => JSON.stringify(draft) !== initialSnapRef.current, [draft]);
 
   const isEdit = editingId !== null;
   const venueName = (id: string) => names[id] ?? id;
@@ -124,6 +129,11 @@ export default function SpreadStrategyEditor({
         mapped.leverage = mapped.leverageA ?? mapped.leverageB;
       }
       setFieldErrors(mapped);
+      requestAnimationFrame(() => {
+        formBodyRef.current
+          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
+          ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
       return;
     }
     if (out.warning) {
@@ -132,6 +142,28 @@ export default function SpreadStrategyEditor({
       onSaved();
     }
   };
+
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
+
+  const requestCancel = useCallback(() => {
+    if (saving) return;
+    if (isDirty) setConfirmDiscard(true);
+    else onCancel();
+  }, [saving, isDirty, onCancel]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSaveRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => pushEscape(requestCancel), [requestCancel]);
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
@@ -154,12 +186,12 @@ export default function SpreadStrategyEditor({
             }}
           />
         </div>
-        <Button variant="secondary" size="sm" onClick={onCancel}>
+        <Button variant="secondary" size="sm" onClick={requestCancel}>
           返回列表
         </Button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto p-4">
+      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4">
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left column */}
         <div className="space-y-2.5">
@@ -269,7 +301,7 @@ export default function SpreadStrategyEditor({
             marginPerLegUsd={Number(draft.params.marginPerLegUsd) || null}
           />
 
-          <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+          <div className="rounded-ds-sm bg-ds-bg-2/40 p-3 grid grid-cols-2 gap-x-3 gap-y-2">
             <EditorField
               label="每腿保证金"
               unit="USD"
@@ -343,7 +375,7 @@ export default function SpreadStrategyEditor({
             )}
           </div>
 
-          <div>
+          <div className="rounded-ds-sm bg-ds-bg-2/40 p-3">
             <div className={GROUP_HEADER_CLS}>标定与信号</div>
             <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
               <EditorField
@@ -382,7 +414,7 @@ export default function SpreadStrategyEditor({
             </div>
           </div>
 
-          <div>
+          <div className="rounded-ds-sm bg-ds-bg-2/40 p-3">
             <div className={GROUP_HEADER_CLS}>仓位与加仓</div>
             <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
               <EditorField
@@ -421,7 +453,7 @@ export default function SpreadStrategyEditor({
             </div>
           </div>
 
-          <div>
+          <div className="rounded-ds-sm bg-ds-bg-2/40 p-3">
             <div className={GROUP_HEADER_CLS}>滑点与风控</div>
             <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
               <EditorField
@@ -503,13 +535,24 @@ export default function SpreadStrategyEditor({
       </div>
 
       <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex items-center justify-end gap-2">
-        <Button variant="secondary" onClick={onCancel} disabled={saving}>
+        <Button variant="secondary" onClick={requestCancel} disabled={saving}>
           取消
         </Button>
         <Button onClick={() => void handleSave()} loading={saving}>
           保存
         </Button>
       </div>
+      <ConfirmDialog
+        open={confirmDiscard}
+        title="放弃未保存的修改"
+        confirmText="确认放弃"
+        message="当前策略参数有未保存的改动，返回列表将丢失这些修改。"
+        onCancel={() => setConfirmDiscard(false)}
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          onCancel();
+        }}
+      />
     </div>
   );
 }
