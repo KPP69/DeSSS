@@ -2,7 +2,6 @@
 
 use crate::core::types::OrderStatus;
 use crate::core::util::now_ms;
-use crate::strategy::guard::BookSnapshot;
 use crate::strategy::runtime::tests::{
     auto_test_row, book, harness, instance_enabled, last_skip, placed, placed_accounts,
     set_available, set_available_none, set_margin_params, set_position, set_strategy_orders_status,
@@ -490,21 +489,3 @@ async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
     );
 }
 
-#[test]
-fn live_depth_exec_net_bps_and_notional_depth_gate_work_together() {
-    let deep_a = BookSnapshot {
-        bids: vec![(100.12, 5.0)],
-        asks: vec![(100.14, 5.0)],
-        last_update_ms: 1000,
-    };
-    let deep_b = BookSnapshot {
-        bids: vec![(100.00, 5.0)],
-        asks: vec![(100.02, 5.0)],
-        last_update_ms: 1000,
-    };
-    assert!(spread::has_live_depth_for_notional(&deep_a, &deep_b, 500.0));
-    assert!(!spread::has_live_depth_for_notional(&deep_a, &deep_b, 600.0));
-    let edge = spread::live_depth_exec_net_bps(&deep_a, &deep_b, 1.0, 1.0, 0.0, 200.0);
-    // (100.12*(1-1e-4)/(100.02*(1+1e-4)) - 1)*10000 ≈ 8.0 bps
-    assert!(edge > 7.5 && edge < 8.5, "unexpected live depth edge: {edge}");
-}

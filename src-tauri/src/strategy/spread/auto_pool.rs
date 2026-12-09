@@ -94,6 +94,7 @@ fn sync_auto_spread_pool_and_sample(
         premium::hydrate_rings_batch(&deps.db, &pair_keys, 24);
         let mut progress_map: HashMap<String, usize> = HashMap::with_capacity(ranked.len());
         let mut quality_map: HashMap<String, f64> = HashMap::with_capacity(ranked.len());
+        let mut ready_metrics: Vec<(String, f64, f64)> = Vec::new();
         for cand in ranked {
             let pk = format!(
                 "{}|{}|{}|{}",
@@ -111,8 +112,18 @@ fn sync_auto_spread_pool_and_sample(
                     inst.params.effective_auto_min_upper_bps(),
                     inst.params.effective_auto_min_lower_bps(),
                 ) {
-                    quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
+                    let space = (prof.raw_upper_bps + prof.raw_lower_bps).max(0.0);
+                    ready_metrics.push((cand.base_symbol.clone(), space, prof.min_freq_per_day));
                 }
+            }
+        }
+        if !ready_metrics.is_empty() {
+            let spaces: Vec<f64> = ready_metrics.iter().map(|(_, s, _)| *s).collect();
+            let freqs: Vec<f64> = ready_metrics.iter().map(|(_, _, f)| *f).collect();
+            let s_pct = premium::percentile_scores(&spaces);
+            let f_pct = premium::percentile_scores(&freqs);
+            for (idx, (base, _, _)) in ready_metrics.into_iter().enumerate() {
+                quality_map.insert(base, 0.5 * s_pct[idx] + 0.5 * f_pct[idx]);
             }
         }
         let pool_bases = {
@@ -313,8 +324,8 @@ pub(crate) fn resolve_auto(
                 let mut out = inst.clone();
                 if let Some(prof) = prof_opt {
                     out.params.midline_bps = prof.midline_bps;
-                    out.params.upper_bps = prof.upper_bps;
-                    out.params.lower_bps = prof.lower_bps;
+                    out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
+                    out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
                     out.params.min_open_net_bps = 0.0;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
@@ -425,22 +436,29 @@ pub(crate) fn resolve_auto(
                 now,
             );
             let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
+            let min_upper_bps = locked.params.effective_auto_min_upper_bps();
+            let min_lower_bps = locked.params.effective_auto_min_lower_bps();
             if let Some(prof) = premium::rolling_profile_with_thresholds(
                 &deps.db,
                 &pk,
                 24,
                 30,
                 fees_bps,
-                locked.params.effective_auto_min_upper_bps(),
-                locked.params.effective_auto_min_lower_bps(),
+                min_upper_bps,
+                min_lower_bps,
             ) {
                 locked.params.midline_bps = prof.midline_bps;
-                locked.params.upper_bps = prof.upper_bps;
-                locked.params.lower_bps = prof.lower_bps;
+                locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
                 locked.params.min_open_net_bps = 0.0;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
+                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
                 locked.params.min_open_net_bps = 0.0;
+            } else {
+                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
             }
             set_status_note(
                 deps,

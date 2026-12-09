@@ -58,6 +58,9 @@ pub struct AppState {
     pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared single-shot naked-dust bump guard cleared on manual close.
     pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
+    /// so `analyze_auto_pool` inspects the exact live recording pool.
+    pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -101,6 +104,7 @@ pub fn run() {
     ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -115,6 +119,7 @@ pub fn run() {
         open_rounds,
         dust_exempt,
         dust_bump_tried,
+        auto_pools,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -202,6 +207,7 @@ pub fn run() {
                     deps.open_rounds = state.open_rounds.clone();
                     deps.dust_exempt = state.dust_exempt.clone();
                     deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    deps.auto_pools = state.auto_pools.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
             }

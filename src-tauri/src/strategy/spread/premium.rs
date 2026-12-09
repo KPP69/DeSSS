@@ -695,6 +695,61 @@ fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minu
     Ok(out)
 }
 
+/// Batch-fetch minute rows for many `pair_keys` under a single SQLite lock
+/// (chunked by 100 to stay well below SQLite's bind-parameter limit).
+fn query_minutes_batch(
+    db: &DataEngine,
+    pair_keys: &[String],
+    since: i64,
+) -> Result<HashMap<String, Vec<Minute>>, String> {
+    let mut grouped: HashMap<String, Vec<Minute>> = HashMap::with_capacity(pair_keys.len());
+    if pair_keys.is_empty() {
+        return Ok(grouped);
+    }
+    let conn = db.lock();
+    for chunk in pair_keys.chunks(100) {
+        let placeholders: String = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT pair_key, minute_ts, premium_close, premium_mean, sell_edge_max_bps,
+                    buy_edge_max_bps, samples
+             FROM premium_minutes
+             WHERE minute_ts >= ?1 AND pair_key IN ({placeholders})
+             ORDER BY pair_key, minute_ts"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备批量溢价查询失败：{e}"))?;
+        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        params.push(rusqlite::types::Value::Integer(since));
+        for pk in chunk {
+            params.push(rusqlite::types::Value::Text(pk.clone()));
+        }
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Minute {
+                        minute_ts: r.get(1)?,
+                        premium_close: r.get(2)?,
+                        premium_mean: r.get(3)?,
+                        sell_edge_max: r.get(4)?,
+                        buy_edge_max: r.get(5)?,
+                        samples: r.get(6)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("批量查询溢价分钟数据失败：{e}"))?;
+        for row in rows {
+            let (pk, m) = row.map_err(|e| format!("读取批量溢价分钟数据失败：{e}"))?;
+            grouped.entry(pk).or_default().push(m);
+        }
+    }
+    Ok(grouped)
+}
+
 /// Delete rows older than 90 days. Called once at startup; a failure
 /// only leaves old rows behind.
 pub fn prune_old(db: &DataEngine) -> Result<(), String> {
@@ -998,19 +1053,26 @@ pub fn percentile_scores(values: &[f64]) -> Vec<f64> {
     if n == 1 {
         return vec![100.0];
     }
+    let norm = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
-        let va = if values[a].is_finite() { values[a] } else { f64::NEG_INFINITY };
-        let vb = if values[b].is_finite() { values[b] } else { f64::NEG_INFINITY };
-        va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+        norm(values[a])
+            .partial_cmp(&norm(values[b]))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut out = vec![0.0; n];
     let mut i = 0;
     while i < n {
-        let v = values[order[i]];
+        let v = norm(values[order[i]]);
         let mut j = i;
-        while j + 1 < n && (values[order[j + 1]] - v).abs() < 1e-9 {
-            j += 1;
+        while j + 1 < n {
+            let next_v = norm(values[order[j + 1]]);
+            let tied = (v == next_v) || (v.is_finite() && next_v.is_finite() && (next_v - v).abs() < 1e-9);
+            if tied {
+                j += 1;
+            } else {
+                break;
+            }
         }
         let avg_rank = (i + j) as f64 / 2.0;
         let pct = (avg_rank / (n - 1) as f64) * 100.0;
@@ -1049,11 +1111,15 @@ pub fn analyze_auto_pool(
     };
     let since = now_ms() - window_hours.max(1) * 3_600_000;
 
+    let all_keys: Vec<String> = pool.iter().map(|(_, pk)| pk.clone()).collect();
+    let grouped = query_minutes_batch(db, &all_keys, since)?;
+
     let mut ready_entries: Vec<AutoPoolEntry> = Vec::new();
     let mut warmup_entries: Vec<AutoPoolEntry> = Vec::new();
+    let empty_rows: Vec<Minute> = Vec::new();
 
     for (symbol, pk) in pool {
-        let rows = query_minutes(db, pk, since)?;
+        let rows = grouped.get(pk).unwrap_or(&empty_rows);
         let valid: Vec<&Minute> = rows.iter().filter(|r| r.samples >= MIN_SAMPLES).collect();
         let minutes = valid.len();
         let samples: i64 = valid.iter().map(|r| r.samples).sum();

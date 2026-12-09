@@ -200,50 +200,93 @@ pub fn analyze_premium(
 /// within-pool percentiles, and matches top-down against `auto_min_upper_bps`
 /// and `auto_min_lower_bps`.
 #[tauri::command]
-pub fn analyze_auto_pool(
+pub async fn analyze_auto_pool(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
 ) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
-    let inst = crate::strategy::load_strategies(&state.db)?
-        .into_iter()
-        .find(|s| s.id == strategy_id)
-        .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
-    let ranked = state.catalog.rank_common_symbols_with_max_diff(
-        &inst.leg_a.exchange_id,
-        &inst.leg_b.exchange_id,
-        &inst.kind,
-        inst.params.effective_max_price_diff_bps(),
-    );
-    let cap = inst.params.effective_auto_pool_size();
-    let pool: Vec<(String, String)> = ranked
-        .into_iter()
-        .take(cap)
-        .map(|c| {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
-            );
-            (c.base_symbol, pk)
-        })
-        .collect();
-    let fees_bps = {
-        let accounts = state.db.list_accounts().unwrap_or_default();
-        let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
-        let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
-        if acc_a.is_some() || acc_b.is_some() {
-            (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
-                + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
-                * 100.0
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let inst = crate::strategy::load_strategies(&state.db)?
+            .into_iter()
+            .find(|s| s.id == strategy_id)
+            .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
+        let ranked = state.catalog.rank_common_symbols_with_max_diff(
+            &inst.leg_a.exchange_id,
+            &inst.leg_b.exchange_id,
+            &inst.kind,
+            inst.params.effective_max_price_diff_bps(),
+        );
+        let cap = inst.params.effective_auto_pool_size();
+        // Prefer the strategy's live runtime recording pool when active so
+        // the analysis table matches the exact symbols being recorded/evaluated.
+        let runtime_bases: Option<Vec<String>> = state
+            .auto_pools
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&inst.id).cloned())
+            .filter(|v| !v.is_empty());
+        let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
+            let by_base: std::collections::HashMap<&str, &crate::market::catalog::CommonSymbolRank> =
+                ranked.iter().map(|c| (c.base_symbol.as_str(), c)).collect();
+            let mut matched: Vec<(String, String)> = bases
+                .iter()
+                .filter_map(|b| by_base.get(b.as_str()).copied())
+                .map(|c| {
+                    let pk = format!(
+                        "{}|{}|{}|{}",
+                        inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
+                    );
+                    (c.base_symbol.clone(), pk)
+                })
+                .collect();
+            if matched.is_empty() {
+                matched = ranked
+                    .into_iter()
+                    .take(cap)
+                    .map(|c| {
+                        let pk = format!(
+                            "{}|{}|{}|{}",
+                            inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
+                        );
+                        (c.base_symbol, pk)
+                    })
+                    .collect();
+            }
+            matched
         } else {
-            inst.params.effective_fee_a() + inst.params.effective_fee_b()
-        }
-    };
-    crate::strategy::spread::premium::analyze_auto_pool(
-        &state.db,
-        &pool,
-        24,
-        fees_bps,
-        inst.params.effective_auto_min_upper_bps(),
-        inst.params.effective_auto_min_lower_bps(),
-    )
+            ranked
+                .into_iter()
+                .take(cap)
+                .map(|c| {
+                    let pk = format!(
+                        "{}|{}|{}|{}",
+                        inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
+                    );
+                    (c.base_symbol, pk)
+                })
+                .collect()
+        };
+        let fees_bps = {
+            let accounts = state.db.list_accounts().unwrap_or_default();
+            let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
+            let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
+            if acc_a.is_some() || acc_b.is_some() {
+                (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
+                    + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
+                    * 100.0
+            } else {
+                inst.params.effective_fee_a() + inst.params.effective_fee_b()
+            }
+        };
+        crate::strategy::spread::premium::analyze_auto_pool(
+            &state.db,
+            &pool,
+            24,
+            fees_bps,
+            inst.params.effective_auto_min_upper_bps(),
+            inst.params.effective_auto_min_lower_bps(),
+        )
+    })
+    .await
+    .map_err(|e| format!("自动池分析任务异常：{e}"))?
 }

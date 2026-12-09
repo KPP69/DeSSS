@@ -169,66 +169,6 @@ fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     }
 }
 
-/// Check whether both legs' live multi-level order books have enough depth on
-/// both sides to absorb a single order of `target_notional_usd`.
-pub fn has_live_depth_for_notional(
-    a: &BookSnapshot,
-    b: &BookSnapshot,
-    target_notional_usd: f64,
-) -> bool {
-    if !(target_notional_usd > 0.0 && target_notional_usd.is_finite()) {
-        return a.best_bid().is_some()
-            && a.best_ask().is_some()
-            && b.best_bid().is_some()
-            && b.best_ask().is_some();
-    }
-    let side_notional = |levels: &[(f64, f64)]| -> f64 {
-        levels
-            .iter()
-            .map(|&(px, sz)| if px > 0.0 && sz > 0.0 { px * sz } else { 0.0 })
-            .sum()
-    };
-    side_notional(&a.bids) >= target_notional_usd
-        && side_notional(&a.asks) >= target_notional_usd
-        && side_notional(&b.bids) >= target_notional_usd
-        && side_notional(&b.asks) >= target_notional_usd
-}
-
-/// Depth-walked live executable net edge (bps, max of Sell-A and Buy-A directions)
-/// for a single order of `target_notional_usd`, net of both legs' fees and midline.
-pub fn live_depth_exec_net_bps(
-    a: &BookSnapshot,
-    b: &BookSnapshot,
-    fee_a_bps: f64,
-    fee_b_bps: f64,
-    midline_bps: f64,
-    target_notional_usd: f64,
-) -> f64 {
-    let Some(mid_a) = a.mid().filter(|m| *m > 0.0) else {
-        return f64::NEG_INFINITY;
-    };
-    let qty = if target_notional_usd > 0.0 && target_notional_usd.is_finite() {
-        target_notional_usd / mid_a
-    } else {
-        1.0
-    };
-    let fee_a = fee_a_bps / 10_000.0;
-    let fee_b = fee_b_bps / 10_000.0;
-    let sell_edge = match (vwap_for_qty(&a.bids, qty), vwap_for_qty(&b.asks, qty)) {
-        (Some(va), Some(vb)) if vb > 0.0 => {
-            ((va * (1.0 - fee_a)) / (vb * (1.0 + fee_b)) - 1.0) * 10_000.0 - midline_bps
-        }
-        _ => f64::NEG_INFINITY,
-    };
-    let buy_edge = match (vwap_for_qty(&a.asks, qty), vwap_for_qty(&b.bids, qty)) {
-        (Some(va), Some(vb)) if va > 0.0 => {
-            ((vb * (1.0 - fee_b)) / (va * (1.0 + fee_a)) - 1.0) * 10_000.0 + midline_bps
-        }
-        _ => f64::NEG_INFINITY,
-    };
-    sell_edge.max(buy_edge)
-}
-
 /// Evaluate one spread instance. Returns the two leg intents
 /// `[A, B]` when a signal fires, else `None`.
 ///
@@ -316,12 +256,12 @@ pub fn evaluate_detailed(
         0.0
     };
     let eff_upper = if sell_is_closing {
-        p.upper_bps
+        p.upper_bps.max(0.0)
     } else {
         p.upper_bps.max(open_floor)
     };
     let eff_lower = if buy_is_closing {
-        p.lower_bps
+        p.lower_bps.max(0.0)
     } else {
         p.lower_bps.max(open_floor)
     };
@@ -1061,8 +1001,6 @@ mod tests {
 
         let mut st = SpreadState::default();
         assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st, 1.0, 1000).is_some());
-        assert!(has_live_depth_for_notional(&a, &b, 500.0));
-        assert!(!has_live_depth_for_notional(&a, &b, 600.0));
     }
 
     #[test]

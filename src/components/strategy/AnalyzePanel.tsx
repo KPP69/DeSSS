@@ -170,7 +170,7 @@ function AutoPoolView({
               {pool.qualifiedCount > 0
                 ? `上轨 ≥ ${pool.minUpperBps.toFixed(1)} · 下轨 ≥ ${pool.minLowerBps.toFixed(1)} bps`
                 : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
-                  ? `池内最高 ${highestReady.upperBps.toFixed(1)} / ${highestReady.lowerBps.toFixed(1)} bps`
+                  ? `榜首 #1：${highestReady.upperBps.toFixed(1)} / ${highestReady.lowerBps.toFixed(1)} bps`
                   : "等待录满 30 分钟"}
             </span>
           </div>

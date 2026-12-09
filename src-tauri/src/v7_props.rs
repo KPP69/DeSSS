@@ -1212,4 +1212,130 @@ proptest! {
             }
         }
     }
+
+    /// p7_17: While holding a position, if 24h p90 drops <= 0, the engine must
+    /// never close at a negative net band and must never add below the configured
+    /// `auto_min_upper_bps` / `auto_min_lower_bps` floor.
+    #[test]
+    fn p7_17_holding_negative_p90_never_closes_at_loss_or_adds_at_zero_net(
+        raw_p90 in -20.0f64..=0.0f64,
+        min_gate in 2.0f64..=12.0f64,
+    ) {
+        use crate::strategy::spread::signal::{evaluate_detailed, SpreadState};
+        use crate::strategy::spread::{BookSnapshot, MarketSpec};
+
+        let spec = MarketSpec {
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_notional: Some(5.0),
+        };
+        let mut p = testkit::input().params;
+        p.midline_bps = 0.0;
+        p.fee_bps_a = 0.0;
+        p.fee_bps_b = 0.0;
+        p.persist_sec = 0.0;
+        p.margin_per_leg_usd = 500.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        p.order_slice_frac = 0.5;
+        p.inventory_scale_bps = 0.0;
+        p.min_open_net_bps = 0.0;
+        p.auto_min_upper_bps = min_gate;
+        p.auto_min_lower_bps = min_gate;
+
+        // 1) Engine-level guard: even if a negative band is passed directly into
+        // `evaluate_detailed`, closing Long A (+1.0) when prem_sell = -1.0 bps
+        // (strictly losing after fees) MUST NOT fire.
+        p.upper_bps = raw_p90;
+        p.lower_bps = raw_p90;
+        let a_loss_close = BookSnapshot {
+            bids: vec![(99.99, 10.0)],
+            asks: vec![(100.00, 10.0)],
+            last_update_ms: 1_000,
+        };
+        let b_loss_close = BookSnapshot {
+            bids: vec![(99.99, 10.0)],
+            asks: vec![(100.00, 10.0)],
+            last_update_ms: 1_000,
+        };
+        let mut st = SpreadState::default();
+        prop_assert!(
+            evaluate_detailed(&a_loss_close, &b_loss_close, &spec, &spec, &p, &mut st, 1.0, 1_000)
+                .is_none(),
+            "negative upper_bps ({raw_p90}) must never trigger a losing close"
+        );
+
+        // 2) Clamped holding-path bands (`raw_p90.max(min_gate)`): while holding
+        // Long A (+1.0, partial position), a tiny positive buy edge (+0.5 bps < min_gate)
+        // MUST NOT trigger an add-on at 0 net edge.
+        p.upper_bps = raw_p90.max(min_gate);
+        p.lower_bps = raw_p90.max(min_gate);
+        let a_tiny_add = BookSnapshot {
+            bids: vec![(99.99, 10.0)],
+            asks: vec![(100.00, 10.0)],
+            last_update_ms: 1_000,
+        };
+        let b_tiny_add = BookSnapshot {
+            bids: vec![(100.005, 10.0)],
+            asks: vec![(100.015, 10.0)],
+            last_update_ms: 1_000,
+        };
+        let mut st2 = SpreadState::default();
+        prop_assert!(
+            evaluate_detailed(&a_tiny_add, &b_tiny_add, &spec, &spec, &p, &mut st2, 1.0, 1_000)
+                .is_none(),
+            "clamped lower_bps ({}) must block +0.5 bps add-on below min_gate ({min_gate})",
+            p.lower_bps
+        );
+    }
+
+    /// p7_18: `percentile_scores` must always return finite scores in `[0.0, 100.0]`
+    /// and preserve monotonic ordering across arbitrary lengths, ties, negatives, and NaNs.
+    #[test]
+    fn p7_18_percentile_scores_bounded_and_monotonic(
+        raw in prop::collection::vec(
+            prop_oneof![
+                3 => -1000.0f64..1000.0f64,
+                1 => prop::sample::select(vec![-10.0, 0.0, 0.0, 5.0, 5.0, f64::NAN, f64::NEG_INFINITY]),
+            ],
+            0..40,
+        )
+    ) {
+        use crate::strategy::spread::premium::percentile_scores;
+
+        let scores = percentile_scores(&raw);
+        prop_assert_eq!(scores.len(), raw.len());
+        for &s in &scores {
+            prop_assert!(s.is_finite(), "score must be finite, got {s}");
+            prop_assert!((0.0..=100.0).contains(&s), "score out of [0, 100]: {s}");
+        }
+        let norm = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+        for i in 0..raw.len() {
+            for j in 0..raw.len() {
+                let a = norm(raw[i]);
+                let b = norm(raw[j]);
+                if a.is_finite() && b.is_finite() {
+                    if b - a >= 1e-6 {
+                        prop_assert!(
+                            scores[i] < scores[j],
+                            "strict order violated: raw[{i}]={a} (s={}) vs raw[{j}]={b} (s={})",
+                            scores[i],
+                            scores[j]
+                        );
+                    } else if (b - a).abs() < 1e-12 {
+                        prop_assert!(
+                            (scores[i] - scores[j]).abs() < 1e-9,
+                            "tie equality violated: raw[{i}]={a} (s={}) vs raw[{j}]={b} (s={})",
+                            scores[i],
+                            scores[j]
+                        );
+                    }
+                } else if !a.is_finite() && b.is_finite() {
+                    prop_assert!(scores[i] < scores[j]);
+                } else if !a.is_finite() && !b.is_finite() {
+                    prop_assert!((scores[i] - scores[j]).abs() < 1e-9);
+                }
+            }
+        }
+    }
 }
