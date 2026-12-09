@@ -506,7 +506,6 @@ impl ExchangeAdapter for ArcusAdapter {
         self.running.store(true, Ordering::SeqCst);
         let http = self.http.clone();
         let bus = self.bus.clone();
-        let adapter_name = self.name().to_string();
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
@@ -522,7 +521,7 @@ impl ExchangeAdapter for ArcusAdapter {
                     if skew_ms > 30_000 {
                         bus.log(
                             "warn",
-                            &adapter_name,
+                            "账户",
                             format!(
                                 "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
                             ),

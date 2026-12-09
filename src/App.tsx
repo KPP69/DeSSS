@@ -21,6 +21,24 @@ const PAGE_TITLES: Record<PageKey, string> = {
 
 const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system"];
 
+export type GlobalShortcutMatch =
+  | { kind: "page"; index: number }
+  | { kind: "console" }
+  | null;
+
+export function matchGlobalShortcut(
+  e: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">,
+): GlobalShortcutMatch {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return null;
+  if (e.key >= "1" && e.key <= "5") {
+    return { kind: "page", index: Number(e.key) - 1 };
+  }
+  if (e.key === "`" || e.code === "Backquote") {
+    return { kind: "console" };
+  }
+  return null;
+}
+
 export default function App() {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
@@ -44,16 +62,12 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-      if (e.key >= "1" && e.key <= "5") {
-        const idx = Number(e.key) - 1;
-        if (PAGE_KEYS[idx]) {
-          e.preventDefault();
-          setPage(PAGE_KEYS[idx]);
-        }
-        return;
-      }
-      if (e.key === "`" || e.code === "Backquote") {
+      const m = matchGlobalShortcut(e);
+      if (!m) return;
+      if (m.kind === "page" && PAGE_KEYS[m.index]) {
+        e.preventDefault();
+        setPage(PAGE_KEYS[m.index]);
+      } else if (m.kind === "console") {
         e.preventDefault();
         const st = useConsoleStore.getState();
         st.setConsoleOpen(!st.consoleOpen);

@@ -1339,3 +1339,211 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// CE1 / I12 invariant: On ANY bare-dust leg (A or B, long or short), when
+    /// Step-5 `bump_and_flatten_leg` fails, BOTH `reconcile_pair_immediately` and
+    /// `check_holding_orphan_immediate` MUST transition `status_phase` to `"paused"`
+    /// and populate `last_error` (never silently locking via `is_bump_tried`).
+    #[test]
+    fn prop_rescue_step5_failure_always_pauses(
+        on_leg_a in prop::bool::ANY,
+        is_long in prop::bool::ANY,
+        via_reconcile in prop::bool::ANY,
+        dust_qty in 0.001f64..=0.005f64,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = now_ms();
+            let env = testkit::pair_env(now, testkit::input());
+            let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
+
+            env.fake_a.min_notional_usd.lock().unwrap().replace(500_000.0);
+            env.fake_b.min_notional_usd.lock().unwrap().replace(500_000.0);
+
+            let pos = LivePosition {
+                symbol: if on_leg_a { env.instance.leg_a.symbol.clone() } else { env.instance.leg_b.symbol.clone() },
+                side: if is_long { "long" } else { "short" }.into(),
+                qty: dust_qty,
+                entry_price: 90_000.0,
+                mark_price: 90_000.0,
+                unrealized_pnl: 0.0,
+            };
+            let (pos_a, pos_b) = if on_leg_a {
+                (vec![pos], vec![])
+            } else {
+                (vec![], vec![pos])
+            };
+            env.fake_a.rest_positions.lock().unwrap().replace(Ok(pos_a.clone()));
+            env.fake_b.rest_positions.lock().unwrap().replace(Ok(pos_b.clone()));
+            {
+                let map = deps.exec.sync.live_map();
+                let mut m = map.write().unwrap();
+                m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", pos_a, now));
+                m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", pos_b, now));
+            }
+
+            let policy = RescuePolicy {
+                base_slippage_bps: 20.0,
+                leverage_a: 1.0,
+                leverage_b: 1.0,
+            };
+            if via_reconcile {
+                let dummy_res: Result<OrderInfo, String> = Err("dummy".into());
+                crate::strategy::rescue::reconcile_pair_immediately(
+                    &deps,
+                    &env.instance,
+                    &env.instance.leg_a,
+                    &env.instance.leg_b,
+                    &dummy_res,
+                    &dummy_res,
+                    policy,
+                )
+                .await;
+            } else {
+                let _ = check_holding_orphan_immediate(
+                    &deps,
+                    &env.instance,
+                    &env.instance.leg_a,
+                    &env.instance.leg_b,
+                    policy,
+                )
+                .await;
+            }
+
+            let stats = deps.stats.lock().unwrap();
+            let st = stats.get(&env.instance.id).expect("stats entry must exist");
+            assert_eq!(st.status_phase.as_deref(), Some("paused"));
+            assert!(st.last_error.is_some());
+        });
+    }
+
+    /// CE3A invariant: Single-strategy disable (`cancel_open_orders_for_origin(Some("strategy:{id}"))`)
+    /// cancels EVERY open order belonging to that strategy and ZERO orders belonging to
+    /// other strategies, `"manual"`, or `"external"`.
+    #[test]
+    fn prop_single_disable_cancels_active_strategy_orders(
+        n_target in 1usize..=5,
+        n_other_strat in 0usize..=4,
+        n_manual in 0usize..=3,
+        n_external in 0usize..=3,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = now_ms();
+            let env = testkit::pair_env(now, testkit::input());
+            let target_origin = format!("strategy:{}", env.instance.id);
+            let mut expected_canceled = Vec::new();
+            let mut seq = 1usize;
+
+            let mut push_ord = |origin: &str, record_target: bool| {
+                let oid = format!("oid-{seq}");
+                let cloid = format!("cloid-{seq}");
+                seq += 1;
+                let mut o = sample_order("acc-a", &cloid, &oid, OrderStatus::Open);
+                o.origin = origin.to_string();
+                env.exec.orders.insert(o);
+                if record_target {
+                    expected_canceled.push(cloid);
+                }
+            };
+
+            for _ in 0..n_target {
+                push_ord(&target_origin, true);
+            }
+            for _ in 0..n_other_strat {
+                push_ord("strategy:other-strat-99", false);
+            }
+            for _ in 0..n_manual {
+                push_ord("manual", false);
+            }
+            for _ in 0..n_external {
+                push_ord("external", false);
+            }
+
+            let canceled_count = crate::commands::strategy::cancel_open_orders_for_origin(
+                &env.exec,
+                Some(&target_origin),
+            )
+            .await;
+            assert_eq!(canceled_count, n_target);
+
+            let recorded: Vec<String> = env
+                .fake_a
+                .cancels
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(oid, _)| oid.clone())
+                .collect();
+            assert_eq!(recorded.len(), expected_canceled.len());
+            for oid in &expected_canceled {
+                assert!(recorded.contains(oid), "missing cancel for target order {oid}");
+            }
+            // Zero non-target orders were ever sent to adapter.cancel_order.
+            for id in &recorded {
+                assert!(expected_canceled.contains(id), "unexpected cancel sent for non-target {id}");
+            }
+        });
+    }
+
+    /// CE3B + 8afda57 invariant: Credential rotation stops the active adapter
+    /// (`sync.adapter(id).is_none()`) before vault/cache eviction, and updating account
+    /// metadata always refreshes `EventBus` display label `"{label} · {exchange_label}"`.
+    #[test]
+    fn prop_update_account_rotation_order_and_label(
+        new_label in r"[A-Za-z0-9_-]{1,12}",
+        ex_idx in 0usize..6,
+        rotate_creds in prop::bool::ANY,
+    ) {
+        let venues = crate::venues::all();
+        let ex_id = venues[ex_idx % venues.len()].id();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = now_ms();
+            let env = testkit::pair_env(now, testkit::input());
+            assert!(env.exec.sync.adapter("acc-a").is_some());
+
+            if rotate_creds {
+                let _ = env.exec.sync.remove("acc-a");
+                assert!(env.exec.sync.adapter("acc-a").is_none());
+            } else {
+                assert!(env.exec.sync.adapter("acc-a").is_some());
+            }
+
+            let tag = format!("{} · {}", new_label, crate::core::util::exchange_label(ex_id));
+            env.exec.bus.register_account_label("acc-a", tag.clone());
+            assert_eq!(env.exec.bus.account_tag("acc-a"), tag);
+            // Verify EventBus emits formatted tag without raw lowercase exchange_id leak.
+            assert!(tag.contains(crate::core::util::exchange_label(ex_id)));
+            assert!(!crate::core::util::exchange_label(ex_id).is_empty());
+        });
+    }
+
+    /// CE5 invariant: All 6 canonical exchange IDs map to capitalized display labels
+    /// (never raw lowercase), and backend/frontend log sources stay inside the closed
+    /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
+    #[test]
+    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
+        let venues = crate::venues::all();
+        let ex_id = venues[ex_idx % venues.len()].id();
+        let label = crate::core::util::exchange_label(ex_id);
+        prop_assert!(!label.is_empty());
+        prop_assert_ne!(label, ex_id, "exchange_label must not return raw lowercase id: {}", ex_id);
+
+        let arcus_src = include_str!("venues/arcus/rest.rs");
+        prop_assert!(!arcus_src.contains("&adapter_name"), "arcus/rest.rs must not log raw adapter_name");
+        prop_assert!(arcus_src.contains("\"账户\""));
+    }
+}

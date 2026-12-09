@@ -29,33 +29,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     });
     futures_util::future::join_all(drain_futs).await;
     // 3. Concurrently cancel all open `strategy:*` orders (O(1*RTT) emergency stop).
-    let deps = crate::execution::ExecDeps {
-        orders: state.orders.clone(),
-        sync: state.sync.clone(),
-        streams: state.streams.clone(),
-        catalog: state.catalog.clone(),
-        bus: state.bus.clone(),
-    };
-    let cancel_futs: Vec<_> = state
-        .orders
-        .list_open()
-        .into_iter()
-        .filter(|o| o.origin.starts_with("strategy:"))
-        .map(|o| {
-            let deps = deps.clone();
-            async move {
-                let cancel_ref = if o.order_id.is_empty() {
-                    o.client_order_id.as_str()
-                } else {
-                    o.order_id.as_str()
-                };
-                let _ =
-                    crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
-                        .await;
-            }
-        })
-        .collect();
-    futures_util::future::join_all(cancel_futs).await;
+    cancel_strategy_open_orders(state.inner(), None).await;
     // 4. Release pinned market streams only after rounds drained and orders canceled.
     for id in &ids {
         state.streams.release_all_for(&format!("strategy:{id}"));
@@ -105,6 +79,7 @@ pub async fn set_strategy_enabled(
     if !enabled {
         let lock = crate::strategy::runtime::strategy_round_lock(&id);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
             state.bus.log("warn", "策略", w);
@@ -295,4 +270,49 @@ pub async fn analyze_auto_pool(
     })
     .await
     .map_err(|e| format!("自动池分析任务异常：{e}"))?
+}
+
+pub(crate) async fn cancel_open_orders_for_origin(
+    deps: &crate::execution::ExecDeps,
+    exact_origin: Option<&str>,
+) -> usize {
+    let cancel_futs: Vec<_> = deps
+        .orders
+        .list_open()
+        .into_iter()
+        .filter(|o| match exact_origin {
+            Some(orig) => o.origin == orig,
+            None => o.origin.starts_with("strategy:"),
+        })
+        .map(|o| {
+            let deps = deps.clone();
+            async move {
+                let cancel_ref = if o.order_id.is_empty() {
+                    o.client_order_id.as_str()
+                } else {
+                    o.order_id.as_str()
+                };
+                let _ =
+                    crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
+                        .await;
+            }
+        })
+        .collect();
+    let n = cancel_futs.len();
+    futures_util::future::join_all(cancel_futs).await;
+    n
+}
+
+pub(crate) async fn cancel_strategy_open_orders(
+    state: &Arc<AppState>,
+    exact_origin: Option<&str>,
+) -> usize {
+    let deps = crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    };
+    cancel_open_orders_for_origin(&deps, exact_origin).await
 }

@@ -4,7 +4,6 @@ import { useThemeStore, type ThemeName } from "../store/useThemeStore";
 const OPTIONS: {
   value: ThemeName;
   label: string;
-  subtitle: string;
   preview: {
     bg: string;
     panel: string;
@@ -18,7 +17,6 @@ const OPTIONS: {
   {
     value: "dark",
     label: "深色（默认）",
-    subtitle: "Obsidian Graphite",
     preview: {
       bg: "#0B0E11",
       panel: "#11161B",
@@ -32,7 +30,6 @@ const OPTIONS: {
   {
     value: "warm",
     label: "暖纸",
-    subtitle: "Refined Xuan Paper",
     preview: {
       bg: "#E7E0D2",
       panel: "#EFE9DC",
@@ -120,7 +117,6 @@ export default function ThemeSwitcher() {
                 >
                   {o.label}
                 </div>
-                <div className="text-xs text-ds-text-3 truncate">{o.subtitle}</div>
               </div>
               {active && <span className="h-2 w-2 rounded-full bg-ds-accent shrink-0" />}
             </div>

@@ -57,9 +57,9 @@ struct Minute {
 const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 
 /// Qualification constants (aligned with `entropy-arb` single-pair p90 rules):
-/// - `raw_upper_bps >= min_upper_bps` (default 4.0 bps)
-/// - `raw_lower_bps >= min_lower_bps` (default 4.0 bps)
-/// - Auto-filled execution bands use the measured p90 `raw_upper_bps` / `raw_lower_bps` directly.
+/// - `upper_bps >= min_upper_bps` (default 4.0 bps)
+/// - `lower_bps >= min_lower_bps` (default 4.0 bps)
+/// - Auto-filled execution bands use the measured p90 `upper_bps` / `lower_bps` directly.
 pub const AUTO_MIN_UPPER_BPS: f64 = 4.0;
 pub const AUTO_MIN_LOWER_BPS: f64 = 4.0;
 
@@ -68,16 +68,12 @@ pub const AUTO_MIN_LOWER_BPS: f64 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RollingProfile {
     pub midline_bps: f64,
-    /// Raw measured p90 upper net room (after `fees_bps`, unclamped).
-    pub raw_upper_bps: f64,
-    /// Raw measured p90 lower net room (after `fees_bps`, unclamped).
-    pub raw_lower_bps: f64,
-    /// Auto-filled upper band (equals `raw_upper_bps`).
+    /// Measured p90 upper net room (after `fees_bps`, unclamped).
     pub upper_bps: f64,
-    /// Auto-filled lower band (equals `raw_lower_bps`).
+    /// Measured p90 lower net room (after `fees_bps`, unclamped).
     pub lower_bps: f64,
     /// Whether this pair passes the historical qualification gate:
-    /// `raw_upper >= min_upper && raw_lower >= min_lower`.
+    /// `upper_bps >= min_upper && lower_bps >= min_lower`.
     pub qualified: bool,
     /// Sell-direction (upper) trigger minutes scaled to 24h at `upper_bps`.
     pub sell_min_per_day: f64,
@@ -985,20 +981,18 @@ pub fn rolling_profile_with_thresholds(
             let midline_bps = round1(median_in_place(&mut closes));
             let sell_rooms: Vec<f64> = sells.iter().map(|&s| s - midline_bps - fees).collect();
             let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
-            let raw_upper_bps = round_half(quantile(&sell_rooms, 0.9));
-            let raw_lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let upper_bps = raw_upper_bps;
-            let lower_bps = raw_lower_bps;
-            let qualified = raw_upper_bps >= min_upper && raw_lower_bps >= min_lower;
+            let upper_bps = round_half(quantile(&sell_rooms, 0.9));
+            let lower_bps = round_half(quantile(&buy_rooms, 0.9));
+            let qualified = upper_bps >= min_upper && lower_bps >= min_lower;
 
             let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
             let mut sell_hits = 0usize;
             let mut buy_hits = 0usize;
             for i in 0..valid_minutes {
-                if sell_rooms[i] >= upper_bps {
+                if upper_bps > 0.0 && sell_rooms[i] >= upper_bps {
                     sell_hits += 1;
                 }
-                if buy_rooms[i] >= lower_bps {
+                if lower_bps > 0.0 && buy_rooms[i] >= lower_bps {
                     buy_hits += 1;
                 }
             }
@@ -1008,8 +1002,6 @@ pub fn rolling_profile_with_thresholds(
 
             let prof = RollingProfile {
                 midline_bps,
-                raw_upper_bps,
-                raw_lower_bps,
                 upper_bps,
                 lower_bps,
                 qualified,
@@ -1038,6 +1030,36 @@ pub fn rolling_profile_with_thresholds(
 
 /// Convert a slice of raw scores into 0..=100 within-pool percentile scores
 /// using average rank for ties. A single element receives 100.0.
+/// Shared Auto-pool scoring & deterministic ranking used identically by both
+/// `analyze_auto_pool` (UI panel) and `auto_pool::resolve_auto` (live runner).
+/// Input items are `(rt_room_bps, min_freq_per_day, symbol)`.
+/// Returns `(orig_idx, space_score, freq_score, total_score)` sorted best-first.
+pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f64, f64)> {
+    let space_vals: Vec<f64> = items.iter().map(|&(rt, _, _)| rt.max(0.0)).collect();
+    let freq_vals: Vec<f64> = items.iter().map(|&(_, freq, _)| freq).collect();
+    let space_pcts = percentile_scores(&space_vals);
+    let freq_pcts = percentile_scores(&freq_vals);
+    let mut out: Vec<(usize, f64, f64, f64)> = (0..items.len())
+        .map(|i| {
+            let sp = space_pcts[i];
+            let fq = freq_pcts[i];
+            (i, sp, fq, 0.5 * sp + 0.5 * fq)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                items[b.0]
+                    .0
+                    .partial_cmp(&items[a.0].0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| items[a.0].2.cmp(items[b.0].2))
+    });
+    out
+}
+
 pub fn percentile_scores(values: &[f64]) -> Vec<f64> {
     let n = values.len();
     if n == 0 {
@@ -1160,10 +1182,10 @@ pub fn analyze_auto_pool(
         let mut sell_at_upper = 0usize;
         let mut buy_at_lower = 0usize;
         for i in 0..minutes {
-            if sell_rooms[i] >= upper {
+            if upper > 0.0 && sell_rooms[i] >= upper {
                 sell_at_upper += 1;
             }
-            if buy_rooms[i] >= lower {
+            if lower > 0.0 && buy_rooms[i] >= lower {
                 buy_at_lower += 1;
             }
         }
@@ -1228,31 +1250,30 @@ pub fn analyze_auto_pool(
         });
     }
 
-    let space_vals: Vec<f64> = ready_entries
+    let rank_inputs: Vec<(f64, f64, &str)> = ready_entries
         .iter()
-        .map(|e| e.rt_room_bps.unwrap_or(0.0).max(0.0))
+        .map(|e| {
+            (
+                e.rt_room_bps.unwrap_or(0.0),
+                e.min_freq_per_day,
+                e.symbol.as_str(),
+            )
+        })
         .collect();
-    let freq_vals: Vec<f64> = ready_entries.iter().map(|e| e.min_freq_per_day).collect();
-    let space_pcts = percentile_scores(&space_vals);
-    let freq_pcts = percentile_scores(&freq_vals);
-    for (i, e) in ready_entries.iter_mut().enumerate() {
-        e.space_score = space_pcts[i];
-        e.freq_score = freq_pcts[i];
-        e.total_score = 0.5 * e.space_score + 0.5 * e.freq_score;
+    let ranked_scores = rank_pool_scores(&rank_inputs);
+    for &(idx, sp, fq, tot) in &ranked_scores {
+        ready_entries[idx].space_score = sp;
+        ready_entries[idx].freq_score = fq;
+        ready_entries[idx].total_score = tot;
     }
-
-    ready_entries.sort_by(|a, b| {
-        b.total_score
-            .partial_cmp(&a.total_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.rt_room_bps
-                    .unwrap_or(0.0)
-                    .partial_cmp(&a.rt_room_bps.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.symbol.cmp(&b.symbol))
-    });
+    let mut ranked_entries = Vec::with_capacity(ready_entries.len());
+    let mut slots: Vec<Option<AutoPoolEntry>> = ready_entries.into_iter().map(Some).collect();
+    for (idx, _, _, _) in ranked_scores {
+        if let Some(entry) = slots[idx].take() {
+            ranked_entries.push(entry);
+        }
+    }
+    let mut ready_entries = ranked_entries;
 
     let mut top_hit_assigned = false;
     let mut qualified_count = 0usize;
@@ -1556,8 +1577,6 @@ mod tests {
         // With fees=0: raw_upper=8.0, raw_lower=8.0 => both >= 4.0 => qualified!
         // Auto-filled bands equal raw p90 directly (no -0.3 offset).
         assert!(prof.qualified);
-        assert!((prof.upper_bps - prof.raw_upper_bps).abs() < 1e-6);
-        assert!((prof.lower_bps - prof.raw_lower_bps).abs() < 1e-6);
         assert!(prof.sell_min_per_day > 0.0);
         assert!(prof.buy_min_per_day > 0.0);
         assert!(prof.min_freq_per_day > 0.0);
@@ -1606,12 +1625,12 @@ mod tests {
         assert!(p_sym.qualified);
         assert!(!p_one.qualified);
         assert!(
-            p_sym.raw_upper_bps + p_sym.raw_lower_bps > p_one.raw_upper_bps + p_one.raw_lower_bps,
+            p_sym.upper_bps + p_sym.lower_bps > p_one.upper_bps + p_one.lower_bps,
             "steady bidirectional pair ({}+{}) must have larger p90 space than sparse/one-sided ({}+{})",
-            p_sym.raw_upper_bps,
-            p_sym.raw_lower_bps,
-            p_one.raw_upper_bps,
-            p_one.raw_lower_bps
+            p_sym.upper_bps,
+            p_sym.lower_bps,
+            p_one.upper_bps,
+            p_one.lower_bps
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1636,8 +1655,8 @@ mod tests {
         }
         drop(conn);
         let prof = rolling_profile(&db, pk, 24, 30, 2.0).expect("35 mins >= 30");
-        assert!((prof.raw_upper_bps - 16.0).abs() < 1e-6);
-        assert!((prof.raw_lower_bps - 2.0).abs() < 1e-6);
+        assert!((prof.upper_bps - 16.0).abs() < 1e-6);
+        assert!((prof.lower_bps - 2.0).abs() < 1e-6);
         assert!(!prof.qualified, "lower band 2.0 < default min_lower 4.0 must not qualify");
 
         // Custom per-strategy thresholds (min_upper=4.0, min_lower=2.0) make the same pair qualify
@@ -1734,5 +1753,142 @@ mod tests {
         assert!(res.entries[2].is_warmup);
         assert_eq!(res.entries[2].minutes, 10);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// CE4 invariant: Whenever `upper_bps <= 0.0`, `sell_min_per_day` MUST be 0.0;
+        /// whenever `lower_bps <= 0.0`, `buy_min_per_day` MUST be 0.0; and `min_freq_per_day`
+        /// MUST be 0.0 whenever either p90 room is non-positive (never 1440 min/day).
+        #[test]
+        fn prop_premium_negative_p90_zero_freq(
+            fees in 6.0f64..=20.0f64,
+            sell_offset in -15.0f64..=-0.1f64,
+            buy_offset in -15.0f64..=15.0f64,
+        ) {
+            let (db, dir) = temp_db();
+            let pk = "hyperliquid|NEG|entropy|NEG";
+            let now = crate::core::util::now_ms();
+            let base_min = (now / 60_000) * 60_000;
+            let mut batch = Vec::new();
+            for i in 1..=40i64 {
+                batch.push((
+                    pk.to_string(),
+                    MinuteAgg {
+                        minute_ts: base_min - i * 60_000,
+                        bid_a: 100.0,
+                        ask_a: 100.01,
+                        bid_b: 100.0,
+                        ask_b: 100.01,
+                        premium_open: 0.0,
+                        premium_high: sell_offset.max(0.0),
+                        premium_low: (-buy_offset).min(0.0),
+                        premium_close: 0.0,
+                        premium_sum: 0.0,
+                        premium_sum_sq: 0.0,
+                        sell_edge_max: fees + sell_offset,
+                        buy_edge_max: fees + buy_offset,
+                        samples: 20,
+                        last_sample_sec: 0,
+                    },
+                ));
+            }
+            insert_minutes_batch(&db, &batch).expect("insert");
+
+            let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, fees, 4.0, 4.0)
+                .expect("profile ready");
+            proptest::prop_assert!(prof.upper_bps <= 0.0);
+            proptest::prop_assert_eq!(prof.sell_min_per_day, 0.0);
+            proptest::prop_assert_eq!(prof.min_freq_per_day, 0.0);
+            if prof.lower_bps <= 0.0 {
+                proptest::prop_assert_eq!(prof.buy_min_per_day, 0.0);
+            }
+
+            let pool = vec![("NEG".to_string(), pk.to_string())];
+            let analysis = analyze_auto_pool(&db, &pool, 24, fees, 4.0, 4.0).expect("analyze");
+            let e = &analysis.entries[0];
+            proptest::prop_assert_eq!(e.sell_min_per_day, 0.0);
+            proptest::prop_assert_eq!(e.min_freq_per_day, 0.0);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Invariant: `analyze_auto_pool` (UI ranking) and `rolling_profile_with_thresholds`
+        /// + `rank_pool_scores` (live `resolve_auto` ranking) MUST produce identical symbol
+        /// order and identical `total_score` across arbitrary pools.
+        #[test]
+        fn prop_analyze_and_resolve_auto_ranking_identical(
+            specs in proptest::collection::vec(
+                (-5.0f64..=25.0f64, -5.0f64..=25.0f64, 0.0f64..=10.0f64),
+                2..=8
+            ),
+        ) {
+            let (db, dir) = temp_db();
+            let fees = 4.0;
+            let now = crate::core::util::now_ms();
+            let base_min = (now / 60_000) * 60_000;
+            let mut pool = Vec::new();
+            let mut batch = Vec::new();
+
+            for (idx, &(s_base, b_base, amp)) in specs.iter().enumerate() {
+                let sym = format!("SYM{idx}");
+                let pk = format!("hyperliquid|{sym}|entropy|{sym}");
+                pool.push((sym, pk.clone()));
+                for m in 1..=35i64 {
+                    let wave = if m % 3 == 0 { amp } else { 0.0 };
+                    batch.push((
+                        pk.clone(),
+                        MinuteAgg {
+                            minute_ts: base_min - m * 60_000,
+                            bid_a: 100.0,
+                            ask_a: 100.01,
+                            bid_b: 100.0,
+                            ask_b: 100.01,
+                            premium_open: 0.0,
+                            premium_high: 1.0,
+                            premium_low: -1.0,
+                            premium_close: 0.0,
+                            premium_sum: 0.0,
+                            premium_sum_sq: 0.0,
+                            sell_edge_max: fees + s_base + wave,
+                            buy_edge_max: fees + b_base + wave,
+                            samples: 20,
+                            last_sample_sec: 0,
+                        },
+                    ));
+                }
+            }
+            insert_minutes_batch(&db, &batch).expect("insert");
+
+            let analysis = analyze_auto_pool(&db, &pool, 24, fees, 4.0, 4.0).expect("analyze");
+            let ui_order: Vec<(String, f64)> = analysis
+                .entries
+                .iter()
+                .map(|e| (e.symbol.clone(), e.total_score))
+                .collect();
+
+            let mut profiles = Vec::new();
+            for (sym, pk) in &pool {
+                let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, fees, 4.0, 4.0)
+                    .expect("profile ready");
+                profiles.push((sym.as_str(), prof));
+            }
+            let inputs: Vec<(f64, f64, &str)> = profiles
+                .iter()
+                .map(|(sym, p)| (p.upper_bps + p.lower_bps, p.min_freq_per_day, *sym))
+                .collect();
+            let ranked = rank_pool_scores(&inputs);
+            let runner_order: Vec<(String, f64)> = ranked
+                .iter()
+                .map(|&(i, _, _, tot)| (profiles[i].0.to_string(), tot))
+                .collect();
+
+            proptest::prop_assert_eq!(ui_order.len(), runner_order.len());
+            for (u, r) in ui_order.iter().zip(runner_order.iter()) {
+                proptest::prop_assert_eq!(&u.0, &r.0);
+                proptest::prop_assert!((u.1 - r.1).abs() < 1e-9);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

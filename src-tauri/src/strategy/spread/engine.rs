@@ -211,7 +211,7 @@ pub(crate) async fn execute(
                 return skip(
                     deps,
                     inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
             }
         }
@@ -308,7 +308,7 @@ pub(crate) async fn execute(
         match adapter.get_open_orders(&leg.account_id).await {
             Ok(_) => note_success(deps, &leg.exchange_id, now),
             Err(e) => {
-                return skip(deps, inst, &format!("{} 预热失败：{e}", leg.exchange_id));
+                return skip(deps, inst, &format!("{} 预热失败：{e}", crate::core::util::exchange_label(&leg.exchange_id)));
             }
         }
     }
@@ -351,7 +351,7 @@ pub(crate) async fn execute(
                 return skip(
                     deps,
                     inst,
-                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
             }
             let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
@@ -361,7 +361,7 @@ pub(crate) async fn execute(
                     inst,
                     &format!(
                         "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
-                        leg.exchange_id
+                        crate::core::util::exchange_label(&leg.exchange_id)
                     ),
                 );
             }

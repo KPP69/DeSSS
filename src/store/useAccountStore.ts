@@ -56,7 +56,7 @@ function errText(e: unknown): string {
 }
 
 function consoleError(message: string) {
-  useConsoleStore.getState().addLog({ ts: Date.now(), level: "error", source: "DeSSS", message });
+  useConsoleStore.getState().addLog({ ts: Date.now(), level: "error", source: "账户", message });
 }
 
 /** Last vault-init error already reported, so a refresh does not re-log it. */

@@ -282,6 +282,11 @@ pub async fn update_account(
     } else {
         None
     };
+    // Stop active adapter BEFORE evicting Lighter GLOBAL_DLL so an in-flight
+    // signature on the old adapter cannot re-populate the evicted key.
+    if rotating_creds && state.sync.adapter(&id).is_some() {
+        stop_account_sync(state.inner(), &id).await;
+    }
     let res = {
         let vault = state.vault.store()?;
         crate::accounts::update_account(
@@ -304,9 +309,6 @@ pub async fn update_account(
         crate::core::util::exchange_label(&res.exchange_id)
     );
     state.bus.register_account_label(&res.id, acct_tag);
-    if rotating_creds && state.sync.adapter(&id).is_some() {
-        stop_account_sync(state.inner(), &id).await;
-    }
     Ok(res)
 }
 

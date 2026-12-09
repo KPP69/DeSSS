@@ -7,7 +7,7 @@ import {
   Icon,
   SplitPair,
   SymbolLabel,
-  tdClsCompactLeft,
+  tdClsCompact,
   trCls,
 } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
@@ -168,7 +168,7 @@ export default function PositionsSection({
                     }}
                     className={`${trCls} cursor-pointer bg-ds-panel-2/70`}
                   >
-                    <td className={`${tdClsCompactLeft} relative whitespace-nowrap before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-0.5 before:bg-ds-accent/60`}>
+                    <td className={`${tdClsCompact} relative whitespace-nowrap before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-0.5 before:bg-ds-accent/60`}>
                       <span className="inline-flex items-center gap-1.5">
                         <Icon
                           name="chevron-down"
@@ -182,10 +182,10 @@ export default function PositionsSection({
                         </span>
                       </span>
                     </td>
-                    <td className={tdClsCompactLeft}>
+                    <td className={tdClsCompact}>
                       {firstSym ? <SymbolLabel symbol={firstSym} showQuote={false} /> : "—"}
                     </td>
-                    <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                    <td className={`${tdClsCompact} whitespace-nowrap`}>
                       {isHedged ? (
                         <Badge tone="up">{g.rows.length}腿 · 已对冲</Badge>
                       ) : (
@@ -195,11 +195,11 @@ export default function PositionsSection({
                         </Badge>
                       )}
                     </td>
-                    <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>{qtySummary}</td>
-                    <td className={`${tdClsCompactLeft} num text-ds-text-2 whitespace-nowrap`}>
+                    <td className={`${tdClsCompact} num whitespace-nowrap`}>{qtySummary}</td>
+                    <td className={`${tdClsCompact} num text-ds-text-2 whitespace-nowrap`}>
                       {spreadText}
                     </td>
-                    <td className={`${tdClsCompactLeft} num font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
+                    <td className={`${tdClsCompact} num font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
                       {netPnlFmt.text}
                     </td>
                     <td
@@ -280,14 +280,14 @@ export default function PositionsSection({
                         }
                       }}
                     >
-                      <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} whitespace-nowrap`}>
                         <span className="text-ds-text-3 text-xs mr-1.5">手动</span>
                         <span className="text-ds-text-1">{venueName(p.adapterId)}</span>
                       </td>
-                      <td className={tdClsCompactLeft}>
+                      <td className={tdClsCompact}>
                         <SymbolLabel symbol={p.symbol} exchangeId={p.adapterId} />
                       </td>
-                      <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} whitespace-nowrap`}>
                         <span className="inline-flex items-center gap-1.5">
                           <Badge variant="tag" tone={p.side === "long" ? "up" : "down"}>
                             {p.side === "long" ? "多" : "空"}
@@ -311,10 +311,10 @@ export default function PositionsSection({
                           )}
                         </span>
                       </td>
-                      <td className={`${tdClsCompactLeft} num font-medium whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} num font-medium whitespace-nowrap`}>
                         {fmtQty(Math.abs(p.qty))}
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} num whitespace-nowrap`}>
                         <SplitPair
                           left={fmtPrice(p.entryPrice)}
                           right={fmtPrice(p.markPrice)}
@@ -323,7 +323,7 @@ export default function PositionsSection({
                           rightClassName="text-ds-text-2"
                         />
                       </td>
-                      <td className={`${tdClsCompactLeft} num font-medium whitespace-nowrap ${pnlFmt.cls}`}>
+                      <td className={`${tdClsCompact} num font-medium whitespace-nowrap ${pnlFmt.cls}`}>
                         {pnlFmt.text}
                       </td>
                       <td

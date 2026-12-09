@@ -83,31 +83,25 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     e.preventDefault();
     dragCleanupRef.current?.();
     dragRef.current = { startY: e.clientY, startH: height };
-    let latestH = height;
-
-    const onMove = (ev: MouseEvent) => {
-      if (!dragRef.current) return;
-      const delta = dragRef.current.startY - ev.clientY;
-      latestH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, dragRef.current.startH + delta));
-      setHeight(latestH);
-    };
-    const cleanup = () => {
-      dragRef.current = null;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      dragCleanupRef.current = null;
-    };
-    const onUp = () => {
-      cleanup();
-      try {
-        localStorage.setItem(HEIGHT_KEY, String(latestH));
-      } catch {
-        // ignore
-      }
-    };
-    dragCleanupRef.current = cleanup;
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    dragCleanupRef.current = attachConsoleDragListeners(
+      window,
+      e.clientY,
+      height,
+      (h) => setHeight(h),
+      (finalH) => {
+        dragRef.current = null;
+        dragCleanupRef.current = null;
+        try {
+          localStorage.setItem(HEIGHT_KEY, String(finalH));
+        } catch {
+          // ignore
+        }
+      },
+      () => {
+        dragRef.current = null;
+        dragCleanupRef.current = null;
+      },
+    );
   };
 
   const shown = useMemo(
@@ -178,6 +172,38 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       </div>
     </div>
   );
+}
+
+export function attachConsoleDragListeners(
+  target: Pick<Window, "addEventListener" | "removeEventListener">,
+  startY: number,
+  startH: number,
+  onHeight: (h: number) => void,
+  onCommit: (finalH: number) => void,
+  onDetach?: () => void,
+): () => void {
+  let latestH = startH;
+  let active = true;
+  const onMove = (ev: MouseEvent) => {
+    if (!active) return;
+    const delta = startY - ev.clientY;
+    latestH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, startH + delta));
+    onHeight(latestH);
+  };
+  const detach = () => {
+    if (!active) return;
+    active = false;
+    target.removeEventListener("mousemove", onMove);
+    target.removeEventListener("mouseup", onUp);
+    onDetach?.();
+  };
+  const onUp = () => {
+    detach();
+    onCommit(latestH);
+  };
+  target.addEventListener("mousemove", onMove);
+  target.addEventListener("mouseup", onUp);
+  return detach;
 }
 
 export default function ConsoleDrawer({

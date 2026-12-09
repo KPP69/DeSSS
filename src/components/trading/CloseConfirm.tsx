@@ -7,6 +7,12 @@ import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingD
 import { useLiveStore } from "../../store/useLiveStore";
 import { toast } from "../../store/useToastStore";
 
+/** Compute clamped fractional close quantity so 100% never rounds above `qty`. */
+export function computeCloseFractionQty(qty: number, pct: number): number {
+  if (pct >= 1) return qty;
+  return Math.min(qty, Number((qty * pct).toPrecision(8)));
+}
+
 /** Close / partial-reduce confirmation (20 bps IOC reduce-only). */
 export default function CloseConfirm({
   target,
@@ -103,10 +109,7 @@ export default function CloseConfirm({
                     type="button"
                     disabled={closing}
                     onClick={() => {
-                      const v =
-                        pct === 1
-                          ? target.qty
-                          : Math.min(target.qty, Number((target.qty * pct).toPrecision(8)));
+                      const v = computeCloseFractionQty(target.qty, pct);
                       setQtyInput(String(v));
                       setQtyError(undefined);
                     }}

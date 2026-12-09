@@ -84,6 +84,29 @@ fn is_bump_tried(deps: &RunnerDeps, inst_id: &str, symbol: &str) -> bool {
         .is_some_and(|s| s == symbol)
 }
 
+fn pause_on_bump_failure(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    net_a: f64,
+    net_b: f64,
+    err: &str,
+) {
+    let alert = format!(
+        "单边裸尾仓（A={}, B={}）凑单全平失败：{err}，请手动平仓",
+        crate::core::util::fmt_num(net_a),
+        crate::core::util::fmt_num(net_b)
+    );
+    {
+        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = stats.entry(inst.id.clone()).or_default();
+        entry.status_phase = Some("paused".to_string());
+        entry.last_error = Some(alert.clone());
+    }
+    deps.exec
+        .bus
+        .log("error", "策略", format!("[敞口补平] 策略 {} {alert}", inst.display_tag()));
+}
+
 fn mark_bump_tried(deps: &RunnerDeps, inst_id: &str, symbol: &str) -> bool {
     let mut m = deps
         .dust_bump_tried
@@ -345,16 +368,7 @@ pub async fn reconcile_pair_immediately(
                                     ),
                                 );
                             }
-                            Err(e2) => deps.exec.bus.log(
-                                "error",
-                                "策略",
-                                format!(
-                                    "[敞口补平] 策略 {} 单边裸尾仓（A={} / B={}）凑单全平失败：{e2}，已停手不再循环重试",
-                                    inst.display_tag(),
-                                    crate::core::util::fmt_num(net_a),
-                                    crate::core::util::fmt_num(net_b)
-                                ),
-                            ),
+                            Err(e2) => pause_on_bump_failure(deps, inst, net_a, net_b, &e2),
                         }
                     }
                 }
@@ -874,28 +888,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
                             Err(e2) => {
                                 adapter_a.wake_sync();
                                 adapter_b.wake_sync();
-                                let alert = format!(
-                                    "单边裸尾仓（A={}, B={}）凑单全平失败：{e2}，请手动平仓",
-                                    crate::core::util::fmt_num(net_a2),
-                                    crate::core::util::fmt_num(net_b2)
-                                );
-                                {
-                                    let mut stats = deps
-                                        .stats
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    let entry = stats.entry(inst.id.clone()).or_default();
-                                    entry.status_phase = Some("paused".to_string());
-                                    entry.last_error = Some(alert.clone());
-                                }
-                                deps.exec.bus.log(
-                                    "error",
-                                    "策略",
-                                    format!(
-                                        "[敞口补平] 策略 {} {alert}",
-                                        inst.display_tag()
-                                    ),
-                                );
+                                pause_on_bump_failure(deps, inst, net_a2, net_b2, &e2);
                             }
                         }
                     }

@@ -95,6 +95,7 @@ export const STATUS_LABEL: Record<string, string> = {
  * say 手动, strategy orders show the first 8 chars of the id. */
 export function originLabel(origin: string): string {
   if (origin === "manual") return "手动";
+  if (origin === "external") return "外部";
   if (origin.startsWith("strategy:")) return `策略 ${origin.slice(9, 17)}`;
   return origin;
 }

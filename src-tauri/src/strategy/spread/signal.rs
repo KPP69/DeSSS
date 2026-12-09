@@ -267,33 +267,39 @@ pub fn evaluate_detailed(
     };
     let skew_sell_a = if sell_is_closing { 0.0 } else { inv_ramp };
     let skew_buy_a = if buy_is_closing { 0.0 } else { inv_ramp };
-    let dir = prem_sell
-        .filter(|prem| *prem > p.midline_bps + eff_upper + fees_bps + skew_sell_a)
-        .map(|_| Dir::SellA)
-        .or_else(|| {
-            prem_buy
-                .filter(|prem| *prem > eff_lower - p.midline_bps + fees_bps + skew_buy_a)
-                .map(|_| Dir::BuyA)
-        });
+    let sell_ok = prem_sell.is_some_and(|prem| prem > p.midline_bps + eff_upper + fees_bps + skew_sell_a);
+    let buy_ok = prem_buy.is_some_and(|prem| prem > eff_lower - p.midline_bps + fees_bps + skew_buy_a);
+    // (d) position state machine: when holding a position, ALWAYS evaluate the
+    // closing direction first so a saturated adding direction can never shadow
+    // a valid close signal (e.g. AM-GM overlap at large cross-venue midline).
+    let can_add = pos_usd + 1e-6 < max_pos_usd;
+    let dir = if is_flat_pos {
+        if sell_ok {
+            Some(Dir::SellA)
+        } else if buy_ok {
+            Some(Dir::BuyA)
+        } else {
+            None
+        }
+    } else if net_qty < 0.0 {
+        if buy_ok {
+            Some(Dir::BuyA)
+        } else if sell_ok && can_add {
+            Some(Dir::SellA)
+        } else {
+            None
+        }
+    } else if sell_ok {
+        Some(Dir::SellA)
+    } else if buy_ok && can_add {
+        Some(Dir::BuyA)
+    } else {
+        None
+    };
     let Some(dir) = dir else {
         st.clear();
         return None;
     };
-    // (d) position state machine: net_qty is the signed A position
-    // (+ long, − short); a position smaller than half a step is flat.
-    // A non-flat position may still add in its own direction while
-    // the open pairs stay under `pairs`; closing is always allowed.
-    let allowed = if is_flat_pos {
-        true
-    } else if net_qty < 0.0 {
-        dir == Dir::BuyA || (dir == Dir::SellA && pos_usd + 1e-6 < max_pos_usd)
-    } else {
-        dir == Dir::SellA || (dir == Dir::BuyA && pos_usd + 1e-6 < max_pos_usd)
-    };
-    if !allowed {
-        st.clear();
-        return None;
-    }
     // (c) persistence gate: a new direction re-arms from now.
     let side = match dir {
         Dir::SellA => "sell_a",
@@ -1120,5 +1126,75 @@ mod tests {
             evaluate(&a3, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st5, -6.0, 3000)
                 .is_some()
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        /// CE2 invariant: For any legal non-crossed books (`bid < ask`), non-negative
+        /// thresholds & fees, and any non-flat position (including saturated `pos >= max_pos`),
+        /// whenever the closing direction passes its threshold with executable depth,
+        /// `evaluate_detailed` MUST emit a `reduce_only` close — never shadowed by an
+        /// add signal that happens to fire simultaneously under AM-GM asymmetry.
+        #[test]
+        fn prop_spread_signal_closing_never_shadowed_by_add(
+            bid_b in 80.0f64..=120.0f64,
+            spread_a in 0.001f64..=0.05f64,
+            spread_b in 0.001f64..=0.05f64,
+            ratio_bps in 300.0f64..=500.0f64,
+            upper in 0.0f64..=6.0f64,
+            lower in 0.0f64..=6.0f64,
+            fees in 0.0f64..=6.0f64,
+            is_long_a in proptest::bool::ANY,
+            saturated in proptest::bool::ANY,
+        ) {
+            let ask_b = bid_b + spread_b;
+            let bid_a = bid_b * (1.0 + ratio_bps / 10_000.0);
+            let ask_a = bid_a + spread_a;
+            let a = book(&[(bid_a, 50.0)], &[(ask_a, 50.0)], 1000);
+            let b = book(&[(bid_b, 50.0)], &[(ask_b, 50.0)], 1000);
+            let (prem_sell, prem_buy) = premiums(&a, &b);
+            let (prem_sell, prem_buy) = (prem_sell.unwrap(), prem_buy.unwrap());
+            // Midline near the midpoint between prem_sell and -prem_buy puts both
+            // directions simultaneously above threshold when spread is tight.
+            let midline = (prem_sell - prem_buy) / 2.0;
+
+            let mut p = params();
+            p.midline_bps = midline;
+            p.upper_bps = upper;
+            p.lower_bps = lower;
+            p.fee_bps_a = fees / 2.0;
+            p.fee_bps_b = fees / 2.0;
+            p.margin_per_leg_usd = 100.0;
+            p.leverage_a = 10.0;
+            p.leverage_b = 10.0;
+            p.take_fraction = 1.0;
+            p.persist_sec = 0.0;
+
+            let sp = spec(0.01, Some(5.0));
+            let net_qty = if saturated {
+                if is_long_a { 12.0 } else { -12.0 } // > $1000 max_pos_usd
+            } else if is_long_a {
+                3.0
+            } else {
+                -3.0
+            };
+
+            let close_ok = if is_long_a {
+                prem_sell > upper + midline + fees + 1.0
+            } else {
+                prem_buy > lower - midline + fees + 1.0
+            };
+            let mut st = SpreadState::default();
+            let res = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, net_qty, 1000);
+            if close_ok {
+                let d = res.expect("closing direction passed threshold and must not be shadowed");
+                let expected_side_a = if is_long_a { "sell" } else { "buy" };
+                let expected_side_b = if is_long_a { "buy" } else { "sell" };
+                proptest::prop_assert_eq!(d.intents[0].side.as_str(), expected_side_a);
+                proptest::prop_assert_eq!(d.intents[1].side.as_str(), expected_side_b);
+                proptest::prop_assert!(d.intents[0].quantity <= net_qty.abs() + 1e-6);
+            }
+        }
     }
 }

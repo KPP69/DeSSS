@@ -112,7 +112,7 @@ fn sync_auto_spread_pool_and_sample(
                     inst.params.effective_auto_min_upper_bps(),
                     inst.params.effective_auto_min_lower_bps(),
                 ) {
-                    let space = (prof.raw_upper_bps + prof.raw_lower_bps).max(0.0);
+                    let space = (prof.upper_bps + prof.lower_bps).max(0.0);
                     ready_metrics.push((cand.base_symbol.clone(), space, prof.min_freq_per_day));
                 }
             }
@@ -362,7 +362,7 @@ pub(crate) fn resolve_auto(
                     inst,
                     &format!(
                         "未达门槛（测得 上 {:.1}/下 {:.1}，要求上轨 ≥ {:.1} / 下轨 ≥ {:.1} bps）",
-                        prof.raw_upper_bps, prof.raw_lower_bps, min_upper_bps, min_lower_bps
+                        prof.upper_bps, prof.lower_bps, min_upper_bps, min_lower_bps
                     ),
                 );
                 return None;
@@ -614,7 +614,7 @@ pub(crate) fn resolve_auto(
                 skip(
                     deps,
                     inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
                 return None;
             }
@@ -623,7 +623,7 @@ pub(crate) fn resolve_auto(
                 skip(
                     deps,
                     inst,
-                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
                 return None;
             }
@@ -634,7 +634,7 @@ pub(crate) fn resolve_auto(
                     inst,
                     &format!(
                         "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
-                        leg.exchange_id
+                        crate::core::util::exchange_label(&leg.exchange_id)
                     ),
                 );
                 return None;
@@ -704,30 +704,28 @@ pub(crate) fn resolve_auto(
         });
     }
     let ready_count = ready_list.len();
-    let space_vals: Vec<f64> = ready_list
+    let rank_inputs: Vec<(f64, f64, &str)> = ready_list
         .iter()
-        .map(|r| (r.prof.raw_upper_bps + r.prof.raw_lower_bps).max(0.0))
+        .map(|r| {
+            (
+                r.prof.upper_bps + r.prof.lower_bps,
+                r.prof.min_freq_per_day,
+                r.cand.base_symbol.as_str(),
+            )
+        })
         .collect();
-    let freq_vals: Vec<f64> = ready_list
-        .iter()
-        .map(|r| r.prof.min_freq_per_day)
-        .collect();
-    let space_pcts = premium::percentile_scores(&space_vals);
-    let freq_pcts = premium::percentile_scores(&freq_vals);
-    for (i, item) in ready_list.iter_mut().enumerate() {
-        item.total_score = 0.5 * space_pcts[i] + 0.5 * freq_pcts[i];
+    let ranked_scores = premium::rank_pool_scores(&rank_inputs);
+    for &(idx, _, _, tot) in &ranked_scores {
+        ready_list[idx].total_score = tot;
     }
-    ready_list.sort_by(|a, b| {
-        b.total_score
-            .partial_cmp(&a.total_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                let ra = a.prof.raw_upper_bps + a.prof.raw_lower_bps;
-                let rb = b.prof.raw_upper_bps + b.prof.raw_lower_bps;
-                rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.cand.base_symbol.cmp(&b.cand.base_symbol))
-    });
+    let mut ranked_ready = Vec::with_capacity(ready_list.len());
+    let mut slots: Vec<Option<ReadyCand>> = ready_list.into_iter().map(Some).collect();
+    for (idx, _, _, _) in ranked_scores {
+        if let Some(item) = slots[idx].take() {
+            ranked_ready.push(item);
+        }
+    }
+    let ready_list = ranked_ready;
 
     // Step 2: Walk the ranked pool top-to-bottom matching `upper >= min_upper && lower >= min_lower`.
     let mut best_idle: Option<StrategyInstance> = None;

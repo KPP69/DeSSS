@@ -149,10 +149,10 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto mode (default 200, clamped 1..=200).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
-    /// Auto-mode minimum upper p90 net space `raw_upper_bps` (bps, 0 falls back to 4.0).
+    /// Auto-mode minimum upper p90 net space `upper_bps` (bps, 0 falls back to 4.0).
     #[serde(default = "default_auto_min_upper_bps")]
     pub auto_min_upper_bps: f64,
-    /// Auto-mode minimum lower p90 net space `raw_lower_bps` (bps, 0 falls back to 4.0).
+    /// Auto-mode minimum lower p90 net space `lower_bps` (bps, 0 falls back to 4.0).
     #[serde(default = "default_auto_min_lower_bps")]
     pub auto_min_lower_bps: f64,
 

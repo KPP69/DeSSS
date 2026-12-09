@@ -10,7 +10,7 @@ import {
   SymbolLabel,
   TableSkeleton,
   Tooltip,
-  tdClsCompactLeft,
+  tdClsCompact,
   trCls,
 } from "../components/ui";
 import PageState from "../components/PageState";
@@ -104,7 +104,7 @@ const MarketBookCells = React.memo(function MarketBookCells({
 
   return (
     <>
-      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+      <td className={`${tdClsCompact} num whitespace-nowrap`}>
         {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
       </td>
       <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
@@ -230,8 +230,8 @@ function marketRowNodes({
             }
           }}
         >
-          <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
-          <td className={tdClsCompactLeft}>
+          <td className={tdClsCompact}>{venueName(m.exchangeId)}</td>
+          <td className={tdClsCompact}>
             <Tooltip content={m.symbol}>
               <SymbolLabel
                 symbol={m.symbol}
@@ -264,7 +264,7 @@ function marketRowNodes({
               />
             )}
           </td>
-          <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+          <td className={`${tdClsCompact} num whitespace-nowrap`}>
             {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
           </td>
         </tr>

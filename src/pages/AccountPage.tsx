@@ -11,7 +11,6 @@ import {
   TableSkeleton,
   Tooltip,
   tdClsCompact,
-  tdClsCompactLeft,
   trCls,
 } from "../components/ui";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
@@ -236,7 +235,7 @@ export default function AccountPage() {
                   }
                 }}
               >
-                <td className={tdClsCompactLeft}>
+                <td className={tdClsCompact}>
                   <Tooltip content={a.label}>
                     <span className="block truncate">{a.label}</span>
                   </Tooltip>
@@ -244,7 +243,7 @@ export default function AccountPage() {
                     <span className="block text-xs text-ds-warn">未配置凭证</span>
                   )}
                 </td>
-                <td className={`${tdClsCompactLeft} leading-tight`}>
+                <td className={`${tdClsCompact} leading-tight`}>
                   <span className="block">{venueName(a.exchangeId)}</span>
                   <span className="block text-xs text-ds-text-3 font-mono num mt-0.5">
                     M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
@@ -274,10 +273,10 @@ export default function AccountPage() {
                     )}
                   </div>
                 </td>
-                <td className={`${tdClsCompactLeft} num`}>
+                <td className={`${tdClsCompact} num`}>
                   {lv ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}
                 </td>
-                <td className={`${tdClsCompactLeft} num`}>
+                <td className={`${tdClsCompact} num`}>
                   {lv && lv.availableUsd != null ? (
                     fmtUsd(lv.availableUsd)
                   ) : (
