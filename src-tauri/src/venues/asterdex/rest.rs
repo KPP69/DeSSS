@@ -181,9 +181,7 @@ impl AsterdexAdapter {
         map.insert(self.agent.signer.clone(), n);
         n
     }
-    /// Latency is always one measured round-trip: the last REST request
-    /// time. Frame staleness and wall-clock subtraction are never used —
-    /// a stale frame timestamp is what made latency run away to 1.5M ms.
+
     pub(crate) fn account_tag(&self) -> String {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }

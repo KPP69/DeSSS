@@ -74,9 +74,6 @@ fn body_snippet(text: &str, n: usize) -> &str {
 }
 
 impl LighterAdapter {
-    /// Latency is always one measured round-trip: the last REST request
-    /// time. Frame staleness and wall-clock subtraction are never used —
-    /// a stale frame timestamp is what made latency run away to 1.5M ms.
     pub(crate) fn account_tag(&self) -> String {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
