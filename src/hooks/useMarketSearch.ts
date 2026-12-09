@@ -147,11 +147,15 @@ export function useMarketSearch() {
     }
   }, []);
 
-  const searchNow = useCallback(() => {
-    const q = query.trim();
-    setSubmittedQuery(q);
-    void runSearch(q, checked, "fresh");
-  }, [query, checked, runSearch, setSubmittedQuery]);
+  const searchNow = useCallback(
+    (overrideQuery?: string) => {
+      const q = (overrideQuery ?? query).trim();
+      if (overrideQuery !== undefined) setQuery(overrideQuery);
+      setSubmittedQuery(q);
+      void runSearch(q, checked, "fresh");
+    },
+    [query, checked, runSearch, setQuery, setSubmittedQuery],
+  );
 
   const clearSearch = useCallback(() => {
     setQuery("");

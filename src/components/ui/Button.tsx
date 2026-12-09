@@ -1,7 +1,13 @@
 import React from "react";
 import Spinner from "./Spinner";
 
-type Variant = "primary" | "secondary" | "danger" | "ghost";
+type Variant =
+  | "primary"
+  | "secondary"
+  | "danger"
+  | "danger-solid"
+  | "ghost"
+  | "ghost-danger";
 type Size = "sm" | "md";
 
 // Controls are 32px tall (md) with 6px radius (rounded-ds-sm); table actions use sm (28px).
@@ -14,11 +20,18 @@ const base =
   "relative inline-flex items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line/50 disabled:cursor-not-allowed ds-focus-ring";
 
 const variants: Record<Variant, string> = {
-  primary: "bg-ds-accent text-ds-accent-contrast hover:bg-ds-accent-hover active:bg-ds-accent/80",
-  secondary: "border border-ds-line text-ds-text-1 bg-ds-panel hover:bg-ds-hover-strong active:bg-ds-active",
+  primary:
+    "bg-ds-accent text-ds-accent-contrast hover:bg-ds-accent-hover active:bg-ds-accent/85",
+  secondary:
+    "border border-ds-control-line bg-ds-panel-2 text-ds-text-1 hover:bg-ds-hover-strong active:bg-ds-active",
   danger:
-    "border border-ds-down/35 bg-ds-down/15 text-ds-down hover:bg-ds-down/25 hover:border-ds-down/55 active:bg-ds-down/30",
-  ghost: "text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover active:bg-ds-active",
+    "border border-ds-down/35 bg-ds-down/12 text-ds-down hover:bg-ds-down/22 hover:border-ds-down/55 active:bg-ds-down/30",
+  "danger-solid":
+    "bg-ds-down text-ds-down-contrast hover:bg-ds-down-hover active:bg-ds-down/85",
+  ghost:
+    "text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover active:bg-ds-active",
+  "ghost-danger":
+    "text-ds-down/85 hover:text-ds-down hover:bg-ds-down/12 active:bg-ds-down/20",
 };
 
 const sizes: Record<Size, string> = {
@@ -52,7 +65,9 @@ export default function Button({
     >
       <span className={`inline-flex items-center ${loading ? "invisible" : ""}`}>{children}</span>
       {loading && (
-        <span className="absolute inset-0 flex items-center justify-center"><Spinner /></span>
+        <span className="absolute inset-0 flex items-center justify-center">
+          <Spinner />
+        </span>
       )}
     </button>
   );

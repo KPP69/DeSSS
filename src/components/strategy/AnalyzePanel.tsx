@@ -6,6 +6,8 @@ import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 type AnalyzePanelProps = {
   analysis: AnalyzeTarget;
   onBack: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 };
 
 type PoolFilter = "all" | "qualified" | "unqualified" | "warmup";
@@ -17,27 +19,31 @@ function fmtSigned(v: number): string {
 function StatusTag({ row }: { row: AutoPoolEntry }) {
   if (row.isWarmup) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] text-ds-text-3 border border-ds-line">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] text-ds-text-3 border border-ds-line">
         预热 {row.minutes}/30m
       </span>
     );
   }
   if (row.isTopHit) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
         首选命中
       </span>
     );
   }
   if (row.qualified) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong">
         合格
       </span>
     );
   }
   const label = !row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足";
-  return <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] text-ds-text-3">{label}</span>;
+  return (
+    <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] text-ds-text-3">
+      {label}
+    </span>
+  );
 }
 
 function TierMatrix({
@@ -55,7 +61,7 @@ function TierMatrix({
   );
   return (
     <div className="grid grid-cols-4 sm:grid-cols-6 lg:grid-cols-11 gap-1.5">
-      {tiers.map((t) => {
+      {tiers.map((t, idx) => {
         const s = Math.round(t.sellPerDay ?? 0);
         const b = Math.round(t.buyPerDay ?? 0);
         const isGate =
@@ -66,7 +72,8 @@ function TierMatrix({
         return (
           <div
             key={t.bandwidth}
-            className={`rounded-md border px-1 py-1.5 text-center min-w-0 ${
+            title={`带宽 ${t.bandwidth.toFixed(1)} bps · 卖 ${s} / 买 ${b} 分/天`}
+            className={`rounded-ds-sm border px-1 py-1.5 text-center min-w-0 ${
               isGate
                 ? "border-ds-accent bg-ds-accent/12"
                 : "border-ds-line bg-ds-panel"
@@ -79,8 +86,14 @@ function TierMatrix({
             >
               {t.bandwidth.toFixed(1)}
             </div>
-            <div className="num text-[11px] mt-1 font-medium text-ds-down">{s}</div>
-            <div className="num text-[11px] font-medium text-ds-up">{b}</div>
+            <div className="num text-[11px] mt-1 font-medium text-ds-down">
+              {idx === 0 ? <span className="text-[10px] mr-0.5">卖</span> : null}
+              {s}
+            </div>
+            <div className="num text-[11px] font-medium text-ds-up">
+              {idx === 0 ? <span className="text-[10px] mr-0.5">买</span> : null}
+              {b}
+            </div>
             <div className="mt-1.5 space-y-0.5">
               <div className="h-1 rounded-full overflow-hidden bg-ds-bg-2">
                 <div className="h-full bg-ds-down" style={{ width: `${sPct}%` }} />
@@ -100,10 +113,14 @@ function AutoPoolView({
   legs,
   pool,
   onBack,
+  onRefresh,
+  refreshing,
 }: {
   legs: string;
   pool: AutoPoolAnalysis;
   onBack: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }) {
   const [filter, setFilter] = useState<PoolFilter>("all");
   const [search, setSearch] = useState("");
@@ -132,12 +149,12 @@ function AutoPoolView({
   ];
 
   return (
-    <div className="rounded-[10px] border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5">
+    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
-          <span className="text-xs px-2 py-0.5 rounded font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
             {legs}
           </span>
           <span className="text-xs num text-ds-text-3">
@@ -145,14 +162,21 @@ function AutoPoolView({
             {pool.feesBps.toFixed(1)} bps
           </span>
         </div>
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
+        <div className="flex items-center gap-2">
+          {onRefresh && (
+            <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
+              刷新分析
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onBack}>
+            返回列表
+          </Button>
+        </div>
       </div>
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">录制池状态</div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="num text-lg font-semibold text-ds-text-1">{pool.readyCount}</span>
@@ -162,7 +186,7 @@ function AutoPoolView({
           </div>
         </div>
 
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">当前合格标的</div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="num text-lg font-semibold text-ds-text-1">{pool.qualifiedCount}</span>
@@ -176,7 +200,7 @@ function AutoPoolView({
           </div>
         </div>
 
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">首选自动回填标的</div>
           {topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null ? (
             <>
@@ -203,7 +227,7 @@ function AutoPoolView({
           )}
         </div>
 
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">排序与匹配规则</div>
           <div className="mt-1 text-xs font-medium text-ds-text-1">
             空间 50% + 频次 50%（池内百分位）
@@ -222,7 +246,7 @@ function AutoPoolView({
               key={p.key}
               type="button"
               onClick={() => setFilter(p.key)}
-              className={`text-xs px-2.5 py-1 rounded-md border transition-colors ${
+              className={`text-xs px-2.5 py-1 rounded-ds-sm border transition-colors ${
                 filter === p.key
                   ? "bg-ds-panel-2 border-ds-line-strong text-ds-text-1 font-semibold"
                   : "border-transparent text-ds-text-2 hover:bg-ds-hover hover:text-ds-text-1"
@@ -237,26 +261,26 @@ function AutoPoolView({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="搜索标的..."
-          className="h-7 w-36 rounded-md border border-ds-control-line bg-ds-bg-2 px-2.5 text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
+          className="h-7 w-36 rounded-ds-sm border border-ds-control-line bg-ds-bg-2 px-2.5 text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
         />
       </div>
 
       {/* Ranked Pool Table */}
-      <div className="rounded-lg border border-ds-line overflow-hidden">
-        <div className="overflow-x-auto">
+      <div className="rounded-ds-md border border-ds-line overflow-hidden">
+        <div className="overflow-auto max-h-[65vh]">
           <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-ds-panel-2 text-ds-text-3">
+            <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
+              <tr className="text-ds-text-3 border-b border-ds-line">
                 <th className="py-2.5 px-3 font-medium w-12">排名</th>
                 <th className="py-2.5 px-3 font-medium">标的</th>
-                <th className="py-2.5 px-3 font-medium text-right">已录</th>
-                <th className="py-2.5 px-3 font-medium text-right">中线</th>
-                <th className="py-2.5 px-3 font-medium text-right">上轨 (p90)</th>
-                <th className="py-2.5 px-3 font-medium text-right">下轨 (p90)</th>
-                <th className="py-2.5 px-3 font-medium text-right">来回空间</th>
-                <th className="py-2.5 px-3 font-medium text-right">日触发 (卖/买)</th>
+                <th className="py-2.5 px-3 font-medium">已录</th>
+                <th className="py-2.5 px-3 font-medium">中线</th>
+                <th className="py-2.5 px-3 font-medium">上轨 (p90)</th>
+                <th className="py-2.5 px-3 font-medium">下轨 (p90)</th>
+                <th className="py-2.5 px-3 font-medium">来回空间</th>
+                <th className="py-2.5 px-3 font-medium">日触发 (卖/买)</th>
                 <th className="py-2.5 px-3 font-medium w-32">综合分</th>
-                <th className="py-2.5 px-3 font-medium text-right">状态</th>
+                <th className="py-2.5 px-3 font-medium">状态</th>
               </tr>
             </thead>
             <tbody>
@@ -270,22 +294,19 @@ function AutoPoolView({
                 filtered.map((r) => {
                   if (r.isWarmup) {
                     return (
-                      <tr
-                        key={r.pairKey}
-                        className="border-t border-ds-line opacity-65"
-                      >
+                      <tr key={r.pairKey} className="border-t border-ds-line">
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 font-medium text-ds-text-2">{r.symbol}</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">
+                        <td className="py-2.5 px-3 num text-ds-text-3">
                           {r.minutes}/30m
                         </td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">—</td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 text-ds-text-3">等待录满 30m</td>
-                        <td className="py-2.5 px-3 text-right">
+                        <td className="py-2.5 px-3">
                           <StatusTag row={r} />
                         </td>
                       </tr>
@@ -322,28 +343,28 @@ function AutoPoolView({
                             </span>
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-3">{r.minutes}m</td>
-                        <td className="py-2.5 px-3 num text-right text-ds-text-2">
+                        <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
+                        <td className="py-2.5 px-3 num text-ds-text-2">
                           {r.midlineBps != null ? fmtSigned(r.midlineBps) : "—"}
                         </td>
                         <td
-                          className={`py-2.5 px-3 num text-right font-medium ${
+                          className={`py-2.5 px-3 num font-medium ${
                             r.upperOk ? "text-ds-text-1" : "text-ds-text-3"
                           }`}
                         >
                           {r.upperBps != null ? r.upperBps.toFixed(1) : "—"}
                         </td>
                         <td
-                          className={`py-2.5 px-3 num text-right font-medium ${
+                          className={`py-2.5 px-3 num font-medium ${
                             r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"
                           }`}
                         >
                           {r.lowerBps != null ? r.lowerBps.toFixed(1) : "—"}
                         </td>
-                        <td className={`py-2.5 px-3 num text-right font-semibold ${primaryCls}`}>
+                        <td className={`py-2.5 px-3 num font-semibold ${primaryCls}`}>
                           {r.rtRoomBps != null ? r.rtRoomBps.toFixed(1) : "—"}
                         </td>
-                        <td className="py-2.5 px-3 num text-right">
+                        <td className="py-2.5 px-3 num">
                           <span className="text-ds-down">{Math.round(r.sellMinPerDay)}</span>
                           <span className="text-ds-text-3"> / </span>
                           <span className="text-ds-up">{Math.round(r.buyMinPerDay)}</span>
@@ -356,12 +377,12 @@ function AutoPoolView({
                                 style={{ width: `${Math.min(100, Math.max(0, r.totalScore))}%` }}
                               />
                             </div>
-                            <span className={`num w-8 text-right font-medium ${primaryCls}`}>
+                            <span className={`num w-8 font-medium ${primaryCls}`}>
                               {r.totalScore.toFixed(1)}
                             </span>
                           </div>
                         </td>
-                        <td className="py-2.5 px-3 text-right">
+                        <td className="py-2.5 px-3">
                           <StatusTag row={r} />
                         </td>
                       </tr>
@@ -439,46 +460,57 @@ function ManualSingleView({
   legs,
   result,
   onBack,
+  onRefresh,
+  refreshing,
 }: {
   legs: string;
   result: PremiumAnalysis;
   onBack: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }) {
   const rtRoom = result.upper + result.lower;
   return (
-    <div className="rounded-[10px] border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5">
+    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
-          <span className="text-xs px-2 py-0.5 rounded font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
             {legs}
           </span>
         </div>
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
+        <div className="flex items-center gap-2">
+          {onRefresh && (
+            <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
+              刷新分析
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onBack}>
+            返回列表
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 text-[13px]">
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">24h 建议中线</div>
           <div className="num text-base font-semibold text-ds-text-1 mt-1">
             {fmtSigned(result.midline)} bps
           </div>
         </div>
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">建议上轨 (p90 · 卖 A)</div>
           <div className="num text-base font-semibold text-ds-text-1 mt-1">
             {result.upper.toFixed(1)} bps
           </div>
         </div>
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">建议下轨 (p90 · 买 A)</div>
           <div className="num text-base font-semibold text-ds-text-1 mt-1">
             {result.lower.toFixed(1)} bps
           </div>
         </div>
-        <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
           <div className="text-xs text-ds-text-3">样本规模</div>
           <div className="num text-base font-semibold text-ds-text-1 mt-1">
             {result.minutes} 分{" "}
@@ -489,7 +521,7 @@ function ManualSingleView({
         </div>
       </div>
 
-      <div className="rounded-lg border border-ds-line bg-ds-panel-2 p-3.5 space-y-2.5">
+      <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-3">
             <span className="font-semibold text-ds-text-1">1.0 ~ 20.0 bps 每日触发（分/天）</span>
@@ -510,7 +542,7 @@ function ManualSingleView({
       </div>
 
       {result.warnings.length > 0 && (
-        <div className="rounded-lg border border-ds-line-strong bg-ds-panel-2 px-3 py-2 text-xs text-ds-text-2">
+        <div className="rounded-ds-md border border-ds-line-strong bg-ds-panel-2 px-3 py-2 text-xs text-ds-text-2">
           {result.warnings.join("；")}
         </div>
       )}
@@ -528,9 +560,25 @@ function ManualSingleView({
 }
 
 /** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
-export default function AnalyzePanel({ analysis, onBack }: AnalyzePanelProps) {
+export default function AnalyzePanel({ analysis, onBack, onRefresh, refreshing }: AnalyzePanelProps) {
   if (analysis.mode === "auto") {
-    return <AutoPoolView legs={analysis.legs} pool={analysis.pool} onBack={onBack} />;
+    return (
+      <AutoPoolView
+        legs={analysis.legs}
+        pool={analysis.pool}
+        onBack={onBack}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+      />
+    );
   }
-  return <ManualSingleView legs={analysis.legs} result={analysis.result} onBack={onBack} />;
+  return (
+    <ManualSingleView
+      legs={analysis.legs}
+      result={analysis.result}
+      onBack={onBack}
+      onRefresh={onRefresh}
+      refreshing={refreshing}
+    />
+  );
 }

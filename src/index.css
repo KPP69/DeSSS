@@ -23,7 +23,7 @@ body {
   background: rgb(var(--ds-bg));
   color: rgb(var(--ds-text-1));
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.5;
   caret-color: rgb(var(--ds-accent));
   text-underline-offset: 3px;
@@ -100,7 +100,7 @@ input[type="number"] {
 @media (prefers-contrast: more) {
   :root,
   :root[data-theme="dark"] {
-    --ds-line: 72 84 104;
-    --ds-control-line: 118 134 156;
+    --ds-line: 74 88 104;
+    --ds-control-line: 116 132 150;
   }
 }

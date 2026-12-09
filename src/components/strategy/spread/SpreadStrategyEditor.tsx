@@ -13,6 +13,9 @@ import {
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
 
+const GROUP_HEADER_CLS =
+  "text-[11px] font-medium text-ds-text-3 pb-1 mb-2 border-b border-ds-line/60";
+
 /**
  * Independent 2-column editor for Strategy 1 (`spread` — mean reversion).
  * Strictly isolated from `InstantStrategyEditor`.
@@ -262,6 +265,7 @@ export default function SpreadStrategyEditor({
             availB={availB}
             maxLevA={selectedRank?.maxLeverageA}
             maxLevB={selectedRank?.maxLeverageB}
+            marginPerLegUsd={Number(draft.params.marginPerLegUsd) || null}
           />
 
           <div className="grid grid-cols-2 gap-x-3 gap-y-2">
@@ -317,8 +321,8 @@ export default function SpreadStrategyEditor({
           </div>
         </div>
 
-        {/* Right column: 3-col grid */}
-        <div className="space-y-2.5">
+        {/* Right column: 3 lightweight parameter groups */}
+        <div className="space-y-3">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-semibold text-ds-text-1">参数</div>
             {isEdit && instance && onAnalyze && (
@@ -338,114 +342,129 @@ export default function SpreadStrategyEditor({
             )}
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-x-2.5 gap-y-2">
-            <EditorField
-              label="上轨门槛"
-              unit="bps"
-              hint="筛选标的的 90 分位上轨净空间下限"
-              value={draft.params.autoMinUpperBps ?? ""}
-              onChange={(v) => setParam("autoMinUpperBps", v)}
-              placeholder="默认 4"
-              error={fieldErrors.autoMinUpperBps}
-            />
-            <EditorField
-              label="下轨门槛"
-              unit="bps"
-              hint="筛选标的的 90 分位下轨净空间下限"
-              value={draft.params.autoMinLowerBps ?? ""}
-              onChange={(v) => setParam("autoMinLowerBps", v)}
-              placeholder="默认 4"
-              error={fieldErrors.autoMinLowerBps}
-            />
-            <ReadonlyBadgeField
-              label="轨线与中线"
-              hint="按近 24h 录制数据自动标定中线与上下轨"
-              badge="24h 自动标定"
-              tone="info"
-            />
-            <EditorField
-              label="持续秒数"
-              unit="秒"
-              hint="信号连续满足该时长才下单防毛刺，0 为不等待"
-              value={draft.params.persistSec}
-              onChange={(v) => setParam("persistSec", v)}
-              placeholder="默认 0.3"
-              error={fieldErrors.persistSec}
-            />
-            <EditorField
-              label="滑点保护"
-              unit="bps"
-              hint="双腿 IOC 限价下单允许的最大滑点"
-              value={draft.params.legSlippageBps ?? ""}
-              onChange={(v) => setParam("legSlippageBps", v)}
-              placeholder="默认 20"
-              error={fieldErrors.legSlippageBps}
-            />
-            <EditorField
-              label="补平滑点"
-              unit="bps"
-              hint="单腿成交后敞口补平的起始滑点"
-              value={draft.params.hedgeSlippageBps ?? ""}
-              onChange={(v) => setParam("hedgeSlippageBps", v)}
-              placeholder="默认 20"
-              error={fieldErrors.hedgeSlippageBps}
-            />
-            <EditorField
-              label="吃深度比例"
-              hint="按盘口可用深度比例拆单，大于 0 不超过 1"
-              value={draft.params.takeFraction}
-              onChange={(v) => setParam("takeFraction", v)}
-              placeholder="默认 0.5"
-              error={fieldErrors.takeFraction}
-            />
-            <EditorField
-              label="加仓步进"
-              unit="bps"
-              hint="每加仓一份多抬的门槛，0 为不抬高"
-              value={draft.params.inventoryScaleBps ?? ""}
-              onChange={(v) => setParam("inventoryScaleBps", v)}
-              placeholder="默认 5"
-              error={fieldErrors.inventoryScaleBps}
-            />
-            <EditorField
-              label="偏移起点"
-              hint="持仓超该比例起抬门槛，0 全程 1 关"
-              value={draft.params.inventoryFloorFrac ?? ""}
-              onChange={(v) => setParam("inventoryFloorFrac", v)}
-              placeholder="默认 0"
-              error={fieldErrors.inventoryFloorFrac}
-            />
-            <EditorField
-              label="单笔比例"
-              hint="单笔开仓占总仓上限比例，大于 0 不超 1"
-              value={draft.params.orderSliceFrac ?? ""}
-              onChange={(v) => setParam("orderSliceFrac", v)}
-              placeholder="默认 0.5"
-              error={fieldErrors.orderSliceFrac}
-            />
-            <EditorField
-              label="冷却时间"
-              unit="秒"
-              hint={
-                draft.mode === "auto"
-                  ? "标的连 3 次未成交或补平后冷却，0 关闭"
-                  : "连 3 次未成交或补平后冷却，0 关闭"
-              }
-              value={draft.params.cooldownSec ?? ""}
-              onChange={(v) => setParam("cooldownSec", v)}
-              placeholder="默认 10"
-              error={fieldErrors.cooldownSec}
-            />
-            <EditorField
-              label="连续失败停用"
-              unit="次"
-              hint="连续下单失败达此次数自动停用，0 为关闭"
-              value={draft.params.maxConsecutiveFailures ?? ""}
-              onChange={(v) => setParam("maxConsecutiveFailures", v)}
-              placeholder="默认 3"
-              error={fieldErrors.maxConsecutiveFailures}
-              integerOnly
-            />
+          <div>
+            <div className={GROUP_HEADER_CLS}>标定与信号</div>
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
+              <EditorField
+                label="上轨门槛"
+                unit="bps"
+                hint="筛选标的的 90 分位上轨净空间下限"
+                value={draft.params.autoMinUpperBps ?? ""}
+                onChange={(v) => setParam("autoMinUpperBps", v)}
+                placeholder="默认 4"
+                error={fieldErrors.autoMinUpperBps}
+              />
+              <EditorField
+                label="下轨门槛"
+                unit="bps"
+                hint="筛选标的的 90 分位下轨净空间下限"
+                value={draft.params.autoMinLowerBps ?? ""}
+                onChange={(v) => setParam("autoMinLowerBps", v)}
+                placeholder="默认 4"
+                error={fieldErrors.autoMinLowerBps}
+              />
+              <ReadonlyBadgeField
+                label="轨线与中线"
+                hint="按近 24h 录制数据自动标定中线与上下轨"
+                badge="24h 自动标定"
+                tone="info"
+              />
+              <EditorField
+                label="持续秒数"
+                unit="秒"
+                hint="信号连续满足该时长才下单防毛刺，0 为不等待"
+                value={draft.params.persistSec}
+                onChange={(v) => setParam("persistSec", v)}
+                placeholder="默认 0.3"
+                error={fieldErrors.persistSec}
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className={GROUP_HEADER_CLS}>仓位与加仓</div>
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
+              <EditorField
+                label="吃深度比例"
+                hint="按盘口可用深度比例拆单，大于 0 不超过 1"
+                value={draft.params.takeFraction}
+                onChange={(v) => setParam("takeFraction", v)}
+                placeholder="默认 0.5"
+                error={fieldErrors.takeFraction}
+              />
+              <EditorField
+                label="单笔比例"
+                hint="单笔开仓占总仓上限比例，大于 0 不超 1"
+                value={draft.params.orderSliceFrac ?? ""}
+                onChange={(v) => setParam("orderSliceFrac", v)}
+                placeholder="默认 0.5"
+                error={fieldErrors.orderSliceFrac}
+              />
+              <EditorField
+                label="加仓步进"
+                unit="bps"
+                hint="每加仓一份多抬的门槛，0 为不抬高"
+                value={draft.params.inventoryScaleBps ?? ""}
+                onChange={(v) => setParam("inventoryScaleBps", v)}
+                placeholder="默认 5"
+                error={fieldErrors.inventoryScaleBps}
+              />
+              <EditorField
+                label="偏移起点"
+                hint="持仓超该比例起抬门槛，0 全程 1 关"
+                value={draft.params.inventoryFloorFrac ?? ""}
+                onChange={(v) => setParam("inventoryFloorFrac", v)}
+                placeholder="默认 0"
+                error={fieldErrors.inventoryFloorFrac}
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className={GROUP_HEADER_CLS}>滑点与风控</div>
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
+              <EditorField
+                label="滑点保护"
+                unit="bps"
+                hint="双腿 IOC 限价下单允许的最大滑点"
+                value={draft.params.legSlippageBps ?? ""}
+                onChange={(v) => setParam("legSlippageBps", v)}
+                placeholder="默认 20"
+                error={fieldErrors.legSlippageBps}
+              />
+              <EditorField
+                label="补平滑点"
+                unit="bps"
+                hint="单腿成交后敞口补平的起始滑点"
+                value={draft.params.hedgeSlippageBps ?? ""}
+                onChange={(v) => setParam("hedgeSlippageBps", v)}
+                placeholder="默认 20"
+                error={fieldErrors.hedgeSlippageBps}
+              />
+              <EditorField
+                label="冷却时间"
+                unit="秒"
+                hint={
+                  draft.mode === "auto"
+                    ? "标的连 3 次未成交或补平后冷却，0 关闭"
+                    : "连 3 次未成交或补平后冷却，0 关闭"
+                }
+                value={draft.params.cooldownSec ?? ""}
+                onChange={(v) => setParam("cooldownSec", v)}
+                placeholder="默认 10"
+                error={fieldErrors.cooldownSec}
+              />
+              <EditorField
+                label="连续失败停用"
+                unit="次"
+                hint="连续下单失败达此次数自动停用，0 为关闭"
+                value={draft.params.maxConsecutiveFailures ?? ""}
+                onChange={(v) => setParam("maxConsecutiveFailures", v)}
+                placeholder="默认 3"
+                error={fieldErrors.maxConsecutiveFailures}
+                integerOnly
+              />
+            </div>
           </div>
 
           <div className="border-t border-ds-line pt-2.5 grid grid-cols-2 gap-3">
@@ -480,7 +499,7 @@ export default function SpreadStrategyEditor({
         </div>
       </div>
 
-      <div className="mt-3 pt-3 border-t border-ds-line flex items-center justify-end gap-2">
+      <div className="sticky bottom-0 z-ds-sticky -mx-4 -mb-4 mt-3 px-4 py-3 bg-ds-panel/95 backdrop-blur-sm border-t border-ds-line rounded-b-ds-md flex items-center justify-end gap-2">
         <Button variant="secondary" onClick={onCancel} disabled={saving}>
           取消
         </Button>

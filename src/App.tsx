@@ -4,6 +4,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
 import { useAppStore, type PageKey } from "./store/useAppStore";
+import { useConsoleStore } from "./store/useConsoleStore";
 import AccountPage from "./pages/AccountPage";
 import StrategyPage from "./pages/StrategyPage";
 import TradingPage from "./pages/TradingPage";
@@ -40,6 +41,27 @@ export default function App() {
   useEffect(() => {
     window.history.replaceState(null, "", `#/${page}`);
   }, [page]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key >= "1" && e.key <= "5") {
+        const idx = Number(e.key) - 1;
+        if (PAGE_KEYS[idx]) {
+          e.preventDefault();
+          setPage(PAGE_KEYS[idx]);
+        }
+        return;
+      }
+      if (e.key === "`" || e.code === "Backquote") {
+        e.preventDefault();
+        const st = useConsoleStore.getState();
+        st.setConsoleOpen(!st.consoleOpen);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setPage]);
 
   return (
     <ErrorBoundary>

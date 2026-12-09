@@ -96,6 +96,23 @@ export default function CloseConfirm({
                 error={qtyError}
                 onChange={(e) => setQtyInput(e.target.value)}
               />
+              <div className="mt-2 grid grid-cols-4 gap-1.5">
+                {[0.25, 0.5, 0.75, 1].map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    disabled={closing}
+                    onClick={() => {
+                      const v = Number((target.qty * pct).toPrecision(8));
+                      setQtyInput(String(v));
+                      setQtyError(undefined);
+                    }}
+                    className="h-6 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-[11px] num text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring disabled:opacity-50"
+                  >
+                    {pct * 100}%
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )

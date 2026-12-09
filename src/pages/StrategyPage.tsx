@@ -37,6 +37,8 @@ export default function StrategyPage() {
 
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
+  const analyzeInstance =
+    analyzeTarget != null ? s.instances.find((x) => x.id === analyzeTarget.id) ?? null : null;
 
   const handleAnalyze = async (v: StrategyView) => {
     const outcome = await s.analyze(v);
@@ -78,15 +80,17 @@ export default function StrategyPage() {
             新建策略
           </Button>
           <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
-          <Button
-            variant="danger"
-            disabled={!hasEnabled || s.disablingAll}
-            loading={s.disablingAll}
-            onClick={() => setConfirmDisableAll(true)}
-          >
-            全部停止
-          </Button>
         </>
+      ),
+      right: (
+        <Button
+          variant="danger"
+          disabled={!hasEnabled || s.disablingAll}
+          loading={s.disablingAll}
+          onClick={() => setConfirmDisableAll(true)}
+        >
+          全部停止
+        </Button>
       ),
     });
     return () => unregister("strategy");
@@ -181,7 +185,12 @@ export default function StrategyPage() {
       )}
 
       {view === "analyze" && analyzeTarget && (
-        <AnalyzePanel analysis={analyzeTarget} onBack={backToList} />
+        <AnalyzePanel
+          analysis={analyzeTarget}
+          onBack={backToList}
+          onRefresh={analyzeInstance ? () => void handleAnalyze(analyzeInstance) : undefined}
+          refreshing={analyzeInstance != null && s.analyzingId === analyzeInstance.id}
+        />
       )}
 
       <ConfirmDialog

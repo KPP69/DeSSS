@@ -16,17 +16,20 @@ function legRow(
   leg: LegRef,
   names: Record<string, string>,
   accounts: { id: string; label: string }[],
+  dim: boolean,
 ) {
   const account = accounts.find((a) => a.id === leg.accountId);
   return (
     <div className="flex items-center gap-1.5 min-w-0">
-      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border border-ds-line bg-ds-hover text-[10px] font-semibold num text-ds-text-2">
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-ds-xs border border-ds-line bg-ds-hover text-[10px] font-semibold num text-ds-text-2">
         {tag}
       </span>
-      <span className="font-medium text-ds-text-1 whitespace-nowrap">
+      <span
+        className={`font-medium whitespace-nowrap ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}
+      >
         {names[leg.exchangeId] ?? leg.exchangeId}
       </span>
-      <span className="text-xs text-ds-text-2 truncate">
+      <span className={`text-xs truncate ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
         {account?.label ?? leg.accountId}
       </span>
     </div>
@@ -132,7 +135,7 @@ export default function StrategyList({
               : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
-          const dimCls = v.enabled ? "" : "opacity-60";
+          const dim = !v.enabled;
           const canAnalyze = isAuto
             ? Boolean(v.legA.exchangeId && v.legB.exchangeId)
             : Boolean(v.legA.symbol && v.legB.symbol);
@@ -148,7 +151,7 @@ export default function StrategyList({
                 else setPendingDisable(v);
               }}
             />,
-            <div key="st" className={`flex items-center gap-2 min-w-0 ${dimCls}`}>
+            <div key="st" className="flex items-center gap-2 min-w-0">
               <span className="shrink-0">
                 <Badge tone={pm.tone}>{pm.label}</Badge>
               </span>
@@ -164,41 +167,59 @@ export default function StrategyList({
                 </Tooltip>
               )}
             </div>,
-            <div key="legs" className={`space-y-1 min-w-0 ${dimCls}`}>
-              {legRow("A", v.legA, names, accounts)}
-              {legRow("B", v.legB, names, accounts)}
+            <div key="legs" className="space-y-1 min-w-0">
+              {legRow("A", v.legA, names, accounts, dim)}
+              {legRow("B", v.legB, names, accounts, dim)}
             </div>,
-            <div key="param" className={`space-y-1 min-w-0 ${dimCls}`}>
+            <div key="param" className="space-y-1 min-w-0">
               <div className="flex items-center gap-1.5 whitespace-nowrap min-w-0">
-                <span className="text-[13px] font-semibold text-ds-text-1">
+                <span
+                  className={`text-[13px] font-semibold ${
+                    dim ? "text-ds-text-2" : "text-ds-text-1"
+                  }`}
+                >
                   {kindName(v.kind)}
                 </span>
-                <Badge tone={isAuto ? "info" : "neutral"}>{isAuto ? "自动" : "手动"}</Badge>
+                <Badge variant="tag" tone={isAuto ? "info" : "neutral"}>
+                  {isAuto ? "自动" : "手动"}
+                </Badge>
                 <span
                   className={
                     isLockedSymbol
-                      ? "num text-xs font-semibold text-ds-accent truncate"
-                      : "text-xs font-medium text-ds-text-2 truncate"
+                      ? `num text-xs font-semibold truncate ${
+                          dim ? "text-ds-text-2" : "text-ds-accent"
+                        }`
+                      : `text-xs font-medium truncate ${dim ? "text-ds-text-3" : "text-ds-text-2"}`
                   }
                 >
                   {symbolLabel}
                 </span>
-                {v.recordOnly && <Badge tone="warn">演练</Badge>}
+                {v.recordOnly && (
+                  <Badge variant="tag" tone="warn">
+                    演练
+                  </Badge>
+                )}
               </div>
               <Tooltip content={fullParamText}>
-                <div className="truncate text-xs text-ds-text-2 num">
-                  <span className="font-medium text-ds-text-1">${v.params.marginPerLegUsd}</span>
+                <div className={`truncate text-xs num ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
+                  <span className={`font-medium ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
+                    ${v.params.marginPerLegUsd}
+                  </span>
                   <span className="mx-1 text-ds-text-3">·</span>
-                  <span className={isAuto ? "" : "font-medium text-ds-text-1"}>{levText}</span>
+                  <span className={isAuto || dim ? "" : "font-medium text-ds-text-1"}>
+                    {levText}
+                  </span>
                   <span className="mx-1 text-ds-text-3">·</span>
                   <span>{ruleText}</span>
                 </div>
               </Tooltip>
             </div>,
-            <div key="exec" className={`space-y-0.5 min-w-0 ${dimCls}`}>
+            <div key="exec" className="space-y-0.5 min-w-0">
               <div
                 className={`num text-[13px] ${
-                  v.ordersPlaced > 0 ? "font-semibold text-ds-text-1" : "text-ds-text-3"
+                  v.ordersPlaced > 0
+                    ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`
+                    : "text-ds-text-3"
                 }`}
               >
                 {v.ordersPlaced}
@@ -221,12 +242,7 @@ export default function StrategyList({
               <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
                 编辑
               </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-ds-down/80 hover:text-ds-down hover:bg-ds-down/10"
-                onClick={() => setPendingDelete(v)}
-              >
+              <Button size="sm" variant="ghost-danger" onClick={() => setPendingDelete(v)}>
                 删除
               </Button>
             </span>,

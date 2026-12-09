@@ -24,6 +24,7 @@ import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
+const RECENT_KEY = "desss:data-recent-searches";
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -281,6 +282,15 @@ export default function DataPage() {
 
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
+  const [recentQueries, setRecentQueries] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
   const lockedWithoutPricesRef = useRef(false);
 
   const {
@@ -376,19 +386,42 @@ export default function DataPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [register, unregister, refreshing, onRefresh, clearSearch]);
 
+  const recordRecent = useCallback((raw: string) => {
+    const q = raw.trim().toUpperCase();
+    if (!q) return;
+    setRecentQueries((prev) => {
+      const next = [q, ...prev.filter((x) => x.toUpperCase() !== q)].slice(0, 6);
+      try {
+        localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const submitSearch = useCallback(
+    (override?: string) => {
+      const target = (override ?? query).trim();
+      if (!target) return;
+      recordRecent(target);
+      searchNow(override);
+    },
+    [query, recordRecent, searchNow],
+  );
+
   const headers: React.ReactNode[] = [
     "交易所",
     "标的",
-    <Button
+    <button
       key="price-sort"
-      variant="ghost"
-      size="sm"
+      type="button"
       onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
-      className="!px-1 !py-0 inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
+      className="inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1 transition-colors ds-focus-ring rounded-ds-xs"
     >
       <span>标记价</span>
       <Icon name={priceSort === "desc" ? "arrow-down" : "arrow-up"} size={12} />
-    </Button>,
+    </button>,
     "买/卖",
     "资金费 / 年化",
     "杠杆",
@@ -396,7 +429,7 @@ export default function DataPage() {
 
   return (
     <div>
-      <div className="flex items-center gap-2 mb-3">
+      <div className="flex items-center gap-2 mb-2">
         <div className="flex-1 min-w-0">
           <Input
             value={query}
@@ -404,14 +437,14 @@ export default function DataPage() {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                if (query.trim()) searchNow();
+                if (query.trim()) submitSearch();
                 else clearSearch();
               }
             }}
             placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称"
           />
         </div>
-        <Button onClick={searchNow} disabled={!query.trim()} className="shrink-0">
+        <Button onClick={() => submitSearch()} disabled={!query.trim()} className="shrink-0">
           搜索
         </Button>
         <div className="w-48 shrink-0">
@@ -423,6 +456,21 @@ export default function DataPage() {
           />
         </div>
       </div>
+      {recentQueries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 mb-3">
+          <span className="text-[11px] text-ds-text-3">最近：</span>
+          {recentQueries.map((item) => (
+            <button
+              key={item}
+              type="button"
+              onClick={() => submitSearch(item)}
+              className="h-5 px-2 rounded-ds-xs border border-ds-line bg-ds-panel text-[11px] text-ds-text-2 hover:text-ds-text-1 hover:border-ds-control-line hover:bg-ds-hover transition-colors ds-focus-ring"
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+      )}
 
       {!searched && !searching ? (
         <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>

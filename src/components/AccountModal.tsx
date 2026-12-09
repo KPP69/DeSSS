@@ -207,12 +207,13 @@ export default function AccountModal({ open, editing, onClose }: Props) {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className={labelCls}>Maker 费率（M，%）</label>
+              <label className={labelCls}>Maker 费率（M）</label>
               <Input
                 type="number"
                 step="any"
                 min="0"
                 max="10"
+                suffix="%"
                 value={makerFeePct}
                 onChange={(e) => setMakerFeePct(e.target.value)}
                 placeholder="0"
@@ -220,12 +221,13 @@ export default function AccountModal({ open, editing, onClose }: Props) {
               />
             </div>
             <div>
-              <label className={labelCls}>Taker 费率（T，%）</label>
+              <label className={labelCls}>Taker 费率（T）</label>
               <Input
                 type="number"
                 step="any"
                 min="0"
                 max="10"
+                suffix="%"
                 value={takerFeePct}
                 onChange={(e) => setTakerFeePct(e.target.value)}
                 placeholder="0"
@@ -239,7 +241,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
             例如 0.025% = 2.5 bps，所有策略自动读取
           </p>
           {isEdit && (
-            <div className="pt-3 border-t border-ds-line text-xs text-ds-text-3 space-y-2">
+            <div className="rounded-ds-sm bg-ds-bg-2 border border-ds-line p-3 text-xs text-ds-text-3 space-y-2">
               <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 items-start">
                 <div className="min-w-0">
                   <dt className="text-ds-text-3">标识</dt>

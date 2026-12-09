@@ -13,6 +13,9 @@ import {
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
 
+const GROUP_HEADER_CLS =
+  "text-[11px] font-medium text-ds-text-3 pb-1 mb-2 border-b border-ds-line/60";
+
 /**
  * Independent 2-column editor for Strategy 2 (`spread_instant` — instant arbitrage).
  * Strictly isolated from `SpreadStrategyEditor`.
@@ -260,6 +263,7 @@ export default function InstantStrategyEditor({
             availB={availB}
             maxLevA={selectedRank?.maxLeverageA}
             maxLevB={selectedRank?.maxLeverageB}
+            marginPerLegUsd={Number(draft.params.marginPerLegUsd) || null}
           />
 
           <div className="grid grid-cols-2 gap-x-3 gap-y-2">
@@ -315,95 +319,104 @@ export default function InstantStrategyEditor({
           </div>
         </div>
 
-        {/* Right column: 2-col grid */}
-        <div className="space-y-2.5">
+        {/* Right column: 2 lightweight parameter groups */}
+        <div className="space-y-3">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-semibold text-ds-text-1">参数</div>
           </div>
 
-          <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-            <EditorField
-              label="进场门槛"
-              unit="bps"
-              hint="扣除双边手续费后触发开仓的最小净价差"
-              value={draft.instantParams.enterBps}
-              onChange={(v) => setInstantParam("enterBps", v)}
-              placeholder="默认 10"
-              error={fieldErrors.enterBps}
-            />
-            <EditorField
-              label="成交超时"
-              unit="ms"
-              hint="A 腿挂单超过此时长未成交自动撤单放弃"
-              value={draft.instantParams.fillTimeoutMs}
-              onChange={(v) => setInstantParam("fillTimeoutMs", v)}
-              placeholder="默认 1500"
-              error={fieldErrors.fillTimeoutMs}
-            />
-            <EditorField
-              label="滑点保护"
-              unit="bps"
-              hint="B 腿市价对冲允许的最大保护滑点"
-              value={draft.instantParams.slippageBps}
-              onChange={(v) => setInstantParam("slippageBps", v)}
-              placeholder="默认 50"
-              error={fieldErrors.slippageBps}
-            />
-            <EditorField
-              label="补平滑点"
-              unit="bps"
-              hint="发生单腿敞口时补平下单的起始保护滑点"
-              value={draft.instantParams.hedgeSlippageBps ?? ""}
-              onChange={(v) => setInstantParam("hedgeSlippageBps", v)}
-              placeholder="默认 20"
-              error={fieldErrors.hedgeSlippageBps}
-            />
-            <EditorField
-              label="做多阈值"
-              unit="bps"
-              hint="买 A 卖 B 独立进场净价差，0 沿用进场门槛"
-              value={draft.instantParams.longThresholdBps ?? ""}
-              onChange={(v) => setInstantParam("longThresholdBps", v)}
-              placeholder="默认 0"
-              error={fieldErrors.longThresholdBps}
-            />
-            <EditorField
-              label="做空阈值"
-              unit="bps"
-              hint="卖 A 买 B 独立进场净价差，0 沿用进场门槛"
-              value={draft.instantParams.shortThresholdBps ?? ""}
-              onChange={(v) => setInstantParam("shortThresholdBps", v)}
-              placeholder="默认 0"
-              error={fieldErrors.shortThresholdBps}
-            />
-            <EditorField
-              label="配对"
-              unit="对"
-              hint="允许同时持有的最大对冲仓位组数"
-              value={draft.params.pairs}
-              onChange={(v) => setParam("pairs", v)}
-              placeholder="默认 1"
-              error={fieldErrors.pairs}
-            />
-            <EditorField
-              label="连续失败停用"
-              unit="次"
-              hint="连续下单失败达此次数后自动停用，0 为关闭"
-              value={draft.params.maxConsecutiveFailures ?? ""}
-              onChange={(v) => setParam("maxConsecutiveFailures", v)}
-              placeholder="默认 3"
-              error={fieldErrors.maxConsecutiveFailures}
-              integerOnly
-            />
-            <EditorField
-              label="冷却时间"
-              unit="秒"
-              hint="每轮平仓后暂停开仓的冷却秒数，0 关闭"
-              value={draft.instantParams.cooldownSec ?? ""}
-              onChange={(v) => setInstantParam("cooldownSec", v)}
-              placeholder="默认 0"
-              error={fieldErrors.cooldownSec}
-            />
+          <div>
+            <div className={GROUP_HEADER_CLS}>触发与超时</div>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+              <EditorField
+                label="进场门槛"
+                unit="bps"
+                hint="扣除双边手续费后触发开仓的最小净价差"
+                value={draft.instantParams.enterBps}
+                onChange={(v) => setInstantParam("enterBps", v)}
+                placeholder="默认 10"
+                error={fieldErrors.enterBps}
+              />
+              <EditorField
+                label="成交超时"
+                unit="ms"
+                hint="A 腿挂单超过此时长未成交自动撤单放弃"
+                value={draft.instantParams.fillTimeoutMs}
+                onChange={(v) => setInstantParam("fillTimeoutMs", v)}
+                placeholder="默认 1500"
+                error={fieldErrors.fillTimeoutMs}
+              />
+              <EditorField
+                label="做多阈值"
+                unit="bps"
+                hint="买 A 卖 B 独立进场净价差，0 沿用进场门槛"
+                value={draft.instantParams.longThresholdBps ?? ""}
+                onChange={(v) => setInstantParam("longThresholdBps", v)}
+                placeholder="默认 0"
+                error={fieldErrors.longThresholdBps}
+              />
+              <EditorField
+                label="做空阈值"
+                unit="bps"
+                hint="卖 A 买 B 独立进场净价差，0 沿用进场门槛"
+                value={draft.instantParams.shortThresholdBps ?? ""}
+                onChange={(v) => setInstantParam("shortThresholdBps", v)}
+                placeholder="默认 0"
+                error={fieldErrors.shortThresholdBps}
+              />
+              <EditorField
+                label="配对"
+                unit="对"
+                hint="允许同时持有的最大对冲仓位组数"
+                value={draft.params.pairs}
+                onChange={(v) => setParam("pairs", v)}
+                placeholder="默认 1"
+                error={fieldErrors.pairs}
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className={GROUP_HEADER_CLS}>滑点与风控</div>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+              <EditorField
+                label="滑点保护"
+                unit="bps"
+                hint="B 腿市价对冲允许的最大保护滑点"
+                value={draft.instantParams.slippageBps}
+                onChange={(v) => setInstantParam("slippageBps", v)}
+                placeholder="默认 50"
+                error={fieldErrors.slippageBps}
+              />
+              <EditorField
+                label="补平滑点"
+                unit="bps"
+                hint="发生单腿敞口时补平下单的起始保护滑点"
+                value={draft.instantParams.hedgeSlippageBps ?? ""}
+                onChange={(v) => setInstantParam("hedgeSlippageBps", v)}
+                placeholder="默认 20"
+                error={fieldErrors.hedgeSlippageBps}
+              />
+              <EditorField
+                label="冷却时间"
+                unit="秒"
+                hint="每轮平仓后暂停开仓的冷却秒数，0 关闭"
+                value={draft.instantParams.cooldownSec ?? ""}
+                onChange={(v) => setInstantParam("cooldownSec", v)}
+                placeholder="默认 0"
+                error={fieldErrors.cooldownSec}
+              />
+              <EditorField
+                label="连续失败停用"
+                unit="次"
+                hint="连续下单失败达此次数后自动停用，0 为关闭"
+                value={draft.params.maxConsecutiveFailures ?? ""}
+                onChange={(v) => setParam("maxConsecutiveFailures", v)}
+                placeholder="默认 3"
+                error={fieldErrors.maxConsecutiveFailures}
+                integerOnly
+              />
+            </div>
           </div>
 
           <div className="border-t border-ds-line pt-2.5 grid grid-cols-2 gap-3">
@@ -438,7 +451,7 @@ export default function InstantStrategyEditor({
         </div>
       </div>
 
-      <div className="mt-3 pt-3 border-t border-ds-line flex items-center justify-end gap-2">
+      <div className="sticky bottom-0 z-ds-sticky -mx-4 -mb-4 mt-3 px-4 py-3 bg-ds-panel/95 backdrop-blur-sm border-t border-ds-line rounded-b-ds-md flex items-center justify-end gap-2">
         <Button variant="secondary" onClick={onCancel} disabled={saving}>
           取消
         </Button>

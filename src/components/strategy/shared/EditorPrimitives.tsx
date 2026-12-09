@@ -103,7 +103,7 @@ export function ReadonlyBadgeField({
 }
 
 /**
- * Permanent 2-row account summary box (100% left-aligned across all 5 columns).
+ * Permanent 2-row account summary box (text left-aligned, numeric columns right-aligned).
  */
 export function AccountMiniSummary({
   exAName,
@@ -117,6 +117,7 @@ export function AccountMiniSummary({
   availB,
   maxLevA,
   maxLevB,
+  marginPerLegUsd,
 }: {
   exAName: string;
   exBName: string;
@@ -129,9 +130,15 @@ export function AccountMiniSummary({
   availB: number | null | undefined;
   maxLevA: number | null | undefined;
   maxLevB: number | null | undefined;
+  marginPerLegUsd?: number | null;
 }) {
+  const lowA =
+    availA != null && marginPerLegUsd != null && marginPerLegUsd > 0 && availA < marginPerLegUsd;
+  const lowB =
+    availB != null && marginPerLegUsd != null && marginPerLegUsd > 0 && availB < marginPerLegUsd;
+
   return (
-    <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-1.5 text-xs text-left">
+    <div className="rounded-ds-sm border-y border-ds-line bg-ds-bg-2 px-3 py-1.5 text-xs">
       <div className="grid grid-cols-5 gap-2 text-ds-text-3 pb-1 border-b border-ds-line/70">
         <span className="text-left">交易所</span>
         <span className="text-left">账户</span>
@@ -150,7 +157,12 @@ export function AccountMiniSummary({
         >
           {feeA}%
         </span>
-        <span className="num text-left">{availA != null ? fmtUsd(availA) : "—"}</span>
+        <span
+          className={`num text-left ${lowA ? "text-ds-warn font-medium" : ""}`}
+          title={lowA ? "可用资金低于每腿保证金" : undefined}
+        >
+          {availA != null ? fmtUsd(availA) : "—"}
+        </span>
         <span className="num text-left">{maxLevA != null ? `${maxLevA}x` : "—"}</span>
       </div>
       <div className="grid grid-cols-5 gap-2 pt-1 text-ds-text-1 items-center">
@@ -159,7 +171,12 @@ export function AccountMiniSummary({
         <span className="num text-left text-ds-text-2" title="B 腿（Taker）自动取自账户设置">
           {feeB}%
         </span>
-        <span className="num text-left">{availB != null ? fmtUsd(availB) : "—"}</span>
+        <span
+          className={`num text-left ${lowB ? "text-ds-warn font-medium" : ""}`}
+          title={lowB ? "可用资金低于每腿保证金" : undefined}
+        >
+          {availB != null ? fmtUsd(availB) : "—"}
+        </span>
         <span className="num text-left">{maxLevB != null ? `${maxLevB}x` : "—"}</span>
       </div>
     </div>

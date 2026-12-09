@@ -78,7 +78,7 @@ export default function StrategyRecordsSection({
             <span className="block text-xs">{fmtPct(r.returnPct, 2, true)}</span>
           </span>,
           <span key="res" className="whitespace-nowrap">
-            <Badge tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}>
+            <Badge variant="tag" tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}>
               {REASON_LABEL[r.closeReason] ?? r.closeReason}
             </Badge>
           </span>,

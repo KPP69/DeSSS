@@ -83,17 +83,17 @@ export default function OrdersSection({
                 />,
                 <SymbolLabel key="s" symbol={o.symbol} exchangeId={o.exchangeId} />,
                 <span key="d" className="whitespace-nowrap">
-                  <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
+                  <Badge variant="tag" tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
                 </span>,
                 <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
-                <span key="p" className="num whitespace-nowrap pr-2">{fmtPrice(o.price)}</span>,
+                <span key="p" className="num whitespace-nowrap">{fmtPrice(o.price)}</span>,
                 <span key="st" className="whitespace-nowrap">
                   <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
                 </span>,
                 <span key="o" className="block truncate">{originLabel(o.origin)}</span>,
                 <span key="c" className="whitespace-nowrap">
                   <Button
-                    variant="ghost"
+                    variant="ghost-danger"
                     size="sm"
                     disabled={cancelingId === (o.orderId || o.clientOrderId)}
                     onClick={() => setPendingCancel(o)}

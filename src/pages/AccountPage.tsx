@@ -39,7 +39,7 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
 };
 
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS = ["8%", "20%", "18%", "15%", "15%", "24%"];
+const COL_WIDTHS = ["16%", "18%", "18%", "14%", "14%", "20%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -260,7 +260,17 @@ export default function AccountPage() {
                       <Badge tone="neutral">{isSyncable ? "未连接" : "暂不支持"}</Badge>
                     )}
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
-                      <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
+                      <span
+                        className={`text-xs num ${
+                          lv.latencyMs > 400
+                            ? "text-ds-down"
+                            : lv.latencyMs >= 150
+                              ? "text-ds-warn"
+                              : "text-ds-text-3"
+                        }`}
+                      >
+                        {lv.latencyMs}ms
+                      </span>
                     )}
                   </div>
                 </td>
@@ -309,7 +319,7 @@ export default function AccountPage() {
                       编辑
                     </Button>
                     <Button
-                      variant="danger"
+                      variant="ghost-danger"
                       size="sm"
                       disabled={Boolean(rowBusy)}
                       onClick={() => setPendingDelete(a)}

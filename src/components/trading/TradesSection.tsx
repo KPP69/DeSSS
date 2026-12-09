@@ -57,11 +57,11 @@ export default function TradesSection({
           />,
           <SymbolLabel key="s" symbol={f.symbol} exchangeId={f.exchangeId} />,
           <span key="d" className="whitespace-nowrap">
-            <Badge tone={f.side === "buy" ? "up" : "down"}>{f.side === "buy" ? "买" : "卖"}</Badge>
+            <Badge variant="tag" tone={f.side === "buy" ? "up" : "down"}>{f.side === "buy" ? "买" : "卖"}</Badge>
           </span>,
           <span key="q" className="num whitespace-nowrap">{fmtQty(f.quantity)}</span>,
           <span key="p" className="num whitespace-nowrap">{fmtPrice(f.price)}</span>,
-          <span key="f" className="num whitespace-nowrap pr-2">
+          <span key="f" className="num whitespace-nowrap">
             {f.fee != null ? `${fmtQty(f.fee)} ${f.feeCurrency ?? ""}` : "—"}
           </span>,
           <span key="o" className="block truncate">{origin != null ? originLabel(origin) : "—"}</span>,

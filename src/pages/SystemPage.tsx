@@ -88,13 +88,21 @@ export default function SystemPage() {
             </Button>
           </div>
         ) : proxy.data ? (
-          <div className="text-xs text-ds-text-3 mt-2">
-            当前生效：
-            {proxy.data.effective ? (
-              <span className="num">{proxy.data.effective}</span>
-            ) : (
-              "未使用代理（直连）"
-            )}
+          <div className="text-xs text-ds-text-3 mt-2 flex items-center gap-1.5">
+            <span
+              className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${
+                proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"
+              }`}
+              aria-hidden="true"
+            />
+            <span>
+              当前生效：
+              {proxy.data.effective ? (
+                <span className="num text-ds-text-2">{proxy.data.effective}</span>
+              ) : (
+                "未使用代理（直连）"
+              )}
+            </span>
           </div>
         ) : null}
       </div>
@@ -119,24 +127,35 @@ export default function SystemPage() {
           </div>
         ) : catalog.data ? (
           <>
-            <div className="text-[13px] text-ds-text-2 leading-relaxed space-y-1">
-              {catalog.data.venues.map((v) => (
-                <div key={v.exchangeId} className="flex justify-between gap-2">
-                  <span>{venueName(v.exchangeId)}</span>
-                  <span>
-                    <span className="num">{v.rows}</span> 个标的 ·{" "}
-                    {v.error ? (
-                      "刷新失败"
-                    ) : v.updatedAt == null ? (
-                      "未就绪"
-                    ) : (
-                      <>
-                        更新于 <span className="num">{fmtTime(v.updatedAt)}</span>
-                      </>
-                    )}
-                  </span>
-                </div>
-              ))}
+            <div className="text-[13px] text-ds-text-2 leading-relaxed space-y-1.5">
+              {catalog.data.venues.map((v) => {
+                const dotCls = v.error
+                  ? "bg-ds-down"
+                  : v.updatedAt == null
+                    ? "bg-ds-warn"
+                    : "bg-ds-up";
+                return (
+                  <div key={v.exchangeId} className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <span
+                        className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${dotCls}`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{venueName(v.exchangeId)}</span>
+                    </span>
+                    <span className="num whitespace-nowrap text-xs text-ds-text-3">
+                      <span className="font-medium text-ds-text-1">{v.rows}</span> 个标的 ·{" "}
+                      {v.error ? (
+                        <span className="text-ds-down">刷新失败</span>
+                      ) : v.updatedAt == null ? (
+                        <span className="text-ds-warn">未就绪</span>
+                      ) : (
+                        <>更新于 {fmtTime(v.updatedAt)}</>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
             <div className="text-xs text-ds-text-3 mt-3 break-all">
               数据目录：<span className="num">{catalog.data.dataDir}</span>
