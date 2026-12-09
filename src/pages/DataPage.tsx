@@ -112,8 +112,8 @@ const MarketBookCells = React.memo(function MarketBookCells({
           <SplitPair
             left={fmtPrice(bidPx, tickSize)}
             right={fmtPrice(askPx, tickSize)}
-            leftClassName="text-ds-up"
-            rightClassName="text-ds-down"
+            leftClassName="text-ds-up font-medium"
+            rightClassName="text-ds-down font-medium"
           />
         ) : (
           <SplitPair
@@ -458,13 +458,13 @@ export default function DataPage() {
       </div>
       {recentQueries.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 mb-3">
-          <span className="text-[11px] text-ds-text-3">最近：</span>
+          <span className="text-xs text-ds-text-3">最近：</span>
           {recentQueries.map((item) => (
             <button
               key={item}
               type="button"
               onClick={() => submitSearch(item)}
-              className="h-5 px-2 rounded-ds-xs border border-ds-line bg-ds-panel text-[11px] text-ds-text-2 hover:text-ds-text-1 hover:border-ds-control-line hover:bg-ds-hover transition-colors ds-focus-ring"
+              className="h-5 px-2 rounded-ds-xs border border-ds-line bg-ds-panel text-xs text-ds-text-2 hover:text-ds-text-1 hover:border-ds-control-line hover:bg-ds-hover transition-colors ds-focus-ring"
             >
               {item}
             </button>

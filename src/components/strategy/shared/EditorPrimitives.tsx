@@ -55,7 +55,7 @@ export function EditorField({
           {label}
           {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
         </label>
-        <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
+        <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
       </div>
       <Input
         type={integerOnly ? "text" : "number"}
@@ -91,7 +91,7 @@ export function ReadonlyBadgeField({
           {label}
           {unit ? <span className="text-ds-text-3 font-normal ml-1">({unit})</span> : null}
         </label>
-        <p className="text-[11px] leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
+        <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1 line-clamp-2">{hint}</p>
       </div>
       <div className="flex items-center h-8">
         <Badge tone={tone} size="md">

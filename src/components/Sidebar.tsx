@@ -108,7 +108,7 @@ export default function Sidebar() {
         } text-xs text-ds-text-3`}
       >
         {!collapsed && (
-          <div className="min-w-0 truncate text-[11px] text-ds-text-3">
+          <div className="min-w-0 truncate text-xs text-ds-text-3">
             {appInfo ? `v${appInfo.version}` : "DeSSS"}
           </div>
         )}
@@ -118,7 +118,7 @@ export default function Sidebar() {
             onClick={() => setTheme(nextTheme)}
             title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
             aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
-            className="h-6 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-[11px] text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center gap-1"
+            className="h-6 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center gap-1"
           >
             <span>{collapsed ? (theme === "dark" ? "暗" : "暖") : theme === "dark" ? "深色" : "暖纸"}</span>
           </button>

@@ -239,15 +239,15 @@ export default function PositionsSection({
                               {p.side === "long" ? "多" : "空"}
                             </Badge>
                           </td>
-                          <td className="num px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
+                          <td className="num font-medium px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
                             {fmtQty(Math.abs(p.qty))}
                           </td>
                           <td className="num px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
-                            <span className="text-ds-text-1">{fmtPrice(p.entryPrice)}</span>
+                            <span className="text-ds-text-1 font-medium">{fmtPrice(p.entryPrice)}</span>
                             <span className="text-ds-text-3 mx-1">→</span>
                             <span className="text-ds-text-2">{fmtPrice(p.markPrice)}</span>
                           </td>
-                          <td className={`num px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
+                          <td className={`num font-medium px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
                             {pnlFmt.text}
                           </td>
                           <td className="px-2.5 py-1.5" />
@@ -294,7 +294,7 @@ export default function PositionsSection({
                           </Badge>
                           {hasProt && (
                             <span
-                              className="text-[11px] text-ds-text-2 hover:text-ds-text-1 cursor-pointer"
+                              className="text-xs text-ds-text-2 hover:text-ds-text-1 cursor-pointer"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (act) onProtect(p);
@@ -311,7 +311,7 @@ export default function PositionsSection({
                           )}
                         </span>
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+                      <td className={`${tdClsCompactLeft} num font-medium whitespace-nowrap`}>
                         {fmtQty(Math.abs(p.qty))}
                       </td>
                       <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
@@ -319,11 +319,11 @@ export default function PositionsSection({
                           left={fmtPrice(p.entryPrice)}
                           right={fmtPrice(p.markPrice)}
                           separator="→"
-                          leftClassName="text-ds-text-1"
+                          leftClassName="text-ds-text-1 font-medium"
                           rightClassName="text-ds-text-2"
                         />
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap ${pnlFmt.cls}`}>
+                      <td className={`${tdClsCompactLeft} num font-medium whitespace-nowrap ${pnlFmt.cls}`}>
                         {pnlFmt.text}
                       </td>
                       <td
@@ -400,7 +400,7 @@ export default function PositionsSection({
                                         key={oid}
                                         className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1"
                                       >
-                                        <td className="py-1.5 pr-3 num whitespace-nowrap">{oid}</td>
+                                        <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">{oid}</td>
                                         <td className="py-1.5 pr-3 whitespace-nowrap">
                                           <Badge variant="tag" tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
                                             {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}

@@ -29,7 +29,7 @@ export default function Badge({
   return (
     <span
       className={`inline-flex items-center gap-1 ${shape} border leading-none ${
-        size === "md" ? "h-6 px-2 text-xs" : "h-5 px-1.5 text-[11px]"
+        size === "md" ? "h-6 px-2 text-xs" : "h-5 px-1.5 text-xs"
       } ${t.cls}`}
     >
       {variant === "status" && (

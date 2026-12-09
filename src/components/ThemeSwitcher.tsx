@@ -25,7 +25,7 @@ const OPTIONS: {
       panel2: "#181F26",
       line: "#222B35",
       accent: "#2EC4B6",
-      text: "#EDF2F7",
+      text: "#C6CFD9",
       muted: "#7E8D9D",
     },
   },
@@ -120,7 +120,7 @@ export default function ThemeSwitcher() {
                 >
                   {o.label}
                 </div>
-                <div className="text-[11px] text-ds-text-3 truncate">{o.subtitle}</div>
+                <div className="text-xs text-ds-text-3 truncate">{o.subtitle}</div>
               </div>
               {active && <span className="h-2 w-2 rounded-full bg-ds-accent shrink-0" />}
             </div>

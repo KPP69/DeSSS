@@ -45,7 +45,7 @@ export default {
         },
       },
       fontFamily: {
-        sans: ['"Segoe UI"', '"PingFang SC"', '"Microsoft YaHei"', "system-ui", "-apple-system", "sans-serif"],
+        sans: ["-apple-system", "BlinkMacSystemFont", '"Segoe UI"', '"PingFang SC"', '"Microsoft YaHei UI"', '"Microsoft YaHei"', "system-ui", "sans-serif"],
         mono: ['"Cascadia Mono"', "Consolas", '"SF Mono"', "Menlo", "monospace"],
       },
       borderRadius: {

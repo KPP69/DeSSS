@@ -98,7 +98,7 @@ export default function SystemPage() {
             <span>
               当前生效：
               {proxy.data.effective ? (
-                <span className="num text-ds-text-2">{proxy.data.effective}</span>
+                <span className="font-mono num text-ds-text-2">{proxy.data.effective}</span>
               ) : (
                 "未使用代理（直连）"
               )}
@@ -158,7 +158,7 @@ export default function SystemPage() {
               })}
             </div>
             <div className="text-xs text-ds-text-3 mt-3 break-all">
-              数据目录：<span className="num">{catalog.data.dataDir}</span>
+              数据目录：<span className="font-mono num">{catalog.data.dataDir}</span>
             </div>
             <Button
               variant="secondary"
@@ -185,7 +185,7 @@ export default function SystemPage() {
               {appInfo.portable ? " · Portable" : ""}
             </div>
             <div className="text-xs text-ds-text-3 break-all">
-              数据库：<span className="num">{appInfo.dbPath}</span>
+              数据库：<span className="font-mono num">{appInfo.dbPath}</span>
             </div>
           </div>
         )}
@@ -201,7 +201,7 @@ export default function SystemPage() {
         ) : catalog.data ? (
           <>
             <div className="text-xs text-ds-text-3 break-all">
-              日志目录：<span className="num">{catalog.data.logDir}</span>
+              日志目录：<span className="font-mono num">{catalog.data.logDir}</span>
             </div>
             <Button
               variant="secondary"

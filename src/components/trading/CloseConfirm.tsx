@@ -110,7 +110,7 @@ export default function CloseConfirm({
                       setQtyInput(String(v));
                       setQtyError(undefined);
                     }}
-                    className="h-6 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-[11px] num text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring disabled:opacity-50"
+                    className="h-6 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs num text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring disabled:opacity-50"
                   >
                     {pct * 100}%
                   </button>

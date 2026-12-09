@@ -158,7 +158,7 @@ export default function StrategyList({
               {pm.sub && (
                 <Tooltip content={pm.sub}>
                   <span
-                    className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-[11px] ${
+                    className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-xs ${
                       pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
                     }`}
                   >
@@ -224,7 +224,7 @@ export default function StrategyList({
               >
                 {v.ordersPlaced}
               </div>
-              <div className="num text-[11px] text-ds-text-3 whitespace-nowrap">
+              <div className="num text-xs text-ds-text-3 whitespace-nowrap">
                 {fmtClock(v.lastEvalMs)}
               </div>
             </div>,

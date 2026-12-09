@@ -43,7 +43,7 @@ export default function Input({
           {...rest}
         />
         {suffix && (
-          <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-[11px] font-medium text-ds-text-3 select-none">
+          <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-xs font-medium text-ds-text-3 select-none">
             {suffix}
           </span>
         )}

@@ -19,28 +19,28 @@ function fmtSigned(v: number): string {
 function StatusTag({ row }: { row: AutoPoolEntry }) {
   if (row.isWarmup) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] text-ds-text-3 border border-ds-line">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3 border border-ds-line">
         预热 {row.minutes}/30m
       </span>
     );
   }
   if (row.isTopHit) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
         首选命中
       </span>
     );
   }
   if (row.qualified) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong">
         合格
       </span>
     );
   }
   const label = !row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足";
   return (
-    <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-[11px] text-ds-text-3">
+    <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3">
       {label}
     </span>
   );
@@ -80,18 +80,18 @@ function TierMatrix({
             }`}
           >
             <div
-              className={`num text-[11px] font-semibold ${
+              className={`num text-xs font-semibold ${
                 isGate ? "text-ds-accent" : "text-ds-text-2"
               }`}
             >
               {t.bandwidth.toFixed(1)}
             </div>
-            <div className="num text-[11px] mt-1 font-medium text-ds-down">
-              {idx === 0 ? <span className="text-[10px] mr-0.5">卖</span> : null}
+            <div className="num text-xs mt-1 font-medium text-ds-down">
+              {idx === 0 ? <span className="text-xs mr-0.5">卖</span> : null}
               {s}
             </div>
-            <div className="num text-[11px] font-medium text-ds-up">
-              {idx === 0 ? <span className="text-[10px] mr-0.5">买</span> : null}
+            <div className="num text-xs font-medium text-ds-up">
+              {idx === 0 ? <span className="text-xs mr-0.5">买</span> : null}
               {b}
             </div>
             <div className="mt-1.5 space-y-0.5">
@@ -212,7 +212,7 @@ function AutoPoolView({
                   综合 {topHit.totalScore.toFixed(1)} 分
                 </span>
               </div>
-              <div className="num text-[11px] mt-0.5 truncate text-ds-text-2">
+              <div className="num text-xs mt-0.5 truncate text-ds-text-2">
                 回填：中线 {fmtSigned(topHit.midlineBps)} / 上轨 {topHit.upperBps.toFixed(1)} / 下轨{" "}
                 {topHit.lowerBps.toFixed(1)} bps
               </div>
@@ -220,7 +220,7 @@ function AutoPoolView({
           ) : (
             <>
               <div className="mt-1 text-sm font-semibold text-ds-text-2">暂无命中标的</div>
-              <div className="text-[11px] mt-0.5 text-ds-text-3">
+              <div className="text-xs mt-0.5 text-ds-text-3">
                 可继续录制或在策略参数中调整门槛
               </div>
             </>
@@ -232,7 +232,7 @@ function AutoPoolView({
           <div className="mt-1 text-xs font-medium text-ds-text-1">
             空间 50% + 频次 50%（池内百分位）
           </div>
-          <div className="text-[11px] mt-0.5 text-ds-text-3">
+          <div className="text-xs mt-0.5 text-ds-text-3">
             先全池排序，再按参数门槛从上往下匹配
           </div>
         </div>
@@ -390,7 +390,7 @@ function AutoPoolView({
                         <tr>
                           <td colSpan={10} className="p-0">
                             <div className="px-3.5 py-2.5 space-y-2 bg-ds-bg-2 border-t border-ds-line">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                 <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-ds-text-3">
                                   <span>各档日触发（分/天）</span>
                                   <span className="inline-flex items-center gap-1 text-ds-text-2">
@@ -448,7 +448,7 @@ function AutoPoolView({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ds-text-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ds-text-3">
         <span>点击任意已录行展开 1.0 ~ 20.0 bps 双向日触发档位矩阵（卖红买绿）。</span>
         <span>上/下轨门槛读取自策略参数配置</span>
       </div>
@@ -525,11 +525,11 @@ function ManualSingleView({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-3">
             <span className="font-semibold text-ds-text-1">1.0 ~ 20.0 bps 每日触发（分/天）</span>
-            <span className="inline-flex items-center gap-1 text-[11px] text-ds-text-2">
+            <span className="inline-flex items-center gap-1 text-xs text-ds-text-2">
               <span className="w-2 h-2 rounded-full bg-ds-down inline-block" />
               卖 A
             </span>
-            <span className="inline-flex items-center gap-1 text-[11px] text-ds-text-2">
+            <span className="inline-flex items-center gap-1 text-xs text-ds-text-2">
               <span className="w-2 h-2 rounded-full bg-ds-up inline-block" />
               买 A
             </span>

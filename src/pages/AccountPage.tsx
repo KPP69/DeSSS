@@ -246,7 +246,7 @@ export default function AccountPage() {
                 </td>
                 <td className={`${tdClsCompactLeft} leading-tight`}>
                   <span className="block">{venueName(a.exchangeId)}</span>
-                  <span className="block text-[11px] text-ds-text-3 num mt-0.5">
+                  <span className="block text-xs text-ds-text-3 font-mono num mt-0.5">
                     M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
                   </span>
                 </td>
