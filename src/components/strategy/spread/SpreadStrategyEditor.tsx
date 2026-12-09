@@ -134,8 +134,8 @@ export default function SpreadStrategyEditor({
   };
 
   return (
-    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-3 border-b border-ds-line">
+    <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
         <div className="flex items-center gap-3">
           <div className="text-base font-semibold text-ds-text-1">价差均值回归</div>
           <SegmentedControl
@@ -159,7 +159,8 @@ export default function SpreadStrategyEditor({
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left column */}
         <div className="space-y-2.5">
           <div className="text-[13px] font-semibold text-ds-text-1">交易腿与仓位</div>
@@ -499,7 +500,9 @@ export default function SpreadStrategyEditor({
         </div>
       </div>
 
-      <div className="sticky bottom-0 z-ds-sticky -mx-4 -mb-4 mt-3 px-4 py-3 bg-ds-panel/95 backdrop-blur-sm border-t border-ds-line rounded-b-ds-md flex items-center justify-end gap-2">
+      </div>
+
+      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex items-center justify-end gap-2">
         <Button variant="secondary" onClick={onCancel} disabled={saving}>
           取消
         </Button>
