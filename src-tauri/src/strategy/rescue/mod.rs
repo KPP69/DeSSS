@@ -301,6 +301,46 @@ pub async fn reconcile_pair_immediately(
         return;
     };
 
+    let _ = execute_anomaly_rescue(
+        deps,
+        inst,
+        leg_a,
+        leg_b,
+        &adapter_a,
+        &adapter_b,
+        anomaly,
+        net_a,
+        net_b,
+        mark_a,
+        mark_b,
+        step_a,
+        step_b,
+        policy,
+        None,
+        "立即对账发现",
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_anomaly_rescue(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    adapter_a: &std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
+    adapter_b: &std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
+    anomaly: ExposureAnomaly,
+    net_a: f64,
+    net_b: f64,
+    mark_a: f64,
+    mark_b: f64,
+    step_a: f64,
+    step_b: f64,
+    policy: RescuePolicy,
+    record_close_now: Option<i64>,
+    context_tag: &str,
+) -> bool {
     let origin = format!("strategy:{}", inst.id);
     match anomaly {
         ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
@@ -311,9 +351,24 @@ pub async fn reconcile_pair_immediately(
                     (leg_a, net_a, mark_a, policy.leverage_a)
                 };
             if is_bump_tried(deps, &inst.id, &naked_leg.symbol) {
-                return;
+                return true;
             }
             let orig_side = if naked_qty > 0.0 { "buy" } else { "sell" };
+            let record_naked = |info: &crate::core::types::OrderInfo| {
+                if let Some(ts) = record_close_now {
+                    let exit_a = if anomaly == ExposureAnomaly::BZeroAOpen {
+                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
+                    } else {
+                        mark_a
+                    };
+                    let exit_b = if anomaly == ExposureAnomaly::AZeroBOpen {
+                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
+                    } else {
+                        mark_b
+                    };
+                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
+                }
+            };
             match rescue_orphan_with_base(
                 &deps.exec,
                 naked_leg,
@@ -325,13 +380,16 @@ pub async fn reconcile_pair_immediately(
             )
             .await
             {
-                Ok(_) => {
+                Ok(info) => {
                     clear_dust_state(deps, &inst.id);
+                    record_naked(&info);
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
                     deps.exec.bus.log(
                         "warn",
                         "策略",
                         format!(
-                            "[敞口补平] 策略 {} 立即对账发现单边敞口（A={} / B={}），已立即平掉裸仓 {}",
+                            "[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行",
                             inst.display_tag(),
                             crate::core::util::fmt_num(net_a),
                             crate::core::util::fmt_num(net_b),
@@ -355,33 +413,44 @@ pub async fn reconcile_pair_immediately(
                         )
                         .await
                         {
-                            Ok(_) => {
+                            Ok(info) => {
                                 clear_dust_state(deps, &inst.id);
+                                record_naked(&info);
+                                adapter_a.wake_sync();
+                                adapter_b.wake_sync();
                                 deps.exec.bus.log(
                                     "warn",
                                     "策略",
                                     format!(
-                                        "[敞口补平] 策略 {} 单边裸尾仓（A={} / B={}）直接全平遇最小名义拒单，已触发凑单全平归零",
+                                        "[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行",
                                         inst.display_tag(),
                                         crate::core::util::fmt_num(net_a),
                                         crate::core::util::fmt_num(net_b)
                                     ),
                                 );
                             }
-                            Err(e2) => pause_on_bump_failure(deps, inst, net_a, net_b, &e2),
+                            Err(e2) => {
+                                adapter_a.wake_sync();
+                                adapter_b.wake_sync();
+                                pause_on_bump_failure(deps, inst, net_a, net_b, &e2);
+                            }
                         }
                     }
                 }
-                Err(e) => deps.exec.bus.log(
-                    "error",
-                    "策略",
-                    format!(
-                        "[敞口补平] 策略 {} 立即对账发现单边敞口（A={} / B={}），本次补平失败：{e}，下轮继续重试",
-                        inst.display_tag(),
-                        crate::core::util::fmt_num(net_a),
-                        crate::core::util::fmt_num(net_b)
-                    ),
-                ),
+                Err(e) => {
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}）本次平仓失败：{e}，下轮持续自动重试",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a),
+                            crate::core::util::fmt_num(net_b)
+                        ),
+                    );
+                }
             }
         }
         ExposureAnomaly::Imbalanced { a_heavier } => {
@@ -393,7 +462,7 @@ pub async fn reconcile_pair_immediately(
                     (leg_b, net_b, mark_b, step_b, leg_a, net_a, mark_a, step_a, policy.leverage_a)
                 };
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, heavy_step) {
-                return;
+                return false;
             }
             let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             match rescue_orphan_with_base(
@@ -409,11 +478,13 @@ pub async fn reconcile_pair_immediately(
             {
                 Ok(_) => {
                     clear_dust_exempt(deps, &inst.id);
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
                     deps.exec.bus.log(
                         "warn",
                         "策略",
                         format!(
-                            "[敞口补平] 策略 {} 立即对账发现双腿不等量（A={} / B={}），已按差额补平 {} 数量 {}",
+                            "[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行",
                             inst.display_tag(),
                             crate::core::util::fmt_num(net_a),
                             crate::core::util::fmt_num(net_b),
@@ -443,6 +514,8 @@ pub async fn reconcile_pair_immediately(
                                 && info.filled_quantity >= aligned_qty - 0.5 * lighter_step.max(1e-9) =>
                         {
                             clear_dust_exempt(deps, &inst.id);
+                            adapter_a.wake_sync();
+                            adapter_b.wake_sync();
                             deps.exec.bus.log(
                                 "warn",
                                 "策略",
@@ -454,9 +527,12 @@ pub async fn reconcile_pair_immediately(
                                     crate::core::util::fmt_num(info.filled_quantity)
                                 ),
                             );
+                            return false;
                         }
                         Ok((info, _)) if info.filled_quantity > 0.0 => {
                             clear_dust_exempt(deps, &inst.id);
+                            adapter_a.wake_sync();
+                            adapter_b.wake_sync();
                             deps.exec.bus.log(
                                 "warn",
                                 "策略",
@@ -467,6 +543,7 @@ pub async fn reconcile_pair_immediately(
                                     crate::core::util::fmt_num(info.filled_quantity)
                                 ),
                             );
+                            return true;
                         }
                         _ => {
                             record_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess);
@@ -479,46 +556,62 @@ pub async fn reconcile_pair_immediately(
                                     crate::core::util::fmt_num(excess)
                                 ),
                             );
+                            return false;
                         }
                     }
                 }
-                Err(e) => deps.exec.bus.log(
-                    "error",
-                    "策略",
-                    format!(
-                        "[敞口补平] 策略 {} 立即对账发现双腿不等量（A={} / B={}），差额 {} 补平失败：{e}，下轮继续重试",
-                        inst.display_tag(),
-                        crate::core::util::fmt_num(net_a),
-                        crate::core::util::fmt_num(net_b),
-                        crate::core::util::fmt_num(excess)
-                    ),
-                ),
+                Err(e) => {
+                    adapter_a.wake_sync();
+                    adapter_b.wake_sync();
+                    deps.exec.bus.log(
+                        "error",
+                        "策略",
+                        format!(
+                            "[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a),
+                            crate::core::util::fmt_num(net_b),
+                            crate::core::util::fmt_num(excess)
+                        ),
+                    );
+                }
             }
         }
         ExposureAnomaly::SameDirection => {
             let side_a = if net_a > 0.0 { "buy" } else { "sell" };
             let side_b = if net_b > 0.0 { "buy" } else { "sell" };
-            let (fa, fb) = tokio::join!(
+            let (ra, rb) = tokio::join!(
                 rescue_orphan_with_base(&deps.exec, leg_a, side_a, net_a.abs(), mark_a, &origin, policy.base_slippage_bps),
                 rescue_orphan_with_base(&deps.exec, leg_b, side_b, net_b.abs(), mark_b, &origin, policy.base_slippage_bps),
             );
-            match (fa, fb) {
-                (Ok(_), Ok(_)) => deps.exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!(
-                        "[对账完成] 策略 {} 立即对账发现同向敞口（A={net_a} / B={net_b}），已双腿平仓",
-                        inst.display_tag()
-                    ),
-                ),
-                (ra2, rb2) => {
-                    let ea = ra2.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
-                    let eb = rb2.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+            adapter_a.wake_sync();
+            adapter_b.wake_sync();
+            match (&ra, &rb) {
+                (Ok(ia), Ok(ib)) => {
+                    if let Some(ts) = record_close_now {
+                        let exit_a = ia.average_fill_price.or(ia.price).unwrap_or(mark_a);
+                        let exit_b = ib.average_fill_price.or(ib.price).unwrap_or(mark_b);
+                        record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
+                    }
+                    deps.exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行",
+                            inst.display_tag(),
+                            crate::core::util::fmt_num(net_a),
+                            crate::core::util::fmt_num(net_b)
+                        ),
+                    );
+                }
+                _ => {
+                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
+                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     deps.exec.bus.log(
                         "error",
                         "策略",
                         format!(
-                            "[敞口补平] 策略 {} 立即对账发现同向敞口（A={} / B={}），补平未全成（A={ea} / B={eb}），下轮继续重试",
+                            "[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），下轮持续自动重试",
                             inst.display_tag(),
                             crate::core::util::fmt_num(net_a),
                             crate::core::util::fmt_num(net_b)
@@ -528,8 +621,7 @@ pub async fn reconcile_pair_immediately(
             }
         }
     }
-    adapter_a.wake_sync();
-    adapter_b.wake_sync();
+    true
 }
 
 /// Built-in holding-period 敞口补平: detects a naked single leg, imbalanced
@@ -769,355 +861,27 @@ pub(crate) async fn check_holding_orphan_with_policy(
         return false;
     };
 
-    let origin = format!("strategy:{}", inst.id);
-    let mark_of = |live: &crate::core::types::AccountLive, exchange_id: &str, sym: &str| {
-        fallback_px_for(&deps.exec, Some(live), exchange_id, sym)
-    };
-
-    match anomaly2 {
-        ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
-            let (naked_leg, naked_qty, fallback_px, naked_lev) =
-                if anomaly2 == ExposureAnomaly::AZeroBOpen {
-                    (
-                        leg_b,
-                        net_b2,
-                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
-                        policy.leverage_b,
-                    )
-                } else {
-                    (
-                        leg_a,
-                        net_a2,
-                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
-                        policy.leverage_a,
-                    )
-                };
-            if is_bump_tried(deps, &inst.id, &naked_leg.symbol) {
-                return true;
-            }
-            let original_side = if naked_qty > 0.0 { "buy" } else { "sell" };
-            match rescue_orphan_with_base(
-                &deps.exec,
-                naked_leg,
-                original_side,
-                naked_qty.abs(),
-                fallback_px,
-                &origin,
-                policy.base_slippage_bps,
-            )
-            .await
-            {
-                Ok(info) => {
-                    clear_dust_state(deps, &inst.id);
-                    let exit_a = if anomaly2 == ExposureAnomaly::BZeroAOpen {
-                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
-                    } else {
-                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol)
-                    };
-                    let exit_b = if anomaly2 == ExposureAnomaly::AZeroBOpen {
-                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
-                    } else {
-                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol)
-                    };
-                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
-                    adapter_a.wake_sync();
-                    adapter_b.wake_sync();
-                    deps.exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 经交易所 REST 权威复核确认单边裸仓（A={}, B={}），已市价平仓，策略保持运行继续监控",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2)
-                        ),
-                    );
-                }
-                Err(e) if execution::is_min_notional_rejection(&e) => {
-                    if mark_bump_tried(deps, &inst.id, &naked_leg.symbol) {
-                        match execution::bump_and_flatten_leg(
-                            &deps.exec,
-                            &naked_leg.account_id,
-                            &naked_leg.exchange_id,
-                            &naked_leg.symbol,
-                            original_side,
-                            naked_qty.abs(),
-                            fallback_px,
-                            naked_lev,
-                            &origin,
-                            policy.base_slippage_bps,
-                        )
-                        .await
-                        {
-                            Ok(info) => {
-                                clear_dust_state(deps, &inst.id);
-                                let exit_a = if anomaly2 == ExposureAnomaly::BZeroAOpen {
-                                    info.average_fill_price.or(info.price).unwrap_or(fallback_px)
-                                } else {
-                                    mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol)
-                                };
-                                let exit_b = if anomaly2 == ExposureAnomaly::AZeroBOpen {
-                                    info.average_fill_price.or(info.price).unwrap_or(fallback_px)
-                                } else {
-                                    mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol)
-                                };
-                                record_round_close(
-                                    deps,
-                                    inst,
-                                    None,
-                                    exit_a,
-                                    exit_b,
-                                    "orphan_flatten",
-                                    now2,
-                                    None,
-                                    None,
-                                );
-                                adapter_a.wake_sync();
-                                adapter_b.wake_sync();
-                                deps.exec.bus.log(
-                                    "warn",
-                                    "策略",
-                                    format!(
-                                        "[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行",
-                                        inst.display_tag(),
-                                        crate::core::util::fmt_num(net_a2),
-                                        crate::core::util::fmt_num(net_b2)
-                                    ),
-                                );
-                            }
-                            Err(e2) => {
-                                adapter_a.wake_sync();
-                                adapter_b.wake_sync();
-                                pause_on_bump_failure(deps, inst, net_a2, net_b2, &e2);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    adapter_a.wake_sync();
-                    adapter_b.wake_sync();
-                    deps.exec.bus.log(
-                        "error",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 单边裸仓（A={}, B={}）本次平仓失败：{e}，已暂停开新仓并将持续自动重试直至归零",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2)
-                        ),
-                    );
-                }
-            }
-        }
-        ExposureAnomaly::Imbalanced { a_heavier } => {
-            let excess = exact_excess(net_a2, net_b2);
-            let (heavy_leg, heavy_net, heavy_px, heavy_step, lighter_leg, lighter_net, lighter_px, lighter_step, lighter_lev) =
-                if a_heavier {
-                    (
-                        leg_a,
-                        net_a2,
-                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
-                        step_a,
-                        leg_b,
-                        net_b2,
-                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
-                        step_b,
-                        policy.leverage_b,
-                    )
-                } else {
-                    (
-                        leg_b,
-                        net_b2,
-                        mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
-                        step_b,
-                        leg_a,
-                        net_a2,
-                        mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
-                        step_a,
-                        policy.leverage_a,
-                    )
-                };
-            if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, heavy_step) {
-                return false;
-            }
-            let original_side = if heavy_net > 0.0 { "buy" } else { "sell" };
-            match rescue_orphan_with_base(
-                &deps.exec,
-                heavy_leg,
-                original_side,
-                excess,
-                heavy_px,
-                &origin,
-                policy.base_slippage_bps,
-            )
-            .await
-            {
-                Ok(_) => {
-                    clear_dust_exempt(deps, &inst.id);
-                    adapter_a.wake_sync();
-                    adapter_b.wake_sync();
-                    deps.exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 经 REST 复核确认双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2),
-                            heavy_leg.symbol,
-                            crate::core::util::fmt_num(excess)
-                        ),
-                    );
-                }
-                Err(e) if execution::is_min_notional_rejection(&e) => {
-                    let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
-                    match execution::top_up_lighter_leg(
-                        &deps.exec,
-                        &lighter_leg.account_id,
-                        &lighter_leg.exchange_id,
-                        &lighter_leg.symbol,
-                        lighter_side,
-                        excess,
-                        lighter_px,
-                        lighter_lev,
-                        &origin,
-                        policy.base_slippage_bps,
-                    )
-                    .await
-                    {
-                        Ok((info, aligned_qty))
-                            if info.status.is_terminal()
-                                && info.filled_quantity >= aligned_qty - 0.5 * lighter_step.max(1e-9) =>
-                        {
-                            clear_dust_exempt(deps, &inst.id);
-                            adapter_a.wake_sync();
-                            adapter_b.wake_sync();
-                            deps.exec.bus.log(
-                                "warn",
-                                "策略",
-                                format!(
-                                    "[敞口补平] 策略 {} 较重腿差额 {} 低于最小名义，已通过较轻腿 {} 补仓对齐 {}",
-                                    inst.display_tag(),
-                                    crate::core::util::fmt_num(excess),
-                                    lighter_leg.symbol,
-                                    crate::core::util::fmt_num(info.filled_quantity)
-                                ),
-                            );
-                            return false;
-                        }
-                        Ok((info, _)) if info.filled_quantity > 0.0 => {
-                            clear_dust_exempt(deps, &inst.id);
-                            adapter_a.wake_sync();
-                            adapter_b.wake_sync();
-                            deps.exec.bus.log(
-                                "warn",
-                                "策略",
-                                format!(
-                                    "[敞口补平] 策略 {} 较轻腿 {} 部分补仓 {}，下轮按剩余差额继续处理",
-                                    inst.display_tag(),
-                                    lighter_leg.symbol,
-                                    crate::core::util::fmt_num(info.filled_quantity)
-                                ),
-                            );
-                            return true;
-                        }
-                        _ => {
-                            record_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess);
-                            deps.exec.bus.log(
-                                "warn",
-                                "策略",
-                                format!(
-                                    "[敞口补平] 策略 {} 双腿不等量差额 {} 双边均低于最小名义限制，已转入持有期豁免（平仓时随整仓归零）",
-                                    inst.display_tag(),
-                                    crate::core::util::fmt_num(excess)
-                                ),
-                            );
-                            return false;
-                        }
-                    }
-                }
-                Err(e) => {
-                    adapter_a.wake_sync();
-                    adapter_b.wake_sync();
-                    deps.exec.bus.log(
-                        "error",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2),
-                            crate::core::util::fmt_num(excess)
-                        ),
-                    );
-                }
-            }
-        }
-        ExposureAnomaly::SameDirection => {
-            let side_a = if net_a2 > 0.0 { "buy" } else { "sell" };
-            let side_b = if net_b2 > 0.0 { "buy" } else { "sell" };
-            let (ra, rb) = tokio::join!(
-                rescue_orphan_with_base(
-                    &deps.exec,
-                    leg_a,
-                    side_a,
-                    net_a2.abs(),
-                    mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol),
-                    &origin,
-                    policy.base_slippage_bps,
-                ),
-                rescue_orphan_with_base(
-                    &deps.exec,
-                    leg_b,
-                    side_b,
-                    net_b2.abs(),
-                    mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol),
-                    &origin,
-                    policy.base_slippage_bps,
-                ),
-            );
-            adapter_a.wake_sync();
-            adapter_b.wake_sync();
-            match (&ra, &rb) {
-                (Ok(ia), Ok(ib)) => {
-                    let exit_a = ia
-                        .average_fill_price
-                        .or(ia.price)
-                        .unwrap_or_else(|| mark_of(&live_a2, &leg_a.exchange_id, &leg_a.symbol));
-                    let exit_b = ib
-                        .average_fill_price
-                        .or(ib.price)
-                        .unwrap_or_else(|| mark_of(&live_b2, &leg_b.exchange_id, &leg_b.symbol));
-                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", now2, None, None);
-                    deps.exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 经交易所 REST 权威复核确认同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行继续监控",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2)
-                        ),
-                    );
-                }
-                _ => {
-                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
-                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
-                    deps.exec.bus.log(
-                        "error",
-                        "策略",
-                        format!(
-                            "[敞口补平] 策略 {} 同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），已暂停开新仓并将持续自动重试直至归零",
-                            inst.display_tag(),
-                            crate::core::util::fmt_num(net_a2),
-                            crate::core::util::fmt_num(net_b2),
-                        ),
-                    );
-                }
-            }
-        }
-    }
-    true
+    let mark_a = fallback_px_for(&deps.exec, Some(&live_a2), &leg_a.exchange_id, &leg_a.symbol);
+    let mark_b = fallback_px_for(&deps.exec, Some(&live_b2), &leg_b.exchange_id, &leg_b.symbol);
+    execute_anomaly_rescue(
+        deps,
+        inst,
+        leg_a,
+        leg_b,
+        &adapter_a,
+        &adapter_b,
+        anomaly2,
+        net_a2,
+        net_b2,
+        mark_a,
+        mark_b,
+        step_a,
+        step_b,
+        policy,
+        Some(now2),
+        "经交易所 REST 权威复核确认",
+    )
+    .await
 }
 
 

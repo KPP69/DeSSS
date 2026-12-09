@@ -97,11 +97,12 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let _ = crate::strategy::set_strategy_enabled(&state.db, &id, false);
-    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    let lock = crate::strategy::runtime::strategy_round_lock(&id);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
-    cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+    if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
+        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+        let lock = crate::strategy::runtime::strategy_round_lock(&id);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+    }
     let res = crate::strategy::delete_strategy(&state.db, &state.streams, &id)?;
     crate::strategy::runtime::remove_strategy_round_lock(&id);
     if let Ok(mut st) = state.strategy_stats.lock() {

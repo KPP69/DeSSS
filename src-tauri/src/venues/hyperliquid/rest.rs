@@ -240,10 +240,7 @@ impl HyperliquidAdapter {
     /// time. Frame staleness and wall-clock subtraction are never used —
     /// a stale frame timestamp is what made latency run away to 1.5M ms.
     fn latency_ms(&self) -> Option<u64> {
-        self.last_rest_rtt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|r| r.as_millis() as u64)
+        crate::venues::common::latency_ms_from(&self.last_rest_rtt)
     }
 
     /// One console log line for the in-app drawer.
@@ -349,10 +346,7 @@ impl HyperliquidAdapter {
 
     /// REST state changed: record it and republish.
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        self.rest_ok.store(ok, Ordering::SeqCst);
-        if let Some(r) = rtt {
-            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }
+        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
         self.publish_live("rest");
     }
 

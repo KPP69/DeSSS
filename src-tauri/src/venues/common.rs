@@ -1,6 +1,7 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -488,4 +489,72 @@ pub(crate) trait AccountWsLifecycle {
             }
         }
     }
+}
+
+/// Measured REST round-trip latency in milliseconds (never wall-clock frame age).
+pub(crate) fn latency_ms_from(last_rest_rtt: &Mutex<Option<Duration>>) -> Option<u64> {
+    last_rest_rtt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|r| r.as_millis() as u64)
+}
+
+/// Record REST health + optional RTT measurement before republishing `AccountLive`.
+pub(crate) fn record_rest_state(
+    rest_ok: &AtomicBool,
+    last_rest_rtt: &Mutex<Option<Duration>>,
+    ok: bool,
+    rtt: Option<Duration>,
+) {
+    rest_ok.store(ok, Ordering::SeqCst);
+    if let Some(r) = rtt {
+        *last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    }
+}
+
+/// Shared `AccountLive` assembly & publication for venues whose connectivity is
+/// `rest_ok || ws_healthy` (Arcus, AsterDEX, Lighter).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_ws_or_rest_live(
+    live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
+    bus: &crate::bus::EventBus,
+    ws_state: &Mutex<AccountWsState>,
+    rest_ok: &AtomicBool,
+    last_error: &Mutex<Option<String>>,
+    last_rest_rtt: &Mutex<Option<Duration>>,
+    account_id: &str,
+    adapter_id: &str,
+    equity_usd: f64,
+    available_usd: Option<f64>,
+    pnl_usd: Option<f64>,
+    currency: String,
+    positions: Vec<crate::core::types::LivePosition>,
+) {
+    let (ws_healthy, degraded) = {
+        let st = ws_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.is_healthy(), st.degraded)
+    };
+    let ok = rest_ok.load(Ordering::SeqCst) || ws_healthy;
+    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+    let live = crate::core::types::AccountLive {
+        account_id: account_id.to_string(),
+        adapter_id: adapter_id.to_string(),
+        wallet_key: None,
+        status,
+        latency_ms: latency_ms_from(last_rest_rtt),
+        equity_usd,
+        available_usd,
+        pnl_usd,
+        currency,
+        positions,
+        source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+        degraded,
+        error,
+        ts: crate::core::util::now_ms(),
+    };
+    if let Ok(mut map) = live_map.write() {
+        map.insert(account_id.to_string(), live.clone());
+    }
+    bus.publish(crate::bus::AppEvent::AccountLive(live));
 }
