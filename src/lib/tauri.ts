@@ -22,6 +22,7 @@ import type {
   StrategyRecord,
   SaveStrategyInput,
   SaveStrategyResult,
+  AutoPoolAnalysis,
   PremiumAnalysis,
 } from "./types";
 
@@ -124,6 +125,8 @@ export const api = {
   disableAllStrategies: () => invoke<number>("disable_all_strategies"),
   analyzePremium: (pairKey: string, hours: number, feesBps: number) =>
     invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
+  analyzeAutoPool: (strategyId: string) =>
+    invoke<AutoPoolAnalysis>("analyze_auto_pool", { strategyId }),
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),

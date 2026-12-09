@@ -251,10 +251,10 @@ export type SpreadParams = {
   maxPriceDiffBps?: number;
   /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
   autoPoolSize?: number;
-  /** Auto-mode minimum round-trip net space in bps (default 16; 0 falls back to 16). */
-  autoMinRoundTripBps?: number;
-  /** Auto-mode minimum per-side net space in bps (default 3; 0 falls back to 3). */
-  autoMinSideBps?: number;
+  /** Auto-mode minimum upper p90 net space in bps (default 4; 0 falls back to 4). */
+  autoMinUpperBps?: number;
+  /** Auto-mode minimum lower p90 net space in bps (default 4; 0 falls back to 4). */
+  autoMinLowerBps?: number;
 };
 
 /** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
@@ -298,8 +298,8 @@ export const DEFAULT_PARAMS: SpreadParams = {
   cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
-  autoMinRoundTripBps: 16,
-  autoMinSideBps: 3,
+  autoMinUpperBps: 4,
+  autoMinLowerBps: 4,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -372,7 +372,50 @@ export type SaveStrategyInput = {
   recordOnly: boolean;
 };
 
-export type TriggerTier = { bandwidth: number; perDay: number };
+export type TriggerTier = {
+  bandwidth: number;
+  perDay: number;
+  sellPerDay: number;
+  buyPerDay: number;
+};
+
+/** One ranked row in the Auto-pool 24h calibration table. */
+export type AutoPoolEntry = {
+  rank: number | null;
+  symbol: string;
+  pairKey: string;
+  minutes: number;
+  samples: number;
+  isWarmup: boolean;
+  midlineBps: number | null;
+  upperBps: number | null;
+  lowerBps: number | null;
+  rtRoomBps: number | null;
+  sellMinPerDay: number;
+  buyMinPerDay: number;
+  minFreqPerDay: number;
+  spaceScore: number;
+  freqScore: number;
+  totalScore: number;
+  upperOk: boolean;
+  lowerOk: boolean;
+  qualified: boolean;
+  isTopHit: boolean;
+  tiers: TriggerTier[];
+};
+
+/** Auto-pool 24h calibration ranking (`analyze_auto_pool`). */
+export type AutoPoolAnalysis = {
+  feesBps: number;
+  minUpperBps: number;
+  minLowerBps: number;
+  windowHours: number;
+  totalPool: number;
+  readyCount: number;
+  warmupCount: number;
+  qualifiedCount: number;
+  entries: AutoPoolEntry[];
+};
 
 /** Completed strategy round record (`list_strategy_records`). */
 export type StrategyRecord = {

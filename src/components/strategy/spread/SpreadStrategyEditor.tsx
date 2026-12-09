@@ -326,7 +326,11 @@ export default function SpreadStrategyEditor({
                 variant="secondary"
                 size="sm"
                 loading={analyzing}
-                disabled={!instance.legA.symbol || !instance.legB.symbol}
+                disabled={
+                  instance.mode === "auto"
+                    ? !instance.legA.exchangeId || !instance.legB.exchangeId
+                    : !instance.legA.symbol || !instance.legB.symbol
+                }
                 onClick={() => onAnalyze(instance)}
               >
                 24h 标定分析
@@ -336,26 +340,26 @@ export default function SpreadStrategyEditor({
 
           <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-x-2.5 gap-y-2">
             <EditorField
-              label="来回门槛"
+              label="上轨门槛"
               unit="bps"
-              hint="筛选标的的来回总净空间下限"
-              value={draft.params.autoMinRoundTripBps ?? ""}
-              onChange={(v) => setParam("autoMinRoundTripBps", v)}
-              placeholder="默认 16"
-              error={fieldErrors.autoMinRoundTripBps}
+              hint="筛选标的的 90 分位上轨净空间下限"
+              value={draft.params.autoMinUpperBps ?? ""}
+              onChange={(v) => setParam("autoMinUpperBps", v)}
+              placeholder="默认 4"
+              error={fieldErrors.autoMinUpperBps}
             />
             <EditorField
-              label="单轨门槛"
+              label="下轨门槛"
               unit="bps"
-              hint="筛选标的的双边单程净空间下限"
-              value={draft.params.autoMinSideBps ?? ""}
-              onChange={(v) => setParam("autoMinSideBps", v)}
-              placeholder="默认 3"
-              error={fieldErrors.autoMinSideBps}
+              hint="筛选标的的 90 分位下轨净空间下限"
+              value={draft.params.autoMinLowerBps ?? ""}
+              onChange={(v) => setParam("autoMinLowerBps", v)}
+              placeholder="默认 4"
+              error={fieldErrors.autoMinLowerBps}
             />
             <ReadonlyBadgeField
               label="轨线与中线"
-              hint="按近 24h 价差自动标定，上下轨各减 0.3"
+              hint="按近 24h 录制数据自动标定中线与上下轨"
               badge="24h 自动标定"
               tone="info"
             />

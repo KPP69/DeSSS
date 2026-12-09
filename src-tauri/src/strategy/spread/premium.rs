@@ -56,14 +56,12 @@ struct Minute {
 /// Default lookback hydrated into the in-memory midline ring cache (24h).
 const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
 
-/// Qualification constants (aligned with Reference Manual §2.2, completely decoupled
-/// from IOC slippage protection and tick-size penalties):
-/// - Both sides must have >= `AUTO_MIN_SIDE_BPS` (3.0 bps) net room after fees.
-/// - Round-trip `raw_upper + raw_lower` must be >= `AUTO_MIN_ROUND_TRIP_BPS` (16.0 bps).
-/// - Auto-filled execution bands apply a `-0.3 bps` offset floored at `min_side` (`(raw - 0.3).max(min_side)`).
-pub const AUTO_MIN_SIDE_BPS: f64 = 3.0;
-pub const AUTO_MIN_ROUND_TRIP_BPS: f64 = 16.0;
-pub const AUTO_BAND_OFFSET_BPS: f64 = 0.3;
+/// Qualification constants (aligned with `entropy-arb` single-pair p90 rules):
+/// - `raw_upper_bps >= min_upper_bps` (default 4.0 bps)
+/// - `raw_lower_bps >= min_lower_bps` (default 4.0 bps)
+/// - Auto-filled execution bands use the measured p90 `raw_upper_bps` / `raw_lower_bps` directly.
+pub const AUTO_MIN_UPPER_BPS: f64 = 4.0;
+pub const AUTO_MIN_LOWER_BPS: f64 = 4.0;
 
 /// Rolling 24h statistical profile for one pair (computed from recorded
 /// `premium_minutes`, cached in O(1) per minute bucket).
@@ -74,14 +72,20 @@ pub struct RollingProfile {
     pub raw_upper_bps: f64,
     /// Raw measured p90 lower net room (after `fees_bps`, unclamped).
     pub raw_lower_bps: f64,
-    /// Auto-filled upper band (`(raw_upper_bps - 0.3).max(min_side)` bps).
+    /// Auto-filled upper band (equals `raw_upper_bps`).
     pub upper_bps: f64,
-    /// Auto-filled lower band (`(raw_lower_bps - 0.3).max(min_side)` bps).
+    /// Auto-filled lower band (equals `raw_lower_bps`).
     pub lower_bps: f64,
     /// Whether this pair passes the historical qualification gate:
-    /// `raw_upper >= 3.0 && raw_lower >= 3.0 && (raw_upper + raw_lower) >= 16.0`.
+    /// `raw_upper >= min_upper && raw_lower >= min_lower`.
     pub qualified: bool,
-    /// Expected daily net bps (`rt_per_day * (raw_upper + raw_lower)`, `0.0` when `!qualified`).
+    /// Sell-direction (upper) trigger minutes scaled to 24h at `upper_bps`.
+    pub sell_min_per_day: f64,
+    /// Buy-direction (lower) trigger minutes scaled to 24h at `lower_bps`.
+    pub buy_min_per_day: f64,
+    /// Bidirectional min trigger minutes per day (`min(sell_min_per_day, buy_min_per_day)`).
+    pub min_freq_per_day: f64,
+    /// Expected daily net bps (`min_freq_per_day * (raw_upper + raw_lower).max(0.0)`).
     pub hist_daily_bps: f64,
     pub triggers_per_day: f64,
     pub valid_minutes: usize,
@@ -254,15 +258,20 @@ fn cached_midline_summary(
     None
 }
 
-/// One bandwidth tier's expected triggers per day of observation.
+/// One bandwidth tier's expected trigger minutes per day of observation.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerTier {
     pub bandwidth: f64,
+    /// Combined (either direction) trigger minutes per day.
     pub per_day: f64,
+    /// Sell-A / Buy-B (upper band) trigger minutes per day.
+    pub sell_per_day: f64,
+    /// Buy-A / Sell-B (lower band) trigger minutes per day.
+    pub buy_per_day: f64,
 }
 
-/// What `analyze_premium` returns.
+/// What `analyze_premium` returns (manual single-symbol 24h calibration).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PremiumAnalysis {
@@ -275,6 +284,48 @@ pub struct PremiumAnalysis {
     pub lower: f64,
     pub trigger_per_day: Vec<TriggerTier>,
     pub warnings: Vec<String>,
+}
+
+/// One symbol row in the Auto-pool 24h calibration ranking table.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPoolEntry {
+    pub rank: Option<usize>,
+    pub symbol: String,
+    pub pair_key: String,
+    pub minutes: usize,
+    pub samples: i64,
+    pub is_warmup: bool,
+    pub midline_bps: Option<f64>,
+    pub upper_bps: Option<f64>,
+    pub lower_bps: Option<f64>,
+    pub rt_room_bps: Option<f64>,
+    pub sell_min_per_day: f64,
+    pub buy_min_per_day: f64,
+    pub min_freq_per_day: f64,
+    pub space_score: f64,
+    pub freq_score: f64,
+    pub total_score: f64,
+    pub upper_ok: bool,
+    pub lower_ok: bool,
+    pub qualified: bool,
+    pub is_top_hit: bool,
+    pub tiers: Vec<TriggerTier>,
+}
+
+/// Full Auto-pool 24h calibration ranking returned to the frontend `AnalyzePanel`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPoolAnalysis {
+    pub fees_bps: f64,
+    pub min_upper_bps: f64,
+    pub min_lower_bps: f64,
+    pub window_hours: i64,
+    pub total_pool: usize,
+    pub ready_count: usize,
+    pub warmup_count: usize,
+    pub qualified_count: usize,
+    pub entries: Vec<AutoPoolEntry>,
 }
 
 /// In-memory aggregation for one pair_key's current minute.
@@ -729,24 +780,33 @@ pub fn analyze_premium(
         .iter()
         .map(|r| r.buy_edge_max + midline - fees_bps)
         .collect();
-    let upper = round_half(quantile(&sell_rooms, 0.9)).max(1.0);
-    let lower = round_half(quantile(&buy_rooms, 0.9)).max(1.0);
-    // Trigger count per bandwidth: minutes where either direction's
-    // room exceeds the bandwidth, scaled to one day of observation.
+    let upper = round_half(quantile(&sell_rooms, 0.9));
+    let lower = round_half(quantile(&buy_rooms, 0.9));
     let days = (valid.len() as f64 / 1440.0).max(1.0 / 1440.0);
     let trigger_per_day = BANDWIDTHS
         .iter()
         .map(|&w| {
-            let count = valid
-                .iter()
-                .filter(|r| {
-                    r.sell_edge_max - midline - fees_bps > w
-                        || r.buy_edge_max + midline - fees_bps > w
-                })
-                .count();
+            let mut sell_cnt = 0usize;
+            let mut buy_cnt = 0usize;
+            let mut either_cnt = 0usize;
+            for i in 0..valid.len() {
+                let s_hit = sell_rooms[i] >= w;
+                let b_hit = buy_rooms[i] >= w;
+                if s_hit {
+                    sell_cnt += 1;
+                }
+                if b_hit {
+                    buy_cnt += 1;
+                }
+                if s_hit || b_hit {
+                    either_cnt += 1;
+                }
+            }
             TriggerTier {
                 bandwidth: w,
-                per_day: count as f64 / days,
+                per_day: either_cnt as f64 / days,
+                sell_per_day: sell_cnt as f64 / days,
+                buy_per_day: buy_cnt as f64 / days,
             }
         })
         .collect();
@@ -798,51 +858,51 @@ pub fn rolling_profile(
         window_hours,
         min_minutes,
         fees_bps,
-        AUTO_MIN_SIDE_BPS,
-        AUTO_MIN_ROUND_TRIP_BPS,
+        AUTO_MIN_UPPER_BPS,
+        AUTO_MIN_LOWER_BPS,
     )
 }
 
 /// Same as [`rolling_profile`], using per-strategy configurable qualification
-/// thresholds `(min_side_bps, min_round_trip_bps)`.
+/// thresholds `(min_upper_bps, min_lower_bps)`.
 pub fn rolling_profile_with_thresholds(
     db: &DataEngine,
     pair_key: &str,
     window_hours: i64,
     min_minutes: usize,
     fees_bps: f64,
-    min_side_bps: f64,
-    min_round_trip_bps: f64,
+    min_upper_bps: f64,
+    min_lower_bps: f64,
 ) -> Option<RollingProfile> {
     let now = now_ms();
     let window_ms = window_hours.max(1) * 3_600_000;
     let cutoff = now - window_ms;
     let cutoff_min = cutoff / 60_000;
     let fees = if fees_bps.is_finite() { fees_bps.max(0.0) } else { 0.0 };
-    let min_side = if min_side_bps.is_finite() && min_side_bps > 0.0 {
-        min_side_bps
+    let min_upper = if min_upper_bps.is_finite() && min_upper_bps > 0.0 {
+        min_upper_bps
     } else {
-        AUTO_MIN_SIDE_BPS
+        AUTO_MIN_UPPER_BPS
     };
-    let min_rt = if min_round_trip_bps.is_finite() && min_round_trip_bps > 0.0 {
-        min_round_trip_bps
+    let min_lower = if min_lower_bps.is_finite() && min_lower_bps > 0.0 {
+        min_lower_bps
     } else {
-        AUTO_MIN_ROUND_TRIP_BPS
+        AUTO_MIN_LOWER_BPS
     };
     let fees_bits = fees.to_bits();
-    let min_side_bits = min_side.to_bits();
-    let min_rt_bits = min_rt.to_bits();
+    let min_upper_bits = min_upper.to_bits();
+    let min_lower_bits = min_lower.to_bits();
     ensure_ring_hydrated(db, pair_key, window_ms, now)?;
     let key = (db.paths.db_path.clone(), pair_key.to_string());
 
     if let Ok(map) = midline_cache().read() {
         if let Some(ring) = map.get(&key) {
-            if let Some((c_min, c_win, c_fees, c_side, c_rt, prof)) = ring.cached_profile {
+            if let Some((c_min, c_win, c_fees, c_upper, c_lower, prof)) = ring.cached_profile {
                 if c_min == cutoff_min
                     && c_win == window_ms
                     && c_fees == fees_bits
-                    && c_side == min_side_bits
-                    && c_rt == min_rt_bits
+                    && c_upper == min_upper_bits
+                    && c_lower == min_lower_bits
                 {
                     return if prof.valid_minutes >= min_minutes {
                         Some(prof)
@@ -875,34 +935,27 @@ pub fn rolling_profile_with_thresholds(
             let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
             let raw_upper_bps = round_half(quantile(&sell_rooms, 0.9));
             let raw_lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let upper_bps = (raw_upper_bps - AUTO_BAND_OFFSET_BPS).max(min_side);
-            let lower_bps = (raw_lower_bps - AUTO_BAND_OFFSET_BPS).max(min_side);
-            let qualified = raw_upper_bps >= min_side
-                && raw_lower_bps >= min_side
-                && (raw_upper_bps + raw_lower_bps) >= min_rt;
-            let (triggers_per_day, hist_daily_bps) = if qualified {
-                let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
-                let mut sell_hits = 0usize;
-                let mut buy_hits = 0usize;
-                for i in 0..valid_minutes {
-                    if sell_rooms[i] >= upper_bps {
-                        sell_hits += 1;
-                    }
-                    if buy_rooms[i] >= lower_bps {
-                        buy_hits += 1;
-                    }
+            let upper_bps = raw_upper_bps;
+            let lower_bps = raw_lower_bps;
+            let qualified = raw_upper_bps >= min_upper && raw_lower_bps >= min_lower;
+
+            let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
+            let mut sell_hits = 0usize;
+            let mut buy_hits = 0usize;
+            for i in 0..valid_minutes {
+                if sell_rooms[i] >= upper_bps {
+                    sell_hits += 1;
                 }
-                let rt_total = sell_hits.min(buy_hits);
-                let rt_per_day = rt_total as f64 / days;
-                let net_per_rt = (raw_upper_bps + raw_lower_bps).max(0.0);
-                if rt_total > 0 {
-                    (rt_per_day, rt_per_day * net_per_rt)
-                } else {
-                    (0.0, 0.0)
+                if buy_rooms[i] >= lower_bps {
+                    buy_hits += 1;
                 }
-            } else {
-                (0.0, 0.0)
-            };
+            }
+            let sell_min_per_day = sell_hits as f64 / days;
+            let buy_min_per_day = buy_hits as f64 / days;
+            let min_freq_per_day = sell_min_per_day.min(buy_min_per_day);
+            let net_per_rt = (raw_upper_bps + raw_lower_bps).max(0.0);
+            let hist_daily_bps = min_freq_per_day * net_per_rt;
+
             let prof = RollingProfile {
                 midline_bps,
                 raw_upper_bps,
@@ -910,11 +963,21 @@ pub fn rolling_profile_with_thresholds(
                 upper_bps,
                 lower_bps,
                 qualified,
+                sell_min_per_day,
+                buy_min_per_day,
+                min_freq_per_day,
                 hist_daily_bps,
-                triggers_per_day,
+                triggers_per_day: min_freq_per_day,
                 valid_minutes,
             };
-            ring.cached_profile = Some((cutoff_min, window_ms, fees_bits, min_side_bits, min_rt_bits, prof));
+            ring.cached_profile = Some((
+                cutoff_min,
+                window_ms,
+                fees_bits,
+                min_upper_bits,
+                min_lower_bits,
+                prof,
+            ));
             return if valid_minutes >= min_minutes {
                 Some(prof)
             } else {
@@ -923,6 +986,246 @@ pub fn rolling_profile_with_thresholds(
         }
     }
     None
+}
+
+/// Convert a slice of raw scores into 0..=100 within-pool percentile scores
+/// using average rank for ties. A single element receives 100.0.
+pub fn percentile_scores(values: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![100.0];
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let va = if values[a].is_finite() { values[a] } else { f64::NEG_INFINITY };
+        let vb = if values[b].is_finite() { values[b] } else { f64::NEG_INFINITY };
+        va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut out = vec![0.0; n];
+    let mut i = 0;
+    while i < n {
+        let v = values[order[i]];
+        let mut j = i;
+        while j + 1 < n && (values[order[j + 1]] - v).abs() < 1e-9 {
+            j += 1;
+        }
+        let avg_rank = (i + j) as f64 / 2.0;
+        let pct = (avg_rank / (n - 1) as f64) * 100.0;
+        for &idx in &order[i..=j] {
+            out[idx] = pct;
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// Analyze an entire Auto-mode recording pool:
+/// 1. Independently compute each symbol's 24h midline, p90 upper/lower, bidirectional trigger freq,
+///    and 1.0..=20.0 bps tier breakdown.
+/// 2. Rank all ready symbols (`minutes >= 30`) by 50% space percentile + 50% freq percentile.
+/// 3. Walk top-to-bottom matching `upper >= min_upper && lower >= min_lower`; mark the first
+///    match as `is_top_hit`. Warmup symbols (`minutes < 30`) follow sorted by `minutes DESC`.
+pub fn analyze_auto_pool(
+    db: &DataEngine,
+    pool: &[(String, String)],
+    window_hours: i64,
+    fees_bps: f64,
+    min_upper_bps: f64,
+    min_lower_bps: f64,
+) -> Result<AutoPoolAnalysis, String> {
+    let fees = if fees_bps.is_finite() { fees_bps.max(0.0) } else { 0.0 };
+    let min_upper = if min_upper_bps.is_finite() && min_upper_bps > 0.0 {
+        min_upper_bps
+    } else {
+        AUTO_MIN_UPPER_BPS
+    };
+    let min_lower = if min_lower_bps.is_finite() && min_lower_bps > 0.0 {
+        min_lower_bps
+    } else {
+        AUTO_MIN_LOWER_BPS
+    };
+    let since = now_ms() - window_hours.max(1) * 3_600_000;
+
+    let mut ready_entries: Vec<AutoPoolEntry> = Vec::new();
+    let mut warmup_entries: Vec<AutoPoolEntry> = Vec::new();
+
+    for (symbol, pk) in pool {
+        let rows = query_minutes(db, pk, since)?;
+        let valid: Vec<&Minute> = rows.iter().filter(|r| r.samples >= MIN_SAMPLES).collect();
+        let minutes = valid.len();
+        let samples: i64 = valid.iter().map(|r| r.samples).sum();
+        if minutes < MIN_MINUTES {
+            warmup_entries.push(AutoPoolEntry {
+                rank: None,
+                symbol: symbol.clone(),
+                pair_key: pk.clone(),
+                minutes,
+                samples,
+                is_warmup: true,
+                midline_bps: None,
+                upper_bps: None,
+                lower_bps: None,
+                rt_room_bps: None,
+                sell_min_per_day: 0.0,
+                buy_min_per_day: 0.0,
+                min_freq_per_day: 0.0,
+                space_score: 0.0,
+                freq_score: 0.0,
+                total_score: 0.0,
+                upper_ok: false,
+                lower_ok: false,
+                qualified: false,
+                is_top_hit: false,
+                tiers: Vec::new(),
+            });
+            continue;
+        }
+        let mut closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
+        let midline = round1(median_in_place(&mut closes));
+        let sell_rooms: Vec<f64> = valid
+            .iter()
+            .map(|r| r.sell_edge_max - midline - fees)
+            .collect();
+        let buy_rooms: Vec<f64> = valid
+            .iter()
+            .map(|r| r.buy_edge_max + midline - fees)
+            .collect();
+        let upper = round_half(quantile(&sell_rooms, 0.9));
+        let lower = round_half(quantile(&buy_rooms, 0.9));
+        let rt_room = upper + lower;
+        let days = (minutes as f64 / 1440.0).max(1.0 / 1440.0);
+
+        let mut sell_at_upper = 0usize;
+        let mut buy_at_lower = 0usize;
+        for i in 0..minutes {
+            if sell_rooms[i] >= upper {
+                sell_at_upper += 1;
+            }
+            if buy_rooms[i] >= lower {
+                buy_at_lower += 1;
+            }
+        }
+        let sell_min_per_day = sell_at_upper as f64 / days;
+        let buy_min_per_day = buy_at_lower as f64 / days;
+        let min_freq_per_day = sell_min_per_day.min(buy_min_per_day);
+
+        let tiers = BANDWIDTHS
+            .iter()
+            .map(|&w| {
+                let mut s_cnt = 0usize;
+                let mut b_cnt = 0usize;
+                let mut e_cnt = 0usize;
+                for i in 0..minutes {
+                    let s_hit = sell_rooms[i] >= w;
+                    let b_hit = buy_rooms[i] >= w;
+                    if s_hit {
+                        s_cnt += 1;
+                    }
+                    if b_hit {
+                        b_cnt += 1;
+                    }
+                    if s_hit || b_hit {
+                        e_cnt += 1;
+                    }
+                }
+                TriggerTier {
+                    bandwidth: w,
+                    per_day: e_cnt as f64 / days,
+                    sell_per_day: s_cnt as f64 / days,
+                    buy_per_day: b_cnt as f64 / days,
+                }
+            })
+            .collect();
+
+        let upper_ok = upper >= min_upper;
+        let lower_ok = lower >= min_lower;
+        let qualified = upper_ok && lower_ok;
+
+        ready_entries.push(AutoPoolEntry {
+            rank: None,
+            symbol: symbol.clone(),
+            pair_key: pk.clone(),
+            minutes,
+            samples,
+            is_warmup: false,
+            midline_bps: Some(midline),
+            upper_bps: Some(upper),
+            lower_bps: Some(lower),
+            rt_room_bps: Some(rt_room),
+            sell_min_per_day,
+            buy_min_per_day,
+            min_freq_per_day,
+            space_score: 0.0,
+            freq_score: 0.0,
+            total_score: 0.0,
+            upper_ok,
+            lower_ok,
+            qualified,
+            is_top_hit: false,
+            tiers,
+        });
+    }
+
+    let space_vals: Vec<f64> = ready_entries
+        .iter()
+        .map(|e| e.rt_room_bps.unwrap_or(0.0).max(0.0))
+        .collect();
+    let freq_vals: Vec<f64> = ready_entries.iter().map(|e| e.min_freq_per_day).collect();
+    let space_pcts = percentile_scores(&space_vals);
+    let freq_pcts = percentile_scores(&freq_vals);
+    for (i, e) in ready_entries.iter_mut().enumerate() {
+        e.space_score = space_pcts[i];
+        e.freq_score = freq_pcts[i];
+        e.total_score = 0.5 * e.space_score + 0.5 * e.freq_score;
+    }
+
+    ready_entries.sort_by(|a, b| {
+        b.total_score
+            .partial_cmp(&a.total_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.rt_room_bps
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.rt_room_bps.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+
+    let mut top_hit_assigned = false;
+    let mut qualified_count = 0usize;
+    for (idx, e) in ready_entries.iter_mut().enumerate() {
+        e.rank = Some(idx + 1);
+        if e.qualified {
+            qualified_count += 1;
+            if !top_hit_assigned {
+                e.is_top_hit = true;
+                top_hit_assigned = true;
+            }
+        }
+    }
+
+    warmup_entries.sort_by(|a, b| b.minutes.cmp(&a.minutes).then_with(|| a.symbol.cmp(&b.symbol)));
+
+    let ready_count = ready_entries.len();
+    let warmup_count = warmup_entries.len();
+    let mut entries = ready_entries;
+    entries.extend(warmup_entries);
+
+    Ok(AutoPoolAnalysis {
+        fees_bps: fees,
+        min_upper_bps: min_upper,
+        min_lower_bps: min_lower,
+        window_hours: window_hours.max(1),
+        total_pool: pool.len(),
+        ready_count,
+        warmup_count,
+        qualified_count,
+        entries,
+    })
 }
 
 pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -> usize {
@@ -1191,20 +1494,20 @@ mod tests {
         drop(conn);
         let prof = rolling_profile(&db, pk, 24, 30, 0.0).expect("40 mins >= 30");
         assert!((prof.midline_bps - 1.0).abs() < 1e-6);
-        // With fees=0: raw_upper=8.0, raw_lower=8.0 => sum=16.0 >= 16.0 & both >= 3.0 => qualified!
-        // Auto-filled bands subtract 0.3 bps from raw p90 on each side.
+        // With fees=0: raw_upper=8.0, raw_lower=8.0 => both >= 4.0 => qualified!
+        // Auto-filled bands equal raw p90 directly (no -0.3 offset).
         assert!(prof.qualified);
-        assert!((prof.upper_bps - (prof.raw_upper_bps - AUTO_BAND_OFFSET_BPS)).abs() < 1e-6);
-        assert!((prof.lower_bps - (prof.raw_lower_bps - AUTO_BAND_OFFSET_BPS)).abs() < 1e-6);
+        assert!((prof.upper_bps - prof.raw_upper_bps).abs() < 1e-6);
+        assert!((prof.lower_bps - prof.raw_lower_bps).abs() < 1e-6);
         assert!(prof.triggers_per_day > 0.0);
         assert!(prof.hist_daily_bps > 0.0);
         assert_eq!(prof.valid_minutes, 40);
 
-        // With fees=1.0: raw_upper=7.0, raw_lower=7.0 => sum=14.0 < 16.0 => disqualified!
-        let prof_narrow = rolling_profile(&db, pk, 24, 30, 1.0).expect("40 mins >= 30");
+        // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => both < 4.0 => disqualified!
+        // Frequency/hist_daily_bps are still computed for whole-pool 50/50 ranking.
+        let prof_narrow = rolling_profile(&db, pk, 24, 30, 5.0).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
-        assert_eq!(prof_narrow.hist_daily_bps, 0.0);
-        assert_eq!(prof_narrow.triggers_per_day, 0.0);
+        assert!(prof_narrow.min_freq_per_day > 0.0);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1272,17 +1575,101 @@ mod tests {
         let prof = rolling_profile(&db, pk, 24, 30, 2.0).expect("35 mins >= 30");
         assert!((prof.raw_upper_bps - 16.0).abs() < 1e-6);
         assert!((prof.raw_lower_bps - 2.0).abs() < 1e-6);
-        assert!(!prof.qualified, "one-sided lower band < 3.0 bps must not qualify");
-        assert_eq!(prof.hist_daily_bps, 0.0);
+        assert!(!prof.qualified, "lower band 2.0 < default min_lower 4.0 must not qualify");
 
-        // Relaxing per-strategy thresholds to (2.0, 16.0) makes the same pair qualify without stale cache hit,
-        // and lower_bps = (2.0 - 0.3).max(2.0) = 2.0 (floored at min_side).
-        let prof_relaxed = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 2.0, 16.0)
+        // Custom per-strategy thresholds (min_upper=4.0, min_lower=2.0) make the same pair qualify
+        // without stale cache hit, and auto-filled bands use raw p90 directly (16.0 / 2.0).
+        let prof_relaxed = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 2.0)
             .expect("35 mins >= 30");
-        assert!(prof_relaxed.qualified, "custom min_side=2.0 must qualify");
-        assert!((prof_relaxed.upper_bps - 15.7).abs() < 1e-6);
+        assert!(prof_relaxed.qualified, "custom min_lower=2.0 must qualify");
+        assert!((prof_relaxed.upper_bps - 16.0).abs() < 1e-6);
         assert!((prof_relaxed.lower_bps - 2.0).abs() < 1e-6);
         assert!(prof_relaxed.hist_daily_bps > 0.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn percentile_scores_handles_ties_and_single_item() {
+        assert_eq!(percentile_scores(&[]), Vec::<f64>::new());
+        assert_eq!(percentile_scores(&[42.0]), vec![100.0]);
+        // Ties average their ranks: [10, 20, 20, 30] -> ranks [0, 1.5, 1.5, 3] / 3 * 100
+        let scores = percentile_scores(&[10.0, 20.0, 20.0, 30.0]);
+        assert!((scores[0] - 0.0).abs() < 1e-6);
+        assert!((scores[1] - 50.0).abs() < 1e-6);
+        assert!((scores[2] - 50.0).abs() < 1e-6);
+        assert!((scores[3] - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analyze_auto_pool_ranks_50_50_and_matches_top_down() {
+        let (db, root) = temp_db();
+        let now = now_ms() / 60_000 * 60_000;
+        let pk_top_unqual = "hyperliquid|UNQ|entropy|io:UNQ";
+        let pk_hit = "hyperliquid|HIT|entropy|io:HIT";
+        let pk_warm = "hyperliquid|WARM|entropy|io:WARM";
+        let conn = db.lock();
+        // UNQ: huge upper (20 bps) + frequent, but lower = 2 bps (< 4 bps threshold)
+        // HIT: upper = 6 bps, lower = 6 bps (>= 4 bps threshold) every minute
+        for i in 0..40 {
+            let ts = now - (40 - i) * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0, 2.0, 30)",
+                rusqlite::params![pk_top_unqual, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 30)",
+                rusqlite::params![pk_hit, ts],
+            )
+            .unwrap();
+        }
+        // WARM: only 10 valid minutes (< 30)
+        for i in 0..10 {
+            let ts = now - (10 - i) * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 30)",
+                rusqlite::params![pk_warm, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let pool = vec![
+            ("WARM".to_string(), pk_warm.to_string()),
+            ("HIT".to_string(), pk_hit.to_string()),
+            ("UNQ".to_string(), pk_top_unqual.to_string()),
+        ];
+        let res = analyze_auto_pool(&db, &pool, 24, 0.0, 4.0, 4.0).expect("analyze_auto_pool");
+        assert_eq!(res.ready_count, 2);
+        assert_eq!(res.warmup_count, 1);
+        assert_eq!(res.qualified_count, 1);
+        assert_eq!(res.entries.len(), 3);
+        // UNQ outranks HIT on 50/50 score (bigger space, tied freq), so UNQ is #1 (unqualified),
+        // HIT is #2 (qualified & is_top_hit), WARM is last (rank None, is_warmup true).
+        assert_eq!(res.entries[0].symbol, "UNQ");
+        assert_eq!(res.entries[0].rank, Some(1));
+        assert!(!res.entries[0].qualified);
+        assert!(!res.entries[0].is_top_hit);
+
+        assert_eq!(res.entries[1].symbol, "HIT");
+        assert_eq!(res.entries[1].rank, Some(2));
+        assert!(res.entries[1].qualified);
+        assert!(res.entries[1].is_top_hit);
+        assert_eq!(res.entries[1].tiers.len(), BANDWIDTHS.len());
+
+        assert_eq!(res.entries[2].symbol, "WARM");
+        assert_eq!(res.entries[2].rank, None);
+        assert!(res.entries[2].is_warmup);
+        assert_eq!(res.entries[2].minutes, 10);
         let _ = std::fs::remove_dir_all(root);
     }
 }

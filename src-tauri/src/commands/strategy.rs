@@ -194,3 +194,56 @@ pub fn analyze_premium(
 ) -> Result<PremiumAnalysis, String> {
     crate::strategy::spread::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
 }
+
+/// Auto-mode 24h pool calibration ranking: evaluates all common symbols in the
+/// strategy's recording pool, ranks by 50% space + 50% bidirectional frequency
+/// within-pool percentiles, and matches top-down against `auto_min_upper_bps`
+/// and `auto_min_lower_bps`.
+#[tauri::command]
+pub fn analyze_auto_pool(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
+    let inst = crate::strategy::load_strategies(&state.db)?
+        .into_iter()
+        .find(|s| s.id == strategy_id)
+        .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
+    let ranked = state.catalog.rank_common_symbols_with_max_diff(
+        &inst.leg_a.exchange_id,
+        &inst.leg_b.exchange_id,
+        &inst.kind,
+        inst.params.effective_max_price_diff_bps(),
+    );
+    let cap = inst.params.effective_auto_pool_size();
+    let pool: Vec<(String, String)> = ranked
+        .into_iter()
+        .take(cap)
+        .map(|c| {
+            let pk = format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
+            );
+            (c.base_symbol, pk)
+        })
+        .collect();
+    let fees_bps = {
+        let accounts = state.db.list_accounts().unwrap_or_default();
+        let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
+        let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
+        if acc_a.is_some() || acc_b.is_some() {
+            (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
+                + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
+                * 100.0
+        } else {
+            inst.params.effective_fee_a() + inst.params.effective_fee_b()
+        }
+    };
+    crate::strategy::spread::premium::analyze_auto_pool(
+        &state.db,
+        &pool,
+        24,
+        fees_bps,
+        inst.params.effective_auto_min_upper_bps(),
+        inst.params.effective_auto_min_lower_bps(),
+    )
+}

@@ -89,8 +89,8 @@ export function validateSpreadForm(
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
     autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
-    autoMinRoundTripBps: DEFAULT_PARAMS.autoMinRoundTripBps ?? 16,
-    autoMinSideBps: DEFAULT_PARAMS.autoMinSideBps ?? 3,
+    autoMinUpperBps: DEFAULT_PARAMS.autoMinUpperBps ?? 4,
+    autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 4,
   };
 
   const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalDefaults) as Record<
@@ -98,7 +98,7 @@ export function validateSpreadForm(
     number
   >;
   // Strategy 1 (both manual & auto) calibrates midline and upper/lower bands
-  // automatically from 24h history gated by `autoMinRoundTripBps`/`autoMinSideBps`.
+  // automatically from 24h history gated by `autoMinUpperBps`/`autoMinLowerBps`.
   parsed.midlineBps = 0;
   parsed.upperBps = 0;
   parsed.lowerBps = 0;
@@ -142,11 +142,11 @@ export function validateSpreadForm(
   if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps < 0) {
     errors.hedgeSlippageBps = "补平滑点不能为负数。";
   }
-  if (parsed.autoMinRoundTripBps !== undefined && parsed.autoMinRoundTripBps < 0) {
-    errors.autoMinRoundTripBps = "来回门槛不能为负数。";
+  if (parsed.autoMinUpperBps !== undefined && parsed.autoMinUpperBps < 0) {
+    errors.autoMinUpperBps = "上轨门槛不能为负数。";
   }
-  if (parsed.autoMinSideBps !== undefined && parsed.autoMinSideBps < 0) {
-    errors.autoMinSideBps = "单轨门槛不能为负数。";
+  if (parsed.autoMinLowerBps !== undefined && parsed.autoMinLowerBps < 0) {
+    errors.autoMinLowerBps = "下轨门槛不能为负数。";
   }
   if (
     parsed.takeFraction !== undefined &&

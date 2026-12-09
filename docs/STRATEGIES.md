@@ -9,9 +9,9 @@
 
 ### 1. 策略 1：价差均值回归（`kind = "spread"`，独立子模块 `strategy/spread/`）
 
-- **永久全量录制、三条件门槛与三级排序**：
-  - 手动指定单标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；**手动与自动统一**每秒采样写入 24h 历史价差库，满 30 分钟计算 24h 中位数 `midline_bps` 与扣费 `p90` 实测空间 `raw_upper_bps`/`raw_lower_bps`，达门槛后各减 `0.3 bps` 且不低于单轨门槛回填执行轨 `upper_bps = (raw_upper_bps - 0.3).max(autoMinSideBps)`、`lower_bps = (raw_lower_bps - 0.3).max(autoMinSideBps)`（未达门槛不填轨、不开仓）。
-  - **三条件合格门控（与 IOC 滑点保护及单格跳动完全解耦，支持按策略独立配置）**：同时满足 ① 双边单程 `raw_upper_bps ≥ autoMinSideBps && raw_lower_bps ≥ autoMinSideBps`（默认/填 `0` 按 `3.0 bps`）；② 来回总空间 `raw_upper_bps + raw_lower_bps ≥ autoMinRoundTripBps`（默认/填 `0` 按 `16.0 bps`）；③ 当前实时盘口多档深度吃得下单笔名义额（`has_live_depth_for_notional`），才标为合格。合格标的按 **① 24h 双向稳定闭环日化净收益（`hist_daily_bps = rt_per_day × (raw_upper + raw_lower)`）→ ② 实时盘口吃深扣费净空间（`live_exec_net_bps`）→ ③ `raw_upper + raw_lower`** 三级排序择优；空仓时仅允许对合格标的开仓，有仓期间锁定标的直至双腿归零。
+- **永久全量录制、全池 50/50 综合排序与上下轨门槛匹配**：
+  - 手动指定单标的，或自动模式按 `autoPoolSize`（默认/填 `0` 按上限 `200`，可配 `1..=200`）永久录制全部双所共有标的 WS（永不轮换、永不驱逐已入池标的，仅补录新上线标的）；**手动与自动统一**每秒采样写入 24h 历史价差库，满 30 分钟独立计算 24h 中位数 `midline_bps`（0.1 bps 精度）与扣费 `p90` 实测空间 `upper_bps` / `lower_bps`（0.5 bps 精度，不做人为下限截断或 `-0.3` 扣减），以及 1.0–20.0 bps 共 11 档每日双向触发分钟数。
+  - **全池 50/50 综合排序 + 自上而下门槛匹配**：对录制池内所有已就绪（≥ 30 分钟）标的独立计算池内百分位（0–100，并列取平均秩）：`50%` 权重给来回空间 `(upper_bps + lower_bps).max(0)` + `50%` 权重给双向对称日触发分钟数 `min(sell_min_per_day, buy_min_per_day)`，按综合分从高到低排序；随后从 `#1` 自上而下依次匹配 `upper_bps ≥ autoMinUpperBps && lower_bps ≥ autoMinLowerBps`（上轨门槛 / 下轨门槛，默认均为 `4.0 bps`，填 `0` 用默认，不再于选标的阶段做固定名义额实时深度否决，执行期按 `walk_depth` 动态切单）；首个命中标的自动回填其 `midline_bps / upper_bps / lower_bps` 并开仓，有仓期间锁定标的直至双腿归零。策略页「24h 标定分析」同步展示自动模式全池榜单与点击展开的 11 档双向触发频率明细。
 - **前置校验与限流冷却（独立维护，均绝不拦截平仓与敞口补平）**：
   - 双腿盘口各自 ≤ 10 秒（按 `max(盘口时间, alive_ts)`），无双腿盘口时间差拦截；每次发单（含双腿 `[未成交已撤]`）按 `(策略, 交易对)` 刷新 `last_send_book_ts`，同标的必须等到新盘口帧才再开火，自动切标的互不干扰。
   - 按交易所维护滑动 60 秒主动下单预算（Hyperliquid/Entropy `120` 单/分、Lighter/RH Lighter `30` 单/分、AsterDEX/Arcus `60` 单/分，仅拦截开仓/加仓）；遇 HTTP 429/418 限流按交易所暂停 10 秒、遇保证金不足（如 HL `PerpMargin`、Aster `-2019`）按账户暂停开仓 10 秒，自动模式遇单标的限制（如 HL `Oracle`/`OpenInterestCap`/`MinTradeNtl`、Lighter `21753`/`21638`、Aster `-4164`）复用 `cooldownSec` 仅冷却该标的（填 0 则关闭隔离并计入失败），均不计入 `maxConsecutiveFailures` 停用计数；开仓/加仓连续 3 次未成交（含 HL/Entropy `IocCancel`）或触发敞口补平后自动冷却 `cooldownSec` 秒（默认 10 秒，平仓阶段不计入，自动模式按标的冷却并立刻切去其他健康标的）。
@@ -31,9 +31,9 @@
 | `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动统一杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)` |
 | `orderSliceFrac` | `0.5` | 单笔比例（大于 0 且不超过 1），单笔开仓/加仓上限 = `总仓上限 × orderSliceFrac` |
 | `autoPoolSize` | `200` | 自动模式标的录制池上限（`1..=200`，填 `0` 按 `200` 全量永久录制不驱逐） |
-| `autoMinRoundTripBps` / `autoMinSideBps` | `16.0` / `3.0` | 筛选标的的来回总净空间与双边单程净空间下限（bps，手动与自动均生效，填 `0` 用默认） |
-| `midlineBps` | `0`（24h 自动） | 价差中线（满 30 分钟自动滚动计算） |
-| `upperBps` / `lowerBps` | `24h p90 - 0.3` | 达门槛后由近 24h `p90` 各减 `0.3 bps` 自动回填（保底不低于单轨门槛，默认 `3.0`） |
+| `autoMinUpperBps` / `autoMinLowerBps` | `4.0` / `4.0` | 上轨门槛（卖 A 买 B）与下轨门槛（买 A 卖 B）净空间下限（bps，自动模式自上而下匹配，填 `0` 用默认） |
+| `midlineBps` | `0`（24h 自动） | 价差中线（满 30 分钟按 24h 中位数自动滚动计算） |
+| `upperBps` / `lowerBps` | `24h p90` | 达门槛后直接由近 24h 扣费 `p90` 自动回填（0.5 bps 精度，无 `-0.3` 偏移） |
 | `persistSec` | `0.3` | 信号持续确认秒数 |
 | `takeFraction` | `0.5` | 吃深度比例（大于 0 且不超过 1） |
 | `feeBpsA` / `feeBpsB` | 自动取账户 | 运行期由账户 `maker_fee_pct`/`taker_fee_pct` 自动覆盖（只读展示） |

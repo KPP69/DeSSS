@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
+  AutoPoolAnalysis,
   CommonSymbolRank,
   PremiumAnalysis,
   SaveOutcome,
@@ -124,10 +125,20 @@ export function useStrategies() {
   };
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
-  const analyze = async (v: StrategyView): Promise<PremiumAnalysis | null> => {
+  const analyze = async (
+    v: StrategyView,
+  ): Promise<
+    | { mode: "auto"; pool: AutoPoolAnalysis }
+    | { mode: "manual"; result: PremiumAnalysis }
+    | null
+  > => {
     if (analyzingId) return null;
     setAnalyzingId(v.id);
     try {
+      if (v.mode === "auto") {
+        const pool = await api.analyzeAutoPool(v.id);
+        return { mode: "auto", pool };
+      }
       const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
       const accA = accounts.find((a) => a.id === v.legA.accountId);
       const accB = accounts.find((a) => a.id === v.legB.accountId);
@@ -135,7 +146,8 @@ export function useStrategies() {
         accA || accB
           ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
           : v.params.feeBpsA + v.params.feeBpsB;
-      return await api.analyzePremium(pairKey, 24, feesBps);
+      const result = await api.analyzePremium(pairKey, 24, feesBps);
+      return { mode: "manual", result };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;

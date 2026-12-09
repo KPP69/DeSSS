@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { displaySymbol } from "../lib/symbol";
 import { DEFAULT_INSTANT_PARAMS, DEFAULT_PARAMS } from "../lib/types";
 import type {
+  AutoPoolAnalysis,
   InstantParams,
   PremiumAnalysis,
   SpreadParams,
@@ -25,11 +26,9 @@ export type StrategyDraft = {
   recordOnly: boolean;
 };
 
-export type AnalyzeTarget = {
-  id: string;
-  legs: string;
-  result: PremiumAnalysis;
-};
+export type AnalyzeTarget =
+  | { mode: "auto"; id: string; legs: string; pool: AutoPoolAnalysis }
+  | { mode: "manual"; id: string; legs: string; result: PremiumAnalysis };
 
 const toStrings = <T extends Record<string, number | undefined>>(p: T): Record<keyof T, string> =>
   Object.fromEntries(

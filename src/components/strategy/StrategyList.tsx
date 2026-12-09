@@ -129,11 +129,13 @@ export default function StrategyList({
           const ruleText =
             v.kind === "spread_instant" && v.instantParams
               ? `门槛 ${v.instantParams.enterBps} bps`
-              : `来回 ≥ ${v.params.autoMinRoundTripBps || 16} / 单轨 ≥ ${v.params.autoMinSideBps || 3} bps`;
+              : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dimCls = v.enabled ? "" : "opacity-60";
-          const canAnalyze = Boolean(v.legA.symbol && v.legB.symbol);
+          const canAnalyze = isAuto
+            ? Boolean(v.legA.exchangeId && v.legB.exchangeId)
+            : Boolean(v.legA.symbol && v.legB.symbol);
 
           return [
             <Switch

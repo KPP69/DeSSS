@@ -39,15 +39,25 @@ export default function StrategyPage() {
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
 
   const handleAnalyze = async (v: StrategyView) => {
-    const result = await s.analyze(v);
-    if (result) {
-      const legs =
-        v.mode === "auto"
-          ? v.activeSymbol
-            ? displaySymbol(v.activeSymbol)
-            : "自动选标的"
-          : `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
-      openAnalyze({ id: v.id, legs, result });
+    const outcome = await s.analyze(v);
+    if (!outcome) return;
+    if (outcome.mode === "auto") {
+      const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
+      const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
+      openAnalyze({
+        mode: "auto",
+        id: v.id,
+        legs: `${exA} ↔ ${exB}`,
+        pool: outcome.pool,
+      });
+    } else {
+      const legs = `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
+      openAnalyze({
+        mode: "manual",
+        id: v.id,
+        legs,
+        result: outcome.result,
+      });
     }
   };
 

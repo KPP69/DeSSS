@@ -81,12 +81,12 @@ fn default_auto_pool_size() -> usize {
     MAX_AUTO_RECORDING_SYMBOLS
 }
 
-fn default_auto_min_round_trip_bps() -> f64 {
-    spread::premium::AUTO_MIN_ROUND_TRIP_BPS
+fn default_auto_min_upper_bps() -> f64 {
+    spread::premium::AUTO_MIN_UPPER_BPS
 }
 
-fn default_auto_min_side_bps() -> f64 {
-    spread::premium::AUTO_MIN_SIDE_BPS
+fn default_auto_min_lower_bps() -> f64 {
+    spread::premium::AUTO_MIN_LOWER_BPS
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
@@ -149,12 +149,12 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto mode (default 200, clamped 1..=200).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
-    /// Auto-mode minimum round-trip net space `raw_upper + raw_lower` (bps, 0 falls back to 16.0).
-    #[serde(default = "default_auto_min_round_trip_bps")]
-    pub auto_min_round_trip_bps: f64,
-    /// Auto-mode minimum per-side net space for both `raw_upper` and `raw_lower` (bps, 0 falls back to 3.0).
-    #[serde(default = "default_auto_min_side_bps")]
-    pub auto_min_side_bps: f64,
+    /// Auto-mode minimum upper p90 net space `raw_upper_bps` (bps, 0 falls back to 4.0).
+    #[serde(default = "default_auto_min_upper_bps")]
+    pub auto_min_upper_bps: f64,
+    /// Auto-mode minimum lower p90 net space `raw_lower_bps` (bps, 0 falls back to 4.0).
+    #[serde(default = "default_auto_min_lower_bps")]
+    pub auto_min_lower_bps: f64,
 
     /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
     /// (0.0 = disabled; Auto mode uses raw p90 bands directly without extra floor).
@@ -235,19 +235,19 @@ impl SpreadParams {
         }
     }
 
-    pub fn effective_auto_min_round_trip_bps(&self) -> f64 {
-        if self.auto_min_round_trip_bps.is_finite() && self.auto_min_round_trip_bps > 0.0 {
-            self.auto_min_round_trip_bps
+    pub fn effective_auto_min_upper_bps(&self) -> f64 {
+        if self.auto_min_upper_bps.is_finite() && self.auto_min_upper_bps > 0.0 {
+            self.auto_min_upper_bps
         } else {
-            default_auto_min_round_trip_bps()
+            default_auto_min_upper_bps()
         }
     }
 
-    pub fn effective_auto_min_side_bps(&self) -> f64 {
-        if self.auto_min_side_bps.is_finite() && self.auto_min_side_bps > 0.0 {
-            self.auto_min_side_bps
+    pub fn effective_auto_min_lower_bps(&self) -> f64 {
+        if self.auto_min_lower_bps.is_finite() && self.auto_min_lower_bps > 0.0 {
+            self.auto_min_lower_bps
         } else {
-            default_auto_min_side_bps()
+            default_auto_min_lower_bps()
         }
     }
 }
@@ -511,8 +511,8 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
         (p.hedge_slippage_bps, "补平滑点"),
         (p.cooldown_sec, "冷却时间"),
         (p.max_price_diff_bps, "最大价差保护"),
-        (p.auto_min_round_trip_bps, "来回门槛"),
-        (p.auto_min_side_bps, "单轨门槛"),
+        (p.auto_min_upper_bps, "上轨门槛"),
+        (p.auto_min_lower_bps, "下轨门槛"),
     ] {
         if !v.is_finite() {
             return Err(format!("{name} 必须是有限数值"));
@@ -563,11 +563,11 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if p.cooldown_sec < 0.0 {
         return Err("冷却时间不能小于 0".to_string());
     }
-    if p.auto_min_round_trip_bps < 0.0 {
-        return Err("来回门槛不能小于 0".to_string());
+    if p.auto_min_upper_bps < 0.0 {
+        return Err("上轨门槛不能小于 0".to_string());
     }
-    if p.auto_min_side_bps < 0.0 {
-        return Err("单轨门槛不能小于 0".to_string());
+    if p.auto_min_lower_bps < 0.0 {
+        return Err("下轨门槛不能小于 0".to_string());
     }
     if p.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
         return Err(format!("标的池上限不能超过 {MAX_AUTO_RECORDING_SYMBOLS}"));

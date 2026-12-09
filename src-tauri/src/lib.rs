@@ -237,6 +237,7 @@ pub fn run() {
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
+            commands::strategy::analyze_auto_pool,
             commands::strategy::disable_all_strategies,
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions
