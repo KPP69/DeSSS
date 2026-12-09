@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Icon, SegmentedControl } from "./ui";
 import { fmtClock } from "../lib/format";
 import { useConsoleStore, warnCount } from "../store/useConsoleStore";
@@ -74,9 +74,15 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   });
 
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
 
   const onDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     dragRef.current = { startY: e.clientY, startH: height };
     let latestH = height;
 
@@ -86,16 +92,21 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       latestH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, dragRef.current.startH + delta));
       setHeight(latestH);
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      dragCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
       try {
         localStorage.setItem(HEIGHT_KEY, String(latestH));
       } catch {
         // ignore
       }
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };

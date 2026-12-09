@@ -103,7 +103,10 @@ export default function CloseConfirm({
                     type="button"
                     disabled={closing}
                     onClick={() => {
-                      const v = Number((target.qty * pct).toPrecision(8));
+                      const v =
+                        pct === 1
+                          ? target.qty
+                          : Math.min(target.qty, Number((target.qty * pct).toPrecision(8)));
                       setQtyInput(String(v));
                       setQtyError(undefined);
                     }}

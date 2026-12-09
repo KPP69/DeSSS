@@ -44,7 +44,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       if (e.key >= "1" && e.key <= "5") {
         const idx = Number(e.key) - 1;
         if (PAGE_KEYS[idx]) {

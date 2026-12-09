@@ -103,7 +103,7 @@ export function ReadonlyBadgeField({
 }
 
 /**
- * Permanent 2-row account summary box (text left-aligned, numeric columns right-aligned).
+ * Permanent 2-row account summary box (all columns left-aligned).
  */
 export function AccountMiniSummary({
   exAName,

@@ -10,13 +10,6 @@
  */
 
 :root {
-  --preview-warm-bg: 231 224 210;
-  --preview-warm-panel: 239 233 220;
-  --preview-warm-accent: 142 89 36;
-  --preview-dark-bg: 11 14 17;
-  --preview-dark-panel: 17 22 27;
-  --preview-dark-accent: 46 196 182;
-
   /* ---- Sharp Fintech Radius Scale ---- */
   --ds-radius-xs: 4px;
   --ds-radius-sm: 6px;

@@ -35,11 +35,6 @@ body {
   color: rgb(var(--ds-text-1));
 }
 
-.sw-warm-panel { background: rgb(var(--preview-warm-panel)); }
-.sw-warm-bg { background: rgb(var(--preview-warm-bg)); }
-.sw-dark-panel { background: rgb(var(--preview-dark-panel)); }
-.sw-dark-bg { background: rgb(var(--preview-dark-bg)); }
-
 /* Tabular monospace strictly for numeric cells/readouts — never Chinese prose. */
 .num {
   font-variant-numeric: tabular-nums;
