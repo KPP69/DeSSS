@@ -1604,11 +1604,14 @@ mod tests {
         let p_sym = rolling_profile(&db, pk_sym, 24, 30, 0.0).expect("sym");
         let p_one = rolling_profile(&db, pk_one, 24, 30, 0.0).expect("one");
         assert!(p_sym.qualified);
+        assert!(!p_one.qualified);
         assert!(
-            p_sym.min_freq_per_day > p_one.min_freq_per_day,
-            "steady bidirectional pair ({}) must have higher min_freq_per_day than sparse/one-sided ({})",
-            p_sym.min_freq_per_day,
-            p_one.min_freq_per_day
+            p_sym.raw_upper_bps + p_sym.raw_lower_bps > p_one.raw_upper_bps + p_one.raw_lower_bps,
+            "steady bidirectional pair ({}+{}) must have larger p90 space than sparse/one-sided ({}+{})",
+            p_sym.raw_upper_bps,
+            p_sym.raw_lower_bps,
+            p_one.raw_upper_bps,
+            p_one.raw_lower_bps
         );
         let _ = std::fs::remove_dir_all(root);
     }
