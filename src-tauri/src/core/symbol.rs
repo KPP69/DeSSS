@@ -64,5 +64,6 @@ mod tests {
         assert_eq!(normalize_base_symbol("kPEPEUSDT"), "KPEPE");
         assert_eq!(normalize_base_symbol("SPY"), "SPY");
         assert_eq!(normalize_base_symbol("BTC/USD"), "BTC");
+        assert_eq!(normalize_base_symbol("NVDA-USD.P"), "NVDA");
     }
 }

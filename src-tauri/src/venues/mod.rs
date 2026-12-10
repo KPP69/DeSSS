@@ -20,6 +20,7 @@ pub mod asterdex;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
+pub mod ondoperps;
 
 /// Capabilities a venue supports, exposed to both backend routing and
 /// the frontend schema.
@@ -317,13 +318,14 @@ pub trait ExchangeAdapter: Send + Sync {
 /// commit 1, AsterDEX / Arcus in commit 2. All six venues are
 /// registered; the old match arms are deleted in commit 3.
 pub fn all() -> &'static [&'static dyn Venue] {
-    static ALL: [&'static dyn Venue; 6] = [
+    static ALL: [&'static dyn Venue; 7] = [
         &hyperliquid::HYPERLIQUID,
         &hyperliquid::ENTROPY,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
         &asterdex::ASTERDEX,
         &arcus::ARCUS,
+        &ondoperps::ONDOPERPS,
     ];
     &ALL
 }
@@ -424,7 +426,8 @@ mod tests {
                 "lighter",
                 "lighter_robinhood",
                 "asterdex",
-                "arcus"
+                "arcus",
+                "ondoperps"
             ]
         );
         let mut visited = 0;
@@ -432,7 +435,7 @@ mod tests {
             let _ = venue.credentials();
             visited += 1;
         }
-        assert_eq!(visited, 6);
+        assert_eq!(visited, 7);
     }
 
     #[test]
@@ -443,7 +446,7 @@ mod tests {
         // field added to (or removed from) a venue's credentials()
         // flows to the frontend with no other change.
         let schemas = venue_schemas();
-        assert_eq!(schemas.len(), 6);
+        assert_eq!(schemas.len(), 7);
         for (schema, venue) in schemas.iter().zip(all().iter()) {
             assert_eq!(schema.id, venue.id());
             assert_eq!(schema.name, venue.display_name());

@@ -10,4 +10,5 @@ pub enum StreamKind {
     Lighter,
     Asterdex,
     Arcus,
+    OndoPerps,
 }

@@ -154,6 +154,7 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
         )),
         "arcus" => Some((StreamKind::Arcus, "wss://api.arcus.xyz/v1/ws")),
         "asterdex" => Some((StreamKind::Asterdex, "wss://fstream.asterdex.com/ws")),
+        "ondoperps" => Some((StreamKind::OndoPerps, "wss://api.ondoperps.xyz/ws")),
         _ => None,
     }
 }
@@ -180,6 +181,7 @@ pub(crate) fn build_asterdex_batch_subscribe(symbols: &[String], req_id: u64) ->
 pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
     match kind {
         StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
+        StreamKind::OndoPerps => Message::Text(r#"{"op":"ping"}"#.to_string().into()),
         StreamKind::Lighter | StreamKind::Arcus | StreamKind::Asterdex => {
             Message::Ping(Default::default())
         }
@@ -225,6 +227,15 @@ pub(crate) fn build_subscribe_msg(
             })
             .to_string(),
         ),
+        StreamKind::OndoPerps => Some(
+            serde_json::json!({
+                "op": "subscribe",
+                "channel": "depthBooksPerps",
+                "markets": [symbol],
+                "limit": 20
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -266,6 +277,14 @@ pub(crate) fn build_unsubscribe_msg(
             })
             .to_string(),
         ),
+        StreamKind::OndoPerps => Some(
+            serde_json::json!({
+                "op": "unsubscribe",
+                "channel": "depthBooksPerps",
+                "markets": [symbol]
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -294,6 +313,12 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
                 ControlAction::Data
             }
         }
+        StreamKind::OndoPerps => match v.get("type").and_then(|t| t.as_str()) {
+            Some("pong") | Some("subscribed") | Some("unsubscribed") | Some("loggedIn") => {
+                ControlAction::Ignore
+            }
+            _ => ControlAction::Data,
+        },
     }
 }
 
@@ -326,6 +351,13 @@ fn route_mux_symbol(
                 .cloned()
                 .or_else(|| Some(raw.to_string()))
         }
+        StreamKind::OndoPerps => v
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .and_then(|item| item.get("market"))
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string()),
     }
 }
 
@@ -1008,6 +1040,18 @@ impl RealtimeEngine {
                                 ControlAction::Ignore => continue,
                                 ControlAction::Data => {}
                             }
+                            if kind == StreamKind::OndoPerps {
+                                let updates = crate::venues::ondoperps::stream::parse_ondoperps_depth_all(&v);
+                                if !updates.is_empty() {
+                                    for (mkt, (bids, asks)) in updates {
+                                        let key = (exchange_id.to_string(), mkt.clone());
+                                        let book = books.entry(mkt).or_default();
+                                        book.apply_snapshot(&bids, &asks);
+                                        self.publish(&key, book.to_book(&key.0, &key.1, 10, now_ms()));
+                                    }
+                                    continue;
+                                }
+                            }
                             let Some(sym) = route_mux_symbol(
                                 kind,
                                 &v,
@@ -1245,6 +1289,15 @@ impl RealtimeEngine {
             }
             StreamKind::Arcus => {
                 let Some((bids, asks)) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
+                    return FrameAction::None;
+                };
+                book.apply_snapshot(&bids, &asks);
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
+            StreamKind::OndoPerps => {
+                let Some((bids, asks)) =
+                    crate::venues::ondoperps::stream::parse_ondoperps_depth_for(v, &key.1)
+                else {
                     return FrameAction::None;
                 };
                 book.apply_snapshot(&bids, &asks);

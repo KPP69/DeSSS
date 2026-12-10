@@ -2,8 +2,8 @@
  * Display-only symbol formatting.
  *
  * Raw wire symbols stay untouched for requests, lookups, and store keys
- * (e.g. `io:SNDK`, `NVDA-USD`, `NVDAUSDT`, `NVDAUSD1`). These helpers
- * parse them into a clean base symbol + settlement/quote tag for display.
+ * (e.g. `io:SNDK`, `NVDA-USD`, `NVDA-USD.P`, `NVDAUSDT`, `NVDAUSD1`). These
+ * helpers parse them into a clean base symbol + settlement/quote tag for display.
  */
 
 const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
@@ -13,9 +13,21 @@ const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
   lighter_robinhood: "USDG",
   arcus: "USDG",
   asterdex: "USDT",
+  ondoperps: "USD",
 };
 
-const KNOWN_SUFFIXES = ["-USDT", "-USDC", "-USDG", "-USD1", "-USD", "USDT", "USDC", "USDG", "USD1"];
+const KNOWN_SUFFIXES = [
+  "-USD.P",
+  "-USDT",
+  "-USDC",
+  "-USDG",
+  "-USD1",
+  "-USD",
+  "USDT",
+  "USDC",
+  "USDG",
+  "USD1",
+];
 
 export function splitSymbol(
   symbol: string,
@@ -28,7 +40,11 @@ export function splitSymbol(
   for (const suffix of KNOWN_SUFFIXES) {
     if (raw.length > suffix.length && raw.endsWith(suffix)) {
       base = raw.slice(0, raw.length - suffix.length);
-      inferredQuote = suffix.startsWith("-") ? suffix.slice(1) : suffix;
+      if (suffix === "-USD.P") {
+        inferredQuote = "USD";
+      } else {
+        inferredQuote = suffix.startsWith("-") ? suffix.slice(1) : suffix;
+      }
       break;
     }
   }
