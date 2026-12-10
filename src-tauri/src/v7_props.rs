@@ -1651,7 +1651,7 @@ proptest! {
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
     /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
     #[test]
-    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
+    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..7) {
         let venues = crate::venues::all();
         let ex_id = venues[ex_idx % venues.len()].id();
         let label = crate::core::util::exchange_label(ex_id);

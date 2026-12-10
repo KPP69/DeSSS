@@ -232,8 +232,17 @@ pub(crate) async fn fetch_ondoperps_bbo(
     http: &reqwest::Client,
     symbol: &str,
 ) -> Result<(Option<f64>, Option<f64>), String> {
-    let url = format!("{ONDOPERPS_REST_URL}/v1/perps/depth?market={symbol}&depth=1");
-    let v = get_json(http, &url).await?;
+    let url = format!("{ONDOPERPS_REST_URL}/v1/perps/depth");
+    let resp = crate::net::send_read(|| http.get(&url).query(&[("market", symbol), ("depth", "1")]))
+        .await
+        .map_err(|e| format!("GET /v1/perps/depth 失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET /v1/perps/depth 返回 HTTP {}", resp.status()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("GET /v1/perps/depth JSON 解析失败：{e}"))?;
     Ok(parse_depth_bbo(&v))
 }
 

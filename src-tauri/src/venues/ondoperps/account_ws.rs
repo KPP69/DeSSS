@@ -1,7 +1,7 @@
 //! Ondo Perps private account WebSocket (`wss://api.ondoperps.xyz/ws`):
 //! - Authenticates with signed `{"op":"login",...}` and awaits `{"type":"loggedIn"}`.
 //! - Subscribes to `balancePerps`, `positionsPerps`, `ordersPerps`, and `fillsPerps`.
-//! - Sends `{"op":"ping"}` every 30s (server idle timeout is 180s).
+//! - Sends `{"op":"ping"}` every 20s (beats 30s WS_DEGRADED_AFTER; server idle timeout is 180s).
 //! - Shares `AccountWsLifecycle` for degraded/zombie detection and REST fallback.
 
 use std::sync::atomic::Ordering;
@@ -11,16 +11,16 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::rest::{parse_balance, parse_positions};
+use super::rest::{parse_balance, parse_position};
 use super::stream::ONDOPERPS_WS_URL;
 use super::OndoPerpsAdapter;
-use crate::core::types::TradeInfo;
+use crate::core::types::{LivePosition, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 use crate::venues::common::{id_str, to_ms, AccountWsLifecycle};
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn parse_fill_ts(f: &Value) -> i64 {
@@ -70,6 +70,29 @@ pub(crate) fn parse_ws_fill(
         fee_currency: Some("USD".to_string()),
         timestamp: parse_fill_ts(f),
     })
+}
+
+/// Merge incoming `positionsPerps` rows into existing positions by symbol:
+/// `netQuantity == 0` removes that symbol; non-zero upserts it; untouched symbols
+/// are preserved (handles both incremental and full-snapshot WS frames).
+pub(crate) fn merge_ws_positions(existing: &[LivePosition], arr: &[Value]) -> Vec<LivePosition> {
+    let mut merged = existing.to_vec();
+    for p in arr {
+        let sym = p["market"].as_str().unwrap_or("");
+        if sym.is_empty() {
+            continue;
+        }
+        if f64_from(&p["netQuantity"]).abs() == 0.0 {
+            merged.retain(|x| x.symbol != sym);
+        } else if let Some(next) = parse_position(p) {
+            if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
+                *slot = next;
+            } else {
+                merged.push(next);
+            }
+        }
+    }
+    merged
 }
 
 impl OndoPerpsAdapter {
@@ -293,7 +316,7 @@ impl OndoPerpsAdapter {
                 );
                 return;
             }
-            "update" => {}
+            "update" | "snapshot" | "partial" => {}
             _ => return,
         }
         let channel = v["channel"].as_str().unwrap_or("");
@@ -309,7 +332,8 @@ impl OndoPerpsAdapter {
     }
 
     fn on_balance_frame(&self, data: &Value, recv: Instant) {
-        let Ok((equity, available, pnl)) = parse_balance(data) else {
+        let bal_obj = data.as_array().and_then(|a| a.first()).unwrap_or(data);
+        let Ok((equity, available, pnl)) = parse_balance(bal_obj) else {
             return;
         };
         self.note_ws_frame();
@@ -329,11 +353,10 @@ impl OndoPerpsAdapter {
         let Some(arr) = data.as_array() else {
             return;
         };
-        let positions = parse_positions(arr);
         self.note_ws_frame();
         {
             let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.positions = positions;
+            snap.positions = merge_ws_positions(&snap.positions, arr);
         }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
@@ -473,5 +496,51 @@ mod tests {
         assert_eq!(trade.quantity, 5.0);
         assert_eq!(trade.fee, Some(0.57));
         assert_eq!(trade.fee_currency.as_deref(), Some("USD"));
+    }
+
+    #[test]
+    fn merges_incremental_positions_without_wiping_untouched_symbols() {
+        let initial = vec![
+            LivePosition {
+                symbol: "AAPL-USD.P".into(),
+                side: "long".into(),
+                qty: 10.0,
+                entry_price: 220.0,
+                mark_price: 225.0,
+                unrealized_pnl: 50.0,
+            },
+            LivePosition {
+                symbol: "NVDA-USD.P".into(),
+                side: "short".into(),
+                qty: 5.0,
+                entry_price: 130.0,
+                mark_price: 128.0,
+                unrealized_pnl: 10.0,
+            },
+        ];
+        // Update NVDA to 0 (closed) and add BTC; AAPL is omitted (incremental) and must survive.
+        let delta = vec![
+            serde_json::json!({
+                "market": "NVDA-USD.P",
+                "direction": "short",
+                "netQuantity": "0",
+                "averageEntryPrice": "130.0",
+                "markPrice": "128.0",
+                "unrealizedPnl": "0"
+            }),
+            serde_json::json!({
+                "market": "BTC-USD.P",
+                "direction": "long",
+                "netQuantity": "0.5",
+                "averageEntryPrice": "95000.0",
+                "markPrice": "96000.0",
+                "unrealizedPnl": "500.0"
+            }),
+        ];
+        let merged = merge_ws_positions(&initial, &delta);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|p| p.symbol == "AAPL-USD.P" && p.qty == 10.0));
+        assert!(merged.iter().any(|p| p.symbol == "BTC-USD.P" && p.qty == 0.5));
+        assert!(!merged.iter().any(|p| p.symbol == "NVDA-USD.P"));
     }
 }

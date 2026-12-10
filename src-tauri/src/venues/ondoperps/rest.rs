@@ -23,7 +23,6 @@ pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
         return Err("账户余额格式异常（缺少 marginBalance / walletBalance）".to_string());
     }
     let wallet = f64_from(&v["walletBalance"]);
-    let realized = f64_from(&v["realizedPnl"]);
     let unrealized = f64_from(&v["unrealizedPnl"]);
     let equity = if v.get("marginBalance").is_some() && !v["marginBalance"].is_null() {
         f64_from(&v["marginBalance"])
@@ -36,12 +35,8 @@ pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
     } else {
         (equity - used_margin).max(0.0)
     };
-    let pnl = if v.get("totalPnL").is_some() && !v["totalPnL"].is_null() {
-        f64_from(&v["totalPnL"])
-    } else {
-        realized + unrealized
-    };
-    Ok((equity, available, pnl))
+    // AccountPage aggregates unrealized PnL across venues (never historical realizedPnl).
+    Ok((equity, available, unrealized))
 }
 
 /// Parse one Ondo Perps position object (shared by `GET /v1/perps/positions` and WS `positionsPerps`).
@@ -390,7 +385,7 @@ mod tests {
             "availableMargin": "3825.00",
             "totalPnL": "200.00"
         });
-        assert_eq!(parse_balance(&rest_bal).unwrap(), (4950.0, 3825.0, 200.0));
+        assert_eq!(parse_balance(&rest_bal).unwrap(), (4950.0, 3825.0, -50.0));
 
         // WS balancePerps may omit availableMargin & totalPnL.
         let ws_bal = serde_json::json!({
@@ -400,7 +395,7 @@ mod tests {
             "marginBalance": "4950.00",
             "usedMargin": "1125.00"
         });
-        assert_eq!(parse_balance(&ws_bal).unwrap(), (4950.0, 3825.0, 200.0));
+        assert_eq!(parse_balance(&ws_bal).unwrap(), (4950.0, 3825.0, -50.0));
     }
 
     #[test]

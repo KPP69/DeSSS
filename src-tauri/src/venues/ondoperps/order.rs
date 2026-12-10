@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
@@ -122,13 +123,18 @@ pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
 /// Format an order identifier for Ondo's `{orderID}` path parameter:
 /// Ondo internal IDs are 32-char lowercase hex strings; anything else (UUID with `-`,
 /// `0x`-prefixed cloid, or custom clientOrderId) uses the `client:{id}` prefix.
+/// True when `id` matches Ondo Perps's 32-char lowercase/hex internal `orderId`.
+pub(crate) fn is_internal_order_id(id: &str) -> bool {
+    let s = id.trim();
+    s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub(crate) fn format_order_path_id(id: &str) -> String {
     let s = id.trim();
     if s.starts_with("client:") {
         return s.to_string();
     }
-    let is_internal_hex = s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit());
-    if is_internal_hex {
+    if is_internal_order_id(s) {
         s.to_string()
     } else {
         format!("client:{s}")
@@ -254,7 +260,30 @@ impl OndoPerpsAdapter {
         };
         let raw_type = o["type"].as_str().unwrap_or("limit").to_ascii_lowercase();
         let tif = o["timeInForce"].as_str().unwrap_or("").to_ascii_uppercase();
-        let order_type = if raw_type == "market" {
+        let trigger_px = {
+            let t = f64_from(&o["triggerPrice"]);
+            if t > 0.0 {
+                Some(t)
+            } else {
+                None
+            }
+        };
+        let tpsl = match o["stopOrderType"]
+            .as_str()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("takeprofit") => Some("tp".to_string()),
+            Some("stoploss") => Some("sl".to_string()),
+            _ => match raw_type.as_str() {
+                "takeprofitmarket" => Some("tp".to_string()),
+                "stopmarket" => Some("sl".to_string()),
+                _ => None,
+            },
+        };
+        let order_type = if trigger_px.is_some() || tpsl.is_some() {
+            "trigger".to_string()
+        } else if raw_type == "market" {
             "market".to_string()
         } else if tif == "IOC" {
             "ioc".to_string()
@@ -290,8 +319,8 @@ impl OndoPerpsAdapter {
             filled_quantity: filled,
             remaining_quantity: remaining,
             average_fill_price: avg_px,
-            trigger_px: None,
-            tpsl: None,
+            trigger_px,
+            tpsl,
             error,
             origin: String::new(),
             created_at,
@@ -373,11 +402,11 @@ impl OndoPerpsAdapter {
                 symbol: req.symbol,
                 side,
                 order_type: "trigger".to_string(),
-                quantity: req.quantity,
-                price: Some(trigger_px),
+                quantity: aligned_qty.to_f64().unwrap_or(req.quantity),
+                price: Some(aligned_trig.to_f64().unwrap_or(trigger_px)),
                 status: OrderStatus::Open,
                 ts: now_ms(),
-                trigger_px: Some(trigger_px),
+                trigger_px: Some(aligned_trig.to_f64().unwrap_or(trigger_px)),
                 tpsl: req.tpsl,
                 filled_quantity: 0.0,
                 average_fill_price: None,
@@ -511,10 +540,10 @@ impl OndoPerpsAdapter {
         &self,
         cloid: &str,
     ) -> VenueResult<OrderInfo> {
-        let mut info = self
-            .query_order_by_id_ondoperps(&format!("client:{cloid}"))
-            .await?;
-        if info.client_order_id.is_empty() {
+        // Let `format_order_path_id` distinguish 32-char internal hex orderIds
+        // (external orders whose client_order_id falls back to orderId) from real cloids.
+        let mut info = self.query_order_by_id_ondoperps(cloid).await?;
+        if info.client_order_id.is_empty() && !is_internal_order_id(cloid) {
             info.client_order_id = cloid.to_string();
         }
         Ok(info)
@@ -592,6 +621,45 @@ mod tests {
             "client:550e8400-e29b-41d4-a716-446655440000"
         );
         assert_eq!(format_order_path_id("client:abc123"), "client:abc123");
+        assert!(is_internal_order_id("197ec08e001658690721be129e7fa595"));
+        assert!(!is_internal_order_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_internal_order_id("0x1234"));
+    }
+
+    #[test]
+    fn parses_trigger_stop_order_fields() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc1".into(),
+            signer,
+            crate::bus::EventBus::new(8),
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(crate::store::orders::OrderStore::new()),
+            std::sync::Arc::new(crate::reconcile::ReconcileState::new()),
+        );
+        let stop_json = serde_json::json!({
+            "orderId": "3f1c2b9a7d4e4f6a8b0c1d2e3f4a5b6c",
+            "clientOrderId": "tp-001",
+            "side": "sell",
+            "price": "0",
+            "size": "2.5",
+            "market": "AAPL-USD.P",
+            "filledSize": "0",
+            "filledCost": "0",
+            "status": "untriggered",
+            "createdAt": "2026-12-10T12:00:00Z",
+            "type": "takeProfitMarket",
+            "stopOrderType": "takeProfit",
+            "triggerPrice": "240.50"
+        });
+        let info = adapter.parse_order_object(&stop_json);
+        assert_eq!(info.order_type, "trigger");
+        assert_eq!(info.trigger_px, Some(240.5));
+        assert_eq!(info.tpsl.as_deref(), Some("tp"));
+        assert_eq!(info.status, OrderStatus::Open);
     }
 
     #[test]

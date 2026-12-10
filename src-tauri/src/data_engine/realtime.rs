@@ -1058,7 +1058,16 @@ impl RealtimeEngine {
                                 &sub_ctx.lighter_id_to_sym,
                                 &sub_ctx.aster_lower_to_sym,
                             ) else {
-                                if let Some(err) = v.get("error") {
+                                let ws_err = v.get("error").map(|e| e.to_string()).or_else(|| {
+                                    (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
+                                        v.get("msg")
+                                            .or_else(|| v.get("message"))
+                                            .and_then(|m| m.as_str())
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_else(|| v.to_string())
+                                    })
+                                });
+                                if let Some(err) = ws_err {
                                     self.bus.log(
                                         "warn",
                                         "行情",
