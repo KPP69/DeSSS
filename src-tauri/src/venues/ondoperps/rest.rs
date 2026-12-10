@@ -156,11 +156,14 @@ impl OndoPerpsAdapter {
                 .map(|s| s.to_string());
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            if super::sign::sync_clock_from_error_msg(&body) && attempt == 0 {
+            let synced = super::sign::sync_clock_from_error_msg(&body);
+            if synced && attempt == 0 {
                 continue;
             }
-            if let Some(d) = date_hdr {
-                super::sign::sync_clock_from_http_date(&d);
+            if !synced {
+                if let Some(d) = date_hdr {
+                    super::sign::sync_clock_from_http_date(&d);
+                }
             }
             self.maybe_note_cooldown(status);
             return Ok((status, body));

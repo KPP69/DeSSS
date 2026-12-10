@@ -438,7 +438,9 @@ fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, St
         Some(raw) => {
             let mut list: Vec<StrategyInstance> =
                 serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))?;
-            let mut changed = false;
+            let before_len = list.len();
+            list.retain(|s| s.kind == "spread");
+            let mut changed = list.len() != before_len;
             for inst in &mut list {
                 let p = &mut inst.params;
                 let is_auto = inst.mode == "auto";
@@ -1269,5 +1271,20 @@ mod tests {
         let tag = inst.display_tag();
         assert!(!tag.contains("ZEC"), "flat auto tag must not leak stale symbol: {tag}");
         assert!(tag.contains("Arcus/Lighter"), "got {tag}");
+    }
+
+    #[test]
+    fn legacy_spread_instant_is_pruned_on_load() {
+        let (db, _dir) = testkit::temp_db();
+        let raw = r#"[
+            {"id":"keep-1","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":0},
+            {"id":"drop-1","kind":"spread_instant","mode":"manual","legA":{"accountId":"acc-c","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-d","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"instantParams":{"sizeBase":0.1},"enabled":true,"recordOnly":false,"createdAt":0}
+        ]"#;
+        db.set_setting(SETTINGS_KEY, raw).expect("seed");
+        let list = load_strategies(&db).expect("load");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "keep-1");
+        let persisted = db.get_setting(SETTINGS_KEY).unwrap().unwrap();
+        assert!(!persisted.contains("spread_instant"), "cleaned list must be persisted: {persisted}");
     }
 }

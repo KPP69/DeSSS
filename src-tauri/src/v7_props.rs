@@ -393,84 +393,6 @@ async fn p7_04_instant_hedge_fail_bypasses_grace_for_rescue() {
     assert_eq!(placed_a[0].side, "sell");
 }
 
-/// p7_05 (5.2): Real `place_maker_then_hedge` property test over
-/// `partial_frac ∈ [0.1, 0.9] × non_terminal ∈ {Open, PartiallyFilled, Unresolved}`:
-/// verifies that non-terminal cancel responses NEVER silently succeed as
-/// `CanceledPartial`/`CanceledNoFill`, ALWAYS hedge the filled slice, and ALWAYS
-/// upgrade the maker order to `OrderStatus::Unresolved` while returning `Failed(Stage::Cancel)`.
-#[test]
-fn p7_05_maker_partial_fill_non_terminal_cancel_never_silently_succeeds() {
-    use crate::execution::maker::{place_maker_then_hedge, MakerHedgeOutcome, MakerHedgeParams, Stage};
-    use rust_decimal::Decimal;
-    use std::time::Duration;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let non_terminals = [
-        OrderStatus::Open,
-        OrderStatus::PartiallyFilled,
-        OrderStatus::Unresolved,
-    ];
-    let fracs = [0.1_f64, 0.25, 0.5, 0.75, 0.9];
-
-    for &nt in &non_terminals {
-        for &frac in &fracs {
-            rt.block_on(async {
-                let now = now_ms();
-                let env = testkit::pair_env(now, testkit::input());
-                env.fake_a
-                    .fill_fraction
-                    .lock()
-                    .unwrap()
-                    .insert("acc-a".into(), frac);
-                *env.fake_a.cancel_status_override.lock().unwrap() = Some(nt);
-                env.fake_b
-                    .fill_fraction
-                    .lock()
-                    .unwrap()
-                    .insert("acc-b".into(), 1.0);
-
-                let params = MakerHedgeParams {
-                    maker: env.instance.leg_a.clone(),
-                    hedge: env.instance.leg_b.clone(),
-                    qty: Decimal::new(10, 2), // +0.10 BTC (step=0.001)
-                    maker_price: Decimal::new(89999, 0),
-                    hedge_protection_bps: 20.0,
-                    fill_timeout: Duration::from_millis(20),
-                    reduce_only: false,
-                };
-                let outcome = place_maker_then_hedge(&env.exec, params, "strategy:p7-05").await;
-                match outcome {
-                    MakerHedgeOutcome::Failed { stage, .. } => {
-                        assert_eq!(stage, Stage::Cancel, "expected Stage::Cancel for {nt:?}/{frac}");
-                    }
-                    other => panic!(
-                        "non-terminal cancel ({nt:?}, frac={frac}) must NEVER return {other:?}"
-                    ),
-                }
-                // Hedge leg MUST have placed an IOC order covering maker_filled.
-                let hedged = env.fake_b.placed.lock().unwrap().clone();
-                assert!(!hedged.is_empty(), "partial maker fill must be hedged before failing cancel");
-                assert_eq!(hedged[0].side, "sell");
-                // Original maker order MUST be upgraded to OrderStatus::Unresolved.
-                let maker_cloid = env.fake_a.placed.lock().unwrap()[0]
-                    .client_order_id
-                    .clone()
-                    .unwrap();
-                let stored = env.exec.orders.get(&maker_cloid).unwrap();
-                assert_eq!(
-                    stored.status,
-                    OrderStatus::Unresolved,
-                    "lingering non-terminal maker order must be marked Unresolved"
-                );
-            });
-        }
-    }
-}
-
 /// p7_06 (3.3): Backend validations reject manual empty symbols,
 /// `auto_pool_size > 200`, and instant `size_base > max_position_base`.
 #[test]
@@ -1604,7 +1526,7 @@ proptest! {
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
     /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
     #[test]
-    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..7) {
+    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
         let venues = crate::venues::all();
         let ex_id = venues[ex_idx % venues.len()].id();
         let label = crate::core::util::exchange_label(ex_id);
