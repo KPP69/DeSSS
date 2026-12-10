@@ -416,30 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn asterdex_old_api_blob_fails_with_missing_field_error() {
-        // A stored api-mode blob carries no wallet_address: with the
-        // mode check deleted (D3), it fails on the missing field —
-        // no migration text, no downgrade, no guessing.
-        let creds = serde_json::json!({
-            "mode": "api", "api_key": "key", "api_secret": "secret"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let err = validate_credentials("asterdex", &creds).expect_err("old blob rejected");
-        assert!(err.contains("缺少必填项：主钱包地址"), "{err}");
-        assert!(!err.contains("已停用"), "{err}");
-        let agent = serde_json::json!({
-            "wallet_address": "0x1111111111111111111111111111111111111111",
-            "agent_private_key": "0xkey"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        assert!(validate_credentials("asterdex", &agent).is_ok());
-    }
-
-    #[test]
     fn lighter_robinhood_rejects_reserved_index_157() {
         let creds = serde_json::json!({
             "account_index": 1, "api_key_index": 157, "api_key_private_key": "0xkey"

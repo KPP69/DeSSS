@@ -7,7 +7,6 @@ import type { AccountView, LegRef, StrategyView } from "../../lib/types";
 
 const KIND_NAMES: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 
@@ -130,11 +129,9 @@ export default function StrategyList({
               ? `${v.params.leverageA}x`
               : `${v.params.leverageA}x/${v.params.leverageB}x`;
           const ruleText =
-            v.kind === "spread_instant" && v.instantParams
-              ? `门槛 ${v.instantParams.enterBps} bps`
-              : !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
-                ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
-                : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
+            !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
+              ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
+              : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dim = !v.enabled;
@@ -231,16 +228,14 @@ export default function StrategyList({
               </div>
             </div>,
             <span key="ops" className="flex items-center justify-start gap-1 whitespace-nowrap">
-              {v.kind !== "spread_instant" && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void onAnalyze(v)}
-                  disabled={analyzingId === v.id || !canAnalyze}
-                >
-                  分析
-                </Button>
-              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void onAnalyze(v)}
+                disabled={analyzingId === v.id || !canAnalyze}
+              >
+                分析
+              </Button>
               <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
                 编辑
               </Button>

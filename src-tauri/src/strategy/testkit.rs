@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use super::instant::InstantParams;
 use super::{LegRef, SaveStrategyInput, SpreadParams, StrategyInstance};
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
@@ -408,33 +407,9 @@ pub fn input() -> SaveStrategyInput {
             symbol: "io:BTC".to_string(),
         },
         params: params(),
-        instant_params: None,
         enabled: true,
         record_only: false,
     }
-}
-
-pub fn instant_params() -> InstantParams {
-    InstantParams {
-        size_base: 0.05,
-        max_position_base: 0.2,
-        enter_bps: 10.0,
-        fee_maker_bps: 3.0,
-        fee_taker_bps: 3.0,
-        fill_timeout_ms: 1500.0,
-        slippage_bps: 50.0,
-        long_threshold_bps: None,
-        short_threshold_bps: None,
-        cooldown_sec: 0.0,
-        hedge_slippage_bps: 20.0,
-    }
-}
-
-pub fn instant_input() -> SaveStrategyInput {
-    let mut i = input();
-    i.kind = "spread_instant".to_string();
-    i.instant_params = Some(instant_params());
-    i
 }
 
 /// Build a connected, fresh `AccountLive` snapshot for unit tests.

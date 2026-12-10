@@ -257,22 +257,6 @@ export type SpreadParams = {
   autoMinLowerBps?: number;
 };
 
-/** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
-export type InstantParams = {
-  sizeBase: number;
-  maxPositionBase: number;
-  enterBps: number;
-  feeMakerBps: number;
-  feeTakerBps: number;
-  fillTimeoutMs: number;
-  slippageBps: number;
-  /** Advanced instant-spread parameters (optional, backend defaults apply). */
-  longThresholdBps?: number;
-  shortThresholdBps?: number;
-  cooldownSec?: number;
-  hedgeSlippageBps?: number;
-};
-
 /** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_PARAMS: SpreadParams = {
   midlineBps: 0,
@@ -304,23 +288,6 @@ export const DEFAULT_PARAMS: SpreadParams = {
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
 
-/** Instant-spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
-export const DEFAULT_INSTANT_PARAMS: InstantParams = {
-  sizeBase: 0,
-  maxPositionBase: 0,
-  enterBps: 10,
-  feeMakerBps: 3,
-  feeTakerBps: 3,
-  fillTimeoutMs: 1500,
-  slippageBps: 50,
-  longThresholdBps: 0,
-  shortThresholdBps: 0,
-  cooldownSec: 0,
-  hedgeSlippageBps: 20,
-};
-
-export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
-
 /** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
 export const toNativeSymbol = (
   exchangeId: string,
@@ -342,8 +309,6 @@ export type StrategyInstance = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
-  /** Instant-spread parameters (only when kind is "spread_instant"). */
-  instantParams?: InstantParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;
@@ -366,8 +331,6 @@ export type SaveStrategyInput = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
-  /** Required when kind is "spread_instant". */
-  instantParams?: InstantParams | null;
   enabled: boolean;
   recordOnly: boolean;
 };
@@ -455,7 +418,6 @@ export type StrategyFormValues = {
   legA: LegForm;
   legB: LegForm;
   params: Record<keyof SpreadParams, string>;
-  instantParams: Record<keyof InstantParams, string>;
   enabled: boolean;
   recordOnly: boolean;
 };

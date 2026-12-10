@@ -6,16 +6,13 @@ import type { StrategyRecord } from "../../lib/types";
 
 export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 
 export const REASON_LABEL: Record<string, string> = {
   signal_close: "信号平仓",
-  instant_close: "即时平仓",
   reversion: "均值回归",
   mean_reversion: "均值回归",
   mean_revert: "均值回归",
-  instant_hedge: "即时对冲",
   orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",

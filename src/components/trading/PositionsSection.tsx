@@ -28,7 +28,6 @@ const COL_WIDTHS = ["15%", "13%", "14%", "13%", "20%", "12%", "13%"];
 
 const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 
 type Group = {

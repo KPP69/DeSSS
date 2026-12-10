@@ -11,7 +11,7 @@ use super::order::map_read_error;
 use super::{OndoPerpsAdapter, Snapshot, ONDOPERPS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::f64_from;
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -129,27 +129,43 @@ impl OndoPerpsAdapter {
     }
 
     /// Execute one signed GET request against Ondo Perps REST API.
+    /// Automatically calibrates clock offset from HTTP `Date` or `timestamp_too_far`
+    /// error payloads and retries once on clock skew.
     pub(crate) async fn signed_get_raw(
         &self,
         path_and_query: &str,
     ) -> Result<(reqwest::StatusCode, String), String> {
         let url = format!("{ONDOPERPS_REST_URL}{path_and_query}");
-        let signer = self.signer.clone();
-        let pq = path_and_query.to_string();
-        let resp = crate::net::send_read(|| {
-            let (ts, sig) = signer.sign_rest(now_ms(), "GET", &pq, "");
-            self.http
-                .get(&url)
-                .header("ONDO-KEY-ID", signer.api_key_id())
-                .header("ONDO-TIMESTAMP", ts)
-                .header("ONDO-SIGN", sig)
-        })
-        .await
-        .map_err(|e| format!("Ondo Perps {path_and_query} 请求失败：{e}"))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        self.maybe_note_cooldown(status);
-        Ok((status, body))
+        for attempt in 0..2 {
+            let signer = self.signer.clone();
+            let pq = path_and_query.to_string();
+            let resp = crate::net::send_read(|| {
+                let (ts, sig) = signer.sign_rest(super::sign::adjusted_now_ms(), "GET", &pq, "");
+                self.http
+                    .get(&url)
+                    .header("ONDO-KEY-ID", signer.api_key_id())
+                    .header("ONDO-TIMESTAMP", ts)
+                    .header("ONDO-SIGN", sig)
+            })
+            .await
+            .map_err(|e| format!("Ondo Perps {path_and_query} 请求失败：{e}"))?;
+            let date_hdr = resp
+                .headers()
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if super::sign::sync_clock_from_error_msg(&body) && attempt == 0 {
+                continue;
+            }
+            if let Some(d) = date_hdr {
+                super::sign::sync_clock_from_http_date(&d);
+            }
+            self.maybe_note_cooldown(status);
+            return Ok((status, body));
+        }
+        unreachable!()
     }
 
     /// Execute one signed GET and unwrap `{"success": true, "result": ...}`.
@@ -179,9 +195,12 @@ impl OndoPerpsAdapter {
     ) -> Result<(reqwest::StatusCode, String), String> {
         let url = format!("{ONDOPERPS_REST_URL}{path_and_query}");
         let method_str = method.as_str();
-        let (ts, sig) = self
-            .signer
-            .sign_rest(now_ms(), method_str, path_and_query, body);
+        let (ts, sig) = self.signer.sign_rest(
+            super::sign::adjusted_now_ms(),
+            method_str,
+            path_and_query,
+            body,
+        );
         let mut req = match method {
             reqwest::Method::POST => self.http.post(&url),
             reqwest::Method::DELETE => self.http.delete(&url),
@@ -198,8 +217,18 @@ impl OndoPerpsAdapter {
         let resp = crate::net::send_write(req)
             .await
             .map_err(|e| format!("Ondo Perps {path_and_query} 请求失败：{}", crate::net::http_error(&e)))?;
+        let date_hdr = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let status = resp.status();
         let resp_body = resp.text().await.unwrap_or_default();
+        if !super::sign::sync_clock_from_error_msg(&resp_body) {
+            if let Some(d) = date_hdr {
+                super::sign::sync_clock_from_http_date(&d);
+            }
+        }
         self.maybe_note_cooldown(status);
         Ok((status, resp_body))
     }

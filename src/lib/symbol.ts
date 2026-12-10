@@ -12,7 +12,6 @@ const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
   lighter: "USDC",
   lighter_robinhood: "USDG",
   arcus: "USDG",
-  asterdex: "USDT",
   ondoperps: "USD",
 };
 

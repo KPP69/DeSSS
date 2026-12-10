@@ -81,7 +81,6 @@ fn mk_inst(
             symbol: sym_b.to_string(),
         },
         params: crate::strategy::testkit::params(),
-        instant_params: None,
         enabled,
         record_only: false,
         created_at: 0,

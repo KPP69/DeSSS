@@ -156,10 +156,10 @@ pub fn fresh_unresolved(exec: &ExecDeps, inst_id: &str, now: i64) -> Option<(Str
 mod tests {
     use super::*;
     use crate::core::util::now_ms;
-    use crate::strategy::{instant, spread, testkit, StrategyInstance};
+    use crate::strategy::{spread, testkit, StrategyInstance};
 
     fn setup(now: i64) -> (ExecDeps, StrategyInstance) {
-        let env = testkit::pair_env(now, testkit::instant_input());
+        let env = testkit::pair_env(now, testkit::input());
         (env.exec, env.instance)
     }
 
@@ -170,10 +170,6 @@ mod tests {
 
         assert!(matches!(
             spread::engine::check_ready(&exec, &inst, now, None),
-            ReadyResult::Ready(_)
-        ));
-        assert!(matches!(
-            instant::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Ready(_)
         ));
 
@@ -200,10 +196,6 @@ mod tests {
             spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
-        assert!(matches!(
-            instant::engine::check_ready(&exec, &inst, now, None),
-            ReadyResult::Skip(_)
-        ));
 
         // Degraded channel (NaN) must skip.
         {
@@ -215,10 +207,6 @@ mod tests {
         }
         assert!(matches!(
             spread::engine::check_ready(&exec, &inst, now, None),
-            ReadyResult::Skip(_)
-        ));
-        assert!(matches!(
-            instant::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
     }

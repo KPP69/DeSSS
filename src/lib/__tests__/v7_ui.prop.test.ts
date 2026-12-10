@@ -8,15 +8,12 @@ import { attachConsoleDragListeners } from "../../components/ConsoleDrawer";
 import { originLabel } from "../../hooks/useTradingData";
 import { KIND_LABEL, REASON_LABEL } from "../../components/trading/StrategyRecordsSection";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
-import { validateInstantForm } from "../../components/strategy/instant/validate";
 import { mergeBookUpdate, mergeLiveUpdate, useLiveStore } from "../../store/useLiveStore";
 import { useAccountStore } from "../../store/useAccountStore";
 import { api } from "../tauri";
 import {
-  INSTANT_PARAM_KEYS,
   PARAM_KEYS,
   type AccountLive,
-  type InstantParams,
   type OrderBook,
   type SpreadParams,
   type StrategyFormValues,
@@ -30,17 +27,9 @@ function blankParams(
   return { ...out, ...overrides };
 }
 
-function blankInstantParams(
-  overrides: Partial<Record<keyof InstantParams, string>> = {},
-): Record<keyof InstantParams, string> {
-  const out = {} as Record<keyof InstantParams, string>;
-  for (const k of INSTANT_PARAM_KEYS) out[k] = "";
-  return { ...out, ...overrides };
-}
-
 function makeSpreadForm(
   paramOverrides: Partial<Record<keyof SpreadParams, string>> = {},
-  overrides: Partial<Omit<StrategyFormValues, "params" | "instantParams">> = {},
+  overrides: Partial<Omit<StrategyFormValues, "params">> = {},
 ): StrategyFormValues {
   return {
     id: null,
@@ -58,39 +47,6 @@ function makeSpreadForm(
       autoPoolSize: "200",
       ...paramOverrides,
     }),
-    instantParams: blankInstantParams(),
-    enabled: false,
-    recordOnly: false,
-    ...overrides,
-  };
-}
-
-function makeInstantForm(
-  paramOverrides: Partial<Record<keyof SpreadParams, string>> = {},
-  instantOverrides: Partial<Record<keyof InstantParams, string>> = {},
-  overrides: Partial<Omit<StrategyFormValues, "params" | "instantParams">> = {},
-): StrategyFormValues {
-  return {
-    id: null,
-    kind: "spread_instant",
-    mode: "manual",
-    legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "BTC" },
-    legB: { exchangeId: "entropy", accountId: "acc-b", symbol: "BTC" },
-    params: blankParams({
-      marginPerLegUsd: "20",
-      leverageA: "2",
-      leverageB: "2",
-      pairs: "2",
-      autoPoolSize: "200",
-      ...paramOverrides,
-    }),
-    instantParams: blankInstantParams({
-      sizeBase: "0.1",
-      maxPositionBase: "0.5",
-      enterBps: "5",
-      fillTimeoutMs: "2000",
-      ...instantOverrides,
-    }),
     enabled: false,
     recordOnly: false,
     ...overrides,
@@ -98,7 +54,7 @@ function makeInstantForm(
 }
 
 describe("v7 UI validation & boundary invariants", () => {
-  it("f7_01: both spread and instant validators reject autoPoolSize > 200 or < 0", () => {
+  it("f7_01: spread validator rejects autoPoolSize > 200 or < 0", () => {
     fc.assert(
       fc.property(
         fc.oneof(
@@ -111,21 +67,7 @@ describe("v7 UI validation & boundary invariants", () => {
             null,
             null,
           );
-          const iRes = validateInstantForm(
-            makeInstantForm(
-              { autoPoolSize: String(badPool) },
-              {},
-              {
-                mode: "auto",
-                legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
-                legB: { exchangeId: "entropy", accountId: "acc-b", symbol: "" },
-              },
-            ),
-            null,
-            null,
-          );
           expect(sRes.ok).toBe(false);
-          expect(iRes.ok).toBe(false);
         },
       ),
       { numRuns: 100 },
@@ -142,31 +84,6 @@ describe("v7 UI validation & boundary invariants", () => {
         (badSlice) => {
           const res = validateSpreadForm(
             makeSpreadForm({ orderSliceFrac: String(badSlice) }),
-            null,
-            null,
-          );
-          expect(res.ok).toBe(false);
-        },
-      ),
-      { numRuns: 100 },
-    );
-  });
-
-  it("f7_03: instant validator rejects sizeBase > maxPositionBase when both > 0", () => {
-    fc.assert(
-      fc.property(
-        fc.double({ min: 0.01, max: 100, noNaN: true }),
-        fc.double({ min: 0.01, max: 100, noNaN: true }),
-        (maxPos, extra) => {
-          const size = maxPos + extra;
-          const res = validateInstantForm(
-            makeInstantForm(
-              {},
-              {
-                sizeBase: String(size),
-                maxPositionBase: String(maxPos),
-              },
-            ),
             null,
             null,
           );
@@ -210,7 +127,7 @@ describe("v7 UI validation & boundary invariants", () => {
     );
   });
 
-  it("f7_05: both spread and instant validators reject choosing the same accountId for legA and legB", () => {
+  it("f7_05: spread validator rejects choosing the same accountId for legA and legB", () => {
     fc.assert(
       fc.property(fc.string({ minLength: 1, maxLength: 24 }), (sameAcc) => {
         const sRes = validateSpreadForm(
@@ -224,20 +141,7 @@ describe("v7 UI validation & boundary invariants", () => {
           null,
           null,
         );
-        const iRes = validateInstantForm(
-          makeInstantForm(
-            {},
-            {},
-            {
-              legA: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "BTC" },
-              legB: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "BTC" },
-            },
-          ),
-          null,
-          null,
-        );
         expect(sRes.ok).toBe(false);
-        expect(iRes.ok).toBe(false);
       }),
       { numRuns: 50 },
     );
@@ -447,16 +351,14 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
     const hasCjk = (s: string) => /[一-鿿]/.test(s);
     const knownReasons = [
       "signal_close",
-      "instant_close",
       "reversion",
       "mean_reversion",
       "mean_revert",
-      "instant_hedge",
       "orphan_flatten",
       "manual",
       "manual_strategy_close",
     ];
-    const knownKinds = ["spread", "spread_instant"];
+    const knownKinds = ["spread"];
     fc.assert(
       fc.property(
         fc.constantFrom("manual", "external", "strategy:abcdef123456"),

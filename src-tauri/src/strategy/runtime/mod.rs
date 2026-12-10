@@ -15,14 +15,14 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::core::precision::is_flat;
-use crate::core::types::{OrderBook, OrderInfo, ShutdownBarrier};
+use crate::core::types::{OrderInfo, ShutdownBarrier};
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::{self, ExecDeps};
 
 use super::guard::{live_of, net_qty, spec_for};
 use super::rescue;
-use super::spread::premium::{self, RecorderState};
+use super::spread::premium::RecorderState;
 use super::spread::SpreadState;
 use super::{
     load_strategies, set_strategy_enabled, update_active_symbol, LegRef, StrategyInstance,
@@ -122,7 +122,6 @@ pub struct RunnerDeps {
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
-    pub active_instant: Arc<Mutex<HashSet<String>>>,
     /// Active open trade rounds for `strategy_records` PnL tracking.
     pub open_rounds: Arc<Mutex<HashMap<String, OpenRound>>>,
     /// Graceful shutdown barrier (drained on `RunEvent::Exit`).
@@ -162,7 +161,6 @@ impl RunnerDeps {
             states: Default::default(),
             last_success: Default::default(),
             recorder: Default::default(),
-            active_instant: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
             auto_pools: Default::default(),
@@ -227,22 +225,6 @@ pub(crate) fn log(deps: &RunnerDeps, level: &str, message: String) {
     deps.exec.bus.log(level, "策略", message);
 }
 
-/// Record one premium sample (used by RecordOnly / calibration mode).
-pub(crate) fn record_premium_sample(
-    deps: &RunnerDeps,
-    leg_a: &LegRef,
-    leg_b: &LegRef,
-    book_a: &OrderBook,
-    book_b: &OrderBook,
-    now: i64,
-) {
-    let pair_key = premium::pair_key(leg_a, leg_b);
-    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = rec.sample(&deps.db, &pair_key, book_a, book_b, now) {
-        log(deps, "error", format!("溢价采样失败：{e}"));
-    }
-}
-
 /// Resolve the auto-mode effective leverage for an existing locked symbol pair.
 pub(crate) fn auto_leverage_for_pair(deps: &RunnerDeps, locked: &StrategyInstance) -> f64 {
     let lev_a = deps
@@ -298,30 +280,11 @@ pub(crate) fn claimed_account_symbols(
 fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
     let fees_a = db.cached_account_fees(&inst.leg_a.account_id);
     let fees_b = db.cached_account_fees(&inst.leg_b.account_id);
-    if inst.kind == "spread_instant" {
-        if let Some((maker_pct, _)) = fees_a {
-            let bps = maker_pct * 100.0;
-            if let Some(ip) = inst.instant_params.as_mut() {
-                ip.fee_maker_bps = bps;
-            }
-            inst.params.fee_bps_a = bps;
-        }
-        if let Some((_, taker_pct)) = fees_b {
-            let bps = taker_pct * 100.0;
-            if let Some(ip) = inst.instant_params.as_mut() {
-                ip.fee_taker_bps = bps;
-            }
-            inst.params.fee_bps_b = bps;
-        }
-    } else {
-        if let Some((_, taker_pct)) = fees_a {
-            let bps = taker_pct * 100.0;
-            inst.params.fee_bps_a = bps;
-        }
-        if let Some((_, taker_pct)) = fees_b {
-            let bps = taker_pct * 100.0;
-            inst.params.fee_bps_b = bps;
-        }
+    if let Some((_, taker_pct)) = fees_a {
+        inst.params.fee_bps_a = taker_pct * 100.0;
+    }
+    if let Some((_, taker_pct)) = fees_b {
+        inst.params.fee_bps_b = taker_pct * 100.0;
     }
 }
 
@@ -392,10 +355,7 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     }
     let mut base = inst.clone();
     apply_account_fees(&deps.db, &mut base);
-    match base.kind.as_str() {
-        "spread_instant" => super::instant::run_tick(deps, &base, now, true).await,
-        _ => super::spread::run_tick(deps, &base, now, true).await,
-    }
+    super::spread::run_tick(deps, &base, now, true).await;
 }
 
 /// Per-strategy event-driven Actor (v4.0): wakes in `<1ms` on either leg's
@@ -520,7 +480,7 @@ pub async fn run(deps: RunnerDeps) {
         };
         let mut active_ids = HashSet::new();
         for inst in instances {
-            if !inst.enabled || (inst.kind != "spread" && inst.kind != "spread_instant") {
+            if !inst.enabled || inst.kind != "spread" {
                 continue;
             }
             active_ids.insert(inst.id.clone());
@@ -574,7 +534,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     };
     let enabled: Vec<StrategyInstance> = instances
         .into_iter()
-        .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "spread_instant"))
+        .filter(|s| s.enabled && s.kind == "spread")
         .collect();
     join_all(enabled.into_iter().map(|inst| async move {
         let Some(_inflight) = deps.shutdown.enter() else {
@@ -582,10 +542,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         };
         let mut base = inst.clone();
         apply_account_fees(&deps.db, &mut base);
-        match base.kind.as_str() {
-            "spread_instant" => super::instant::run_tick(deps, &base, now, false).await,
-            _ => super::spread::run_tick(deps, &base, now, false).await,
-        }
+        super::spread::run_tick(deps, &base, now, false).await;
     }))
     .await;
 }
@@ -937,10 +894,7 @@ pub async fn close_strategy_positions_with_rounds(
 
     let leg_a = &inst.leg_a;
     let leg_b = &inst.leg_b;
-    let base_slip = match inst.kind.as_str() {
-        "spread_instant" => super::instant::hedge_slippage_bps(&inst),
-        _ => super::spread::hedge_slippage_bps(&inst),
-    };
+    let base_slip = super::spread::hedge_slippage_bps(&inst);
 
     let live_a = live_of(exec, &leg_a.account_id);
     let live_b = live_of(exec, &leg_b.account_id);

@@ -529,27 +529,6 @@ proptest! {
         prop_assert!(sell1 <= bid && sell2 <= sell1);
     }
 
-    /// H12 (Batch 2): AsterDEX private WS `map_ws_order_status` must map all
-    /// terminal exchange statuses (`CANCELED`/`EXPIRED`/`EXPIRED_IN_MATCH`/`FILLED`/`REJECTED`)
-    /// to terminal `OrderStatus` even when `filled > 0.0`.
-    #[test]
-    fn prop_asterdex_ws_terminal_status_parity(
-        raw_status in prop_oneof![
-            Just("FILLED"),
-            Just("CANCELED"),
-            Just("EXPIRED"),
-            Just("EXPIRED_IN_MATCH"),
-            Just("REJECTED"),
-        ],
-        filled in 0.0f64..1000.0,
-    ) {
-        let st = crate::venues::asterdex::account_ws::map_ws_order_status(raw_status, filled);
-        prop_assert!(
-            st.is_terminal(),
-            "H12: AsterDEX WS {raw_status} with filled={filled} must be terminal, got {st:?}"
-        );
-    }
-
     /// H5 (Batch 2): `spread::align_qty` (used by both `spread` and `spread_instant`)
     /// produces exact Decimal multiples of BOTH `step_a` and `step_b` with zero float drift.
     #[test]
@@ -694,7 +673,7 @@ proptest! {
             Just("entropy"),
             Just("lighter"),
             Just("lighter_robinhood"),
-            Just("asterdex"),
+            Just("ondoperps"),
             Just("arcus"),
         ],
         offsets in proptest::collection::vec(0i64..59_999, 1..40),

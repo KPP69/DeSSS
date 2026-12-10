@@ -16,9 +16,7 @@ use crate::core::types::{OrderBook, PriceLevel};
 use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
-use crate::strategy::instant::{evaluate_with_size, InstantParams};
 use crate::strategy::runtime::{isolated_margin_top_up_usd, update_auto_recording_pool};
-use crate::strategy::spread::BookSnapshot;
 use crate::venues::hyperliquid::account_ws::WsState;
 use crate::venues::hyperliquid::sign::{
     update_isolated_margin_action_json, update_isolated_margin_action_mp, usd_to_ntli,
@@ -82,39 +80,6 @@ proptest! {
         if let Ok(a) = addr {
             prop_assert!(a.starts_with("0x") && a.len() == 42);
         }
-    }
-
-    /// N8: Instant strategy depth gate enforces derived `effective_size_base`
-    /// even when `p.size_base == 0.0`.
-    #[test]
-    fn p_n8_instant_depth_gate_respects_effective_size(
-        eff_size in 0.5f64..10.0,
-        avail_frac in 0.01f64..0.95,
-    ) {
-        let maker = BookSnapshot {
-            bids: vec![(100.0, 100.0)],
-            asks: vec![(100.2, 100.0)],
-            last_update_ms: 0,
-        };
-        let market = BookSnapshot {
-            bids: vec![(101.0, eff_size * avail_frac)],
-            asks: vec![(101.2, eff_size * avail_frac)],
-            last_update_ms: 0,
-        };
-        let p = InstantParams {
-            size_base: 0.0,
-            max_position_base: 100.0,
-            enter_bps: 5.0,
-            fee_maker_bps: 1.0,
-            fee_taker_bps: 1.0,
-            fill_timeout_ms: 1500.0,
-            slippage_bps: 20.0,
-            long_threshold_bps: None,
-            short_threshold_bps: None,
-            cooldown_sec: 0.0,
-            hedge_slippage_bps: 20.0,
-        };
-        prop_assert!(evaluate_with_size(&maker, &market, 0.1, &p, eff_size).is_none());
     }
 
     /// N13: Consuming the time-0 placeholder on WS arrival ensures a second

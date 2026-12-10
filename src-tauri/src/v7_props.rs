@@ -14,7 +14,6 @@ use proptest::prelude::*;
 
 use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
 use crate::core::util::now_ms;
-use crate::strategy::instant::InstantParams;
 use crate::strategy::rescue::{check_holding_orphan, check_holding_orphan_immediate, RescuePolicy};
 use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{
@@ -100,7 +99,6 @@ proptest! {
                 symbol: String::new(),
             },
             params: testkit::input().params,
-            instant_params: None,
             enabled: true,
             record_only: false,
             created_at: 1,
@@ -265,7 +263,6 @@ fn p7_02_concurrent_strategy_writes_no_lost_update() {
                 symbol: String::new(),
             },
             params: testkit::input().params,
-            instant_params: None,
             enabled: false,
             record_only: false,
             created_at: 1000 + i as i64,
@@ -496,25 +493,6 @@ fn p7_06_backend_boundary_validations_reject_invalid_configs() {
     let err = save_strategy(&env.db, &env.exec.sync, bad_pool).unwrap_err();
     assert!(err.contains("标的池上限"), "unexpected error: {err}");
 
-    // 3. Instant size_base > max_position_base must fail.
-    let mut bad_instant: SaveStrategyInput = testkit::input();
-    bad_instant.id = None;
-    bad_instant.kind = "spread_instant".into();
-    bad_instant.instant_params = Some(InstantParams {
-        size_base: 2.0,
-        max_position_base: 1.0,
-        enter_bps: 5.0,
-        fee_maker_bps: 0.0,
-        fee_taker_bps: 0.0,
-        fill_timeout_ms: 2000.0,
-        slippage_bps: 20.0,
-        long_threshold_bps: None,
-        short_threshold_bps: None,
-        cooldown_sec: 0.0,
-        hedge_slippage_bps: 20.0,
-    });
-    let err = save_strategy(&env.db, &env.exec.sync, bad_instant).unwrap_err();
-    assert!(err.contains("单笔数量不能大于最大仓位"), "unexpected error: {err}");
 }
 
 /// p7_07 (Stage 2 WS anti-hang): A blackhole WS sink that stays permanently
@@ -687,7 +665,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
     #[test]
     fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs(
-        is_instant in prop::bool::ANY,
         pos_a in -1.0f64..1.0f64,
         pos_b in -1.0f64..1.0f64,
     ) {
@@ -721,7 +698,7 @@ proptest! {
         }
 
         let mut inst = env.instance.clone();
-        inst.kind = if is_instant { "spread_instant" } else { "spread" }.into();
+        inst.kind = "spread".into();
         let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
         let expect_warn = !is_flat(pos_a, step_a) || !is_flat(pos_b, step_b);
         prop_assert_eq!(warn.is_some(), expect_warn);
@@ -832,7 +809,7 @@ proptest! {
         is_dust in prop::bool::ANY,
         mult in 1.0f64..10.0f64,
     ) {
-        use crate::strategy::{instant, spread};
+        use crate::strategy::spread;
 
         let now = now_ms();
         let mut inp = testkit::input();
@@ -888,30 +865,6 @@ proptest! {
             prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
         }
 
-        // 2. Instant auto_pool: reset active_symbol and verify identical dust vs real invariant.
-        let mut i_inst = env.instance.clone();
-        i_inst.kind = "spread_instant".into();
-        i_inst.mode = "auto".into();
-        i_inst.active_symbol = None;
-        i_inst.leg_a.symbol.clear();
-        i_inst.leg_b.symbol.clear();
-        let _ = crate::strategy::update_active_symbol(&deps.db, &i_inst.id, None, None, None);
-        let i_res = instant::auto_pool::resolve_auto(&deps, &i_inst, now);
-        let stored_active = load_strategies(&deps.db)
-            .unwrap()
-            .into_iter()
-            .find(|s| s.id == i_inst.id)
-            .and_then(|s| s.active_symbol);
-        if !is_dust {
-            let r = i_res.expect("real existing position must trigger instant auto lock");
-            prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
-            prop_assert_eq!(stored_active.as_deref(), Some("BTC"));
-        } else {
-            prop_assert!(
-                stored_active.is_none(),
-                "dust must not trigger instant auto recovery lock in DB"
-            );
-        }
     }
 }
 

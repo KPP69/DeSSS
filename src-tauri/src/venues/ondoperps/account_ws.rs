@@ -160,7 +160,7 @@ impl OndoPerpsAdapter {
         .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
 
         // Authenticate via signed login frame and wait for loggedIn confirmation.
-        let login = self.signer.ws_login_frame(now_ms());
+        let login = self.signer.ws_login_frame(super::sign::adjusted_now_ms());
         crate::net::ws::ws_send_timeout(&mut ws, Message::Text(login.into()))
             .await
             .map_err(|e| format!("账户 WS 登录发送失败：{e}"))?;
@@ -184,6 +184,7 @@ impl OndoPerpsAdapter {
                                     .as_str()
                                     .or_else(|| v["message"].as_str())
                                     .unwrap_or(&text);
+                                super::sign::sync_clock_from_error_msg(msg);
                                 return Err(format!("账户 WS 登录失败：{msg}"));
                             }
                             _ => {}

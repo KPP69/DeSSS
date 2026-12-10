@@ -16,7 +16,6 @@ use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo}
 use crate::reconcile::ReconcileState;
 
 pub mod arcus;
-pub mod asterdex;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
@@ -318,12 +317,11 @@ pub trait ExchangeAdapter: Send + Sync {
 /// commit 1, AsterDEX / Arcus in commit 2. All six venues are
 /// registered; the old match arms are deleted in commit 3.
 pub fn all() -> &'static [&'static dyn Venue] {
-    static ALL: [&'static dyn Venue; 7] = [
+    static ALL: [&'static dyn Venue; 6] = [
         &hyperliquid::HYPERLIQUID,
         &hyperliquid::ENTROPY,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
-        &asterdex::ASTERDEX,
         &arcus::ARCUS,
         &ondoperps::ONDOPERPS,
     ];
@@ -425,7 +423,6 @@ mod tests {
                 "entropy",
                 "lighter",
                 "lighter_robinhood",
-                "asterdex",
                 "arcus",
                 "ondoperps"
             ]
@@ -435,7 +432,7 @@ mod tests {
             let _ = venue.credentials();
             visited += 1;
         }
-        assert_eq!(visited, 7);
+        assert_eq!(visited, 6);
     }
 
     #[test]
@@ -446,7 +443,7 @@ mod tests {
         // field added to (or removed from) a venue's credentials()
         // flows to the frontend with no other change.
         let schemas = venue_schemas();
-        assert_eq!(schemas.len(), 7);
+        assert_eq!(schemas.len(), 6);
         for (schema, venue) in schemas.iter().zip(all().iter()) {
             assert_eq!(schema.id, venue.id());
             assert_eq!(schema.name, venue.display_name());
@@ -469,15 +466,16 @@ mod tests {
         assert_eq!(idx.max, Some(254));
         assert_eq!(idx.forbidden, vec![157]);
         assert!(idx.hint.unwrap().contains("157"));
-        let aster = &schemas[4];
-        assert_eq!(aster.note, Some("V3 仅支持 Agent 钱包凭证"));
-        let wallet = aster
+        let ondo = &schemas[5];
+        assert_eq!(ondo.id, "ondoperps");
+        assert_eq!(ondo.name, "Ondo Perps");
+        let key_id = ondo
             .fields
             .iter()
-            .find(|f| f.key == "wallet_address")
+            .find(|f| f.key == "api_key_id")
             .unwrap();
-        assert_eq!(wallet.kind, "text");
-        assert!(wallet.hint.is_some());
+        assert_eq!(key_id.kind, "text");
+        assert!(key_id.hint.is_some());
         let entropy = &schemas[1];
         assert_eq!(entropy.note, Some("复用 Hyperliquid HIP-3 接入模式"));
         // The wire shape is exactly what the frontend types expect.

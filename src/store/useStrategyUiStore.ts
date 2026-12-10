@@ -1,15 +1,14 @@
 import { create } from "zustand";
 import { displaySymbol } from "../lib/symbol";
-import { DEFAULT_INSTANT_PARAMS, DEFAULT_PARAMS } from "../lib/types";
+import { DEFAULT_PARAMS } from "../lib/types";
 import type {
   AutoPoolAnalysis,
-  InstantParams,
   PremiumAnalysis,
   SpreadParams,
   StrategyView,
 } from "../lib/types";
 
-export type StrategyUiView = "list" | "pick" | "edit" | "analyze";
+export type StrategyUiView = "list" | "edit" | "analyze";
 
 export type StrategyDraft = {
   mode: "manual" | "auto";
@@ -21,7 +20,6 @@ export type StrategyDraft = {
   /** Single unified leverage input written to both leverageA & leverageB on save. */
   leverage: string;
   params: Record<keyof SpreadParams, string>;
-  instantParams: Record<keyof InstantParams, string>;
   enabled: boolean;
   recordOnly: boolean;
 };
@@ -48,7 +46,6 @@ function makeBlankDraft(exA: string, exB: string): StrategyDraft {
     symbol: "",
     leverage: "",
     params: toBlankStrings(DEFAULT_PARAMS),
-    instantParams: toBlankStrings(DEFAULT_INSTANT_PARAMS),
     enabled: true,
     recordOnly: false,
   };
@@ -59,9 +56,6 @@ function makeEditDraft(
   override?: Partial<Record<keyof SpreadParams, string>>,
 ): StrategyDraft {
   const merged = { ...toStrings({ ...DEFAULT_PARAMS, ...v.params }), ...override };
-  const instantParams = v.instantParams
-    ? toStrings({ ...DEFAULT_INSTANT_PARAMS, ...v.instantParams })
-    : toBlankStrings(DEFAULT_INSTANT_PARAMS);
   const levNum = v.params.leverageA || v.params.leverageB || 0;
   return {
     mode: v.mode ?? "manual",
@@ -72,7 +66,6 @@ function makeEditDraft(
     symbol: v.legA.symbol ? displaySymbol(v.legA.symbol) : "",
     leverage: v.mode === "auto" ? "" : String(levNum || 1),
     params: merged,
-    instantParams,
     enabled: v.enabled,
     recordOnly: v.recordOnly,
   };
@@ -84,7 +77,6 @@ type S = {
   selectedKind: string;
   draft: StrategyDraft;
   analyzeTarget: AnalyzeTarget | null;
-  openPick: () => void;
   selectKind: (kind: string, defaultExA: string, defaultExB: string) => void;
   openEdit: (
     instance: StrategyView,
@@ -94,7 +86,6 @@ type S = {
   backToList: () => void;
   patchDraft: (partial: Partial<StrategyDraft>) => void;
   setParam: (key: keyof SpreadParams, value: string) => void;
-  setInstantParam: (key: keyof InstantParams, value: string) => void;
 };
 
 export const useStrategyUiStore = create<S>((set) => ({
@@ -103,7 +94,6 @@ export const useStrategyUiStore = create<S>((set) => ({
   selectedKind: "spread",
   draft: makeBlankDraft("hyperliquid", "entropy"),
   analyzeTarget: null,
-  openPick: () => set({ view: "pick", editingId: null }),
   selectKind: (kind, defaultExA, defaultExB) =>
     set({
       view: "edit",
@@ -123,11 +113,4 @@ export const useStrategyUiStore = create<S>((set) => ({
   patchDraft: (partial) => set((s) => ({ draft: { ...s.draft, ...partial } })),
   setParam: (key, value) =>
     set((s) => ({ draft: { ...s.draft, params: { ...s.draft.params, [key]: value } } })),
-  setInstantParam: (key, value) =>
-    set((s) => ({
-      draft: {
-        ...s.draft,
-        instantParams: { ...s.draft.instantParams, [key]: value },
-      },
-    })),
 }));

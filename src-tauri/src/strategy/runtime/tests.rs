@@ -557,7 +557,6 @@ pub(crate) fn set_margin_params(
         leg_a: inst.leg_a,
         leg_b: inst.leg_b,
         params: inst.params,
-        instant_params: inst.instant_params,
     };
     input.params.margin_per_leg_usd = margin;
     input.params.leverage_a = lev_a;

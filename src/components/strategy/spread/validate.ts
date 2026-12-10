@@ -183,7 +183,6 @@ export function validateSpreadForm(
       legA: { ...form.legA, symbol: symA },
       legB: { ...form.legB, symbol: symB },
       params: { ...DEFAULT_PARAMS, ...parsed },
-      instantParams: null,
       enabled: form.enabled,
       recordOnly: form.recordOnly,
     },

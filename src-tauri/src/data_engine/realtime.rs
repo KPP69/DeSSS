@@ -153,25 +153,9 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
             "wss://api.rh.lighter.xyz/stream?readonly=true",
         )),
         "arcus" => Some((StreamKind::Arcus, "wss://api.arcus.xyz/v1/ws")),
-        "asterdex" => Some((StreamKind::Asterdex, "wss://fstream.asterdex.com/ws")),
         "ondoperps" => Some((StreamKind::OndoPerps, "wss://api.ondoperps.xyz/ws")),
         _ => None,
     }
-}
-
-/// Build a batched AsterDEX `SUBSCRIBE` payload (up to 30 streams per frame)
-/// so initial multi-symbol subscription never triggers inbound WS rate limits.
-pub(crate) fn build_asterdex_batch_subscribe(symbols: &[String], req_id: u64) -> String {
-    let params: Vec<String> = symbols
-        .iter()
-        .map(|s| format!("{}@bookTicker", s.to_lowercase()))
-        .collect();
-    serde_json::json!({
-        "method": "SUBSCRIBE",
-        "params": params,
-        "id": req_id
-    })
-    .to_string()
 }
 
 /// Build the per-venue 20s public WS heartbeat frame:
@@ -182,7 +166,7 @@ pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
     match kind {
         StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
         StreamKind::OndoPerps => Message::Text(r#"{"op":"ping"}"#.to_string().into()),
-        StreamKind::Lighter | StreamKind::Arcus | StreamKind::Asterdex => {
+        StreamKind::Lighter | StreamKind::Arcus => {
             Message::Ping(Default::default())
         }
     }
@@ -193,7 +177,7 @@ pub(crate) fn build_subscribe_msg(
     kind: StreamKind,
     symbol: &str,
     market_id: Option<u64>,
-    req_id: u64,
+    _req_id: u64,
 ) -> Option<String> {
     match kind {
         StreamKind::Hyperliquid => Some(
@@ -219,14 +203,6 @@ pub(crate) fn build_subscribe_msg(
             })
             .to_string(),
         ),
-        StreamKind::Asterdex => Some(
-            serde_json::json!({
-                "method": "SUBSCRIBE",
-                "params": [format!("{}@bookTicker", symbol.to_lowercase())],
-                "id": req_id
-            })
-            .to_string(),
-        ),
         StreamKind::OndoPerps => Some(
             serde_json::json!({
                 "op": "subscribe",
@@ -244,7 +220,7 @@ pub(crate) fn build_unsubscribe_msg(
     kind: StreamKind,
     symbol: &str,
     market_id: Option<u64>,
-    req_id: u64,
+    _req_id: u64,
 ) -> Option<String> {
     match kind {
         StreamKind::Hyperliquid => Some(
@@ -266,14 +242,6 @@ pub(crate) fn build_unsubscribe_msg(
                 "type": "unsubscribe",
                 "channel": "l2Orderbook",
                 "id": symbol
-            })
-            .to_string(),
-        ),
-        StreamKind::Asterdex => Some(
-            serde_json::json!({
-                "method": "UNSUBSCRIBE",
-                "params": [format!("{}@bookTicker", symbol.to_lowercase())],
-                "id": req_id
             })
             .to_string(),
         ),
@@ -306,13 +274,6 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
             Some("pong") | Some("subscribed") | Some("unsubscribed") => ControlAction::Ignore,
             _ => ControlAction::Data,
         },
-        StreamKind::Asterdex => {
-            if v.get("result").is_some() && v.get("id").is_some() {
-                ControlAction::Ignore
-            } else {
-                ControlAction::Data
-            }
-        }
         StreamKind::OndoPerps => match v.get("type").and_then(|t| t.as_str()) {
             Some("pong") | Some("subscribed") | Some("unsubscribed") | Some("loggedIn") => {
                 ControlAction::Ignore
@@ -327,7 +288,6 @@ fn route_mux_symbol(
     kind: StreamKind,
     v: &serde_json::Value,
     lighter_id_to_sym: &HashMap<u64, String>,
-    aster_lower_to_sym: &HashMap<String, String>,
 ) -> Option<String> {
     match kind {
         StreamKind::Hyperliquid => v
@@ -344,13 +304,6 @@ fn route_mux_symbol(
             lighter_id_to_sym.get(&id).cloned()
         }
         StreamKind::Arcus => v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()),
-        StreamKind::Asterdex => {
-            let raw = v.get("s").and_then(|s| s.as_str())?;
-            aster_lower_to_sym
-                .get(&raw.to_lowercase())
-                .cloned()
-                .or_else(|| Some(raw.to_string()))
-        }
         StreamKind::OndoPerps => v
             .get("data")
             .and_then(|d| d.as_array())
@@ -835,7 +788,6 @@ impl RealtimeEngine {
             pending_lighter: HashSet<String>,
             lighter_id_to_sym: HashMap<u64, String>,
             lighter_sym_to_id: HashMap<String, u64>,
-            aster_lower_to_sym: HashMap<String, String>,
         }
         impl<'a> MuxSubCtx<'a> {
             fn build_sub(&mut self, sym: &str) -> Option<String> {
@@ -854,10 +806,6 @@ impl RealtimeEngine {
                     }
                     mid
                 } else {
-                    if self.kind == StreamKind::Asterdex {
-                        self.aster_lower_to_sym
-                            .insert(sym.to_lowercase(), sym.to_string());
-                    }
                     None
                 };
                 let id = self.req_id;
@@ -895,7 +843,6 @@ impl RealtimeEngine {
             pending_lighter: HashSet::new(),
             lighter_id_to_sym: HashMap::new(),
             lighter_sym_to_id: HashMap::new(),
-            aster_lower_to_sym: HashMap::new(),
         };
         let mut books: HashMap<String, BookState> = HashMap::new();
 
@@ -909,38 +856,15 @@ impl RealtimeEngine {
             return Ok(());
         }
 
-        if kind == StreamKind::Asterdex {
-            // Pack up to 30 streams per SUBSCRIBE frame to respect Binance-style WS inbound rate limits.
-            for (batch_idx, chunk) in initial_syms.chunks(30).enumerate() {
-                if batch_idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                for sym in chunk {
-                    sub_ctx
-                        .aster_lower_to_sym
-                        .insert(sym.to_lowercase(), sym.clone());
-                }
-                let id = sub_ctx.req_id;
-                sub_ctx.req_id += 1;
-                let msg = build_asterdex_batch_subscribe(chunk, id);
-                crate::net::ws::ws_send_timeout(&mut write, Message::Text(msg.into()))
-                    .await
-                    .map_err(|e| (format!("批量订阅发送失败：{e}"), false))?;
-                for sym in chunk {
-                    sub_ctx.subscribed.insert(sym.clone());
-                }
+        // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
+        let mut sent_in_chunk = 0usize;
+        for sym in &initial_syms {
+            if sent_in_chunk >= 15 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sent_in_chunk = 0;
             }
-        } else {
-            // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
-            let mut sent_in_chunk = 0usize;
-            for sym in &initial_syms {
-                if sent_in_chunk >= 15 {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    sent_in_chunk = 0;
-                }
-                if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
-                    sent_in_chunk += 1;
-                }
+            if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
+                sent_in_chunk += 1;
             }
         }
 
@@ -1006,7 +930,6 @@ impl RealtimeEngine {
                                 if let Some(id) = mid {
                                     sub_ctx.lighter_id_to_sym.remove(&id);
                                 }
-                                sub_ctx.aster_lower_to_sym.remove(&sym.to_lowercase());
                                 let id = sub_ctx.req_id;
                                 sub_ctx.req_id += 1;
                                 if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, id) {
@@ -1056,7 +979,6 @@ impl RealtimeEngine {
                                 kind,
                                 &v,
                                 &sub_ctx.lighter_id_to_sym,
-                                &sub_ctx.aster_lower_to_sym,
                             ) else {
                                 let ws_err = v.get("error").map(|e| e.to_string()).or_else(|| {
                                     (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
@@ -1282,20 +1204,6 @@ impl RealtimeEngine {
                     }
                 }
             }
-            StreamKind::Asterdex => {
-                let Some((bid_px, bid_sz, ask_px, ask_sz)) =
-                    crate::venues::asterdex::stream::parse_asterdex_book_ticker(v)
-                else {
-                    return FrameAction::None;
-                };
-                FrameAction::Publish(OrderBook {
-                    adapter_id: key.0.clone(),
-                    symbol: key.1.clone(),
-                    bids: vec![crate::core::types::PriceLevel(bid_px, bid_sz)],
-                    asks: vec![crate::core::types::PriceLevel(ask_px, ask_sz)],
-                    ts: now_ms(),
-                })
-            }
             StreamKind::Arcus => {
                 let Some((bids, asks)) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
                     return FrameAction::None;
@@ -1401,15 +1309,12 @@ mod tests {
     fn mux_routes_all_four_exchange_kinds() {
         let mut lighter_map = HashMap::new();
         lighter_map.insert(42u64, "SOXL".to_string());
-        let mut aster_map = HashMap::new();
-        aster_map.insert("btcusdt".to_string(), "BTCUSDT".to_string());
 
         assert_eq!(
             route_mux_symbol(
                 StreamKind::Hyperliquid,
                 &val(r#"{"channel":"l2Book","data":{"coin":"io:NVDA"}}"#),
-                &lighter_map,
-                &aster_map
+                &lighter_map
             )
             .as_deref(),
             Some("io:NVDA")
@@ -1418,8 +1323,7 @@ mod tests {
             route_mux_symbol(
                 StreamKind::Lighter,
                 &val(r#"{"type":"update/order_book","channel":"order_book:42"}"#),
-                &lighter_map,
-                &aster_map
+                &lighter_map
             )
             .as_deref(),
             Some("SOXL")
@@ -1428,21 +1332,10 @@ mod tests {
             route_mux_symbol(
                 StreamKind::Arcus,
                 &val(r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD"}"#),
-                &lighter_map,
-                &aster_map
+                &lighter_map
             )
             .as_deref(),
             Some("BTC-USD")
-        );
-        assert_eq!(
-            route_mux_symbol(
-                StreamKind::Asterdex,
-                &val(r#"{"e":"bookTicker","s":"BTCUSDT"}"#),
-                &lighter_map,
-                &aster_map
-            )
-            .as_deref(),
-            Some("BTCUSDT")
         );
     }
 
@@ -1712,20 +1605,12 @@ mod tests {
             Message::Text(txt) => assert_eq!(txt.as_str(), r#"{"method":"ping"}"#),
             other => panic!("Hyperliquid must send JSON ping, got {other:?}"),
         }
-        for kind in [StreamKind::Lighter, StreamKind::Arcus, StreamKind::Asterdex] {
+        for kind in [StreamKind::Lighter, StreamKind::Arcus] {
             assert!(
                 matches!(public_heartbeat_frame(kind), Message::Ping(_)),
                 "{kind:?} must use WS protocol Ping, never JSON ping"
             );
         }
-        let batch = build_asterdex_batch_subscribe(
-            &["BTCUSDT".to_string(), "ETHUSDT".to_string()],
-            7,
-        );
-        let v: serde_json::Value = serde_json::from_str(&batch).unwrap();
-        assert_eq!(v["method"], "SUBSCRIBE");
-        assert_eq!(v["id"], 7);
-        assert_eq!(v["params"], serde_json::json!(["btcusdt@bookTicker", "ethusdt@bookTicker"]));
     }
 
     #[test]

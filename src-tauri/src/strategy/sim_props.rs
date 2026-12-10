@@ -17,7 +17,6 @@ use crate::core::util::now_ms;
 use crate::market::catalog::MarketCatalog;
 use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 
-use super::instant::{self, InstantParams};
 use super::spread::premium;
 use super::rescue::{aggressive_rescue_price, RESCUE_SLIPPAGE_LADDER_BPS};
 use super::spread::{self, BookSnapshot, MarketSpec, SpreadState};
@@ -35,20 +34,6 @@ struct OrderMatchingCore {
 impl OrderMatchingCore {
     fn new(book_a: BookSnapshot, book_b: BookSnapshot) -> Self {
         Self { book_a, book_b }
-    }
-
-    /// Post-only (ALO): crossing the counterparty top is rejected (0 fill).
-    fn match_post_only(&self, is_a: bool, side: &str, qty: f64, limit_px: f64, fill_ratio: f64) -> f64 {
-        let book = if is_a { &self.book_a } else { &self.book_b };
-        let crosses = if side == "buy" {
-            book.best_ask().is_some_and(|ask| limit_px >= ask)
-        } else {
-            book.best_bid().is_some_and(|bid| limit_px <= bid)
-        };
-        if crosses {
-            return 0.0;
-        }
-        (qty * fill_ratio.clamp(0.0, 1.0)).max(0.0)
     }
 
     /// Multi-level IOC matching: walks counterparty levels within `limit_px`
@@ -414,19 +399,6 @@ proptest! {
         params.pairs = 2.0;
         params.upper_bps = 15.0;
         params.lower_bps = 15.0;
-        let inst_p = InstantParams {
-            size_base: 0.02,
-            max_position_base: 0.1,
-            enter_bps: 15.0,
-            fee_maker_bps: 2.0,
-            fee_taker_bps: 3.0,
-            fill_timeout_ms: 1000.0,
-            slippage_bps: 20.0,
-            long_threshold_bps: None,
-            short_threshold_bps: None,
-            cooldown_sec: 0.0,
-            hedge_slippage_bps: 20.0,
-        };
 
         let mut st = SpreadState::default();
         let mut net_a = 0.0f64;
@@ -436,7 +408,7 @@ proptest! {
         let mut last_trade_ts: Option<i64> = None;
         let max_step = spec_a.step_size.max(spec_b.step_size);
 
-        for (mid, spread_bps, depth_a, depth_b, dt, maker_ratio) in steps {
+        for (mid, spread_bps, depth_a, depth_b, dt, _maker_ratio) in steps {
             if disabled {
                 break;
             }
@@ -454,15 +426,6 @@ proptest! {
                 last_update_ms: ts,
             };
             let matcher = OrderMatchingCore::new(book_a.clone(), book_b.clone());
-
-            // Also sanity-check `instant::evaluate` invariants on every book pair.
-            if let Some((dir, maker_px)) = instant::evaluate(&book_a, &book_b, spec_a.tick_size, &inst_p) {
-                prop_assert!(maker_px.is_finite() && maker_px > 0.0);
-                let side = if dir == instant::InstantDir::Long { "buy" } else { "sell" };
-                // Post-only maker price must never cross the maker book.
-                let filled = matcher.match_post_only(true, side, inst_p.size_base, maker_px, maker_ratio);
-                prop_assert!(filled <= inst_p.size_base + 1e-12);
-            }
 
             // Anti-stale-book-after-trade gate: never fire on `ts <= last_trade_ts`.
             if last_trade_ts.is_some_and(|lt| ts <= lt) {

@@ -116,7 +116,6 @@ export default function SpreadStrategyEditor({
         legA: { exchangeId: draft.exA, accountId: draft.accA, symbol: draft.symbol },
         legB: { exchangeId: draft.exB, accountId: draft.accB, symbol: draft.symbol },
         params,
-        instantParams: draft.instantParams,
         enabled: draft.enabled,
         recordOnly: draft.recordOnly,
       },

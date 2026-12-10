@@ -8,7 +8,6 @@ import type {
   StrategyFormValues,
   StrategyView,
 } from "../lib/types";
-import { validateInstantForm } from "../components/strategy/instant/validate";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
@@ -65,10 +64,7 @@ export function useStrategies() {
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
-    const validated =
-      form.kind === "spread_instant"
-        ? validateInstantForm(form, ranked, venueSchemas)
-        : validateSpreadForm(form, ranked, venueSchemas);
+    const validated = validateSpreadForm(form, ranked, venueSchemas);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
     }

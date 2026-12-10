@@ -19,10 +19,8 @@ use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 
-use instant::InstantParams;
 
 pub mod guard;
-pub mod instant;
 pub mod pool;
 pub mod rescue;
 pub mod round_tracker;
@@ -267,10 +265,6 @@ pub struct StrategyInstance {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
-    /// Instant-spread parameters (`Some` only when kind is
-    /// "spread_instant"). `#[serde(default)]` keeps old configs readable.
-    #[serde(default)]
-    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     /// `#[serde(default)]` keeps old saved configs readable.
@@ -317,9 +311,6 @@ pub struct SaveStrategyInput {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
-    /// Instant-spread parameters (required when kind is "spread_instant").
-    #[serde(default)]
-    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     #[serde(default)]
@@ -368,8 +359,6 @@ pub struct StrategyView {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
-    #[serde(default)]
-    pub instant_params: Option<InstantParams>,
     pub enabled: bool,
     pub record_only: bool,
     pub created_at: i64,
@@ -545,9 +534,6 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
         return Err("杠杆必须大于等于 1".to_string());
     }
-    if kind == "spread_instant" && p.pairs < 1.0 {
-        return Err("配对必须大于等于 1".to_string());
-    }
     if kind == "spread" && !(p.order_slice_frac > 0.0 && p.order_slice_frac <= 1.0) {
         return Err("单笔比例必须大于 0 且不超过 1".to_string());
     }
@@ -571,59 +557,6 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     }
     if p.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
         return Err(format!("标的池上限不能超过 {MAX_AUTO_RECORDING_SYMBOLS}"));
-    }
-    Ok(())
-}
-
-fn validate_instant_params(p: &InstantParams) -> Result<(), String> {
-    for (v, name) in [
-        (p.size_base, "单笔数量"),
-        (p.max_position_base, "最大仓位"),
-        (p.enter_bps, "进场门槛"),
-        (p.fee_maker_bps, "Maker 费率"),
-        (p.fee_taker_bps, "Taker 费率"),
-        (p.fill_timeout_ms, "成交超时"),
-        (p.slippage_bps, "滑点保护"),
-        (p.cooldown_sec, "冷却时间"),
-        (p.hedge_slippage_bps, "补平滑点"),
-    ] {
-        if !v.is_finite() {
-            return Err(format!("{name} 必须是有限数值"));
-        }
-    }
-    for (opt, name) in [
-        (p.long_threshold_bps, "做多阈值"),
-        (p.short_threshold_bps, "做空阈值"),
-    ] {
-        if let Some(v) = opt {
-            if !v.is_finite() || v < 0.0 {
-                return Err(format!("{name} 必须为非负有限数值"));
-            }
-        }
-    }
-    if p.cooldown_sec < 0.0 || p.hedge_slippage_bps < 0.0 {
-        return Err("冷却时间与补平滑点不能小于 0".to_string());
-    }
-    if p.size_base < 0.0 {
-        return Err("单笔数量不能小于 0（0 表示按保证金×杠杆自动换算）".to_string());
-    }
-    if p.max_position_base < 0.0 {
-        return Err("最大仓位不能小于 0（0 表示按配对数自动计算）".to_string());
-    }
-    if p.size_base > 0.0 && p.max_position_base > 0.0 && p.size_base > p.max_position_base {
-        return Err("单笔数量不能大于最大仓位".to_string());
-    }
-    if p.enter_bps <= 0.0 {
-        return Err("进场门槛必须大于 0".to_string());
-    }
-    if p.fee_maker_bps < 0.0 || p.fee_taker_bps < 0.0 {
-        return Err("费率不能小于 0".to_string());
-    }
-    if p.fill_timeout_ms <= 0.0 {
-        return Err("成交超时必须大于 0".to_string());
-    }
-    if p.slippage_bps < 0.0 {
-        return Err("滑点保护不能小于 0".to_string());
     }
     Ok(())
 }
@@ -711,16 +644,6 @@ pub fn save_strategy(
     }
     match input.kind.as_str() {
         "spread" => validate_params(&params, "spread", &mode)?,
-        "spread_instant" => {
-            // The shared left-column fields (margin / leverage /
-            // pairs / profit) live in `params` for both kinds; the
-            // spread-only fields sit at their defaults for instant.
-            validate_params(&params, "spread_instant", &mode)?;
-            let Some(p) = input.instant_params.as_ref() else {
-                return Err("即时价差缺少参数".to_string());
-            };
-            validate_instant_params(p)?;
-        }
         other => return Err(format!("未知策略类型：{other}")),
     }
     if mode == "manual"
@@ -758,7 +681,6 @@ pub fn save_strategy(
         leg_a,
         leg_b,
         params,
-        instant_params: input.instant_params,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
@@ -814,11 +736,7 @@ pub fn residual_position_warn(
     let open_a = !crate::core::precision::is_flat(pos_a, step_a);
     let open_b = !crate::core::precision::is_flat(pos_b, step_b);
     if open_a || open_b {
-        let label = if inst.kind == "spread_instant" {
-            "即时价差"
-        } else {
-            "价差回归"
-        };
+        let label = "价差回归";
         let sym = inst
             .active_symbol
             .as_deref()
@@ -991,7 +909,6 @@ pub fn list_strategy_views(
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
-                instant_params: s.instant_params.clone(),
                 enabled: s.enabled,
                 record_only: s.record_only,
                 created_at: s.created_at,
@@ -1193,7 +1110,6 @@ mod tests {
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
-            instant_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1282,7 +1198,7 @@ mod tests {
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
         save_strategy(&db, &sync, testkit::input()).unwrap();
-        let mut second = testkit::instant_input();
+        let mut second = testkit::input();
         second.leg_a.account_id = "acc-c".to_string();
         second.leg_b.account_id = "acc-d".to_string();
         second.leg_a.symbol = "ETH".to_string();
@@ -1300,7 +1216,7 @@ mod tests {
         let saved = save_strategy(&db, &sync, testkit::input()).unwrap();
 
         // Even with a different symbol and disabled state, sharing any account is rejected.
-        let mut second = testkit::instant_input();
+        let mut second = testkit::input();
         second.enabled = false;
         second.leg_a.symbol = "ETH".to_string();
         second.leg_b.symbol = "io:ETH".to_string();
@@ -1346,7 +1262,6 @@ mod tests {
                 symbol: "ZEC".to_string(),
             },
             params: testkit::params(),
-            instant_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,

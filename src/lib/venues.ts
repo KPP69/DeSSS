@@ -9,7 +9,6 @@ export const VENUE_DISPLAY_NAMES: Record<string, string> = {
   entropy: "Entropy",
   lighter: "Lighter",
   lighter_robinhood: "RH Lighter",
-  asterdex: "AsterDEX",
   arcus: "Arcus",
   ondoperps: "Ondo Perps",
 };

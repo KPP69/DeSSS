@@ -8,7 +8,64 @@
 //! - WS login:
 //!   `{"op":"login","args":{"key":"<api_key_id>","time":"<ms>","sign":"<hex(HMAC-SHA256(api_secret, time + 'ondo_perps_ws_login'))>"}}`
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use ring::hmac;
+
+/// Process-wide Ondo Perps server clock offset in milliseconds (`server_ms - local_ms`).
+/// Ondo rejects timestamps >1s ahead of server time (while allowing up to 10s behind),
+/// so we calibrate from HTTP `Date` headers and millisecond-exact `current time unixMilli`
+/// error payloads.
+static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Wall-clock timestamp in milliseconds adjusted by the calibrated Ondo server offset.
+pub fn adjusted_now_ms() -> i64 {
+    crate::core::util::now_ms().saturating_add(CLOCK_OFFSET_MS.load(Ordering::Relaxed))
+}
+
+/// Pure helper: parse an RFC 2822 HTTP `Date` header and return `server_ms - local_ms`,
+/// biased -500ms so whole-second header rounding never lands in Ondo's strict >+1s future zone.
+pub fn compute_http_date_offset_ms(date_hdr: &str, local_ms: i64) -> Option<i64> {
+    let dt = chrono::DateTime::parse_from_rfc2822(date_hdr.trim()).ok()?;
+    let server_ms = dt.timestamp_millis();
+    Some(server_ms.saturating_sub(local_ms).saturating_sub(500))
+}
+
+/// Calibrate `CLOCK_OFFSET_MS` from an Ondo HTTP `Date` response header.
+/// Updates only when the new offset differs by >600ms to avoid 1-second rounding jitter.
+pub fn sync_clock_from_http_date(date_hdr: &str) {
+    let local_ms = crate::core::util::now_ms();
+    let Some(new_offset) = compute_http_date_offset_ms(date_hdr, local_ms) else {
+        return;
+    };
+    let cur = CLOCK_OFFSET_MS.load(Ordering::Relaxed);
+    if (new_offset - cur).abs() > 600 {
+        CLOCK_OFFSET_MS.store(new_offset, Ordering::Relaxed);
+    }
+}
+
+/// Pure helper: extract `current time unixMilli <digits>` from Ondo's `timestamp_too_far` error.
+pub fn extract_server_ms_from_error(msg: &str) -> Option<i64> {
+    let marker = "current time unixMilli ";
+    let idx = msg.find(marker)?;
+    let rest = &msg[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 12 {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
+/// Calibrate `CLOCK_OFFSET_MS` directly from Ondo's millisecond-exact error message.
+/// Returns `true` if a server timestamp was found and applied.
+pub fn sync_clock_from_error_msg(msg: &str) -> bool {
+    let Some(server_ms) = extract_server_ms_from_error(msg) else {
+        return false;
+    };
+    let local_ms = crate::core::util::now_ms();
+    CLOCK_OFFSET_MS.store(server_ms.saturating_sub(local_ms), Ordering::Relaxed);
+    true
+}
 
 /// HMAC-SHA256 signer holding the API key pair (kept in memory only, never logged).
 pub struct OndoPerpsSigner {
@@ -137,5 +194,20 @@ mod tests {
             mask_key_id("ondoKeyId_1234567890abcdef"),
             "ondoKeyId_12…cdef"
         );
+    }
+
+    #[test]
+    fn extracts_exact_server_ms_from_timestamp_too_far_error() {
+        let msg = "timestamp_too_far: timestamp too far in the future. current time unixMilli 1796944512625, timestamp 1796944519778";
+        assert_eq!(extract_server_ms_from_error(msg), Some(1_796_944_512_625));
+        assert_eq!(extract_server_ms_from_error("signature_mismatch"), None);
+    }
+
+    #[test]
+    fn computes_http_date_offset_with_negative_safety_bias() {
+        // Thu, 10 Dec 2026 23:16:13 GMT == 1796944573000 ms
+        let offset = compute_http_date_offset_ms("Thu, 10 Dec 2026 23:16:13 GMT", 1_796_944_580_000)
+            .expect("valid RFC 2822");
+        assert_eq!(offset, -7500);
     }
 }

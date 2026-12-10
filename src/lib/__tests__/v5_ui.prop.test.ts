@@ -31,7 +31,7 @@ const VENUE_DEFAULTS: Record<string, string> = {
   lighter: "USDC",
   lighter_robinhood: "USDG",
   arcus: "USDG",
-  asterdex: "USDT",
+  ondoperps: "USD",
 };
 
 describe("v5 UI symbol & formatting property invariants", () => {
