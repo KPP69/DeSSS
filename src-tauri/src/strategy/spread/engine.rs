@@ -167,6 +167,30 @@ fn to_exec_intent(
     }
 }
 
+/// Exact multiplicative net spread edge in bps (matches `signal.rs`).
+/// - `side_a == "sell"`: `((px_a * (1 - fee_a)) / (px_b * (1 + fee_b)) - 1) * 10_000 - midline_bps`
+/// - `side_a == "buy"`:  `((px_b * (1 - fee_b)) / (px_a * (1 + fee_a)) - 1) * 10_000 + midline_bps`
+fn net_edge_bps(
+    side_a: &str,
+    px_a: f64,
+    px_b: f64,
+    fee_a_bps: f64,
+    fee_b_bps: f64,
+    midline_bps: f64,
+) -> Option<f64> {
+    if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+        return None;
+    }
+    let fa = fee_a_bps.max(0.0) / 10_000.0;
+    let fb = fee_b_bps.max(0.0) / 10_000.0;
+    let edge = if side_a == "sell" {
+        ((px_a * (1.0 - fa)) / (px_b * (1.0 + fb)) - 1.0) * 10_000.0 - midline_bps
+    } else {
+        ((px_b * (1.0 - fb)) / (px_a * (1.0 + fa)) - 1.0) * 10_000.0 + midline_bps
+    };
+    edge.is_finite().then_some(edge)
+}
+
 pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -319,7 +343,11 @@ pub(crate) async fn execute(
     // On full close of opposite-direction legs, close each leg's exact actual
     // position aligned to its own step so any Step 3 holding-period dust
     // imbalance clears cleanly in one round with zero extra fees.
-    if is_closing && ia.quantity >= net.abs() - 0.5 * spec_a.step_size && net * net_b < 0.0 {
+    let full_close_lcm = signal::align_qty(net.abs(), spec_a.step_size, spec_b.step_size);
+    let is_full_close_intent = is_closing
+        && ((full_close_lcm > 0.0 && ia.quantity >= full_close_lcm - 1e-12)
+            || ia.quantity >= net.abs() - 0.5 * spec_a.step_size);
+    if is_full_close_intent && net * net_b < 0.0 {
         let adj_a = align_down(to_decimal(net.abs()), to_decimal(spec_a.step_size))
             .to_f64()
             .unwrap_or(0.0);
@@ -420,6 +448,25 @@ pub(crate) async fn execute(
         guard.record_send(&inst.leg_a.exchange_id, now);
         guard.record_send(&inst.leg_b.exchange_id, now);
     }
+    let (levels_a, levels_b) = if ia.side == "sell" {
+        (&snap_a.bids, &snap_b.asks)
+    } else {
+        (&snap_a.asks, &snap_b.bids)
+    };
+    let fee_a_bps = inst.params.effective_fee_a();
+    let fee_b_bps = inst.params.effective_fee_b();
+    let expected_net_bps = signal::vwap_for_qty(levels_a, ia.quantity)
+        .zip(signal::vwap_for_qty(levels_b, ib.quantity))
+        .and_then(|(va, vb)| {
+            net_edge_bps(
+                &ia.side,
+                va,
+                vb,
+                fee_a_bps,
+                fee_b_bps,
+                inst.params.midline_bps,
+            )
+        });
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
@@ -676,21 +723,40 @@ pub(crate) async fn execute(
             .to_f64()
             .unwrap_or(0.0)
     };
-    let excess_a = diff_dec(fill_a);
-    let excess_b = diff_dec(fill_b);
+    let (rescue_amt_a, rescue_amt_b) = if is_closing {
+        if fill_a <= 0.0 && fill_b <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            let unfill_a = (to_decimal(ia.quantity) - to_decimal(fill_a))
+                .max(rust_decimal::Decimal::ZERO);
+            let unfill_b = (to_decimal(ib.quantity) - to_decimal(fill_b))
+                .max(rust_decimal::Decimal::ZERO);
+            let for_a = (unfill_a - unfill_b)
+                .max(rust_decimal::Decimal::ZERO)
+                .to_f64()
+                .unwrap_or(0.0);
+            let for_b = (unfill_b - unfill_a)
+                .max(rust_decimal::Decimal::ZERO)
+                .to_f64()
+                .unwrap_or(0.0);
+            (for_a, for_b)
+        }
+    } else {
+        (diff_dec(fill_a), diff_dec(fill_b))
+    };
     let mut triggered_rescue = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
     let rescue_plan: [(bool, &LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
         [
-            (false, &inst.leg_b, flip(&ib.side), excess_a, ib.price, &spec_b),
-            (true, &inst.leg_a, flip(&ia.side), excess_b, ia.price, &spec_a),
+            (false, &inst.leg_b, flip(&ib.side), rescue_amt_b, ib.price, &spec_b),
+            (true, &inst.leg_a, flip(&ia.side), rescue_amt_a, ia.price, &spec_a),
         ]
     } else {
         [
-            (true, &inst.leg_a, ia.side.as_str(), excess_a, ia.price, &spec_a),
-            (false, &inst.leg_b, ib.side.as_str(), excess_b, ib.price, &spec_b),
+            (true, &inst.leg_a, ia.side.as_str(), rescue_amt_a, ia.price, &spec_a),
+            (false, &inst.leg_b, ib.side.as_str(), rescue_amt_b, ib.price, &spec_b),
         ]
     };
     for (is_leg_a, leg, orig_side, excess, fallback_px, spec) in rescue_plan {
@@ -870,6 +936,21 @@ pub(crate) async fn execute(
             }
             _ => base_px_b,
         };
+        let actual_net_bps = net_edge_bps(
+            &ia.side,
+            px_a,
+            px_b,
+            fee_a_bps,
+            fee_b_bps,
+            inst.params.midline_bps,
+        );
+        let slip_note = match (expected_net_bps, actual_net_bps) {
+            (Some(exp), Some(act)) => {
+                let exec_slip = act - exp;
+                format!("，预期净 {exp:+.1} / 实盘净 {act:+.1} bps（滑点 {exec_slip:+.1} bps）")
+            }
+            _ => String::new(),
+        };
         let closing = !is_flat(net, spec_a.step_size)
             && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
         if closing {
@@ -884,13 +965,16 @@ pub(crate) async fn execute(
                 Some(&live_a),
                 Some(&live_b),
             );
-            let rem = (net.abs() - matched).max(0.0);
-            if rem < 0.5 * spec_a.step_size {
+            let total_fill_a = fill_a + rescue_fill_a.map(|(q, _)| q).unwrap_or(0.0);
+            let total_fill_b = fill_b + rescue_fill_b.map(|(q, _)| q).unwrap_or(0.0);
+            let rem_a = (net.abs() - total_fill_a).max(0.0);
+            let rem_b = (net_b.abs() - total_fill_b).max(0.0);
+            if rem_a < 0.5 * spec_a.step_size && rem_b < 0.5 * spec_b.step_size {
                 log(
                     deps,
                     "info",
                     format!(
-                        "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}（双腿归零，恢复监控）",
+                        "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}（双腿归零，恢复监控）{slip_note}",
                         inst.display_tag(),
                         fmt_num(matched),
                         fmt_num(px_a),
@@ -898,11 +982,12 @@ pub(crate) async fn execute(
                     ),
                 );
             } else {
+                let rem = rem_a.max(rem_b);
                 log(
                     deps,
                     "info",
                     format!(
-                        "[已平仓] 策略 {} 减仓完成：A/B 各成交 {} @ A {} / B {}（剩余持仓 {}）",
+                        "[已平仓] 策略 {} 减仓完成：A/B 各成交 {} @ A {} / B {}（剩余持仓 {}）{slip_note}",
                         inst.display_tag(),
                         fmt_num(matched),
                         fmt_num(px_a),
@@ -917,7 +1002,7 @@ pub(crate) async fn execute(
                 deps,
                 "info",
                 format!(
-                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归中线 {:.1} bps）",
+                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归中线 {:.1} bps）{slip_note}",
                     inst.display_tag(),
                     fmt_num(matched),
                     fmt_num(px_a),
