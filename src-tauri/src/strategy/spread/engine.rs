@@ -1002,7 +1002,7 @@ pub(crate) async fn execute(
                 deps,
                 "info",
                 format!(
-                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归中线 {:.1} bps）{slip_note}",
+                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归 50% 对侧轨（中线 {:.1} bps））{slip_note}",
                     inst.display_tag(),
                     fmt_num(matched),
                     fmt_num(px_a),

@@ -57,7 +57,30 @@ pub fn save_strategy(
     state: State<'_, Arc<AppState>>,
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
+    let prev = input.id.as_deref().and_then(|id| {
+        crate::strategy::load_strategies(&state.db)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == id))
+    });
     let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
+    if let Some(old) = prev {
+        let changed = old.mode != res.instance.mode
+            || old.leg_a.account_id != res.instance.leg_a.account_id
+            || old.leg_b.account_id != res.instance.leg_b.account_id
+            || old.leg_a.symbol != res.instance.leg_a.symbol
+            || old.leg_b.symbol != res.instance.leg_b.symbol;
+        if changed {
+            state
+                .streams
+                .release_all_for(&format!("strategy:{}", res.instance.id));
+            if let Ok(mut ex) = state.dust_exempt.lock() {
+                ex.remove(&res.instance.id);
+            }
+            if let Ok(mut tr) = state.dust_bump_tried.lock() {
+                tr.remove(&res.instance.id);
+            }
+        }
+    }
     if let Ok(mut pools) = state.auto_pools.lock() {
         pools.remove(&res.instance.id);
     }

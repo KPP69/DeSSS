@@ -509,7 +509,7 @@ pub(crate) fn resolve_auto(
                     deps,
                     "info",
                     format!(
-                        "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待回归中线 {:.1} bps）",
+                        "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待回归 50% 对侧轨（中线 {:.1} bps））",
                         locked.display_tag(),
                         sym_label,
                         locked.params.midline_bps,

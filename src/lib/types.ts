@@ -98,11 +98,10 @@ export type AccountLive = {
   ts: number;
 };
 
-/** One standardized market row from the bulk catalog (phase 4). `null`
- * means the exchange has no public source for that field (e.g. AsterDEX
- * max leverage — there is no public endpoint for it — or an AsterDEX
- * funding interval that could not be confirmed, which also leaves the
- * 1h rate and the APR null). Bid/ask come only from a real order book;
+/** One standardized market row from the bulk catalog. `null`
+ * means the exchange has no public source for that field (e.g. max leverage
+ * or funding interval unavailable from public endpoints, which also leaves
+ * the 1h rate and APR null). Bid/ask come only from a real order book;
  * a `null` here only means the per-symbol fill failed for that row. */
 export type MarketInfo = {
   exchangeId: string;
@@ -230,11 +229,11 @@ export type SpreadParams = {
   feeBpsA: number;
   feeBpsB: number;
 
-  /** Margin per leg, USD (one pair). Shared by both kinds. */
+  /** Margin per leg, USD. */
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** How many pairs may be open at once (>= 1; Strategy 2 `spread_instant`). */
+  /** Legacy compatibility field (kept for old DB configs; default 1). */
   pairs: number;
   /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
   orderSliceFrac?: number;
@@ -362,6 +361,8 @@ export type AutoPoolEntry = {
   totalScore: number;
   upperOk: boolean;
   lowerOk: boolean;
+  drifting?: boolean;
+  driftBps?: number;
   qualified: boolean;
   isTopHit: boolean;
   tiers: TriggerTier[];

@@ -313,6 +313,8 @@ pub struct AutoPoolEntry {
     pub total_score: f64,
     pub upper_ok: bool,
     pub lower_ok: bool,
+    pub drifting: bool,
+    pub drift_bps: f64,
     pub qualified: bool,
     pub is_top_hit: bool,
     pub tiers: Vec<TriggerTier>,
@@ -1209,6 +1211,8 @@ pub fn analyze_auto_pool(
                 total_score: 0.0,
                 upper_ok: false,
                 lower_ok: false,
+                drifting: false,
+                drift_bps: 0.0,
                 qualified: false,
                 is_top_hit: false,
                 tiers: Vec::new(),
@@ -1272,7 +1276,7 @@ pub fn analyze_auto_pool(
             })
             .collect();
 
-        let (_, _, drifting) = evaluate_midline_drift(
+        let (_, drift_bps, drifting) = evaluate_midline_drift(
             valid.iter().map(|r| (r.minute_ts, r.premium_close)),
             now,
             midline,
@@ -1302,6 +1306,8 @@ pub fn analyze_auto_pool(
             total_score: 0.0,
             upper_ok,
             lower_ok,
+            drifting,
+            drift_bps,
             qualified,
             is_top_hit: false,
             tiers,
@@ -1856,6 +1862,8 @@ mod tests {
         let pool = vec![("STEADY".to_string(), pk.to_string())];
         let analysis = analyze_auto_pool(&db, &pool, 24, 2.0, 4.0, 4.0).expect("analyze");
         assert!(analysis.entries[0].qualified);
+        assert!(!analysis.entries[0].drifting);
+        assert!((analysis.entries[0].drift_bps - 0.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1903,6 +1911,15 @@ mod tests {
         let analysis = analyze_auto_pool(&db, &pool, 24, 2.0, 4.0, 4.0).expect("analyze");
         assert!(analysis.entries[0].upper_ok);
         assert!(analysis.entries[0].lower_ok);
+        assert!(
+            analysis.entries[0].drifting,
+            "analyze_auto_pool must surface drifting = true"
+        );
+        assert!(
+            analysis.entries[0].drift_bps > 6.0,
+            "analyze_auto_pool must surface drift_bps > 6.0, got {}",
+            analysis.entries[0].drift_bps
+        );
         assert!(
             !analysis.entries[0].qualified,
             "analyze_auto_pool must also disqualify drifting pair"

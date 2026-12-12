@@ -122,8 +122,7 @@ pub struct VenueCtx {
 pub struct StreamPlan {
     pub kind: StreamKind,
     pub url: String,
-    /// Subscribe message to send after the handshake, if any
-    /// (AsterDEX encodes the stream in the URL itself).
+    /// Subscribe message to send after the handshake, if any.
     pub subscribe: Option<String>,
 }
 
@@ -131,7 +130,7 @@ pub struct StreamPlan {
 #[async_trait]
 pub trait Venue: Send + Sync {
     /// Stable id: hyperliquid / entropy / lighter / lighter_robinhood
-    /// / asterdex / arcus.
+    /// / arcus / ondoperps.
     fn id(&self) -> &'static str;
     /// Display name for the account form and the tables; defaults
     /// to the id, a venue overrides it when the two differ.

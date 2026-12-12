@@ -1,9 +1,8 @@
 //! Strategy 1 (`spread`) rate-budget, transient-pause, and 3-strike symbol
 //! cooldown state (memory only, restart resets).
 //!
-//! Strictly scoped to Strategy 1 (`spread`); never shared with Strategy 2
-//! (`spread_instant`) and NEVER blocks holding-period `rescue` or `reduce_only`
-//! position closes.
+//! Strictly scoped to `spread` opening/adding paths and NEVER blocks
+//! holding-period `rescue` or `reduce_only` position closes.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -40,7 +39,7 @@ pub fn is_rate_limit_error(err: &str) -> bool {
 }
 
 /// True if an order error indicates insufficient margin / collateral
-/// (Hyperliquid `PerpMargin`, AsterDEX `-2019`, Lighter `not enough margin`).
+/// (Hyperliquid `PerpMargin`, code `-2019`, Lighter `not enough margin`).
 /// Deliberately excludes generic `"margin"` config errors (e.g. `"invalid margin mode"`)
 /// so permanent configuration failures still trip `max_consecutive_failures`.
 pub fn is_margin_error(err: &str) -> bool {
@@ -61,7 +60,7 @@ pub fn is_margin_error(err: &str) -> bool {
 /// True if an order error is a symbol-specific exchange restriction rather than
 /// an account/system outage (Hyperliquid `Oracle` / `OpenInterestCap` /
 /// `MinTradeNtl` / `PerpMaxPosition`, Lighter `21753` / `21638` /
-/// `min_base_amount` / `min_quote_amount`, AsterDEX `-4164`).
+/// `min_base_amount` / `min_quote_amount`, code `-4164`).
 /// In Auto mode (when `cooldown_sec > 0`), isolates & cools down only that
 /// symbol for `cooldown_sec` seconds instead of halting the entire strategy.
 pub fn is_symbol_limit_error(err: &str) -> bool {

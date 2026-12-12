@@ -1,11 +1,7 @@
-//! Strategy module (Phase 3.1, commit 1): mean-reversion spread
-//! strategies, plus the instant spread ("spread_instant", strategy
-//! group 3/3). Instances persist in the `settings` table under the
-//! `strategies` key (a JSON array) — no new table. The runtime state
-//! (armed spread state, per-instance stats) lives only in memory and
-//! resets on restart. Two kinds exist: "spread" (mean reversion) and
-//! "spread_instant" (cross-venue instant arbitrage); `instant_params`
-//! is `Some` only for the latter.
+//! Strategy module: mean-reversion spread (`spread`) strategies.
+//! Instances persist in the `settings` table under the `strategies` key
+//! (a JSON array) — no new table. The runtime state (armed spread state,
+//! per-instance stats) lives only in memory and resets on restart.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -105,8 +101,7 @@ pub struct SpreadParams {
     #[serde(default, alias = "feeBBps")]
     pub fee_bps_b: f64,
 
-    /// Margin allocated per leg, in USD (one pair). Shared by both
-    /// strategy kinds; the per-order notional is margin * leverage.
+    /// Margin allocated per leg, in USD.
     #[serde(default)]
     pub margin_per_leg_usd: f64,
     /// Leverage for leg A (>= 1 in manual mode; 0 = auto max in auto mode).
@@ -115,7 +110,7 @@ pub struct SpreadParams {
     /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// How many pairs may be open at once (>= 1; used by Strategy 2 `spread_instant`, kept on `SpreadParams` for backward compatibility).
+    /// Legacy compatibility field (kept on `SpreadParams` for backward compatibility with old DB configs).
     #[serde(default)]
     pub pairs: f64,
     /// Strategy 1 (`spread`) single-order opening/adding fraction of total position cap (`margin * eff_lev`), (0, 1], default 0.5.
@@ -161,11 +156,6 @@ pub struct SpreadParams {
 }
 
 impl SpreadParams {
-    /// Per-order notional cap for one leg (one pair): margin * leverage (used by Strategy 2 `spread_instant`).
-    pub fn per_order_notional(&self, leverage: f64) -> f64 {
-        self.margin_per_leg_usd * leverage
-    }
-
     /// Strategy 1 (`spread`) effective single-order slice fraction in (0, 1], defaulting to 0.5.
     pub fn effective_order_slice_frac(&self) -> f64 {
         if self.order_slice_frac.is_finite()
@@ -596,8 +586,8 @@ fn validate_legs(
 }
 
 /// Enforce strict 1-account-1-strategy exclusivity (I4): each account may
-/// participate in at most one strategy across all kinds (`spread` /
-/// `spread_instant`), modes (`manual` / `auto`), and enabled states.
+/// participate in at most one strategy across all modes (`manual` / `auto`)
+/// and enabled states.
 pub fn check_strategy_account_conflict(
     existing: &[StrategyInstance],
     target: &StrategyInstance,
@@ -696,10 +686,9 @@ pub fn save_strategy(
     Ok(SaveStrategyResult { instance, warning })
 }
 
-/// Residual net position for an instant instance, if it exceeds one
-/// step: the warn text for the disable path, `None` when flat or when
-/// the kind is not "spread_instant". The caller logs it — v1 never
-/// auto-closes; the Trading page's close button is the way out.
+/// Residual net position for a strategy instance, if either leg exceeds one
+/// step: the warn text for the disable path, or `None` when both legs are flat.
+/// The caller logs it — disabling never auto-closes.
 pub fn residual_position_warn(
     sync: &SyncManager,
     catalog: &MarketCatalog,
@@ -1148,17 +1137,14 @@ mod tests {
         assert!(err.contains("策略不存在"), "{err}");
     }
 
-    /// §二-13: per-order notional = margin * leverage; per-leg total
-    /// cap = margin * leverage * pairs.
+    /// Total position cap per leg = margin * min(leverage_a, leverage_b).
     #[test]
-    fn notional_derivation_margin_times_leverage_times_pairs() {
+    fn notional_derivation_margin_times_effective_leverage() {
         let mut p = testkit::params();
         p.margin_per_leg_usd = 100.0;
         p.leverage_a = 10.0;
         p.leverage_b = 5.0;
-        p.pairs = 2.0;
-        assert!((p.per_order_notional(p.leverage_a) - 1000.0).abs() < 1e-12);
-        assert!((p.per_order_notional(p.leverage_b) - 500.0).abs() < 1e-12);
+        assert!((p.spread_max_pos_usd() - 500.0).abs() < 1e-12);
     }
 
     /// §二-14: an old config (max_notional_usd only, no new fields)

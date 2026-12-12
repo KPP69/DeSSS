@@ -38,6 +38,16 @@ function StatusTag({ row }: { row: AutoPoolEntry }) {
       </span>
     );
   }
+  if (row.drifting) {
+    return (
+      <span
+        title={`近 2h 中枢相对 24h 偏离 ${(row.driftBps ?? 0).toFixed(1)} bps`}
+        className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3"
+      >
+        漂移 {(row.driftBps ?? 0).toFixed(1)}
+      </span>
+    );
+  }
   const label = !row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足";
   return (
     <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3">
@@ -423,9 +433,14 @@ function AutoPoolView({
                                     </strong>
                                   </span>
                                   <span>
-                                    往返净赚{" "}
+                                    单趟保底净赚{" "}
                                     <strong className="text-ds-text-1">
-                                      ≥ {(r.rtRoomBps ?? 0).toFixed(1)} bps
+                                      ≥{" "}
+                                      {Math.min(
+                                        (r.upperBps ?? 0) + 0.5 * (r.lowerBps ?? 0),
+                                        (r.lowerBps ?? 0) + 0.5 * (r.upperBps ?? 0),
+                                      ).toFixed(1)}{" "}
+                                      bps（50%平仓）
                                     </strong>
                                   </span>
                                 </div>
@@ -469,7 +484,7 @@ function ManualSingleView({
   onRefresh?: () => void;
   refreshing?: boolean;
 }) {
-  const rtRoom = result.upper + result.lower;
+  const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
     <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
@@ -535,7 +550,7 @@ function ManualSingleView({
             </span>
           </div>
           <div className="text-xs text-ds-text-3">
-            完整往返净赚：<span className="num font-semibold text-ds-text-1">≥ {rtRoom.toFixed(1)} bps</span>
+            单趟保底净赚：<span className="num font-semibold text-ds-text-1">≥ {minTrip.toFixed(1)} bps（50%平仓）</span>
           </div>
         </div>
         <TierMatrix tiers={result.triggerPerDay} />
