@@ -59,6 +59,9 @@ pub struct EvaluateDetail {
 /// clears the armed state (spec 4a).
 pub const STALE_MS: i64 = 10_000;
 
+/// Closing target sits halfway between midline (0.0) and the opposite band (1.0).
+pub const CLOSE_BAND_RATIO: f64 = 0.5;
+
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +147,7 @@ pub(crate) fn align_qty(qty: f64, step_a: f64, step_b: f64) -> f64 {
 }
 
 /// Volume-weighted average execution price when sweeping `qty` across `levels`.
-fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+pub(crate) fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     if !(qty > 0.0 && qty.is_finite()) {
         return None;
     }
@@ -167,6 +170,26 @@ fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Deepest price level actually touched when sweeping `qty` across `levels`.
+fn marginal_px_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    if !(qty > 0.0 && qty.is_finite()) {
+        return None;
+    }
+    let mut rem = qty;
+    let mut last_px = None;
+    for &(px, sz) in levels {
+        if rem <= 1e-12 {
+            break;
+        }
+        let take = rem.min(sz.max(0.0));
+        if take > 0.0 {
+            last_px = Some(px);
+            rem -= take;
+        }
+    }
+    last_px
 }
 
 /// Evaluate one spread instance. Returns the two leg intents
@@ -256,12 +279,12 @@ pub fn evaluate_detailed(
         0.0
     };
     let eff_upper = if sell_is_closing {
-        p.upper_bps.max(0.0)
+        p.upper_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
         p.upper_bps.max(open_floor)
     };
     let eff_lower = if buy_is_closing {
-        p.lower_bps.max(0.0)
+        p.lower_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
         p.lower_bps.max(open_floor)
     };
@@ -434,24 +457,26 @@ pub fn evaluate_detailed(
         return None;
     }
     st.clear();
-    // (f) limits: price off the deepest walked marginal level on each
-    // leg (not L1 only) using full configured `leg_slippage_bps` (0 -> 20 bps)
-    // uniformly for opening, adding, and closing.
+    // (f) limits: price off the marginal level touched by actual `qty` on each
+    // leg (not the entire walked depth's `worst_px`) using full configured
+    // `leg_slippage_bps` (0 -> 20 bps) uniformly for opening, adding, and closing.
     let slip_bps = p.effective_leg_slippage_bps();
     let prot = slip_bps / 10_000.0;
+    let lim_base_a = marginal_px_for_qty(levels_a, qty).unwrap_or(worst_px_a);
+    let lim_base_b = marginal_px_for_qty(levels_b, qty).unwrap_or(worst_px_b);
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_a * (1.0 - prot),
+                price: lim_base_a * (1.0 - prot),
             },
             PlaceIntent {
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_b * (1.0 + prot),
+                price: lim_base_b * (1.0 + prot),
             },
         ),
         Dir::BuyA => (
@@ -459,13 +484,13 @@ pub fn evaluate_detailed(
                 side: "buy".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_a * (1.0 + prot),
+                price: lim_base_a * (1.0 + prot),
             },
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "ioc".to_string(),
                 quantity: qty,
-                price: worst_px_b * (1.0 - prot),
+                price: lim_base_b * (1.0 - prot),
             },
         ),
     };
@@ -1128,6 +1153,127 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn closing_short_a_triggers_at_half_lower_band_and_walks_depth_at_half_band() {
+        // Short A / Long B (-1.0): midline = 0, upper = 20, lower = 20, fees = 1 + 1 = 2 bps.
+        // Closing BuyA target: prem_buy > 0.5 * 20 - 0 + 2 = 12 bps.
+        let mut p = params();
+        p.midline_bps = 0.0;
+        p.upper_bps = 20.0;
+        p.lower_bps = 20.0;
+        p.fee_bps_a = 1.0;
+        p.fee_bps_b = 1.0;
+        p.take_fraction = 1.0;
+        p.margin_per_leg_usd = 10_000.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        let sp = spec(0.01, None);
+
+        // 1. At midline (prem_buy = 0 bps): must NOT close.
+        let a_mid = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
+        let b_mid = book(&[(100.00, 5.0)], &[(100.01, 5.0)], 1000);
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(&a_mid, &b_mid, &sp, &sp, &p, &mut st, -1.0, 1000).is_none());
+
+        // 2. Past midline but below 0.5 * lower + fees (prem_buy = 10 bps < 12 bps): must NOT close.
+        let a_sub = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
+        let b_sub = book(&[(100.10, 5.0)], &[(100.11, 5.0)], 1000);
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(&a_sub, &b_sub, &sp, &sp, &p, &mut st, -1.0, 1000).is_none());
+
+        // 3. Past 12 bps: L1 = 18 bps (0.4), L2 = 14 bps (0.4, clears 12 bps half-band but < 22 bps full-band),
+        //    L3 = 5 bps (1.0, does not clear 12 bps). walk_depth must accumulate 0.8 (L1 + L2 only).
+        let a_ok = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
+        let b_ok = book(
+            &[(100.18, 0.4), (100.14, 0.4), (100.05, 1.0)],
+            &[(100.20, 5.0)],
+            1000,
+        );
+        let mut st = SpreadState::default();
+        let d = evaluate_detailed(&a_ok, &b_ok, &sp, &sp, &p, &mut st, -1.0, 1000)
+            .expect("closes past 50% lower band");
+        assert_eq!(d.intents[0].side, "buy");
+        assert_eq!(d.intents[1].side, "sell");
+        assert!(
+            (d.intents[0].quantity - 0.8).abs() < 1e-9,
+            "walk_depth must use 0.5 * lower_bps (expected 0.8, got {})",
+            d.intents[0].quantity
+        );
+    }
+
+    #[test]
+    fn closing_long_a_triggers_at_half_upper_band() {
+        // Mirror: Long A / Short B (+1.0): midline = 0, upper = 20, lower = 20, fees = 2 bps.
+        // Closing SellA target: prem_sell > 0 + 0.5 * 20 + 2 = 12 bps.
+        let mut p = params();
+        p.midline_bps = 0.0;
+        p.upper_bps = 20.0;
+        p.lower_bps = 20.0;
+        p.fee_bps_a = 1.0;
+        p.fee_bps_b = 1.0;
+        p.take_fraction = 1.0;
+        p.margin_per_leg_usd = 10_000.0;
+        p.leverage_a = 1.0;
+        p.leverage_b = 1.0;
+        let sp = spec(0.01, None);
+
+        // At midline (0 bps): no close.
+        let a_mid = book(&[(100.00, 5.0)], &[(100.01, 5.0)], 1000);
+        let b_mid = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(&a_mid, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000).is_none());
+
+        // Below 12 bps (11 bps): no close.
+        let a_sub = book(&[(100.11, 5.0)], &[(100.12, 5.0)], 1000);
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(&a_sub, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000).is_none());
+
+        // Above 12 bps (15 bps, still below 22 bps full band): closes!
+        let a_ok = book(&[(100.15, 5.0)], &[(100.16, 5.0)], 1000);
+        let mut st = SpreadState::default();
+        let d = evaluate_detailed(&a_ok, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000)
+            .expect("closes past 50% upper band");
+        assert_eq!(d.intents[0].side, "sell");
+        assert_eq!(d.intents[1].side, "buy");
+        assert!((d.intents[0].quantity - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ioc_limit_uses_qty_marginal_price_not_full_walked_worst_px() {
+        // Both L1 and L2 clear the 10 bps band (accum = 0.5 + 0.5 = 1.0, worst_px = 90900 / 90100),
+        // but slice cap ($5,000 -> qty = 0.054) only touches L1 (0.5 depth @ 91000 / 90000).
+        // IOC limit must price off L1 ± prot, NOT L2 worst_px ± prot.
+        let a = book(&[(91000.0, 0.5), (90900.0, 0.5)], &[(91010.0, 1.0)], 1000);
+        let b = book(&[(89990.0, 1.0)], &[(90000.0, 0.5), (90100.0, 0.5)], 1000);
+        let mut p = params();
+        p.take_fraction = 1.0;
+        p.leg_slippage_bps = 2.0; // prot = 0.0002
+        let mut st = SpreadState::default();
+        let intents = evaluate(
+            &a,
+            &b,
+            &spec(0.001, None),
+            &spec(0.001, None),
+            &p,
+            &mut st,
+            0.0,
+            1000,
+        )
+        .expect("fires");
+        assert!(intents[0].quantity < 0.5, "qty should stay inside L1");
+        assert!(
+            (intents[0].price - 91000.0 * 0.9998).abs() < 1e-9,
+            "leg A limit must use L1 marginal price 91000, got {}",
+            intents[0].price
+        );
+        assert!(
+            (intents[1].price - 90000.0 * 1.0002).abs() < 1e-9,
+            "leg B limit must use L1 marginal price 90000, got {}",
+            intents[1].price
+        );
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
 
@@ -1181,9 +1327,9 @@ mod tests {
             };
 
             let close_ok = if is_long_a {
-                prem_sell > upper + midline + fees + 1.0
+                prem_sell > upper * CLOSE_BAND_RATIO + midline + fees + 1.0
             } else {
-                prem_buy > lower - midline + fees + 1.0
+                prem_buy > lower * CLOSE_BAND_RATIO - midline + fees + 1.0
             };
             let mut st = SpreadState::default();
             let res = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, net_qty, 1000);
