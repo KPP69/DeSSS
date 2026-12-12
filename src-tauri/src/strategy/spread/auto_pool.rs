@@ -356,15 +356,35 @@ pub(crate) fn resolve_auto(
             };
             if !prof.qualified {
                 set_status_phase(deps, &inst.id, "monitoring");
-                set_status_note(deps, &inst.id, Some("未达门槛".to_string()));
-                skip(
-                    deps,
-                    inst,
-                    &format!(
-                        "未达门槛（测得 上 {:.1}/下 {:.1}，要求上轨 ≥ {:.1} / 下轨 ≥ {:.1} bps）",
-                        prof.upper_bps, prof.lower_bps, min_upper_bps, min_lower_bps
-                    ),
-                );
+                if prof.drifting {
+                    set_status_note(
+                        deps,
+                        &inst.id,
+                        Some(format!("中枢漂移 {:.1}bps", prof.drift_bps)),
+                    );
+                    let mid2h_str = prof
+                        .midline_2h_bps
+                        .map(|m| format!("{m:.1}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    skip(
+                        deps,
+                        inst,
+                        &format!(
+                            "中枢漂移，暂不开新仓（2h 中线 {mid2h_str} / 24h 中线 {:.1} / 偏离 {:.1} bps）",
+                            prof.midline_bps, prof.drift_bps
+                        ),
+                    );
+                } else {
+                    set_status_note(deps, &inst.id, Some("未达门槛".to_string()));
+                    skip(
+                        deps,
+                        inst,
+                        &format!(
+                            "未达门槛（测得 上 {:.1}/下 {:.1}，要求上轨 ≥ {:.1} / 下轨 ≥ {:.1} bps）",
+                            prof.upper_bps, prof.lower_bps, min_upper_bps, min_lower_bps
+                        ),
+                    );
+                }
                 return None;
             }
             let mut out = inst.clone();

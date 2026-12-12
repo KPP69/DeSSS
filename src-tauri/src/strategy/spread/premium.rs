@@ -55,6 +55,12 @@ struct Minute {
 
 /// Default lookback hydrated into the in-memory midline ring cache (24h).
 const DEFAULT_CACHE_WINDOW_MS: i64 = 24 * 3_600_000;
+/// Short-term lookback window (2h) for midline drift detection against 24h midline.
+const DRIFT_WINDOW_MS: i64 = 2 * 3_600_000;
+/// Minimum valid minutes within the last 2h required to evaluate midline drift.
+const DRIFT_MIN_MINUTES: usize = 15;
+/// Floor tolerance (bps) for 2h-vs-24h midline drift.
+const DRIFT_FLOOR_BPS: f64 = 6.0;
 
 /// Qualification constants (aligned with `entropy-arb` single-pair p90 rules):
 /// - `upper_bps >= min_upper_bps` (default 4.0 bps)
@@ -82,6 +88,12 @@ pub struct RollingProfile {
     /// Bidirectional min trigger minutes per day (`min(sell_min_per_day, buy_min_per_day)`).
     pub min_freq_per_day: f64,
     pub valid_minutes: usize,
+    /// Median premium (bps) over the last 2h (`None` when < `DRIFT_MIN_MINUTES`).
+    pub midline_2h_bps: Option<f64>,
+    /// Absolute drift `|midline_2h_bps - midline_bps|` (0.0 when `midline_2h_bps` is `None`).
+    pub drift_bps: f64,
+    /// True when recent 2h midline drifted away from 24h midline beyond `max(min(upper, lower), 6.0)`.
+    pub drifting: bool,
 }
 
 /// Per-`(db_path, pair_key)` in-memory ring of qualifying minute summaries
@@ -797,6 +809,32 @@ fn round_half(x: f64) -> f64 {
     (x * 2.0).round() / 2.0
 }
 
+/// Evaluate 2h-vs-24h midline drift from `(minute_ts, premium_close)` pairs.
+/// Returns `(midline_2h_bps, drift_bps, drifting)`.
+fn evaluate_midline_drift<I>(
+    points: I,
+    now_ms: i64,
+    midline_24h: f64,
+    upper_bps: f64,
+    lower_bps: f64,
+) -> (Option<f64>, f64, bool)
+where
+    I: IntoIterator<Item = (i64, f64)>,
+{
+    let drift_cutoff = now_ms - DRIFT_WINDOW_MS;
+    let mut recent: Vec<f64> = points
+        .into_iter()
+        .filter_map(|(ts, close)| (ts >= drift_cutoff).then_some(close))
+        .collect();
+    if recent.len() < DRIFT_MIN_MINUTES {
+        return (None, 0.0, false);
+    }
+    let mid_2h = round1(median_in_place(&mut recent));
+    let drift = (mid_2h - midline_24h).abs();
+    let limit = upper_bps.min(lower_bps).max(DRIFT_FLOOR_BPS);
+    (Some(mid_2h), drift, drift > limit)
+}
+
 /// Analyze one pair's recorded minutes. Minutes with samples < 10
 /// are dropped; fewer than 30 valid minutes still returns a result
 /// but with a warning. `fees_bps` is the combined taker fee.
@@ -983,7 +1021,16 @@ pub fn rolling_profile_with_thresholds(
             let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
             let upper_bps = round_half(quantile(&sell_rooms, 0.9));
             let lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let qualified = upper_bps >= min_upper && lower_bps >= min_lower;
+            let (midline_2h_bps, drift_bps, drifting) = evaluate_midline_drift(
+                ring.points.iter().map(|&(ts, close, _, _)| (ts, close)),
+                now,
+                midline_bps,
+                upper_bps,
+                lower_bps,
+            );
+            let upper_ok = upper_bps >= min_upper;
+            let lower_ok = lower_bps >= min_lower;
+            let qualified = upper_ok && lower_ok && !drifting;
 
             let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
             let mut sell_hits = 0usize;
@@ -1009,6 +1056,9 @@ pub fn rolling_profile_with_thresholds(
                 buy_min_per_day,
                 min_freq_per_day,
                 valid_minutes,
+                midline_2h_bps,
+                drift_bps,
+                drifting,
             };
             ring.cached_profile = Some((
                 cutoff_min,
@@ -1124,7 +1174,8 @@ pub fn analyze_auto_pool(
     } else {
         AUTO_MIN_LOWER_BPS
     };
-    let since = now_ms() - window_hours.max(1) * 3_600_000;
+    let now = now_ms();
+    let since = now - window_hours.max(1) * 3_600_000;
 
     let all_keys: Vec<String> = pool.iter().map(|(_, pk)| pk.clone()).collect();
     let grouped = query_minutes_batch(db, &all_keys, since)?;
@@ -1221,9 +1272,16 @@ pub fn analyze_auto_pool(
             })
             .collect();
 
+        let (_, _, drifting) = evaluate_midline_drift(
+            valid.iter().map(|r| (r.minute_ts, r.premium_close)),
+            now,
+            midline,
+            upper,
+            lower,
+        );
         let upper_ok = upper >= min_upper;
         let lower_ok = lower >= min_lower;
-        let qualified = upper_ok && lower_ok;
+        let qualified = upper_ok && lower_ok && !drifting;
 
         ready_entries.push(AutoPoolEntry {
             rank: None,
@@ -1752,6 +1810,103 @@ mod tests {
         assert_eq!(res.entries[2].rank, None);
         assert!(res.entries[2].is_warmup);
         assert_eq!(res.entries[2].minutes, 10);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rolling_profile_steady_oscillation_not_drifting() {
+        let (db, root) = temp_db();
+        let pk = "hyperliquid|STEADY|entropy|io:STEADY";
+        let now = now_ms() / 60_000 * 60_000;
+        let conn = db.lock();
+        // 180 minutes earlier in the 24h window + 30 minutes in the last 2h,
+        // all oscillating symmetrically around 0 bps.
+        for i in 0..180 {
+            let ts = now - (20 * 60 - i) * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 30)",
+                rusqlite::params![pk, ts],
+            )
+            .unwrap();
+        }
+        for i in 1..=30 {
+            let ts = now - i * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 30)",
+                rusqlite::params![pk, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 4.0)
+            .expect("steady profile ready");
+        assert!((prof.midline_bps - 0.0).abs() < 1e-9);
+        assert_eq!(prof.midline_2h_bps, Some(0.0));
+        assert!((prof.drift_bps - 0.0).abs() < 1e-9);
+        assert!(!prof.drifting);
+        assert!(prof.qualified);
+
+        let pool = vec![("STEADY".to_string(), pk.to_string())];
+        let analysis = analyze_auto_pool(&db, &pool, 24, 2.0, 4.0, 4.0).expect("analyze");
+        assert!(analysis.entries[0].qualified);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rolling_profile_and_analyze_auto_pool_reject_2h_midline_drift() {
+        let (db, root) = temp_db();
+        let pk = "hyperliquid|DRIFT|entropy|io:DRIFT";
+        let now = now_ms() / 60_000 * 60_000;
+        let conn = db.lock();
+        // Earlier 22h: 200 minutes centered at 0 bps with 10 bps edges.
+        for i in 0..200 {
+            let ts = now - (22 * 60 - i) * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 30)",
+                rusqlite::params![pk, ts],
+            )
+            .unwrap();
+        }
+        // Last 2h: 30 minutes shifted up to +15 bps (drift = 15 > min(upper, lower).max(6.0) = 8.0).
+        for i in 1..=30 {
+            let ts = now - i * 60_000;
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 15.0, 15.0, 15.0, 15.0, 15.0, 0.0, 25.0, -5.0, 30)",
+                rusqlite::params![pk, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 4.0)
+            .expect("drifting profile ready");
+        assert!((prof.midline_bps - 0.0).abs() < 1e-9);
+        assert_eq!(prof.midline_2h_bps, Some(15.0));
+        assert!((prof.drift_bps - 15.0).abs() < 1e-9);
+        assert!(prof.drifting, "2h midline +15 vs 24h 0 must flag drifting");
+        assert!(!prof.qualified, "drifting pair must be disqualified");
+
+        let pool = vec![("DRIFT".to_string(), pk.to_string())];
+        let analysis = analyze_auto_pool(&db, &pool, 24, 2.0, 4.0, 4.0).expect("analyze");
+        assert!(analysis.entries[0].upper_ok);
+        assert!(analysis.entries[0].lower_ok);
+        assert!(
+            !analysis.entries[0].qualified,
+            "analyze_auto_pool must also disqualify drifting pair"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
