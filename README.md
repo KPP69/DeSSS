@@ -24,8 +24,8 @@
 | --- | --- | :---: | :---: | :---: | :---: | --- |
 | `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 + `extraAgents` 到期预检 |
 | `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名（与 HL 共用主钱包资金池） |
-| `lighter` | Lighter（主网） | ✅ | ✅ | ✅ | ✅ | 需同级放置 `lighter-signer-windows-amd64.dll`（SL/TP + `SignUpdateLeverage`） |
-| `lighter_robinhood` | RH Lighter | ✅ | ✅ | ✅ | ✅ | 同上（Robinhood Chain，需同级 Windows Go 签名 DLL） |
+| `lighter` | Lighter（主网） | ✅ | ✅ | ✅ | ✅ | 纯 Rust 内置 ECgFp5 Schnorr + Goldilocks Poseidon2 签名（零外部 DLL） |
+| `lighter_robinhood` | RH Lighter | ✅ | ✅ | ✅ | ✅ | 同上（Robinhood Chain `chainId: 466324`，纯 Rust 内置签名、双链独立并发） |
 | `asterdex` | AsterDEX | ✅ | ✅ | ✅ | ✅ | V3 EIP-712 Agent 钱包签名（`STOP`/`TAKE_PROFIT` + 设杠杆） |
 | `arcus` | Arcus | ✅ | ✅ | ✅ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` + Scheme 2 设杠杆 + `/v1/time` 预检） |
 
@@ -46,7 +46,6 @@
 ```text
 DeSSS/
   desss.exe
-  lighter-signer-windows-amd64.dll   # 使用 Lighter / RH Lighter 下单时放置于此
   data/
     desss.db                         # 账户元数据、标的目录、策略配置、订单历史、成交明细、策略回合记录与溢价分钟数据（SQLite WAL，共 7 表）
     vault.key                        # 本地加密密钥（迁移电脑需与 vault.enc 一同拷贝）
@@ -85,7 +84,7 @@ cargo test --manifest-path src-tauri/Cargo.toml                                 
 
 推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
 - **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 20 组 `proptest!` 属性测试）。
-- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO`），自动下载并校验 `lighter-signer-windows-amd64.dll` `v1.0.12`（SHA256 + `scripts/test_lighter_dll.py` 冒烟测试），上传 Artifact **`DeSSS-windows-portable`**。
+- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO` + 纯 Rust 内置 Lighter 签名），上传 Artifact **`DeSSS-windows-portable`**。
 
 ---
 

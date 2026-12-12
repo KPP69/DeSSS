@@ -30,7 +30,7 @@ futures-util = "0.3"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"] }
 webpki-roots = "0.26"
-# AsterDEX V3 Agent wallets: EIP-712 signing (pure Rust, no OpenSSL).
+# Hyperliquid / Entropy EIP-712 signing (pure Rust, no OpenSSL).
 k256 = { version = "0.13", features = ["ecdsa"] }
 sha3 = "0.10"
 hex = "0.4"
@@ -39,9 +39,14 @@ hex = "0.4"
 # so the Arcus adapter can use ring::signature::Ed25519KeyPair.
 # No new crate enters the build graph.
 ring = "0.17"
-# Lighter: loading the official lighter-go shared library (sidecar DLL,
-# verified with ring::digest::SHA256).
-libloading = "0.8"
+# Lighter / RH Lighter: pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signing.
+# Pinned exact versions matching monad-xyz/monte.
+goldilocks-crypto = "=0.1.2"
+poseidon-hash = "=0.1.4"
+base64 = "0.22"
+num-bigint = "0.4"
+subtle = "2.6"
+zeroize = "1"
 # Phase 5A §3: strict order precision (pure Rust, no C deps). `macros` (`dec!`)
 # is test-only and lives under [dev-dependencies].
 rust_decimal = "1"

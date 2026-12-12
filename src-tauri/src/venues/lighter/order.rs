@@ -1,4 +1,4 @@
-//! Lighter order methods (DLL signing + REST submit): POST
+//! Lighter order methods (pure Rust signing + REST submit): POST
 //! /api/v1/sendTx, GET /api/v1/accountActiveOrders,
 //! /api/v1/accountOrders, /api/v1/accountInactiveOrders,
 //! /api/v1/trades, GET /api/v1/nextNonce and
@@ -1036,20 +1036,16 @@ mod tests {
     use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
 
-    /// An adapter with a dummy (never loaded) signer: enough for
-    /// the pure parse tests, which never touch the DLL or network.
+    /// An adapter with a test signer for pure parse tests (never touches network).
     fn test_adapter() -> LighterAdapter {
         LighterAdapter::new(
             "lighter",
             super::super::LighterNetwork::Mainnet,
             0,
             4,
-            Arc::new(LighterSigner::new(
-                304,
-                4,
-                0,
-                format!("0x{}", "11".repeat(40)),
-            )),
+            Arc::new(
+                LighterSigner::new(304, 4, 0, format!("0x{}", "11".repeat(40))).unwrap(),
+            ),
             "acc-1".to_string(),
             EventBus::new(16),
             Arc::new(RwLock::new(HashMap::new())),

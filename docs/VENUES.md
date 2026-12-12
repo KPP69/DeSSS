@@ -44,11 +44,11 @@
 
 ### 2. Lighter & RH Lighter — `venues/lighter/`
 - **端点与链 ID**：主网 `chainId: 304`；Robinhood 链 `chainId: 466324`。
-- **签名依赖**：Windows 需在程序同目录放置官方 `lighter-signer-windows-amd64.dll`（`v1.0.12`，启动加载前强制 `ring::digest::SHA256` 校验固定哈希）。
+- **签名实现**：纯 Rust 内置 ECgFp5 Schnorr + Goldilocks Poseidon2 签名（`venues/lighter/{sign,tx}.rs`，精确锁定 `goldilocks-crypto = "=0.1.2"` 与 `poseidon-hash = "=0.1.4"`，对齐 `lighter-go` v1.0.12），零外部 DLL 依赖。
 - **并发与防坑**：
-  - 进程级 `GLOBAL_DLL` 互斥锁保护 `CreateClient` + `Sign*`（包括 `SignCreateOrder` / `SignCancelOrder` / `CreateAuthToken` / `SignUpdateLeverage`），自动检测 `(chain_id, account_index, api_key_index)` 切换，主网与 RH 同进程共存零互毁；
+  - 每个 `LighterSigner` 实例独立持有 `(chain_id, account_index, api_key_index, secret)`，主网（304）与 RH（466324）完全无锁并发互不干扰；采用 hedged nonce + 内存去重防 nonce 复用，`Drop` 时通过 `zeroize` 清零私钥；
   - `write_lock` + 本地单调 `LAST_NONCES` 防止 mempool 滞后导致的 nonce 碰撞（遇 `invalid nonce` 自动重置）；REST 轮询与唤醒严格遵守 `1.05s` 最小间隔防 429；
-  - 私有 WS 20s 协议 `Ping` + 30s/50s 保活，且连接满 **6h** 主动平滑重连续期 7h DLL `auth_token`；公共 WS 检测 `begin_nonce / nonce` 断号立即触发重订阅；
+  - 私有 WS 20s 协议 `Ping` + 30s/50s 保活，且连接满 **6h** 主动平滑重连续期 7h `auth_token`；公共 WS 检测 `begin_nonce / nonce` 断号立即触发重订阅；
   - `symbol_for` 优先直读全局 `MarketCatalog`，目录已就绪时连接期跳过重复拉取 `/api/v1/orderBooks`；
   - 严格拒绝协议保留账户 `account_index == 0` 与保留 `api_key_index`（`0..=3`、RH `157`）；
   - `funding-rates` 严格过滤 `exchange == "lighter"` 并除以 `8.0` 归一为 1h 费率；`min_base_amount` 按基础币数量校验；`fetch_markets` 启动失败后自动重试。

@@ -1,52 +1,60 @@
-//! Lighter order signing via the official lighter-go shared library
-//! (sidecar DLL, never committed to git).
+//! Pure Rust Lighter / RH Lighter signing: Schnorr over ECgFp5 with
+//! Poseidon2 over the Goldilocks field, matching `elliottech/lighter-go` v1.0.12.
 //!
-//! The DLL is loaded **lazily** on first use — first order, cancel,
-//! or authenticated order query — and verified against the pinned
-//! SHA256 before loading. All returned strings are allocated by the
-//! library and freed by the caller via the exported `Free` (the
-//! probe verified this discipline against the official Python SDK).
-//! Signing with an explicit nonce is fully offline (`skipNonce=1`).
-//! `supports_trading()` stays false until a real-machine minimal
-//! order passes.
-//!
-//! The order query endpoints (`accountActiveOrders`,
-//! `accountOrders`, `accountInactiveOrders`) require an auth token:
-//! without one the server answers `code 20001` (verified live
-//! 2026-11-28). The token comes from the DLL's `CreateAuthToken`
-//! export — a fifth FFI, added because the four signing FFIs alone
-//! cannot support order queries at all.
+//! Cryptographic design adapted from `monad-xyz/monte` (`crates/venues/src/lighter/signing.rs`,
+//! Apache-2.0):
+//! - Fixed-base 7-bit signed-window precomputed table of `G` with constant-time
+//!   lookup (`subtle`) so secret nonce digits never leak via cache timing.
+//! - Hedged Schnorr nonces: `k = SHA3-512(domain, key, seed, message, 32B OS random) mod n`,
+//!   rejecting `k == 0`, plus per-signer in-memory fingerprint deduplication
+//!   (`NONCES_REMEMBERED = 1_000_000`) to guarantee no nonce is ever reused.
+//! - Private key bytes and seed are zeroized on `Drop` via `zeroize` and never
+//!   appear in `Debug` output or error messages.
+//! - Each `LighterSigner` instance owns its own `(chain_id, account_index, api_key_index, secret)`
+//!   so Lighter Mainnet (`304`) and RH Lighter (`466324`) sign concurrently with zero
+//!   global lock or client switching.
 
-use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use libloading::{Library, Symbol};
+use goldilocks_crypto::{AffinePoint, Fp5Element, Goldilocks, Point, ScalarField};
+use num_bigint::BigUint;
+use poseidon_hash::hash_to_quintic_extension;
+use rand::rngs::OsRng;
+use rand::RngCore as _;
+use sha3::{Digest, Sha3_256, Sha3_512};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::Zeroize;
 
-/// Sidecar file name (exe-adjacent; see [`resolve_dll_path`]).
-pub const LIGHTER_DLL_FILE: &str = "lighter-signer-windows-amd64.dll";
-/// Pinned SHA256 of the official v1.0.12 Windows DLL.
-/// Note: upstream v1.0.13 (Go 1.26.10) ships a malformed PE32+ header
-/// (`SizeOfHeaders=0x520` unaligned + DWARF sections at RVA `0x99bc0000`)
-/// that Windows LoadLibraryW rejects with Win32 error 193. v1.0.12 has an
-/// identical C ABI and a valid PE32+ image.
-pub const PINNED_DLL_SHA256: &str =
-    "3cb44139e35dee7533d925427448fa6d9ea2744fe66203c2167f42da358d0e49";
+use super::tx::{
+    auth_message_hash, resolve_order_expiry, Tx, TxContext, DEFAULT_AUTH_TOKEN_TTL_SECS,
+    DEFAULT_TX_EXPIRE_MS,
+};
 
-/// User-visible message when the sidecar file is missing.
-pub const ERR_DLL_MISSING: &str =
-    "未找到 Lighter 签名库（lighter-signer-windows-amd64.dll），请将其放在程序同目录后重试";
-/// User-visible message when the sidecar hash does not match.
-pub const ERR_DLL_HASH: &str =
-    "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.12 重新下载";
-/// User-visible message when the sidecar cannot be loaded.
-pub fn dll_load_failed_msg(code: &str, msg: &str) -> String {
-    format!("Lighter 签名库加载失败（Win32 错误码 {code}：{msg}），请确认系统为 64 位 Windows 且文件完整")
-}
+/// Separates hedged Schnorr nonces from any other hash of the key.
+const NONCE_DOMAIN: &[u8] = b"desss/lighter/schnorr-nonce/v1";
+/// Separates per-signer startup seed derivation.
+const SEED_DOMAIN: &[u8] = b"desss/lighter/signer-seed/v1";
+/// Separates nonce fingerprints stored for repeat detection.
+const FINGERPRINT_DOMAIN: &[u8] = b"desss/lighter/nonce-fingerprint/v1";
+/// ECgFp5 group order `n`, big-endian hex.
+const ORDER_HEX: &str =
+    "7ffffffd800000077ffffff1000000167fffffe6cfb80639e8885c39d724a09ce80fd996948bffe1";
+/// Maximum recent nonce fingerprints retained per signer instance.
+const NONCES_REMEMBERED: usize = 1_000_000;
+
+/// Bytes of a scalar, field element, or hashed message.
+pub const ELEMENT_BYTES: usize = 40;
+pub const SIGNATURE_BYTES: usize = 80;
+
+/// Positive multiples `1..=64` per 7-bit window in signed radix-128 recoding
+/// (`46 * 64 = 2,944` affine points of 80 bytes, ~230 KiB).
+const WINDOW_BITS: usize = 7;
+const WINDOW_ROWS: usize = 319_usize.div_ceil(WINDOW_BITS);
+const WINDOW_MULTIPLES: usize = 1 << (WINDOW_BITS - 1);
 
 /// One signed L2 transaction: the type the sequencer expects plus
-/// the signed txInfo JSON and its hash.
+/// the signed `txInfo` JSON and its hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedTx {
     pub tx_type: u8,
@@ -54,109 +62,253 @@ pub struct SignedTx {
     pub tx_hash: String,
 }
 
-#[repr(C)]
-struct RawSignedTxResponse {
-    tx_type: u8,
-    tx_info: *mut c_char,
-    tx_hash: *mut c_char,
-    message_to_sign: *mut c_char,
-    err: *mut c_char,
+/// Precomputed fixed-base table for the ECgFp5 generator `G`:
+/// `table[row * 64 + (d - 1)] = d * 2^(7 * row) * G`
+/// for `row in 0..46` and `d in 1..=64`.
+fn generator_table() -> &'static [AffinePoint] {
+    static TABLE: OnceLock<Box<[AffinePoint]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let total = WINDOW_ROWS * WINDOW_MULTIPLES;
+        let mut projective = Vec::with_capacity(total);
+        let mut base = Point::generator();
+        for row in 0..WINDOW_ROWS {
+            let mut acc = base;
+            projective.push(acc);
+            for _ in 1..WINDOW_MULTIPLES {
+                acc = acc.add(&base);
+                projective.push(acc);
+            }
+            if row + 1 < WINDOW_ROWS {
+                base = acc.double();
+            }
+        }
+        batch_to_affine(&projective).into_boxed_slice()
+    })
 }
 
-#[repr(C)]
-struct RawStrOrErr {
-    s: *mut c_char,
-    err: *mut c_char,
+/// Reduce each Goldilocks limb of `value` to `[0, p - 1]`.
+fn canonicalize_fp5(value: Fp5Element) -> Fp5Element {
+    Fp5Element([
+        Goldilocks::from_canonical_u64(value.0[0].to_canonical_u64()),
+        Goldilocks::from_canonical_u64(value.0[1].to_canonical_u64()),
+        Goldilocks::from_canonical_u64(value.0[2].to_canonical_u64()),
+        Goldilocks::from_canonical_u64(value.0[3].to_canonical_u64()),
+        Goldilocks::from_canonical_u64(value.0[4].to_canonical_u64()),
+    ])
 }
 
-type FreeFn = unsafe extern "C" fn(*mut c_void);
-type CreateClientFn = unsafe extern "C" fn(*mut c_char, *mut c_char, i32, i32, i64) -> *mut c_char;
-type SignCreateOrderFn = unsafe extern "C" fn(
-    i64,
-    i64,
-    i64,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    i64,
-    i64,
-    i32,
-    i32,
-    u8,
-    u8,
-    u8,
-    i64,
-    i32,
-    i64,
-) -> RawSignedTxResponse;
-type SignCancelOrderFn = unsafe extern "C" fn(i64, i64, u8, i64, i32, i64) -> RawSignedTxResponse;
-type SignUpdateLeverageFn =
-    unsafe extern "C" fn(i64, i32, i32, u8, i64, i32, i64) -> RawSignedTxResponse;
-type CreateAuthTokenFn = unsafe extern "C" fn(i64, i32, i64) -> RawStrOrErr;
-
-/// Copy a library-allocated C string, then free it. Every string the
-/// DLL returns must go through here — the library allocates, the
-/// caller frees, one string at a time.
-unsafe fn take_string(ptr: *mut c_char, free_fn: FreeFn) -> Option<String> {
-    if ptr.is_null() {
-        None
-    } else {
-        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-        free_fn(ptr as *mut c_void);
-        Some(s)
+/// Convert projective ECgFp5 points to affine coordinates with a single
+/// `Fp5Element::inverse` via Montgomery's trick.
+fn batch_to_affine(points: &[Point]) -> Vec<AffinePoint> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
     }
+    let mut zt = Vec::with_capacity(n);
+    let mut prefix = Vec::with_capacity(n);
+    let mut acc = Fp5Element::one();
+    for p in points {
+        let prod = p.z.mul(&p.t);
+        zt.push(prod);
+        acc = acc.mul(&prod);
+        prefix.push(acc);
+    }
+    let mut inv_acc = acc.inverse();
+    let mut affine = vec![AffinePoint::neutral(); n];
+    for i in (0..n).rev() {
+        let inv_zt = if i > 0 {
+            inv_acc.mul(&prefix[i - 1])
+        } else {
+            inv_acc
+        };
+        inv_acc = inv_acc.mul(&zt[i]);
+        let p = &points[i];
+        affine[i] = AffinePoint {
+            x: canonicalize_fp5(p.x.mul(&p.t).mul(&inv_zt)),
+            u: canonicalize_fp5(p.u.mul(&p.z).mul(&inv_zt)),
+        };
+    }
+    affine
 }
 
-/// SHA256 of `data`, lowercase hex (via `ring::digest::SHA256`).
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
-}
-
-/// Candidate sidecar locations for one exe directory, in order:
-/// the exe directory itself, then its `./data/` subdirectory.
-pub fn candidate_paths(exe_dir: &Path) -> Vec<PathBuf> {
-    vec![
-        exe_dir.join(LIGHTER_DLL_FILE),
-        exe_dir.join("data").join(LIGHTER_DLL_FILE),
-    ]
-}
-
-/// First existing sidecar location. `Err` is the user-visible
-/// "not found" message.
-pub fn resolve_dll_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|_| ERR_DLL_MISSING.to_string())?;
-    let Some(dir) = exe.parent() else {
-        return Err(ERR_DLL_MISSING.to_string());
+/// Constant-time lookup of `|digit| * 2^(7 * row) * G`, negated when `digit < 0`,
+/// or the neutral point `(0, 0)` when `digit == 0`.
+fn lookup_signed(row: &[AffinePoint], digit: i32) -> AffinePoint {
+    let negative = (digit >> 31) as u32;
+    let magnitude = ((digit as u32) ^ negative).wrapping_sub(negative);
+    let mut x = [0u64; 5];
+    let mut u = [0u64; 5];
+    for (index, entry) in row.iter().enumerate() {
+        let hit = magnitude.ct_eq(&(index as u32 + 1));
+        for limb in 0..5 {
+            x[limb].conditional_assign(&entry.x.0[limb].0, hit);
+            u[limb].conditional_assign(&entry.u.0[limb].0, hit);
+        }
+    }
+    let mut point = AffinePoint {
+        x: Fp5Element(x.map(Goldilocks)),
+        u: Fp5Element(u.map(Goldilocks)),
     };
-    candidate_paths(dir)
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| ERR_DLL_MISSING.to_string())
-}
-
-/// Read the sidecar and verify its SHA256 against the pinned value.
-/// `Err` carries the user-visible message plus the actual hash.
-pub fn verify_dll_sha256(path: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("无法读取 Lighter 签名库：{e}"))?;
-    let actual = sha256_hex(&bytes);
-    if actual != PINNED_DLL_SHA256 {
-        return Err(format!("{ERR_DLL_HASH}（实际 SHA256：{actual}）"));
+    let negated = point.u.neg();
+    let negate = Choice::from((negative & 1) as u8);
+    for limb in 0..5 {
+        point.u.0[limb]
+            .0
+            .conditional_assign(&negated.0[limb].0, negate);
     }
-    Ok(())
+    point
 }
 
-/// Normalize an API key private key for `CreateClient`: an optional
-/// `0x` prefix is stripped, the remaining 80 hex chars (40 bytes)
-/// are validated, and the `0x`-prefixed lowercase form is returned.
-/// The error names the field, never the value.
+/// Constant-time fixed-base scalar multiplication `scalar * G` for a canonical
+/// little-endian scalar (`< n < 2^319`).
+fn mul_generator(scalar_le: &[u8; ELEMENT_BYTES]) -> Point {
+    assert!(
+        scalar_le[ELEMENT_BYTES - 1] <= 0x7f,
+        "mul_generator needs a canonical scalar"
+    );
+    const MASK: u32 = (1 << WINDOW_BITS) - 1;
+    const HALF: i32 = 1 << (WINDOW_BITS - 1);
+    let table = generator_table();
+    let mut acc = Point::neutral();
+    let mut carry = 0i32;
+    for row_index in 0..WINDOW_ROWS {
+        let bit_pos = row_index * WINDOW_BITS;
+        let byte_idx = bit_pos / 8;
+        let bit_off = bit_pos % 8;
+        let mut word = u32::from(scalar_le[byte_idx]);
+        if byte_idx + 1 < ELEMENT_BYTES {
+            word |= u32::from(scalar_le[byte_idx + 1]) << 8;
+        }
+        let val = ((word >> bit_off) & MASK) as i32 + carry;
+        carry = ((HALF - val) >> 31) & 1;
+        let digit = val - (carry << WINDOW_BITS);
+        let row = &table[row_index * WINDOW_MULTIPLES..][..WINDOW_MULTIPLES];
+        acc = acc.add_affine(&lookup_signed(row, digit));
+    }
+    assert_eq!(carry, 0, "a canonical scalar leaves no final carry");
+    acc
+}
+
+/// Reduce a 5-limb canonical `Fp5Element` modulo the group order `n` into a
+/// `ScalarField` without heap allocations.
+fn fp5_to_scalar(e_fp5: &Fp5Element) -> ScalarField {
+    let mut limbs = [
+        e_fp5.0[0].to_canonical_u64(),
+        e_fp5.0[1].to_canonical_u64(),
+        e_fp5.0[2].to_canonical_u64(),
+        e_fp5.0[3].to_canonical_u64(),
+        e_fp5.0[4].to_canonical_u64(),
+    ];
+    for _ in 0..2 {
+        let mut diff = [0u64; 5];
+        let mut borrow = 0u64;
+        for i in 0..5 {
+            let (d1, b1) = limbs[i].overflowing_sub(ScalarField::N.0[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            diff[i] = d2;
+            borrow = u64::from(b1) + u64::from(b2);
+        }
+        if borrow == 0 {
+            limbs = diff;
+        }
+    }
+    ScalarField(limbs)
+}
+
+/// Schnorr signature over a pre-hashed 40-byte Poseidon2 message, identical
+/// byte-for-byte to `goldilocks_crypto::sign_hashed_message`.
+fn sign_hashed_message_fast(
+    secret: &[u8; ELEMENT_BYTES],
+    hashed_message_fp5: &[u8; ELEMENT_BYTES],
+    nonce: &[u8; ELEMENT_BYTES],
+) -> Result<[u8; SIGNATURE_BYTES], String> {
+    let r_encoded = canonicalize_fp5(mul_generator(nonce).encode());
+    let mut private_scalar = ScalarField::from_bytes_le(secret)
+        .map_err(|e| format!("Lighter 私钥标量解析失败：{e}"))?;
+    let mut nonce_scalar = ScalarField::from_bytes_le(nonce)
+        .map_err(|e| format!("Lighter 随机数标量解析失败：{e}"))?;
+    let message_fp5 = Fp5Element::from_bytes_le(hashed_message_fp5)
+        .map_err(|e| format!("Lighter 消息哈希解析失败：{e}"))?;
+
+    let mut pre_image = [Goldilocks::zero(); 10];
+    pre_image[..5].copy_from_slice(&r_encoded.0);
+    pre_image[5..].copy_from_slice(&message_fp5.0);
+    let e_fp5 = hash_to_quintic_extension(&pre_image);
+    let e_scalar = fp5_to_scalar(&e_fp5);
+
+    let mut e_times_private = e_scalar.mul(&private_scalar);
+    let s = nonce_scalar.sub(e_times_private);
+    nonce_scalar.zeroize();
+    private_scalar.zeroize();
+    e_times_private.zeroize();
+
+    let mut signature = [0u8; SIGNATURE_BYTES];
+    signature[..ELEMENT_BYTES].copy_from_slice(&s.to_bytes_le());
+    signature[ELEMENT_BYTES..].copy_from_slice(&e_scalar.to_bytes_le());
+    Ok(signature)
+}
+
+fn order() -> &'static BigUint {
+    static ORDER: OnceLock<BigUint> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        BigUint::parse_bytes(ORDER_HEX.as_bytes(), 16).expect("ECgFp5 group order is valid hex")
+    })
+}
+
+fn canonical_scalar(bytes: &[u8]) -> Option<BigUint> {
+    let value = BigUint::from_bytes_le(bytes);
+    (value < *order()).then_some(value)
+}
+
+fn scalar_bytes(value: &BigUint) -> [u8; ELEMENT_BYTES] {
+    let mut bytes = [0u8; ELEMENT_BYTES];
+    let le = value.to_bytes_le();
+    bytes[..le.len()].copy_from_slice(&le);
+    bytes
+}
+
+fn nonce_fingerprint(nonce: &[u8; ELEMENT_BYTES]) -> [u8; 16] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(FINGERPRINT_DOMAIN);
+    hasher.update(nonce);
+    let mut digest = hasher.finalize();
+    let mut fingerprint = [0u8; 16];
+    fingerprint.copy_from_slice(&digest[..16]);
+    digest.as_mut_slice().zeroize();
+    fingerprint
+}
+
+/// `SHA3-512(domain, secret, seed, message, fresh) mod n`: canonical and non-zero.
+fn hedged_nonce(
+    secret: &[u8; ELEMENT_BYTES],
+    seed: &[u8; 32],
+    message: &[u8; ELEMENT_BYTES],
+    fresh: &[u8; 32],
+) -> Result<[u8; ELEMENT_BYTES], String> {
+    let mut hasher = Sha3_512::new();
+    hasher.update(NONCE_DOMAIN);
+    hasher.update(secret);
+    hasher.update(seed);
+    hasher.update(message);
+    hasher.update(fresh);
+    let mut digest = hasher.finalize();
+    let value = BigUint::from_bytes_le(&digest) % order();
+    digest.as_mut_slice().zeroize();
+    if value == BigUint::ZERO {
+        return Err("Lighter 签名随机数归零，拒绝签名".to_string());
+    }
+    Ok(scalar_bytes(&value))
+}
+
+/// Normalize an API key private key: an optional `0x` prefix is stripped,
+/// the remaining 80 hex chars (40 bytes) are validated, and the `0x`-prefixed
+/// lowercase form is returned. The error names the field, never the value.
 pub fn normalize_api_key(key: &str) -> Result<String, String> {
     let hex = key
+        .trim()
         .strip_prefix("0x")
-        .or_else(|| key.strip_prefix("0X"))
-        .unwrap_or(key);
+        .or_else(|| key.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| key.trim());
     if hex.len() != 80 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
     }
@@ -165,9 +317,7 @@ pub fn normalize_api_key(key: &str) -> Result<String, String> {
 
 /// Derive the Lighter client order index (uint48) from our cloid.
 /// The cloid is `0x` + 32 hex chars (128-bit random); the first 12
-/// hex chars (48 bits) are the client order index. Deterministic,
-/// so a query by cloid derives the same index the place path
-/// signed. `None` when the cloid is not a `0x` hex string.
+/// hex chars (48 bits) are the client order index.
 pub fn cloid_to_client_order_index(cloid: &str) -> Option<i64> {
     let hex = cloid.strip_prefix("0x")?;
     let first12 = hex.get(..12)?;
@@ -205,8 +355,7 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
 
 /// Exact conversion price → integer price
 /// (`price × 10^price_decimals`). Rejects a price that is not an
-/// exact multiple of the tick, and values outside i32 (the C ABI
-/// takes `int`).
+/// exact multiple of the tick, and values outside i32.
 pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
     use rust_decimal::prelude::ToPrimitive;
     if !price.is_finite() || price <= 0.0 {
@@ -235,63 +384,54 @@ pub fn leverage_to_imf(leverage: f64) -> Result<i32, String> {
     Ok(frac)
 }
 
-#[derive(Clone, Copy)]
-struct LoadedFns {
-    create_client: CreateClientFn,
-    sign_create_order: SignCreateOrderFn,
-    sign_cancel_order: SignCancelOrderFn,
-    sign_update_leverage: SignUpdateLeverageFn,
-    create_auth_token: CreateAuthTokenFn,
-    free_fn: FreeFn,
+#[derive(Default)]
+struct NonceGuard {
+    seen: HashSet<[u8; 16]>,
+    order: VecDeque<[u8; 16]>,
 }
 
-/// Process-wide Go DLL state: on Windows `Library::new` returns the same
-/// process-global `HMODULE`, and the Go DLL keeps a global client map keyed
-/// by `(account_index, api_key_index)`. Holding this mutex across
-/// `CreateClient` + `Sign*`/`CreateAuthToken` ensures running `lighter`
-/// (chain 304) and `lighter_robinhood` (chain 466324) concurrently in one
-/// process never corrupts each other's chain_id / key.
-struct GlobalDllState {
-    lib: Option<Library>,
-    fns: Option<LoadedFns>,
-    active_clients: HashMap<(i64, i32), (i32, String)>,
-}
-
-static GLOBAL_DLL: OnceLock<Mutex<GlobalDllState>> = OnceLock::new();
-
-fn global_dll() -> &'static Mutex<GlobalDllState> {
-    GLOBAL_DLL.get_or_init(|| {
-        Mutex::new(GlobalDllState {
-            lib: None,
-            fns: None,
-            active_clients: HashMap::new(),
-        })
-    })
-}
-
-/// True when `CreateClient` must be (re-)invoked for `(account_index, api_key_index)`
-/// because no client is registered yet or its `chain_id` / `api_key` differs.
-fn needs_client_reinit(
-    active: &HashMap<(i64, i32), (i32, String)>,
-    account_index: i64,
-    api_key_index: i32,
-    chain_id: i32,
-    api_key: &str,
-) -> bool {
-    match active.get(&(account_index, api_key_index)) {
-        Some((active_chain, active_key)) => *active_chain != chain_id || active_key != api_key,
-        None => true,
+impl NonceGuard {
+    fn remember(&mut self, nonce: &[u8; ELEMENT_BYTES]) -> Result<(), String> {
+        let fp = nonce_fingerprint(nonce);
+        if !self.seen.insert(fp) {
+            return Err("检测到 Lighter 签名随机数重复，已拒绝签名以防私钥泄露".to_string());
+        }
+        self.order.push_back(fp);
+        if self.order.len() > NONCES_REMEMBERED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        Ok(())
     }
 }
 
-/// The lazily loaded Lighter signer. Created in `Venue::build`
-/// (no DLL touch); the DLL is loaded on the first FFI call and
-/// synchronized process-wide via `GLOBAL_DLL`.
+/// Pure Rust Lighter / RH Lighter signer. Each instance holds its own
+/// chain ID, account index, API key index, and private scalar (zeroized on Drop).
 pub struct LighterSigner {
-    chain_id: i32,
-    api_key_index: i32,
-    account_index: i64,
-    api_key_private_key: String,
+    context: TxContext,
+    secret: [u8; ELEMENT_BYTES],
+    public: [u8; ELEMENT_BYTES],
+    seed: [u8; 32],
+    nonce_guard: Mutex<NonceGuard>,
+}
+
+impl std::fmt::Debug for LighterSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LighterSigner")
+            .field("chain_id", &self.context.chain_id)
+            .field("account_index", &self.context.account_index)
+            .field("api_key_index", &self.context.api_key_index)
+            .field("public", &self.public_key_hex())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LighterSigner {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.seed.zeroize();
+    }
 }
 
 impl LighterSigner {
@@ -299,119 +439,119 @@ impl LighterSigner {
         chain_id: i32,
         api_key_index: i32,
         account_index: i64,
-        api_key_private_key: String,
-    ) -> Self {
-        Self {
-            chain_id,
-            api_key_index,
-            account_index,
-            api_key_private_key,
+        mut api_key_private_key: String,
+    ) -> Result<Self, String> {
+        let chain_id =
+            u32::try_from(chain_id).map_err(|_| format!("Lighter chain_id 无效：{chain_id}"))?;
+        let api_key_index = u8::try_from(api_key_index)
+            .map_err(|_| format!("Lighter API Key Index 无效：{api_key_index}"))?;
+
+        let normalized = normalize_api_key(&api_key_private_key);
+        api_key_private_key.zeroize();
+        let mut normalized = normalized?;
+
+        let hex_digits = normalized
+            .strip_prefix("0x")
+            .unwrap_or(&normalized);
+        let decoded_res = hex::decode(hex_digits)
+            .map_err(|_| "API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
+        normalized.zeroize();
+        let mut decoded = decoded_res?;
+
+        if decoded.len() != ELEMENT_BYTES {
+            decoded.zeroize();
+            return Err("API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
         }
+        let mut secret = [0u8; ELEMENT_BYTES];
+        secret.copy_from_slice(&decoded);
+        decoded.zeroize();
+
+        let valid = canonical_scalar(&secret).is_some_and(|v| v != BigUint::ZERO);
+        if !valid {
+            secret.zeroize();
+            return Err("API Key 私钥不是合法的 ECgFp5 标量".to_string());
+        }
+
+        let mut raw_seed = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut raw_seed)
+            .map_err(|e| format!("无法从操作系统获取随机种子：{e}"))?;
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut seed_hasher = Sha3_256::new();
+        seed_hasher.update(SEED_DOMAIN);
+        seed_hasher.update(raw_seed);
+        seed_hasher.update(now_ns.to_le_bytes());
+        seed_hasher.update(std::process::id().to_le_bytes());
+        raw_seed.zeroize();
+        let seed: [u8; 32] = seed_hasher.finalize().into();
+
+        // Warm the fixed-base generator table and derive the public key.
+        let public = canonicalize_fp5(mul_generator(&secret).encode()).to_bytes_le();
+
+        Ok(Self {
+            context: TxContext {
+                chain_id,
+                account_index,
+                api_key_index,
+            },
+            secret,
+            public,
+            seed,
+            nonce_guard: Mutex::new(NonceGuard::default()),
+        })
     }
 
-    /// Ensure the sidecar DLL is loaded (SHA256-verified) and that the Go
-    /// DLL's client entry for `(self.account_index, self.api_key_index)`
-    /// matches `self.chain_id` and `self.api_key_private_key`. Caller holds
-    /// the `GLOBAL_DLL` mutex across this call and the subsequent FFI call.
-    fn ensure_client_ready(&self, state: &mut GlobalDllState) -> Result<LoadedFns, String> {
-        let fns = if let Some(fns) = state.fns {
-            fns
-        } else {
-            let path = resolve_dll_path()?;
-            verify_dll_sha256(&path)?;
-            let lib = unsafe { Library::new(&path) }.map_err(|_| {
-                let os_err = std::io::Error::last_os_error();
-                let code = os_err
-                    .raw_os_error()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                dll_load_failed_msg(&code, &os_err.to_string())
-            })?;
-            let free_fn: FreeFn = unsafe {
-                let f: Symbol<FreeFn> = lib
-                    .get(b"Free\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 Free 导出：{e}"))?;
-                *f
-            };
-            let create_client: CreateClientFn = unsafe {
-                let f: Symbol<CreateClientFn> = lib
-                    .get(b"CreateClient\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 CreateClient 导出：{e}"))?;
-                *f
-            };
-            let sign_create_order: SignCreateOrderFn = unsafe {
-                let f: Symbol<SignCreateOrderFn> = lib
-                    .get(b"SignCreateOrder\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 SignCreateOrder 导出：{e}"))?;
-                *f
-            };
-            let sign_cancel_order: SignCancelOrderFn = unsafe {
-                let f: Symbol<SignCancelOrderFn> = lib
-                    .get(b"SignCancelOrder\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 SignCancelOrder 导出：{e}"))?;
-                *f
-            };
-            let sign_update_leverage: SignUpdateLeverageFn = unsafe {
-                let f: Symbol<SignUpdateLeverageFn> = lib
-                    .get(b"SignUpdateLeverage\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 SignUpdateLeverage 导出：{e}"))?;
-                *f
-            };
-            let create_auth_token: CreateAuthTokenFn = unsafe {
-                let f: Symbol<CreateAuthTokenFn> = lib
-                    .get(b"CreateAuthToken\0")
-                    .map_err(|e| format!("Lighter 签名库缺少 CreateAuthToken 导出：{e}"))?;
-                *f
-            };
-            let fns = LoadedFns {
-                create_client,
-                sign_create_order,
-                sign_cancel_order,
-                sign_update_leverage,
-                create_auth_token,
-                free_fn,
-            };
-            state.lib = Some(lib);
-            state.fns = Some(fns);
-            fns
+    /// Lowercase hex public key (40 bytes, without `0x`).
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.public)
+    }
+
+    fn sign_message(&self, message: &[u8; ELEMENT_BYTES]) -> Result<[u8; SIGNATURE_BYTES], String> {
+        let mut fresh = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut fresh)
+            .map_err(|e| format!("无法从操作系统获取签名随机数：{e}"))?;
+        let res = self.sign_message_with_fresh_bytes(message, &fresh);
+        fresh.zeroize();
+        res
+    }
+
+    fn sign_message_with_fresh_bytes(
+        &self,
+        message: &[u8; ELEMENT_BYTES],
+        fresh: &[u8; 32],
+    ) -> Result<[u8; SIGNATURE_BYTES], String> {
+        let mut nonce = hedged_nonce(&self.secret, &self.seed, message, fresh)?;
+        let remember_res = {
+            let mut guard = self.nonce_guard.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remember(&nonce)
         };
-
-        if needs_client_reinit(
-            &state.active_clients,
-            self.account_index,
-            self.api_key_index,
-            self.chain_id,
-            &self.api_key_private_key,
-        ) {
-            let url = CString::new("").expect("empty url");
-            let key = CString::new(self.api_key_private_key.clone())
-                .map_err(|_| "API Key 私钥含有非法字符".to_string())?;
-            let err = unsafe {
-                take_string(
-                    (fns.create_client)(
-                        url.as_ptr() as *mut c_char,
-                        key.as_ptr() as *mut c_char,
-                        self.chain_id,
-                        self.api_key_index,
-                        self.account_index,
-                    ),
-                    fns.free_fn,
-                )
-            };
-            if let Some(e) = err {
-                return Err(format!("Lighter 签名客户端创建失败：{e}"));
-            }
-            state.active_clients.insert(
-                (self.account_index, self.api_key_index),
-                (self.chain_id, self.api_key_private_key.clone()),
-            );
+        if let Err(err) = remember_res {
+            nonce.zeroize();
+            return Err(err);
         }
-        Ok(fns)
+        let sig = sign_hashed_message_fast(&self.secret, message, &nonce);
+        nonce.zeroize();
+        sig
     }
 
-    /// Sign one create-order tx (explicit nonce, offline). The
-    /// integrator / self-trade fields are the SDK defaults (0).
-    /// Returns the signed tx (type, txInfo JSON, tx hash).
+    fn sign_tx(&self, tx: &Tx, nonce: i64, expired_at_ms: i64) -> Result<SignedTx, String> {
+        if nonce < 0 {
+            return Err(format!("Lighter 交易 nonce 无效：{nonce}"));
+        }
+        let message = tx.message_hash(&self.context, nonce, expired_at_ms);
+        let signature = self.sign_message(&message)?;
+        Ok(SignedTx {
+            tx_type: tx.tx_type(),
+            tx_info: tx.tx_info(&self.context, nonce, expired_at_ms, &signature),
+            tx_hash: hex::encode(message),
+        })
+    }
+
+    /// Sign one create-order tx (explicit nonce, offline).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_create_order(
         &self,
@@ -427,94 +567,85 @@ impl LighterSigner {
         order_expiry: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
-        let fns = self.ensure_client_ready(&mut state)?;
-        let raw = unsafe {
-            (fns.sign_create_order)(
-                market_index,
-                client_order_index,
-                base_amount,
-                price,
-                i32::from(is_ask),
-                i32::from(order_type),
-                i32::from(time_in_force),
-                i32::from(reduce_only),
-                trigger_price,
-                order_expiry,
-                0, // integratorAccountIndex: none
-                0, // integratorTakerFee: none
-                0, // integratorMakerFee: none
-                0, // selfTradeBehaviorMode: default
-                0, // selfTradeEqualityMode: default
-                1, // skipNonce: explicit nonce, offline
-                nonce,
-                self.api_key_index,
-                self.account_index,
-            )
+        let now_ms = crate::core::util::now_ms();
+        let expired_at_ms = now_ms + DEFAULT_TX_EXPIRE_MS;
+        let resolved_expiry = resolve_order_expiry(order_expiry, now_ms)?;
+        self.sign_create_order_at(
+            market_index,
+            client_order_index,
+            base_amount,
+            price,
+            is_ask,
+            order_type,
+            time_in_force,
+            reduce_only,
+            trigger_price,
+            resolved_expiry,
+            nonce,
+            expired_at_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_create_order_at(
+        &self,
+        market_index: i64,
+        client_order_index: i64,
+        base_amount: i64,
+        price: i32,
+        is_ask: bool,
+        order_type: u8,
+        time_in_force: u8,
+        reduce_only: bool,
+        trigger_price: i32,
+        resolved_order_expiry: i64,
+        nonce: i64,
+        expired_at_ms: i64,
+    ) -> Result<SignedTx, String> {
+        let price = u32::try_from(price).map_err(|_| format!("Lighter 价格无效：{price}"))?;
+        let trigger_price = u32::try_from(trigger_price)
+            .map_err(|_| format!("Lighter 触发价无效：{trigger_price}"))?;
+        let tx = Tx::CreateOrder {
+            market_index,
+            client_order_index,
+            base_amount,
+            price,
+            is_ask,
+            order_type,
+            time_in_force,
+            reduce_only,
+            trigger_price,
+            order_expiry: resolved_order_expiry,
         };
-        let (tx_type, tx_info, tx_hash, _msg, err) = unsafe {
-            (
-                raw.tx_type,
-                take_string(raw.tx_info, fns.free_fn),
-                take_string(raw.tx_hash, fns.free_fn),
-                take_string(raw.message_to_sign, fns.free_fn),
-                take_string(raw.err, fns.free_fn),
-            )
-        };
-        if let Some(e) = err {
-            return Err(format!("Lighter 下单签名失败：{e}"));
-        }
-        Ok(SignedTx {
-            tx_type,
-            tx_info: tx_info.unwrap_or_default(),
-            tx_hash: tx_hash.unwrap_or_default(),
-        })
+        self.sign_tx(&tx, nonce, expired_at_ms)
     }
 
     /// Sign one cancel-order tx (explicit nonce, offline).
-    /// `order_index` is the client order index or the exchange
-    /// order index — the tx accepts either (lighter-go
-    /// `L2CancelOrderTxInfo.Index`: "Client Order Index or Order
-    /// Index of the order to cancel").
     pub fn sign_cancel_order(
         &self,
         market_index: i64,
         order_index: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
-        let fns = self.ensure_client_ready(&mut state)?;
-        let raw = unsafe {
-            (fns.sign_cancel_order)(
-                market_index,
-                order_index,
-                1, // skipNonce: explicit nonce, offline
-                nonce,
-                self.api_key_index,
-                self.account_index,
-            )
-        };
-        let (tx_type, tx_info, tx_hash, _msg, err) = unsafe {
-            (
-                raw.tx_type,
-                take_string(raw.tx_info, fns.free_fn),
-                take_string(raw.tx_hash, fns.free_fn),
-                take_string(raw.message_to_sign, fns.free_fn),
-                take_string(raw.err, fns.free_fn),
-            )
-        };
-        if let Some(e) = err {
-            return Err(format!("Lighter 撤单签名失败：{e}"));
-        }
-        Ok(SignedTx {
-            tx_type,
-            tx_info: tx_info.unwrap_or_default(),
-            tx_hash: tx_hash.unwrap_or_default(),
-        })
+        let expired_at_ms = crate::core::util::now_ms() + DEFAULT_TX_EXPIRE_MS;
+        self.sign_cancel_order_at(market_index, order_index, nonce, expired_at_ms)
     }
 
-    /// Sign one update-leverage tx (`margin_mode`: 0 = cross, 1 = isolated,
-    /// `skipNonce = 1` for explicit offline nonce).
+    pub(crate) fn sign_cancel_order_at(
+        &self,
+        market_index: i64,
+        order_index: i64,
+        nonce: i64,
+        expired_at_ms: i64,
+    ) -> Result<SignedTx, String> {
+        let tx = Tx::CancelOrder {
+            market_index,
+            index: order_index,
+        };
+        self.sign_tx(&tx, nonce, expired_at_ms)
+    }
+
+    /// Sign one update-leverage tx (`margin_mode`: 0 = cross, 1 = isolated).
     pub fn sign_update_leverage(
         &self,
         market_index: i64,
@@ -522,61 +653,52 @@ impl LighterSigner {
         margin_mode: i32,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
-        let fns = self.ensure_client_ready(&mut state)?;
-        let raw = unsafe {
-            (fns.sign_update_leverage)(
-                market_index,
-                fraction,
-                margin_mode,
-                1, // skipNonce: explicit nonce, offline
-                nonce,
-                self.api_key_index,
-                self.account_index,
-            )
-        };
-        let (tx_type, tx_info, tx_hash, _msg, err) = unsafe {
-            (
-                raw.tx_type,
-                take_string(raw.tx_info, fns.free_fn),
-                take_string(raw.tx_hash, fns.free_fn),
-                take_string(raw.message_to_sign, fns.free_fn),
-                take_string(raw.err, fns.free_fn),
-            )
-        };
-        if let Some(e) = err {
-            return Err(format!("Lighter 设置杠杆签名失败：{e}"));
-        }
-        Ok(SignedTx {
-            tx_type,
-            tx_info: tx_info.unwrap_or_default(),
-            tx_hash: tx_hash.unwrap_or_default(),
-        })
+        let expired_at_ms = crate::core::util::now_ms() + DEFAULT_TX_EXPIRE_MS;
+        self.sign_update_leverage_at(market_index, fraction, margin_mode, nonce, expired_at_ms)
     }
 
-    /// An auth token for the authenticated order reads
-    /// (`accountActiveOrders` / `accountOrders` /
-    /// `accountInactiveOrders`). Deadline 0 → now + 7h (the
-    /// wrapper's default). A fresh token per call: it is a local
-    /// signing operation, no network, so no cache/expiry bookkeeping.
-    /// Evict a cached client entry from `GLOBAL_DLL` and zeroize its stored
-    /// API private key bytes in RAM (called when an account is deleted/rotated).
-    pub fn evict_client(account_index: i64, api_key_index: i32) {
-        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, mut key)) = state.active_clients.remove(&(account_index, api_key_index)) {
-            unsafe {
-                let bytes = key.as_bytes_mut();
-                for b in bytes.iter_mut() {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn sign_update_leverage_at(
+        &self,
+        market_index: i64,
+        fraction: i32,
+        margin_mode: i32,
+        nonce: i64,
+        expired_at_ms: i64,
+    ) -> Result<SignedTx, String> {
+        if !(1..=10_000).contains(&fraction) {
+            return Err(format!("初始保证金比例无效：{fraction}（须在 1–10000 之间）"));
         }
+        let margin_mode = u8::try_from(margin_mode)
+            .ok()
+            .filter(|&m| m <= 1)
+            .ok_or_else(|| format!("保证金模式无效：{margin_mode}"))?;
+        let tx = Tx::UpdateLeverage {
+            market_index,
+            initial_margin_fraction: fraction as u16,
+            margin_mode,
+        };
+        self.sign_tx(&tx, nonce, expired_at_ms)
+    }
+
+    /// Generate an auth token (`"{deadline}:{account_index}:{api_key_index}:{hex(sig)}"`)
+    /// valid for 7 hours.
+    pub fn auth_token(&self) -> Result<String, String> {
+        let deadline_unix_s = (crate::core::util::now_ms() / 1000) + DEFAULT_AUTH_TOKEN_TTL_SECS;
+        self.auth_token_at(deadline_unix_s)
+    }
+
+    pub(crate) fn auth_token_at(&self, deadline_unix_s: i64) -> Result<String, String> {
+        let message = format!(
+            "{deadline_unix_s}:{}:{}",
+            self.context.account_index, self.context.api_key_index
+        );
+        let signature = self.sign_message(&auth_message_hash(&message))?;
+        Ok(format!("{message}:{}", hex::encode(signature)))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn sign_create_order_async(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         market_index: i64,
         client_order_index: i64,
         base_amount: i64,
@@ -589,7 +711,7 @@ impl LighterSigner {
         order_expiry: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let signer = std::sync::Arc::clone(self);
+        let signer = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             signer.sign_create_order(
                 market_index,
@@ -610,25 +732,25 @@ impl LighterSigner {
     }
 
     pub async fn sign_cancel_order_async(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         market_index: i64,
         order_index: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let signer = std::sync::Arc::clone(self);
+        let signer = Arc::clone(self);
         tokio::task::spawn_blocking(move || signer.sign_cancel_order(market_index, order_index, nonce))
             .await
             .map_err(|e| format!("Lighter 撤单签名任务异常：{e}"))?
     }
 
     pub async fn sign_update_leverage_async(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         market_index: i64,
         fraction: i32,
         margin_mode: i32,
         nonce: i64,
     ) -> Result<SignedTx, String> {
-        let signer = std::sync::Arc::clone(self);
+        let signer = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             signer.sign_update_leverage(market_index, fraction, margin_mode, nonce)
         })
@@ -636,100 +758,419 @@ impl LighterSigner {
         .map_err(|e| format!("Lighter 杠杆签名任务异常：{e}"))?
     }
 
-    pub async fn auth_token_async(self: &std::sync::Arc<Self>) -> Result<String, String> {
-        let signer = std::sync::Arc::clone(self);
+    pub async fn auth_token_async(self: &Arc<Self>) -> Result<String, String> {
+        let signer = Arc::clone(self);
         tokio::task::spawn_blocking(move || signer.auth_token())
             .await
             .map_err(|e| format!("Lighter 认证令牌任务异常：{e}"))?
     }
+}
 
-    pub fn auth_token(&self) -> Result<String, String> {
-        let mut state = global_dll().lock().unwrap_or_else(|e| e.into_inner());
-        let fns = self.ensure_client_ready(&mut state)?;
-        let raw = unsafe { (fns.create_auth_token)(0, self.api_key_index, self.account_index) };
-        let (token, err) = unsafe {
-            (
-                take_string(raw.s, fns.free_fn),
-                take_string(raw.err, fns.free_fn),
-            )
-        };
-        if let Some(e) = err {
-            return Err(format!("Lighter 认证令牌创建失败：{e}"));
-        }
-        token.ok_or_else(|| "Lighter 认证令牌为空".to_string())
-    }
+/// Verify an ECgFp5 Schnorr signature over a 40-byte Poseidon2 message hash.
+#[cfg(test)]
+pub(crate) fn verify(
+    public: &[u8; ELEMENT_BYTES],
+    message: &[u8; ELEMENT_BYTES],
+    signature: &[u8; SIGNATURE_BYTES],
+) -> bool {
+    let (s, e) = signature.split_at(ELEMENT_BYTES);
+    canonical_scalar(s).is_some()
+        && canonical_scalar(e).is_some()
+        && matches!(
+            goldilocks_crypto::verify_signature(signature, message, public),
+            Ok(true)
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use serde_json::Value;
+
+    /// Official Go signer (`lighter-sdk` 1.2.0 / `lighter-go`) test key from `monad-xyz/monte`.
+    const TEST_KEY: &str =
+        "0x81209612dbbed60bd97e24ca1b1d9a03bb5859c12f8f0e2a955b672534d2f6aef9c90cadd5e7c071";
+    const TEST_PUBLIC_KEY: &str =
+        "bb016b3f98872c2db007eec1448c8397be056570d465c77a67f592e34ac9c7b93ca5334b8c7100c9";
+
+    fn public_key_bytes() -> [u8; ELEMENT_BYTES] {
+        hex::decode(TEST_PUBLIC_KEY).unwrap().try_into().unwrap()
+    }
+
+    fn test_signer(chain_id: i32) -> LighterSigner {
+        LighterSigner::new(chain_id, 4, 12345, TEST_KEY.to_string()).unwrap()
+    }
+
+    fn without_signature(tx_info: &str) -> (Value, String) {
+        let mut value: Value = serde_json::from_str(tx_info).unwrap();
+        let signature = value["Sig"].as_str().unwrap().to_owned();
+        value["Sig"] = Value::Null;
+        (value, signature)
+    }
+
+    fn message(seed: u8) -> [u8; ELEMENT_BYTES] {
+        let mut msg = [0u8; ELEMENT_BYTES];
+        for (idx, b) in msg.iter_mut().enumerate() {
+            if idx % 8 < 7 {
+                *b = seed.wrapping_mul(31).wrapping_add(idx as u8);
+            }
+        }
+        msg
+    }
 
     #[test]
-    fn sha256_matches_the_known_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    fn public_key_matches_official_go_signer_and_debug_hides_secret() {
+        let signer = test_signer(304);
+        assert_eq!(signer.public_key_hex(), TEST_PUBLIC_KEY);
+        assert!(
+            !format!("{signer:?}").contains("8120961"),
+            "Debug must never expose private key"
         );
     }
 
     #[test]
-    fn candidate_paths_are_exe_dir_then_data() {
-        let dir = Path::new("/x/app");
-        let paths = candidate_paths(dir);
-        assert_eq!(paths.len(), 2);
-        assert_eq!(
-            paths[0],
-            PathBuf::from("/x/app/lighter-signer-windows-amd64.dll")
-        );
-        assert_eq!(
-            paths[1],
-            PathBuf::from("/x/app/data/lighter-signer-windows-amd64.dll")
-        );
+    fn invalid_scalar_keys_are_refused() {
+        for key in ["0x00", &"00".repeat(40), &"ff".repeat(40), "zz"] {
+            assert!(LighterSigner::new(304, 4, 12345, key.to_string()).is_err(), "{key}");
+        }
     }
 
     #[test]
-    fn pinned_hash_is_the_recorded_official_dll() {
-        assert_eq!(
-            PINNED_DLL_SHA256,
-            "3cb44139e35dee7533d925427448fa6d9ea2744fe66203c2167f42da358d0e49"
-        );
-        assert_eq!(LIGHTER_DLL_FILE, "lighter-signer-windows-amd64.dll");
+    fn signing_same_message_twice_produces_distinct_valid_signatures() {
+        let signer = test_signer(304);
+        let pub_bytes = public_key_bytes();
+        let msg = message(1);
+        let sig1 = signer.sign_message(&msg).unwrap();
+        let sig2 = signer.sign_message(&msg).unwrap();
+        assert_ne!(sig1, sig2, "hedged nonce must differ on every call");
+        assert!(verify(&pub_bytes, &msg, &sig1));
+        assert!(verify(&pub_bytes, &msg, &sig2));
+
+        let mut tampered = sig1;
+        tampered[0] ^= 1;
+        assert!(!verify(&pub_bytes, &msg, &tampered));
+        assert!(!verify(&pub_bytes, &message(2), &sig1));
     }
 
     #[test]
-    fn user_visible_load_messages_are_exact() {
-        assert_eq!(
-            ERR_DLL_MISSING,
-            "未找到 Lighter 签名库（lighter-signer-windows-amd64.dll），请将其放在程序同目录后重试"
-        );
-        assert_eq!(
-            ERR_DLL_HASH,
-            "Lighter 签名库校验失败（SHA256 不一致），请从官方 release v1.0.12 重新下载"
-        );
-        assert_eq!(
-            dll_load_failed_msg("193", "%1 is not a valid Win32 application. (os error 193)"),
-            "Lighter 签名库加载失败（Win32 错误码 193：%1 is not a valid Win32 application. (os error 193)），请确认系统为 64 位 Windows 且文件完整"
-        );
+    fn repeated_randomness_never_repeats_nonce_across_messages_and_refuses_replay() {
+        let signer = test_signer(304);
+        let stuck = [7u8; 32];
+        let a = hedged_nonce(&signer.secret, &signer.seed, &message(1), &stuck).unwrap();
+        let b = hedged_nonce(&signer.secret, &signer.seed, &message(2), &stuck).unwrap();
+        assert_ne!(a, b);
+        signer.sign_message_with_fresh_bytes(&message(1), &stuck).unwrap();
+        signer.sign_message_with_fresh_bytes(&message(2), &stuck).unwrap();
+        let err = signer
+            .sign_message_with_fresh_bytes(&message(1), &stuck)
+            .unwrap_err();
+        assert!(err.contains("重复"), "{err}");
     }
 
     #[test]
-    fn verify_sha256_accepts_the_pinned_file_and_rejects_other_bytes() {
-        // Build a file whose hash is the pinned one is impossible
-        // here; instead verify the reject path and the accept path
-        // with a self-computed hash by re-checking the helper.
-        let dir = std::env::temp_dir().join("desss-lighter-sign-test");
-        let _ = std::fs::create_dir_all(&dir);
-        let bad = dir.join("bad.dll");
-        std::fs::write(&bad, b"not the official dll").unwrap();
-        let err = verify_dll_sha256(&bad).unwrap_err();
-        assert!(err.starts_with(ERR_DLL_HASH), "{err}");
-        assert!(err.contains(&sha256_hex(b"not the official dll")), "{err}");
-        assert!(!err.contains(PINNED_DLL_SHA256), "{err}");
-        let _ = std::fs::remove_file(&bad);
+    fn fast_signer_matches_goldilocks_crypto_byte_for_byte() {
+        let signer = test_signer(304);
+        for i in 0..16u8 {
+            let msg = message(i);
+            let fresh = [i.wrapping_add(3); 32];
+            let nonce = hedged_nonce(&signer.secret, &signer.seed, &msg, &fresh).unwrap();
+            let expected =
+                goldilocks_crypto::sign_hashed_message(&signer.secret, &msg, &nonce).unwrap();
+            let actual = sign_hashed_message_fast(&signer.secret, &msg, &nonce).unwrap();
+            assert_eq!(actual.as_slice(), expected.as_slice(), "case {i}");
+        }
+    }
+
+    /// Official Go signer vectors from `monad-xyz/monte` (`CreateOrder` PostOnly/GTT/IOC + `CancelOrder`):
+    /// message hash and `tx_info` JSON must match byte-for-byte (modulo fresh signature).
+    #[test]
+    fn create_and_cancel_vectors_match_official_go_signer_byte_for_byte() {
+        let vectors: [(&str, Tx, u8, &str, &str); 4] = [
+            (
+                "post_only_buy",
+                Tx::CreateOrder {
+                    market_index: 91,
+                    client_order_index: 1_795_800_000_001,
+                    base_amount: 2500,
+                    price: 980,
+                    is_ask: false,
+                    order_type: 0,
+                    time_in_force: 2,
+                    reduce_only: false,
+                    trigger_price: 0,
+                    order_expiry: 1_798_392_000_000,
+                },
+                14,
+                r#"{"AccountIndex":12345,"ApiKeyIndex":4,"MarketIndex":91,"ClientOrderIndex":1795800000001,"BaseAmount":2500,"Price":980,"IsAsk":0,"Type":0,"TimeInForce":2,"ReduceOnly":0,"TriggerPrice":0,"OrderExpiry":1798392000000,"ExpiredAt":1795850662492,"Nonce":7,"Sig":"7seiFv3c+gFeyV8FINVwUkswNumKuq6kBZM1YAhuyMJi4RKBywboSBCQP/ASW8TqrhSaHihcBMVv8Wy0ZYhpb9CoQ/jJdWfEhpKviauP2EU=","L2TxAttributes":null}"#,
+                "09296e9b47f9c2a262a419a12e0a4410ddd257a3e91cc9fc9be70452599e93b74d70c41216ca62c2",
+            ),
+            (
+                "gtt_sell",
+                Tx::CreateOrder {
+                    market_index: 91,
+                    client_order_index: 1_795_800_000_002,
+                    base_amount: 12345,
+                    price: 1001,
+                    is_ask: true,
+                    order_type: 0,
+                    time_in_force: 1,
+                    reduce_only: false,
+                    trigger_price: 0,
+                    order_expiry: 1_798_392_000_123,
+                },
+                14,
+                r#"{"AccountIndex":12345,"ApiKeyIndex":4,"MarketIndex":91,"ClientOrderIndex":1795800000002,"BaseAmount":12345,"Price":1001,"IsAsk":1,"Type":0,"TimeInForce":1,"ReduceOnly":0,"TriggerPrice":0,"OrderExpiry":1798392000123,"ExpiredAt":1795850662493,"Nonce":8,"Sig":"KnhjMZAxnO+ZrDBdq5fzcjvsfusscbPVsXofh5qxpMr/KDJRu4/xNaM/kpcg/7VYix9iFg7y+GpzhJOtIjT+i1h4lkKI4XllyBj2O8RpoQ0=","L2TxAttributes":null}"#,
+                "efe996cd7b4c4a24683605dc416af78c798766c866596cf2fee63c93b200317630bb064f42c71cb3",
+            ),
+            (
+                "ioc_buy",
+                Tx::CreateOrder {
+                    market_index: 91,
+                    client_order_index: 1_795_800_000_003,
+                    base_amount: 2500,
+                    price: 990,
+                    is_ask: false,
+                    order_type: 0,
+                    time_in_force: 0,
+                    reduce_only: false,
+                    trigger_price: 0,
+                    order_expiry: 0,
+                },
+                14,
+                r#"{"AccountIndex":12345,"ApiKeyIndex":4,"MarketIndex":91,"ClientOrderIndex":1795800000003,"BaseAmount":2500,"Price":990,"IsAsk":0,"Type":0,"TimeInForce":0,"ReduceOnly":0,"TriggerPrice":0,"OrderExpiry":0,"ExpiredAt":1795850662493,"Nonce":9,"Sig":"V+Z86jE+MNLQJ1wHS6Q9c1w6d/E2uX0Be2Ba+2uGLBJdsMXez48zCmJLMzugDNQ6DP38PoVQWdLpi6KPQD25i79eFNo31HeT1dXQ612p1yA=","L2TxAttributes":null}"#,
+                "03245505c0a826a639daad2f507cd96cc99dc2e3ae6526338e03fb920e19beb0b99302ce88a694ba",
+            ),
+            (
+                "cancel",
+                Tx::CancelOrder {
+                    market_index: 91,
+                    index: 1_795_800_000_001,
+                },
+                15,
+                r#"{"AccountIndex":12345,"ApiKeyIndex":4,"MarketIndex":91,"Index":1795800000001,"ExpiredAt":1795850662494,"Nonce":10,"Sig":"tSlA3J4PUKnK/ZL6n4qD4Flfuja8+7ND6xGpmopyGG+uxIDPdF6cZYJrjRy1eKiUO2H2OMnVzSclkBOATHkFe16inDmPLSN4TaI4VTfTTBw=","L2TxAttributes":null}"#,
+                "a75c664d2b17e78c5d211e2c49c76ad871af24d37e6e9e6b44cb4ca247c7b21e7cac7cafcf4ab4cd",
+            ),
+        ];
+
+        let signer = test_signer(304);
+        let pub_bytes = public_key_bytes();
+
+        for (name, tx, expected_type, expected_json, expected_hash) in vectors {
+            let (ref_val, ref_sig_b64) = without_signature(expected_json);
+            let nonce = ref_val["Nonce"].as_i64().unwrap();
+            let expired_at = ref_val["ExpiredAt"].as_i64().unwrap();
+
+            // Verify official Go signer's signature against our hash.
+            let msg_hash = tx.message_hash(&signer.context, nonce, expired_at);
+            assert_eq!(hex::encode(msg_hash), expected_hash, "{name}");
+            let ref_sig: [u8; SIGNATURE_BYTES] = base64::engine::general_purpose::STANDARD
+                .decode(&ref_sig_b64)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(verify(&pub_bytes, &msg_hash, &ref_sig), "{name}");
+
+            // Sign with our pure Rust signer and check exact JSON & signature verification.
+            let signed = signer.sign_tx(&tx, nonce, expired_at).unwrap();
+            assert_eq!(signed.tx_type, expected_type, "{name}");
+            assert_eq!(signed.tx_hash, expected_hash, "{name}");
+            let (our_val, our_sig_b64) = without_signature(&signed.tx_info);
+            assert_ne!(our_sig_b64, ref_sig_b64, "{name}");
+            assert_eq!(
+                signed.tx_info.replace(&our_sig_b64, &ref_sig_b64),
+                expected_json,
+                "{name}"
+            );
+            assert_eq!(our_val, ref_val, "{name}");
+            let our_sig: [u8; SIGNATURE_BYTES] = base64::engine::general_purpose::STANDARD
+                .decode(&our_sig_b64)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(verify(&pub_bytes, &msg_hash, &our_sig), "{name}");
+        }
+    }
+
+    #[test]
+    fn auth_token_matches_official_go_signer_vector() {
+        let reference = "1795900000:12345:4:e9dfc335d46b9f2864db7d1bbf4304ebd70e31ace7b3721aaedb02a72862a99881a10b724d32214dfd01ba46f88ca2da843a425d4aeaed3c519a9129f1b06a3aa7e6826db75f1910e78c5aa53ea05147";
+        let (msg, ref_sig_hex) = reference.rsplit_once(':').unwrap();
+        let ref_sig: [u8; SIGNATURE_BYTES] = hex::decode(ref_sig_hex).unwrap().try_into().unwrap();
+        let pub_bytes = public_key_bytes();
+        assert!(verify(&pub_bytes, &auth_message_hash(msg), &ref_sig));
+
+        let signer = test_signer(304);
+        let ours = signer.auth_token_at(1_795_900_000).unwrap();
+        let (our_msg, our_sig_hex) = ours.rsplit_once(':').unwrap();
+        assert_eq!(our_msg, msg);
+        let our_sig: [u8; SIGNATURE_BYTES] = hex::decode(our_sig_hex).unwrap().try_into().unwrap();
+        assert!(verify(&pub_bytes, &auth_message_hash(msg), &our_sig));
+    }
+
+    #[test]
+    fn create_order_covers_reduce_only_trigger_order_types_and_28d_expiry_expansion() {
+        let signer = test_signer(304);
+        let pub_bytes = public_key_bytes();
+
+        // 1. Order expiry == -1 expands to ~now + 28d - 60s (never -1 in JSON or hash).
+        let before_ms = crate::core::util::now_ms();
+        let signed_sl = signer
+            .sign_create_order(
+                1,
+                42,
+                500,
+                59_000,
+                true,
+                super::super::order::ORDER_TYPE_STOP_LOSS,
+                super::super::order::TIF_IOC,
+                true,
+                60_000,
+                super::super::order::ORDER_EXPIRY_GTT, // -1
+                100,
+            )
+            .unwrap();
+        let after_ms = crate::core::util::now_ms();
+        assert_eq!(signed_sl.tx_type, 14);
+        let v: Value = serde_json::from_str(&signed_sl.tx_info).unwrap();
+        assert_eq!(v["Type"], 2);
+        assert_eq!(v["TimeInForce"], 0);
+        assert_eq!(v["ReduceOnly"], 1);
+        assert_eq!(v["TriggerPrice"], 60_000);
+        let expiry = v["OrderExpiry"].as_i64().unwrap();
+        assert!(
+            expiry >= before_ms + super::super::tx::DEFAULT_28_DAY_ORDER_EXPIRY_MS
+                && expiry <= after_ms + super::super::tx::DEFAULT_28_DAY_ORDER_EXPIRY_MS,
+            "order_expiry -1 must expand to ~28d, got {expiry}"
+        );
+        let hash_bytes: [u8; ELEMENT_BYTES] =
+            hex::decode(&signed_sl.tx_hash).unwrap().try_into().unwrap();
+        let sig_bytes: [u8; SIGNATURE_BYTES] = base64::engine::general_purpose::STANDARD
+            .decode(v["Sig"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(verify(&pub_bytes, &hash_bytes, &sig_bytes));
+
+        // 2. Market + IOC with order_expiry == 0 stays 0; TP Limit with trigger_price > 0 & reduce_only.
+        let signed_mkt = signer
+            .sign_create_order(
+                1,
+                43,
+                500,
+                61_000,
+                false,
+                super::super::order::ORDER_TYPE_MARKET,
+                super::super::order::TIF_IOC,
+                false,
+                0,
+                super::super::order::ORDER_EXPIRY_IOC,
+                101,
+            )
+            .unwrap();
+        let vm: Value = serde_json::from_str(&signed_mkt.tx_info).unwrap();
+        assert_eq!(vm["Type"], 1);
+        assert_eq!(vm["OrderExpiry"], 0);
+        assert_eq!(vm["ReduceOnly"], 0);
+        assert_eq!(vm["TriggerPrice"], 0);
+
+        let signed_tp = signer
+            .sign_create_order(
+                1,
+                44,
+                500,
+                65_000,
+                true,
+                super::super::order::ORDER_TYPE_TAKE_PROFIT_LIMIT,
+                super::super::order::TIF_GTT,
+                true,
+                64_500,
+                super::super::order::ORDER_EXPIRY_GTT,
+                102,
+            )
+            .unwrap();
+        let vt: Value = serde_json::from_str(&signed_tp.tx_info).unwrap();
+        assert_eq!(vt["Type"], 5);
+        assert_eq!(vt["TimeInForce"], 1);
+        assert_eq!(vt["ReduceOnly"], 1);
+        assert_eq!(vt["TriggerPrice"], 64_500);
+        assert!(vt["OrderExpiry"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn update_leverage_tx_type_20_hash_and_json_match_lighter_go_v1_0_12() {
+        let signer = test_signer(304);
+        let pub_bytes = public_key_bytes();
+        let market_index = 1i64;
+        let fraction = 1000i32; // 10x leverage
+        let margin_mode = 1i32; // isolated
+        let nonce = 15i64;
+        let expired_at = 1_795_850_662_500i64;
+
+        let signed = signer
+            .sign_update_leverage_at(market_index, fraction, margin_mode, nonce, expired_at)
+            .unwrap();
+        assert_eq!(signed.tx_type, 20);
+
+        // Compute expected hash independently per `lighter-go` v1.0.12 `update_leverage.go`:
+        // elems = [chain_id, 20, nonce, expired_at, account_index, api_key_index, market_index, imf, margin_mode]
+        let expected_elems = [
+            Goldilocks::from_noncanonical_u64(304),
+            Goldilocks::from_noncanonical_u64(20),
+            Goldilocks::from_noncanonical_u64(nonce as u64),
+            Goldilocks::from_noncanonical_u64(expired_at as u64),
+            Goldilocks::from_noncanonical_u64(12345),
+            Goldilocks::from_noncanonical_u64(4),
+            Goldilocks::from_noncanonical_u64(market_index as u64),
+            Goldilocks::from_noncanonical_u64(fraction as u64),
+            Goldilocks::from_noncanonical_u64(margin_mode as u64),
+        ];
+        let expected_hash = hash_to_quintic_extension(&expected_elems).to_bytes_le();
+        assert_eq!(signed.tx_hash, hex::encode(expected_hash));
+
+        // Check exact JSON key order & fields matching L2UpdateLeverageTxInfo.
+        let v: Value = serde_json::from_str(&signed.tx_info).unwrap();
+        let sig_b64 = v["Sig"].as_str().unwrap();
+        let expected_json = format!(
+            r#"{{"AccountIndex":12345,"ApiKeyIndex":4,"MarketIndex":1,"InitialMarginFraction":1000,"MarginMode":1,"ExpiredAt":1795850662500,"Nonce":15,"Sig":"{sig_b64}","L2TxAttributes":null}}"#
+        );
+        assert_eq!(signed.tx_info, expected_json);
+
+        let sig_bytes: [u8; SIGNATURE_BYTES] = base64::engine::general_purpose::STANDARD
+            .decode(sig_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(verify(&pub_bytes, &expected_hash, &sig_bytes));
+    }
+
+    #[test]
+    fn dual_chain_isolation_same_key_produces_different_tx_hash() {
+        let mainnet = test_signer(304);
+        let rh = test_signer(466_324);
+
+        let tx_main = mainnet
+            .sign_cancel_order_at(91, 1_795_800_000_001, 10, 1_795_850_662_494)
+            .unwrap();
+        let tx_rh = rh
+            .sign_cancel_order_at(91, 1_795_800_000_001, 10, 1_795_850_662_494)
+            .unwrap();
+        assert_ne!(
+            tx_main.tx_hash, tx_rh.tx_hash,
+            "Lighter (304) and RH Lighter (466324) must hash to distinct tx_hash values"
+        );
+
+        let pub_bytes = public_key_bytes();
+        for tx in [&tx_main, &tx_rh] {
+            let h: [u8; ELEMENT_BYTES] = hex::decode(&tx.tx_hash).unwrap().try_into().unwrap();
+            let v: Value = serde_json::from_str(&tx.tx_info).unwrap();
+            let sig: [u8; SIGNATURE_BYTES] = base64::engine::general_purpose::STANDARD
+                .decode(v["Sig"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(verify(&pub_bytes, &h, &sig));
+        }
     }
 
     #[test]
@@ -740,11 +1181,8 @@ mod tests {
             normalize_api_key(&format!("0x{key}")).unwrap(),
             format!("0x{}", key)
         );
-        // Uppercase hex is accepted and lowered.
         let upper = "AB".repeat(40);
         assert_eq!(normalize_api_key(&upper).unwrap(), format!("0x{}", key));
-        // Wrong length / non-hex / empty are rejected, naming the
-        // field, never the value.
         assert!(normalize_api_key("ab").is_err());
         assert!(normalize_api_key(&"ab".repeat(41)).is_err());
         assert!(normalize_api_key(&format!("{}zz", "ab".repeat(39))).is_err());
@@ -756,22 +1194,18 @@ mod tests {
 
     #[test]
     fn cloid_to_client_order_index_is_the_first_48_bits() {
-        // 0x + 32 hex chars; first 12 are the index.
         let cloid = "0x000000000001ffffffffffffffffffffffff";
         assert_eq!(cloid_to_client_order_index(cloid), Some(1));
-        // Full 48-bit range: 12 f's = 2^48 - 1.
         assert_eq!(
             cloid_to_client_order_index("0xffffffffffffffffffffffffffffffff"),
             Some((1 << 48) - 1)
         );
-        // Deterministic: same cloid, same index.
         let c = "0x1234567890abcdef1234567890abcdef";
         assert_eq!(
             cloid_to_client_order_index(c),
             cloid_to_client_order_index(c)
         );
         assert_eq!(cloid_to_client_order_index(c), Some(0x1234567890ab));
-        // Not a 0x hex string → None.
         assert_eq!(cloid_to_client_order_index("12345"), None);
         assert_eq!(cloid_to_client_order_index("0xzz"), None);
         assert_eq!(cloid_to_client_order_index(""), None);
@@ -780,7 +1214,6 @@ mod tests {
 
     #[test]
     fn base_amount_and_price_are_exact_integers() {
-        // BTC: 5 size decimals, 1 price decimal (live shape).
         assert_eq!(to_base_amount(0.001, 5), Ok(100));
         assert_eq!(to_base_amount(0.00001, 5), Ok(1));
         assert!(to_base_amount(0.000015, 5).is_err());
@@ -789,34 +1222,8 @@ mod tests {
         assert!(to_price_int(60000.05, 1).is_err());
         assert!(to_price_int(0.0, 1).is_err());
         assert!(to_price_int(-1.0, 1).is_err());
-        // ETH: 4 size decimals, 2 price decimals.
         assert_eq!(to_base_amount(0.5, 4), Ok(5000));
         assert_eq!(to_price_int(3000.25, 2), Ok(300025));
-        // Zero quantity is an exact 0 (the caller rejects qty <= 0).
         assert_eq!(to_base_amount(0.0, 5), Ok(0));
-    }
-
-    #[test]
-    fn dll_client_reinit_detects_chain_or_key_switch() {
-        let mut active = HashMap::new();
-        assert!(needs_client_reinit(&active, 10, 4, 304, "0xaaa"));
-        active.insert((10, 4), (304, "0xaaa".to_string()));
-        // Same (account_index, api_key_index, chain_id, key) → no reinit.
-        assert!(!needs_client_reinit(&active, 10, 4, 304, "0xaaa"));
-        // Switching to Robinhood (chain 466324) with same indices → reinit required.
-        assert!(needs_client_reinit(&active, 10, 4, 466324, "0xaaa"));
-        // Different key on same chain → reinit required.
-        assert!(needs_client_reinit(&active, 10, 4, 304, "0xbbb"));
-    }
-
-    #[test]
-    fn leverage_to_imf_conversions() {
-        assert_eq!(leverage_to_imf(10.0), Ok(1000));
-        assert_eq!(leverage_to_imf(50.0), Ok(200));
-        assert_eq!(leverage_to_imf(20.0), Ok(500));
-        assert_eq!(leverage_to_imf(1.0), Ok(10_000));
-        assert!(leverage_to_imf(0.0).is_err());
-        assert!(leverage_to_imf(-5.0).is_err());
-        assert!(leverage_to_imf(f64::NAN).is_err());
     }
 }

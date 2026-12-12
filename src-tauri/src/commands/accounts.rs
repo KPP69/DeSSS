@@ -255,29 +255,6 @@ pub fn create_account(
     )
 }
 
-fn extract_lighter_indices_from_vault(vault: &crate::vault::VaultStore, id: &str) -> Option<(i64, i32)> {
-    vault.get(id).and_then(|c| {
-        let acc_idx = c
-            .get("accountIndex")
-            .or_else(|| c.get("account_index"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
-        let key_idx = c
-            .get("apiKeyIndex")
-            .or_else(|| c.get("api_key_index"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?
-            as i32;
-        Some((acc_idx, key_idx))
-    })
-}
-
-fn extract_lighter_indices(state: &AppState, id: &str) -> Option<(i64, i32)> {
-    state
-        .vault
-        .store()
-        .ok()
-        .and_then(|v| extract_lighter_indices_from_vault(v, id))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_account_inner(
     db: &crate::data_engine::DataEngine,
@@ -294,11 +271,6 @@ pub(crate) async fn update_account_inner(
     let rotating_creds = credentials
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
-    let prev_lighter_keys = if rotating_creds {
-        extract_lighter_indices_from_vault(vault, id)
-    } else {
-        None
-    };
     // Validate and persist FIRST so validation errors never disconnect a healthy live account.
     let res = crate::accounts::update_account(
         db,
@@ -310,13 +282,9 @@ pub(crate) async fn update_account_inner(
         maker_fee_pct,
         taker_fee_pct,
     )?;
-    // Stop active adapter AFTER persistence succeeds and BEFORE evicting Lighter GLOBAL_DLL
-    // so an in-flight signature on the old adapter cannot re-populate the evicted key.
+    // Stop active adapter AFTER persistence succeeds so its signer drops and zeroizes keys.
     if rotating_creds && sync.adapter(id).is_some() {
         stop_account_sync_parts(sync, bus, id).await;
-    }
-    if let Some((acc_idx, key_idx)) = prev_lighter_keys {
-        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
     }
     let acct_tag = format!(
         "{} · {}",
@@ -361,18 +329,12 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
         ));
     }
     let tag = state.bus.account_tag(&id);
-    // Capture Lighter client indices before deleting vault credentials so we can
-    // evict and zeroize the cached API key from `GLOBAL_DLL`.
-    let lighter_keys = extract_lighter_indices(state.inner(), &id);
     // Stop the sync first: abort any running connection / reconnect task
-    // and drop the cached live state before the DB row and vault
-    // credential disappear.
+    // and drop the cached live state (zeroizing any in-memory signer keys)
+    // before the DB row and vault credential disappear.
     stop_account_sync(state.inner(), &id).await;
     let vault = state.vault.store()?;
     crate::accounts::delete_account(&state.db, vault, &id)?;
-    if let Some((acc_idx, key_idx)) = lighter_keys {
-        crate::venues::lighter::sign::LighterSigner::evict_client(acc_idx, key_idx);
-    }
     state.bus.remove_account_label(&id);
     if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
         if let Ok(mut m) = locks.lock() {

@@ -12,9 +12,8 @@
 //!   accounts 0-13), so the old account-level read was a constant 0.
 //!   When a position lacks the field the sum cannot be trusted and
 //!   PnL is `None` (the frontend shows —).
-//! - Orders (Lighter trading integration): DLL signing via the
-//!   official lighter-go shared library (sidecar, lazy-loaded,
-//!   SHA256-verified) + REST `sendTx` submit, order reads
+//! - Orders (Lighter trading integration): pure Rust ECgFp5 Schnorr +
+//!   Goldilocks Poseidon2 signing + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
 //!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
@@ -27,6 +26,7 @@ pub mod order;
 pub mod rest;
 pub mod sign;
 pub mod stream;
+pub mod tx;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -102,7 +102,7 @@ pub struct LighterAdapter {
     account_index: u64,
     /// The API key index, for the nonce URL and the signer.
     api_key_index: i32,
-    /// The lazily loaded DLL signer (sidecar, SHA256-verified).
+    /// Pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signer.
     signer: Arc<LighterSigner>,
     account_id: String,
     http: reqwest::Client,
@@ -392,17 +392,14 @@ impl Venue for LighterVenue {
             .get("api_key_private_key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "保存的凭证缺少 API Key 私钥".to_string())?;
-        // Normalize (80 hex chars, 0x-prefixed lowercase) here so a
-        // bad key fails at build, not at the first order. The signer
-        // itself is only created — the DLL is not touched until the
-        // first order / cancel / authenticated query.
+        // Normalize and validate scalar here so a bad key fails at build time.
         let api_key = sign::normalize_api_key(api_key)?;
         let signer = Arc::new(LighterSigner::new(
             self.network.chain_id() as i32,
             api_key_index,
             index as i64,
             api_key,
-        ));
+        )?);
         Ok(Arc::new(
             LighterAdapter::new(
                 self.id,
