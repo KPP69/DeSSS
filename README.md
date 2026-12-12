@@ -1,45 +1,38 @@
 # DeSSS
 
-便携式永续 DEX 桌面量化交易终端 — 基于 **Tauri v2**（Rust 后端 + React / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite）。
+便携式永续合约 DEX 桌面量化交易终端 — 基于 **Tauri v2**（Rust 后端 + React / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）。
 
 所有行情、账户、持仓与订单均直连真实交易所并由 Rust 后端统一代理，前端不直接发起外部网络请求（CSP `connect-src` 仅允许 `'self'` 与 `ipc:`）。
 
----
+## 核心页面
 
-## 核心能力
+深色低眩光默认主题（支持暖纸浅色切换），侧边栏固定为 **账户 / 策略 / 交易 / 数据 / 系统** 5 个页面，切页自动保留表单草稿与视图状态：
 
-### 1. 五个统一页面
+- **账户**：多交易所账户增删改（AES-256-GCM 本地加密 Vault）、单行独立连接/断开、同主钱包去重总权益统计。
+- **策略**：双腿跨所价差均值回归策略管理、页内向导编辑、24 小时标定分析面板与一键「全部停止」。
+- **交易**：实时持仓（按策略分组、部分减仓 IOC、原生止盈止损保护单、一键策略平仓）、委托挂单（实时推送与二次确认撤单）、策略回合记录与成交明细。
+- **数据**：本地 SQLite 标的目录手动搜索、六所实时盘口（33ms Latest-Wins 合并）与资金费率对比、锁定排序防跳行。
+- **系统**：主题切换、全局本地代理（REST + WS 生效）、目录状态与数据/日志目录快捷打开。
 
-采用深色低眩光默认主题（支持暖纸主题切换），侧边栏按 **账户 / 策略 / 交易 / 数据 / 系统** 排列，各页面共享统一标题栏与工具栏骨架，切换页面时表单草稿与视图状态自动保留：
+## 支持的 6 家永续 DEX 交易所
 
-- **账户**：多交易所账户管理（居中弹窗增删改、AES-256-GCM 本地加密 Vault）、单行独立连接/断开、主钱包去重总权益统计。
-- **策略**：内置双腿跨所策略管理、页内向导式创建与编辑、24 小时溢价标定分析与一键「全部停止」。
-- **交易**：实时持仓（按策略分组、支持部分减仓 IOC 仅减仓平仓、真市价/限价止盈止损保护单与一键策略平仓）、委托挂单（`order://update` 实时推送 + 撤单二次确认）、策略记录（`strategy_records` 回合收益）与成交明细。
-- **数据**：本地 SQLite 标的目录手动搜索、六所实时盘口（WS 33ms / 30fps Latest-Wins 合并）与资金费率对比、锁定排序防跳行、行展开查看合约步长与规则。
-- **系统**：主题切换、自定义本地代理（REST + WS 生效）、目录状态与数据/日志目录快捷打开。
+| 交易所 ID | 名称 | 下单 (`trading`) | 触发保护单 (`trigger_orders`) | 私有 WS 交易 (`ws_trading`) | 账户 WS (`account_ws`) | 调杠杆 (`set_leverage`) | 签名与特性说明 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
+| `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 + `extraAgents` 到期预检 |
+| `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名，与 HL 共用主钱包资金池，仅逐仓 |
+| `lighter` | Lighter（主网） | ✅ | ✅ | ✅ | ✅ | ✅ | 纯 Rust 内置 ECgFp5 Schnorr + Poseidon2 签名（零外部 DLL） |
+| `lighter_robinhood` | RH Lighter | ✅ | ✅ | ✅ | ✅ | ✅ | Robinhood Chain（`chainId: 466324`），纯 Rust 内置签名，双链独立并发 |
+| `arcus` | Arcus | ✅ | ✅ | ✅ | ✅ | ✅ | Ed25519（Scheme 1 下单/撤单/TPSL + Scheme 2 设杠杆 + `/v1/time` 预检） |
+| `ondoperps` | Ondo Perps | ✅ | ✅ | ❌（REST 写） | ✅ | ✅ | HMAC-SHA256 API Key 认证 + HTTP `Date` / 服务端毫秒错误自动时钟校准 |
 
-### 2. 六家永续 DEX 交易所支持
+## 内置策略引擎
 
-| 交易所 ID | 名称 | 下单 (`trading`) | 触发保护单 (`trigger_orders`) | 账户 WS (`account_ws`) | 杠杆设置 (`set_leverage`) | 签名与说明 |
-| --- | --- | :---: | :---: | :---: | :---: | --- |
-| `hyperliquid` | Hyperliquid | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名 + `extraAgents` 到期预检 |
-| `entropy` | Entropy (HIP-3 `io`) | ✅ | ✅ | ✅ | ✅ | Agent EIP-712 签名（与 HL 共用主钱包资金池） |
-| `lighter` | Lighter（主网） | ✅ | ✅ | ✅ | ✅ | 纯 Rust 内置 ECgFp5 Schnorr + Goldilocks Poseidon2 签名（零外部 DLL） |
-| `lighter_robinhood` | RH Lighter | ✅ | ✅ | ✅ | ✅ | 同上（Robinhood Chain `chainId: 466324`，纯 Rust 内置签名、双链独立并发） |
-| `asterdex` | AsterDEX | ✅ | ✅ | ✅ | ✅ | V3 EIP-712 Agent 钱包签名（`STOP`/`TAKE_PROFIT` + 设杠杆） |
-| `arcus` | Arcus | ✅ | ✅ | ✅ | ✅ | Ed25519（Scheme 1 `op=4` `positionTpsl` + Scheme 2 设杠杆 + `/v1/time` 预检） |
+当前内置唯一双腿跨所策略 **价差均值回归（`spread`）**，支持 **手动标的** 与 **自动标的** 两种模式：
 
-### 3. 内置策略引擎
+- **24h 标定与自动选标**：手动与自动统一每秒录制分钟级价差入库，满 30 分钟计算 24h 中位数中线与扣费 `p90` 净上下轨，并通过 **2h vs 24h 防中枢漂移闸门**过滤单边漂移标的；自动模式按 50% 净空间 + 50% 双向日频综合打分排序，命中后锁标运行直至平清解锁。
+- **执行与兜底闭环**：L1 快筛 → 持续确认 → 多档深度扣费遍历 → 实际成交量边际价设 IOC 保护价；开仓/加仓打 100% 轨道（加仓叠加库存偏移），平仓固定瞄准 **50% 对侧轨**；内置跨步长尘仓全平、5 步粉尘闭环、60s 交易所下单预算与 429/保证金冷却，手动平仓与异常补平均绝不自动停用策略。详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
 
-内置两种双腿跨所策略，支持 **手动标的**（按两所共同标的实时价差排行选择）与 **自动标的**（自动筛选最优共同标的并在持仓期间锁定）：
-
-- **价差均值回归 (`spread`)**：监控两所同一标的价差偏离中线时开仓、回归时平仓；自动模式支持滚动窗口溢价录制与 24h 标定分析。
-- **即时价差套利 (`spread_instant`)**：A 腿挂单成交后 B 腿即时市价对冲，捕捉跨所瞬时价差。
-- **安全与敞口机制**：两种策略在前后端均按独立目录物理隔离、互不混写；单策略独立配置每腿保证金（USD）、两腿杠杆、最大价差保护、单笔比例（策略 1）/ 配对数（策略 2）、演练（只录不下单）与连续失败停用（双腿费率自动取自账户设置）；内置 **敞口补平与 5 步粉尘不等量闭环**（双腿持仓失衡先平重腿 → 最小名义拒单试补轻腿 → 仍不可执行则持有期豁免并在正常全平时按各自实仓清零；单边裸尾仓直接 `reduce_only` 全平 → 极端拒单触发最多 1 次小额凑单归零，绝不自动停用策略）。
-
----
-
-## 便携式目录结构
+## 便携式 `./data` 目录结构
 
 所有持久化数据仅读写可执行文件同级的 `./data` 目录，不写入 `%APPDATA%` 或 `~/.config`：
 
@@ -47,55 +40,36 @@
 DeSSS/
   desss.exe
   data/
-    desss.db                         # 账户元数据、标的目录、策略配置、订单历史、成交明细、策略回合记录与溢价分钟数据（SQLite WAL，共 7 表）
-    vault.key                        # 本地加密密钥（迁移电脑需与 vault.enc 一同拷贝）
-    vault.enc                        # AES-256-GCM 加密后的交易所凭证
-    proxy.json                       # 自定义代理配置（可选）
+    desss.db          # SQLite WAL 共 7 表：settings / accounts / instruments / order_history / trade_fills / strategy_records / premium_minutes
+    vault.key         # AES-256-GCM 本地主密钥（迁移时需与 vault.enc 一同拷贝）
+    vault.enc         # 加密后的交易所凭证
+    proxy.json        # 自定义本地代理配置（可选）
     logs/
-      app.log                        # 运行日志（5 MB 滚动，底部控制台实时同源显示）
-      crash.log                      # 进程 panic 崩溃日志
-    webview/                         # WebView2 本地缓存
+      app.log         # 运行日志（5 MB 滚动，与底部控制台同源）
+      crash.log       # 进程 panic 崩溃日志
+    webview/          # WebView2 本地缓存
 ```
 
----
-
-## 本地开发与构建
-
-### 本地运行
+## 本地构建与测试
 
 ```bash
 npm install
-python scripts/gen_icon.py                         # 首次本地构建需生成 src-tauri/icons/icon.{png,ico}
-npm run tauri dev                                  # 启动桌面应用（需 Rust 工具链）
+python scripts/gen_icon.py                                                   # 首次本地构建生成图标
+npm run tauri dev                                                            # 启动桌面端开发模式
+
+npm run build                                                                # 前端类型检查与生产构建
+npm test                                                                     # 前端 Vitest + fast-check 测试
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-### 前端与后端检查
+推送分支后，GitHub Actions（`.github/workflows/build.yml`）自动执行 `check-linux`（前端构建/测试 + Rust `check`/`clippy`/`test`）与 `build-windows`（打包便携版 `desss.exe` 产物 `DeSSS-windows-portable`）。
 
-```bash
-npx tsc --noEmit                                                                       # 前端 TypeScript 类型检查
-npm run build                                                                          # 前端生产构建（tsc && vite build）
-npm test                                                                               # 前端 Vitest + fast-check 属性测试
-cargo check --manifest-path src-tauri/Cargo.toml --all-targets                         # Rust 后端编译检查
-cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings                 # 零警告静态门禁
-cargo test --manifest-path src-tauri/Cargo.toml                                        # Rust 后端单元测试（440+ 含 proptest）
-```
+## 文档导航（4 份核心文档 + `CLAUDE.md` 入口）
 
-### CI 便携版产物
-
-推送分支后，GitHub Actions（`.github/workflows/build.yml`）会自动执行：
-- **Linux (`check-linux`)**：前端 `npm run build` + `npm test`（11 套 Vitest / fast-check 属性测试）+ 后端 `cargo check --all-targets`、`cargo clippy --lib -- -D warnings` 与 `cargo test`（440+ 单元测试，含 20 组 `proptest!` 属性测试）。
-- **Windows (`build-windows`)**：打包无安装器便携版 `desss.exe`（`mimalloc` + `ring` TLS + `thin LTO` + 纯 Rust 内置 Lighter 签名），上传 Artifact **`DeSSS-windows-portable`**。
-
----
-
-## 文档导航（共 7 份，与源码 1:1 同步）
-
-| 文档 | 内容 |
-|---|---|
-| [README.md](./README.md) | 项目总览、功能矩阵、目录结构与构建说明 |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | 系统四层架构图、端到端数据流、持久化与 32 个 IPC 契约 |
-| [AGENTS.md](./AGENTS.md) | 面向 AI 与开发者的不可违背不变量、UI 规范与扩展配方 |
-| [docs/FRONTEND.md](./docs/FRONTEND.md) | 前端设计哲学、5 页面交互、组件规范、性能优化与前端属性测试 |
-| [docs/BACKEND.md](./docs/BACKEND.md) | Rust 后端模块分层、网络/锁/存储架构、安全与 CI 门禁 |
-| [docs/STRATEGIES.md](./docs/STRATEGIES.md) | 两大策略数学公式、全量原始参数、Auto 锁标与内置敞口补平 |
-| [docs/VENUES.md](./docs/VENUES.md) | 6 家永续 DEX 协议契约、全能力矩阵、防坑要点与新所接入配方 |
+| 文档 | 职责 |
+| --- | --- |
+| [`README.md`](./README.md) | 用户总览、6 所能力表、策略简介、`./data` 目录与构建命令 |
+| [`AGENTS.md`](./AGENTS.md) | AI Agent 与开发者唯一工程总入口：文档同步契约、模块地图、铁律与扩展清单 |
+| [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 策略唯一真相源：录制、24h 标定、防漂移闸门、深度核算、执行与兜底闭环 |
+| [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 唯一真相源：能力矩阵、统一对账层、各所协议与坑点、接入清单 |

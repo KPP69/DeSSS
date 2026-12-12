@@ -1540,3 +1540,113 @@ proptest! {
         prop_assert!(arcus_src.contains("\"账户\""));
     }
 }
+
+/// Doc hygiene & anti-staleness gate:
+/// - Deprecated redundant docs must stay deleted.
+/// - Every repo-relative path referenced in backticks across `README.md`, `AGENTS.md`,
+///   `CLAUDE.md`, and `docs/*.md` must exist on disk.
+/// - Removed legacy paths/identifiers must not reappear in any documentation.
+#[test]
+fn docs_referenced_repo_paths_exist() {
+    use std::fs;
+    use std::path::Path;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("src-tauri parent is repo root");
+
+    for removed in [
+        "ARCHITECTURE.md",
+        "docs/BACKEND.md",
+        "docs/FRONTEND.md",
+        "docs/INVARIANTS.md",
+    ] {
+        assert!(
+            !repo_root.join(removed).exists(),
+            "legacy redundant doc must not exist: {removed}"
+        );
+    }
+
+    let mut doc_files = vec![
+        repo_root.join("README.md"),
+        repo_root.join("AGENTS.md"),
+        repo_root.join("CLAUDE.md"),
+    ];
+    let docs_dir = repo_root.join("docs");
+    if let Ok(entries) = fs::read_dir(&docs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                doc_files.push(p);
+            }
+        }
+    }
+    doc_files.sort();
+    assert!(
+        doc_files.len() >= 5,
+        "expected README.md, AGENTS.md, CLAUDE.md, and docs/*.md"
+    );
+
+    const PREFIXES: &[&str] = &["src/", "src-tauri/", ".github/", "scripts/", "docs/"];
+    const FORBIDDEN: &[&str] = &[
+        "execution/maker.rs",
+        "venues/asterdex",
+        "strategy/instant",
+        "InstantStrategyEditor",
+        "lighter-signer",
+    ];
+
+    for doc_path in &doc_files {
+        let content = fs::read_to_string(doc_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+        let rel_doc = doc_path
+            .strip_prefix(repo_root)
+            .unwrap_or(doc_path)
+            .display()
+            .to_string();
+
+        for banned in FORBIDDEN {
+            assert!(
+                !content.contains(banned),
+                "deprecated identifier `{banned}` found in {rel_doc}"
+            );
+        }
+
+        let mut in_fence = false;
+        for line in content.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else {
+                    break;
+                };
+                let span = after[..end].trim();
+                rest = &after[end + 1..];
+
+                if !PREFIXES.iter().any(|p| span.starts_with(p)) {
+                    continue;
+                }
+                let path_part = span.split("::").next().unwrap_or(span).trim();
+                if path_part.contains('*')
+                    || path_part.contains('{')
+                    || path_part.contains('<')
+                    || path_part.contains(char::is_whitespace)
+                {
+                    continue;
+                }
+                assert!(
+                    repo_root.join(path_part).exists(),
+                    "broken repo path `{path_part}` referenced in {rel_doc}"
+                );
+            }
+        }
+    }
+}
