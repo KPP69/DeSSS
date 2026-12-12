@@ -93,7 +93,7 @@ export default function StrategyPage() {
   }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openPick]);
 
   return (
-    <div className={view === "edit" ? "h-full" : undefined}>
+    <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>
       {view === "list" && (
         <StrategyList
           data={s.listData}

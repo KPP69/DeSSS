@@ -10,8 +10,6 @@ type AnalyzePanelProps = {
   refreshing?: boolean;
 };
 
-type PoolFilter = "all" | "qualified" | "unqualified" | "warmup";
-
 function fmtSigned(v: number): string {
   return `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
 }
@@ -132,36 +130,15 @@ function AutoPoolView({
   onRefresh?: () => void;
   refreshing?: boolean;
 }) {
-  const [filter, setFilter] = useState<PoolFilter>("all");
-  const [search, setSearch] = useState("");
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
 
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
-  const unqualifiedCount = Math.max(0, pool.readyCount - pool.qualifiedCount);
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toUpperCase();
-    return pool.entries.filter((e) => {
-      if (filter === "qualified" && (e.isWarmup || !e.qualified)) return false;
-      if (filter === "unqualified" && (e.isWarmup || e.qualified)) return false;
-      if (filter === "warmup" && !e.isWarmup) return false;
-      if (q && !e.symbol.toUpperCase().includes(q)) return false;
-      return true;
-    });
-  }, [pool.entries, filter, search]);
-
-  const pills: { key: PoolFilter; label: string }[] = [
-    { key: "all", label: `全部 (${pool.entries.length})` },
-    { key: "qualified", label: `合格 (${pool.qualifiedCount})` },
-    { key: "unqualified", label: `未达标 (${unqualifiedCount})` },
-    { key: "warmup", label: `预热中 (${pool.warmupCount})` },
-  ];
 
   return (
-    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
+    <div className="h-full flex flex-col min-h-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel p-3.5 gap-2.5 shadow-ds-card">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
           <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
@@ -184,25 +161,25 @@ function AutoPoolView({
         </div>
       </div>
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
+      {/* 4 Uniform Compact KPI Cards */}
+      <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0">
           <div className="text-xs text-ds-text-3">录制池状态</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="num text-lg font-semibold text-ds-text-1">{pool.readyCount}</span>
-            <span className="text-xs text-ds-text-3">
+          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
+            <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.readyCount}</span>
+            <span className="text-xs text-ds-text-3 truncate">
               已录 / 共 {pool.totalPool}（{pool.warmupCount} 预热）
             </span>
           </div>
         </div>
 
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0">
           <div className="text-xs text-ds-text-3">当前合格标的</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="num text-lg font-semibold text-ds-text-1">{pool.qualifiedCount}</span>
+          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
+            <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.qualifiedCount}</span>
             <span className="text-xs num text-ds-text-3 truncate">
               {pool.qualifiedCount > 0
-                ? `上轨 ≥ ${pool.minUpperBps.toFixed(1)} · 下轨 ≥ ${pool.minLowerBps.toFixed(1)} bps`
+                ? `上轨 ≥ ${pool.minUpperBps.toFixed(1)} · 下轨 ≥ ${pool.minLowerBps.toFixed(1)}`
                 : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
                   ? `榜首 #1：${highestReady.upperBps.toFixed(1)} / ${highestReady.lowerBps.toFixed(1)} bps`
                   : "等待录满 30 分钟"}
@@ -210,74 +187,45 @@ function AutoPoolView({
           </div>
         </div>
 
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
+        <div
+          className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0"
+          title={
+            topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null
+              ? `回填：中线 ${fmtSigned(topHit.midlineBps)} / 上轨 ${topHit.upperBps.toFixed(1)} / 下轨 ${topHit.lowerBps.toFixed(1)} bps`
+              : "可继续录制或在策略参数中调整门槛"
+          }
+        >
           <div className="text-xs text-ds-text-3">首选自动回填标的</div>
-          {topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null ? (
-            <>
-              <div className="mt-1 text-sm font-semibold truncate">
-                <span className="text-ds-accent">
+          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
+            {topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null ? (
+              <>
+                <span className="text-base font-semibold text-ds-accent shrink-0">
                   #{topHit.rank} {topHit.symbol}
-                </span>{" "}
-                <span className="text-xs font-normal num text-ds-text-3">
-                  综合 {topHit.totalScore.toFixed(1)} 分
                 </span>
-              </div>
-              <div className="num text-xs mt-0.5 truncate text-ds-text-2">
-                回填：中线 {fmtSigned(topHit.midlineBps)} / 上轨 {topHit.upperBps.toFixed(1)} / 下轨{" "}
-                {topHit.lowerBps.toFixed(1)} bps
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="mt-1 text-sm font-semibold text-ds-text-2">暂无命中标的</div>
-              <div className="text-xs mt-0.5 text-ds-text-3">
-                可继续录制或在策略参数中调整门槛
-              </div>
-            </>
-          )}
+                <span className="text-xs num text-ds-text-3 truncate">
+                  {fmtSigned(topHit.midlineBps)} / {topHit.upperBps.toFixed(1)} / {topHit.lowerBps.toFixed(1)}
+                </span>
+              </>
+            ) : (
+              <span className="text-base font-semibold text-ds-text-2 truncate">暂无命中标的</span>
+            )}
+          </div>
         </div>
 
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
+        <div
+          className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0"
+          title="池内百分位：先全池排序，再按参数门槛从上往下匹配"
+        >
           <div className="text-xs text-ds-text-3">排序与匹配规则</div>
-          <div className="mt-1 text-xs font-medium text-ds-text-1">
-            空间 50% + 频次 50%（池内百分位）
-          </div>
-          <div className="text-xs mt-0.5 text-ds-text-3">
-            先全池排序，再按参数门槛从上往下匹配
+          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
+            <span className="text-base font-semibold text-ds-text-1 truncate">空间 50% + 频次 50%</span>
           </div>
         </div>
-      </div>
-
-      {/* Filter & Search Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex flex-wrap items-center gap-1">
-          {pills.map((p) => (
-            <button
-              key={p.key}
-              type="button"
-              onClick={() => setFilter(p.key)}
-              className={`text-xs px-2.5 py-1 rounded-ds-sm border transition-colors ${
-                filter === p.key
-                  ? "bg-ds-panel-2 border-ds-line-strong text-ds-text-1 font-semibold"
-                  : "border-transparent text-ds-text-2 hover:bg-ds-hover hover:text-ds-text-1"
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="搜索标的..."
-          className="h-7 w-36 rounded-ds-sm border border-ds-control-line bg-ds-bg-2 px-2.5 text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
-        />
       </div>
 
       {/* Ranked Pool Table */}
-      <div className="rounded-ds-md border border-ds-line overflow-hidden">
-        <div className="overflow-auto max-h-[65vh]">
+      <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
               <tr className="text-ds-text-3 border-b border-ds-line">
@@ -294,14 +242,14 @@ function AutoPoolView({
               </tr>
             </thead>
             <tbody>
-              {filtered.length === 0 ? (
+              {pool.entries.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-xs text-ds-text-3">
-                    当前筛选条件下暂无标的
+                    暂无录制标的
                   </td>
                 </tr>
               ) : (
-                filtered.map((r) => {
+                pool.entries.map((r) => {
                   if (r.isWarmup) {
                     return (
                       <tr key={r.pairKey} className="border-t border-ds-line">
@@ -486,7 +434,7 @@ function ManualSingleView({
 }) {
   const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
-    <div className="rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
+    <div className="max-h-full overflow-y-auto rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
