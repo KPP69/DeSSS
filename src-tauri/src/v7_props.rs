@@ -595,15 +595,17 @@ proptest! {
 
         let now = now_ms();
         let env = testkit::pair_env(now, testkit::input());
-        let step_a = env.exec.catalog.get_exact("hyperliquid", "BTC").and_then(|r| r.step_size).unwrap_or(0.0);
-        let step_b = env.exec.catalog.get_exact("entropy", "BTC").and_then(|r| r.step_size).unwrap_or(0.0);
+        let sym_a = env.instance.leg_a.symbol.clone();
+        let sym_b = env.instance.leg_b.symbol.clone();
+        let step_a = env.exec.catalog.get_exact("hyperliquid", &sym_a).and_then(|r| r.step_size).unwrap_or(0.0);
+        let step_b = env.exec.catalog.get_exact("entropy", &sym_b).and_then(|r| r.step_size).unwrap_or(0.0);
 
-        let mk_pos = |q: f64| -> Vec<LivePosition> {
+        let mk_pos = |sym: &str, q: f64| -> Vec<LivePosition> {
             if q.abs() < 1e-12 {
                 vec![]
             } else {
                 vec![LivePosition {
-                    symbol: "BTC".into(),
+                    symbol: sym.to_string(),
                     side: if q > 0.0 { "long" } else { "short" }.into(),
                     qty: q.abs(),
                     entry_price: 90000.0,
@@ -615,8 +617,8 @@ proptest! {
         {
             let map = env.exec.sync.live_map();
             let mut m = map.write().unwrap();
-            m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", mk_pos(pos_a), now));
-            m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", mk_pos(pos_b), now));
+            m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", mk_pos(&sym_a, pos_a), now));
+            m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", mk_pos(&sym_b, pos_b), now));
         }
 
         let mut inst = env.instance.clone();
