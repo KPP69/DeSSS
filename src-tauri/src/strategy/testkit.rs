@@ -501,7 +501,7 @@ pub fn seed_instrument(db: &DataEngine, exchange: &str, symbol: &str, now: i64) 
 /// Ready-to-use two-leg (`hyperliquid/BTC` + `entropy/io:BTC`) strategy test environment.
 pub struct PairTestEnv {
     pub db: Arc<DataEngine>,
-    pub _dir: PathBuf,
+    pub _dir: TempDirGuard,
     pub exec: ExecDeps,
     pub instance: StrategyInstance,
     pub fake_a: Arc<FakeStrategyAdapter>,

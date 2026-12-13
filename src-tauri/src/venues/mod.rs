@@ -337,6 +337,11 @@ pub fn all() -> &'static [&'static dyn Venue] {
     &ALL
 }
 
+/// Lookup a registered venue by its exact `exchange_id`.
+pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
+    all().iter().copied().find(|v| v.id() == id)
+}
+
 /// One credential field as the frontend form sees it (Phase 2, I10):
 /// the wire shape of [`CredentialField`]. The form renders exactly
 /// this — field order, required flag, number bounds, forbidden

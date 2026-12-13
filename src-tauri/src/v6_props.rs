@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
-use crate::core::types::{Order, OrderStatus};
+use crate::core::types::OrderStatus;
 use crate::store::orders::OrderStore;
 use crate::strategy::pool::update_auto_recording_pool;
 use crate::strategy::spread::{evaluate, BookSnapshot, MarketSpec, SpreadState};

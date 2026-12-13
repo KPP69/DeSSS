@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
-use crate::strategy::pool::{update_auto_recording_pool_simple, AutoPoolCacheEntry};
+use crate::strategy::pool::AutoPoolCacheEntry;
 use crate::strategy::runtime::{
     self, invalidate_strategy_cache, log, log_auto_pool_ready, set_status_note, set_status_phase,
     skip, RunnerDeps,
