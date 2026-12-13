@@ -584,7 +584,7 @@ proptest! {
             symbol: "BTC".to_string(),
             side: "buy".to_string(),
             order_type: "ioc".to_string(),
-            status: from.clone(),
+            status: from,
             price: Some(90000.0),
             quantity: 1.0,
             filled_quantity: 0.0,
@@ -597,7 +597,7 @@ proptest! {
             created_at: 1000,
             updated_at: 1000,
         };
-        let res = info.transition(to.clone(), 2000);
+        let res = info.transition(to, 2000);
         if from == to {
             prop_assert!(res.is_ok());
         } else if from.is_terminal() {

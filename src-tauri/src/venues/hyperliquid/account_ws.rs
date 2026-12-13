@@ -48,7 +48,7 @@ use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
 use crate::net::ws::{WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
 use crate::venues::common::{
-    run_private_ws_loop, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing, WsRpcHub,
+    run_private_ws_loop, PrivateWsHandler, PrivateWsPing, WsRpcHub,
 };
 
 /// Account-WS endpoint (same as the public market WS).
@@ -600,11 +600,13 @@ mod tests {
         .expect("fixture json")
     }
 
-    fn adapter() -> (
+    type TestAdapterBundle = (
         Arc<HyperliquidAdapter>,
         Arc<RwLock<HashMap<String, crate::core::types::AccountLive>>>,
         Arc<OrderStore>,
-    ) {
+    );
+
+    fn adapter() -> TestAdapterBundle {
         // The adapter's sync MUST share this live map (D10): fills it
         // applies go through `sync.apply_fill` on the same map the
         // tests read — a separate SyncManager would swallow them.

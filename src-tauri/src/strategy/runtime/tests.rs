@@ -467,7 +467,6 @@ async fn degraded_leg_blocks_new_fire_but_keeps_instance_enabled() {
 }
 
 /// Cold-start rule: before the first authoritative REST sync (`ts == 0`), strategy skips;
-
 /// once synced (`ts > 0`) and connected/non-degraded, strategy fires even if `ts` is > 5s old.
 #[tokio::test]
 async fn position_snapshot_older_than_3s_skips() {
@@ -784,10 +783,12 @@ pub(crate) fn auto_test_row(
         status: "trading".to_string(),
         updated_at: 1,
     };
-    let mut q = crate::core::market::Quote::default();
-    q.bid_px = Some(bid);
-    q.ask_px = Some(ask);
-    q.mid_px = Some((bid + ask) * 0.5);
-    q.volume_24h_usd = Some(1_000_000.0);
+    let q = crate::core::market::Quote {
+        bid_px: Some(bid),
+        ask_px: Some(ask),
+        mid_px: Some((bid + ask) * 0.5),
+        volume_24h_usd: Some(1_000_000.0),
+        ..Default::default()
+    };
     crate::core::market::MarketInfo::assemble(&ins, &q)
 }

@@ -16,7 +16,7 @@ use super::{ArcusAdapter, Snapshot};
 use crate::core::types::{Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, WsRpcHub,
+    id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
 };
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";

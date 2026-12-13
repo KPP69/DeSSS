@@ -21,7 +21,7 @@ use super::LighterAdapter;
 use crate::core::types::{LivePosition, Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, WsRpcHub,
+    id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
 };
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
