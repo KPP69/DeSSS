@@ -481,7 +481,8 @@ fn p_i5_trade_fills_persistence_and_local_replacement() {
         let after = store.list_fills();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].trade_id, "ws-fill-999");
-        // Drop store + db so the async SQLite writer drains and commits.
+        // Flush the async SQLite writer deterministically before reopening.
+        db.flush_order_history();
         drop(store);
         drop(db);
     }
