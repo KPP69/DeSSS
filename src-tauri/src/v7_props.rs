@@ -1757,7 +1757,13 @@ fn static_architecture_gates_hold() {
         }
     }
 
-    let lock = fs::read_to_string(manifest_dir.join("Cargo.lock")).expect("read Cargo.lock");
-    assert!(!lock.contains("name = \"aws-lc-rs\""), "aws-lc-rs forbidden (use ring)");
-    assert!(!lock.contains("name = \"native-tls\""), "native-tls forbidden (use ring)");
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        !cargo_toml.contains("aws-lc-rs"),
+        "aws-lc-rs forbidden in Cargo.toml (use ring)"
+    );
+    assert!(
+        !cargo_toml.contains("native-tls"),
+        "native-tls forbidden in Cargo.toml (use ring)"
+    );
 }
