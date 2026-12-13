@@ -246,7 +246,6 @@ export default function PositionsSection({
                               left={fmtPrice(p.entryPrice)}
                               right={fmtPrice(p.markPrice)}
                               separator="→"
-                              leftWidth="w-[68px]"
                               leftClassName="text-ds-text-1 font-medium"
                               rightClassName="text-ds-text-2"
                             />

@@ -36,7 +36,20 @@ describe("Strategy form real validation property tests", () => {
           base.params.autoPoolSize = String(poolSize);
           const ranked =
             mode === "manual"
-              ? [{ baseSymbol: "NVDA", symbolA: "NVDA-USD", symbolB: "NVDA-USD.P", spreadBps: 1, maxLeverage: 10 }]
+              ? [
+                  {
+                    baseSymbol: "NVDA",
+                    symbolA: "NVDA-USD",
+                    symbolB: "NVDA-USD.P",
+                    spreadBps: 1,
+                    maxLeverageA: 10,
+                    maxLeverageB: 10,
+                    maxLeverage: 10,
+                    priceA: 130,
+                    priceB: 130,
+                    volume24hUsd: 1_000_000,
+                  },
+                ]
               : null;
           const res = validateSpreadForm(base, ranked, null, null);
           if (poolSize >= 0 && poolSize <= 200) {
