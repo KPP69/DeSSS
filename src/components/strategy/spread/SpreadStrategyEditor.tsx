@@ -40,6 +40,7 @@ export default function SpreadStrategyEditor({
   const live = useLiveStore((s) => s.live);
   const editingId = useStrategyUiStore((s) => s.editingId);
   const draft = useStrategyUiStore((s) => s.draft);
+  const initialDraftSnap = useStrategyUiStore((s) => s.initialDraftSnap);
   const patchDraft = useStrategyUiStore((s) => s.patchDraft);
   const setParam = useStrategyUiStore((s) => s.setParam);
 
@@ -47,8 +48,10 @@ export default function SpreadStrategyEditor({
   const [formWarning, setFormWarning] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const formBodyRef = useRef<HTMLDivElement>(null);
-  const initialSnapRef = useRef<string>(JSON.stringify(draft));
-  const isDirty = useMemo(() => JSON.stringify(draft) !== initialSnapRef.current, [draft]);
+  const isDirty = useMemo(
+    () => JSON.stringify(draft) !== initialDraftSnap,
+    [draft, initialDraftSnap],
+  );
 
   const isEdit = editingId !== null;
   const venueName = (id: string) => names[id] ?? id;

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Button, Icon } from "../ui";
+import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
 import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 
@@ -10,8 +11,60 @@ type AnalyzePanelProps = {
   refreshing?: boolean;
 };
 
-function fmtSigned(v: number): string {
-  return `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+function AnalyzeHeader({
+  legs,
+  subtitle,
+  onBack,
+  onRefresh,
+  refreshing,
+}: {
+  legs: string;
+  subtitle?: React.ReactNode;
+  onBack: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+}) {
+  return (
+    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
+        <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+          {legs}
+        </span>
+        {subtitle}
+      </div>
+      <div className="flex items-center gap-2">
+        {onRefresh && (
+          <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
+            刷新分析
+          </Button>
+        )}
+        <Button variant="secondary" size="sm" onClick={onBack}>
+          返回列表
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function KpiTile({
+  label,
+  title,
+  children,
+}: {
+  label: string;
+  title?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0"
+      title={title}
+    >
+      <div className="text-xs text-ds-text-3">{label}</div>
+      <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">{children}</div>
+    </div>
+  );
 }
 
 function StatusTag({ row }: { row: AutoPoolEntry }) {
@@ -37,12 +90,13 @@ function StatusTag({ row }: { row: AutoPoolEntry }) {
     );
   }
   if (row.drifting) {
+    const drift = fmtNum1(row.driftBps ?? 0);
     return (
       <span
-        title={`近 2h 中枢相对 24h 偏离 ${(row.driftBps ?? 0).toFixed(1)} bps`}
+        title={`近 2h 中枢相对 24h 偏离 ${drift} bps`}
         className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3"
       >
-        漂移 {(row.driftBps ?? 0).toFixed(1)}
+        漂移 {drift}
       </span>
     );
   }
@@ -77,14 +131,15 @@ function TierMatrix({
           (minLower != null && Math.abs(t.bandwidth - minLower) < 1e-6);
         const sPct = Math.min(100, (s / maxVal) * 100);
         const bPct = Math.min(100, (b / maxVal) * 100);
+        const bw = fmtNum1(t.bandwidth);
         return (
           <div
             key={t.bandwidth}
-            title={`带宽 ${t.bandwidth.toFixed(1)} bps · 卖 ${s} / 买 ${b} 分/天`}
-            className={`rounded-ds-sm border px-1 py-1.5 text-center min-w-0 ${
+            title={`带宽 ${bw} bps · 卖 ${s} / 买 ${b} 分/天`}
+            className={`rounded-ds-xs px-1.5 py-1.5 text-center min-w-0 ${
               isGate
-                ? "border-ds-accent bg-ds-accent/12"
-                : "border-ds-line bg-ds-panel"
+                ? "ring-1 ring-inset ring-ds-accent bg-ds-accent/12"
+                : "bg-ds-panel-2/70"
             }`}
           >
             <div
@@ -92,7 +147,7 @@ function TierMatrix({
                 isGate ? "text-ds-accent" : "text-ds-text-2"
               }`}
             >
-              {t.bandwidth.toFixed(1)}
+              {bw}
             </div>
             <div className="num text-xs mt-1 font-medium text-ds-down">
               {idx === 0 ? <span className="text-xs mr-0.5">卖</span> : null}
@@ -131,100 +186,74 @@ function AutoPoolView({
   refreshing?: boolean;
 }) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
-
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
   return (
-    <div className="h-full flex flex-col min-h-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel p-3.5 gap-2.5 shadow-ds-card">
-      {/* Header */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
-          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
-            {legs}
-          </span>
+    <div className="h-full flex flex-col min-h-0 gap-2.5">
+      <AnalyzeHeader
+        legs={legs}
+        onBack={onBack}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+        subtitle={
           <span className="text-xs num text-ds-text-3">
-            参数门槛：上轨 ≥ {pool.minUpperBps.toFixed(1)} / 下轨 ≥ {pool.minLowerBps.toFixed(1)} bps · 费率{" "}
-            {pool.feesBps.toFixed(1)} bps
+            参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
+            {fmtNum1(pool.feesBps)} bps
           </span>
-        </div>
-        <div className="flex items-center gap-2">
-          {onRefresh && (
-            <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
-              刷新分析
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" onClick={onBack}>
-            返回列表
-          </Button>
-        </div>
-      </div>
+        }
+      />
 
-      {/* 4 Uniform Compact KPI Cards */}
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0">
-          <div className="text-xs text-ds-text-3">录制池状态</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
-            <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.readyCount}</span>
-            <span className="text-xs text-ds-text-3 truncate">
-              已录 / 共 {pool.totalPool}（{pool.warmupCount} 预热）
-            </span>
-          </div>
-        </div>
+        <KpiTile label="录制池状态">
+          <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.readyCount}</span>
+          <span className="text-xs text-ds-text-3 truncate">
+            已录 / 共 {pool.totalPool}（{pool.warmupCount} 预热）
+          </span>
+        </KpiTile>
 
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0">
-          <div className="text-xs text-ds-text-3">当前合格标的</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
-            <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.qualifiedCount}</span>
-            <span className="text-xs num text-ds-text-3 truncate">
-              {pool.qualifiedCount > 0
-                ? `上轨 ≥ ${pool.minUpperBps.toFixed(1)} · 下轨 ≥ ${pool.minLowerBps.toFixed(1)}`
-                : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
-                  ? `榜首 #1：${highestReady.upperBps.toFixed(1)} / ${highestReady.lowerBps.toFixed(1)} bps`
-                  : "等待录满 30 分钟"}
-            </span>
-          </div>
-        </div>
+        <KpiTile label="当前合格标的">
+          <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.qualifiedCount}</span>
+          <span className="text-xs num text-ds-text-3 truncate">
+            {pool.qualifiedCount > 0
+              ? `上轨 ≥ ${fmtNum1(pool.minUpperBps)} · 下轨 ≥ ${fmtNum1(pool.minLowerBps)}`
+              : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
+                ? `榜首 #1：${fmtNum1(highestReady.upperBps)} / ${fmtNum1(highestReady.lowerBps)} bps`
+                : "等待录满 30 分钟"}
+          </span>
+        </KpiTile>
 
-        <div
-          className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0"
+        <KpiTile
+          label="首选自动回填标的"
           title={
             topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null
-              ? `回填：中线 ${fmtSigned(topHit.midlineBps)} / 上轨 ${topHit.upperBps.toFixed(1)} / 下轨 ${topHit.lowerBps.toFixed(1)} bps`
+              ? `回填：中线 ${fmtNum1(topHit.midlineBps, true)} / 上轨 ${fmtNum1(topHit.upperBps)} / 下轨 ${fmtNum1(topHit.lowerBps)} bps`
               : "可继续录制或在策略参数中调整门槛"
           }
         >
-          <div className="text-xs text-ds-text-3">首选自动回填标的</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
-            {topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null ? (
-              <>
-                <span className="text-base font-semibold text-ds-accent shrink-0">
-                  #{topHit.rank} {topHit.symbol}
-                </span>
-                <span className="text-xs num text-ds-text-3 truncate">
-                  {fmtSigned(topHit.midlineBps)} / {topHit.upperBps.toFixed(1)} / {topHit.lowerBps.toFixed(1)}
-                </span>
-              </>
-            ) : (
-              <span className="text-base font-semibold text-ds-text-2 truncate">暂无命中标的</span>
-            )}
-          </div>
-        </div>
+          {topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null ? (
+            <>
+              <span className="text-base font-semibold text-ds-accent shrink-0">
+                #{topHit.rank} {topHit.symbol}
+              </span>
+              <span className="text-xs num text-ds-text-3 truncate">
+                {fmtNum1(topHit.midlineBps, true)} / {fmtNum1(topHit.upperBps)} / {fmtNum1(topHit.lowerBps)}
+              </span>
+            </>
+          ) : (
+            <span className="text-base font-semibold text-ds-text-2 truncate">暂无命中标的</span>
+          )}
+        </KpiTile>
 
-        <div
-          className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-3 py-2 min-w-0"
+        <KpiTile
+          label="排序与匹配规则"
           title="池内百分位：先全池排序，再按参数门槛从上往下匹配"
         >
-          <div className="text-xs text-ds-text-3">排序与匹配规则</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
-            <span className="text-base font-semibold text-ds-text-1 truncate">空间 50% + 频次 50%</span>
-          </div>
-        </div>
+          <span className="text-base font-semibold text-ds-text-1 truncate">空间 50% + 频次 50%</span>
+        </KpiTile>
       </div>
 
-      {/* Ranked Pool Table */}
-      <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
         <div className="flex-1 min-h-0 overflow-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
@@ -255,9 +284,7 @@ function AutoPoolView({
                       <tr key={r.pairKey} className="border-t border-ds-line">
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 font-medium text-ds-text-2">{r.symbol}</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">
-                          {r.minutes}/30m
-                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}/30m</td>
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
@@ -278,6 +305,10 @@ function AutoPoolView({
                     : r.qualified
                       ? "bg-ds-text-2"
                       : "bg-ds-line-strong";
+                  const minTrip = Math.min(
+                    (r.upperBps ?? 0) + 0.5 * (r.lowerBps ?? 0),
+                    (r.lowerBps ?? 0) + 0.5 * (r.upperBps ?? 0),
+                  );
                   return (
                     <React.Fragment key={r.pairKey}>
                       <tr
@@ -286,11 +317,7 @@ function AutoPoolView({
                           expanded ? "bg-ds-hover" : ""
                         } ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
                       >
-                        <td
-                          className={`py-2.5 px-3 num font-medium ${
-                            r.isTopHit ? "text-ds-accent" : "text-ds-text-3"
-                          }`}
-                        >
+                        <td className={`py-2.5 px-3 num font-medium ${r.isTopHit ? "text-ds-accent" : "text-ds-text-3"}`}>
                           #{r.rank}
                         </td>
                         <td className={`py-2.5 px-3 font-semibold ${primaryCls}`}>
@@ -304,26 +331,14 @@ function AutoPoolView({
                           </span>
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
-                        <td className="py-2.5 px-3 num text-ds-text-2">
-                          {r.midlineBps != null ? fmtSigned(r.midlineBps) : "—"}
+                        <td className="py-2.5 px-3 num text-ds-text-2">{fmtNum1(r.midlineBps, true)}</td>
+                        <td className={`py-2.5 px-3 num font-medium ${r.upperOk ? "text-ds-text-1" : "text-ds-text-3"}`}>
+                          {fmtNum1(r.upperBps)}
                         </td>
-                        <td
-                          className={`py-2.5 px-3 num font-medium ${
-                            r.upperOk ? "text-ds-text-1" : "text-ds-text-3"
-                          }`}
-                        >
-                          {r.upperBps != null ? r.upperBps.toFixed(1) : "—"}
+                        <td className={`py-2.5 px-3 num font-medium ${r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"}`}>
+                          {fmtNum1(r.lowerBps)}
                         </td>
-                        <td
-                          className={`py-2.5 px-3 num font-medium ${
-                            r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"
-                          }`}
-                        >
-                          {r.lowerBps != null ? r.lowerBps.toFixed(1) : "—"}
-                        </td>
-                        <td className={`py-2.5 px-3 num font-semibold ${primaryCls}`}>
-                          {r.rtRoomBps != null ? r.rtRoomBps.toFixed(1) : "—"}
-                        </td>
+                        <td className={`py-2.5 px-3 num font-semibold ${primaryCls}`}>{fmtNum1(r.rtRoomBps)}</td>
                         <td className="py-2.5 px-3 num">
                           <span className="text-ds-down">{Math.round(r.sellMinPerDay)}</span>
                           <span className="text-ds-text-3"> / </span>
@@ -338,7 +353,7 @@ function AutoPoolView({
                               />
                             </div>
                             <span className={`num w-8 font-medium ${primaryCls}`}>
-                              {r.totalScore.toFixed(1)}
+                              {fmtNum1(r.totalScore)}
                             </span>
                           </div>
                         </td>
@@ -365,33 +380,17 @@ function AutoPoolView({
                                 </div>
                                 <div className="num flex flex-wrap items-center gap-x-3 gap-y-1 text-ds-text-3">
                                   <span>
-                                    空间分{" "}
-                                    <strong className="text-ds-text-1">
-                                      {r.spaceScore.toFixed(1)}
-                                    </strong>
+                                    空间分 <strong className="text-ds-text-1">{fmtNum1(r.spaceScore)}</strong>
                                   </span>
                                   <span>
-                                    频次分{" "}
-                                    <strong className="text-ds-text-1">
-                                      {r.freqScore.toFixed(1)}
-                                    </strong>
+                                    频次分 <strong className="text-ds-text-1">{fmtNum1(r.freqScore)}</strong>
                                   </span>
                                   <span>
-                                    采样{" "}
-                                    <strong className="text-ds-text-2">
-                                      {r.samples.toLocaleString()}s
-                                    </strong>
+                                    采样 <strong className="text-ds-text-2">{r.samples.toLocaleString()}s</strong>
                                   </span>
                                   <span>
                                     单趟保底净赚{" "}
-                                    <strong className="text-ds-text-1">
-                                      ≥{" "}
-                                      {Math.min(
-                                        (r.upperBps ?? 0) + 0.5 * (r.lowerBps ?? 0),
-                                        (r.lowerBps ?? 0) + 0.5 * (r.upperBps ?? 0),
-                                      ).toFixed(1)}{" "}
-                                      bps（50%平仓）
-                                    </strong>
+                                    <strong className="text-ds-text-1">≥ {fmtNum1(minTrip)} bps（50%平仓）</strong>
                                   </span>
                                 </div>
                               </div>
@@ -436,57 +435,32 @@ function ManualSingleView({
 }) {
   const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
-    <div className="max-h-full overflow-y-auto rounded-ds-md border border-ds-line bg-ds-panel p-4 sm:p-5 space-y-3.5 shadow-ds-card">
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-ds-line">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
-          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
-            {legs}
+    <div className="max-h-full overflow-y-auto space-y-3">
+      <AnalyzeHeader legs={legs} onBack={onBack} onRefresh={onRefresh} refreshing={refreshing} />
+
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4 text-[13px]">
+        <KpiTile label="24h 建议中线">
+          <span className="num text-base font-semibold text-ds-text-1">
+            {fmtNum1(result.midline, true)} bps
           </span>
-        </div>
-        <div className="flex items-center gap-2">
-          {onRefresh && (
-            <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
-              刷新分析
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" onClick={onBack}>
-            返回列表
-          </Button>
-        </div>
+        </KpiTile>
+        <KpiTile label="建议上轨 (p90 · 卖 A)">
+          <span className="num text-base font-semibold text-ds-text-1">
+            {fmtNum1(result.upper)} bps
+          </span>
+        </KpiTile>
+        <KpiTile label="建议下轨 (p90 · 买 A)">
+          <span className="num text-base font-semibold text-ds-text-1">
+            {fmtNum1(result.lower)} bps
+          </span>
+        </KpiTile>
+        <KpiTile label="样本规模">
+          <span className="num text-base font-semibold text-ds-text-1">{result.minutes} 分</span>
+          <span className="num text-xs text-ds-text-3">({result.samples.toLocaleString()}s)</span>
+        </KpiTile>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 text-[13px]">
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
-          <div className="text-xs text-ds-text-3">24h 建议中线</div>
-          <div className="num text-base font-semibold text-ds-text-1 mt-1">
-            {fmtSigned(result.midline)} bps
-          </div>
-        </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
-          <div className="text-xs text-ds-text-3">建议上轨 (p90 · 卖 A)</div>
-          <div className="num text-base font-semibold text-ds-text-1 mt-1">
-            {result.upper.toFixed(1)} bps
-          </div>
-        </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
-          <div className="text-xs text-ds-text-3">建议下轨 (p90 · 买 A)</div>
-          <div className="num text-base font-semibold text-ds-text-1 mt-1">
-            {result.lower.toFixed(1)} bps
-          </div>
-        </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3">
-          <div className="text-xs text-ds-text-3">样本规模</div>
-          <div className="num text-base font-semibold text-ds-text-1 mt-1">
-            {result.minutes} 分{" "}
-            <span className="text-xs font-normal text-ds-text-3">
-              ({result.samples.toLocaleString()}s)
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 p-3.5 space-y-2.5">
+      <div className="rounded-ds-md border border-ds-line bg-ds-panel p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-3">
             <span className="font-semibold text-ds-text-1">1.0 ~ 20.0 bps 每日触发（分/天）</span>
@@ -500,14 +474,15 @@ function ManualSingleView({
             </span>
           </div>
           <div className="text-xs text-ds-text-3">
-            单趟保底净赚：<span className="num font-semibold text-ds-text-1">≥ {minTrip.toFixed(1)} bps（50%平仓）</span>
+            单趟保底净赚：
+            <span className="num font-semibold text-ds-text-1">≥ {fmtNum1(minTrip)} bps（50%平仓）</span>
           </div>
         </div>
         <TierMatrix tiers={result.triggerPerDay} />
       </div>
 
       {result.warnings.length > 0 && (
-        <div className="rounded-ds-md border border-ds-line-strong bg-ds-panel-2 px-3 py-2 text-xs text-ds-text-2">
+        <div className="rounded-ds-md border border-ds-line-strong bg-ds-panel px-3 py-2 text-xs text-ds-text-2">
           {result.warnings.join("；")}
         </div>
       )}

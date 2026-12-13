@@ -14,6 +14,10 @@ import { KIND_LABEL, REASON_LABEL } from "../../components/trading/StrategyRecor
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
 import { mergeBookUpdate, mergeLiveUpdate, useLiveStore } from "../../store/useLiveStore";
 import { useAccountStore } from "../../store/useAccountStore";
+import { useStrategyUiStore } from "../../store/useStrategyUiStore";
+import { hasStrategyAlert } from "../../components/Sidebar";
+import { fmtNum1 } from "../format";
+import { splitSymbol } from "../symbol";
 import { api } from "../tauri";
 import {
   PARAM_KEYS,
@@ -463,5 +467,34 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
       expect(text, `Unicode UI icon forbidden in ${rel}`).not.toMatch(/[▾▸▼▲►◄✓✗✕✖]/);
       expect(text, `banned terminology 选币/换币 in ${rel}`).not.toMatch(/选币|换币/);
     }
+  });
+
+  it("batch4: hasStrategyAlert flags rescuing, paused, and lastError on enabled strategies only", () => {
+    expect(hasStrategyAlert([{ enabled: true, statusPhase: "rescuing", lastError: null }])).toBe(true);
+    expect(hasStrategyAlert([{ enabled: true, statusPhase: "paused", lastError: null }])).toBe(true);
+    expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: "err" }])).toBe(true);
+    expect(hasStrategyAlert([{ enabled: false, statusPhase: "rescuing", lastError: "err" }])).toBe(false);
+    expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: null }])).toBe(false);
+  });
+
+  it("batch4: useStrategyUiStore persists initialDraftSnap across edits so tab switching keeps isDirty", () => {
+    const store = useStrategyUiStore.getState();
+    store.openNew("hyperliquid", "entropy");
+    const snap0 = useStrategyUiStore.getState().initialDraftSnap;
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).toBe(snap0);
+    useStrategyUiStore.getState().patchDraft({ symbol: "BTC" });
+    expect(useStrategyUiStore.getState().initialDraftSnap).toBe(snap0);
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
+    useStrategyUiStore.getState().backToList();
+  });
+
+  it("batch4: splitSymbol strips arbitrary <venue>: prefixes and fmtNum1 handles finite/non-finite", () => {
+    expect(splitSymbol("xyz:NVDA-USD")).toEqual({ base: "NVDA", quote: "USD" });
+    expect(splitSymbol("io:TSLA")).toEqual({ base: "TSLA", quote: null });
+    expect(fmtNum1(12.34)).toBe("12.3");
+    expect(fmtNum1(12.34, true)).toBe("+12.3");
+    expect(fmtNum1(-0.01, true)).toBe("+0.0");
+    expect(fmtNum1(Number.NaN)).toBe("—");
+    expect(fmtNum1(null)).toBe("—");
   });
 });

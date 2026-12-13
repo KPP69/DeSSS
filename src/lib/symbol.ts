@@ -28,11 +28,29 @@ const KNOWN_SUFFIXES = [
   "USD1",
 ];
 
+import { useVenueStore } from "../store/useVenueStore";
+
+/** Strip any venue namespace prefix (e.g. `io:`, `xyz:`) using loaded venue
+ * schemas first, falling back to generic `<lowercase_alnum>:` stripping. */
+function stripVenuePrefix(symbol: string): string {
+  const schemas = useVenueStore.getState().schemas;
+  for (const s of schemas) {
+    if (s.symbolPrefix && symbol.startsWith(s.symbolPrefix)) {
+      return symbol.slice(s.symbolPrefix.length);
+    }
+  }
+  const colonIdx = symbol.indexOf(":");
+  if (colonIdx > 0 && /^[a-z0-9_]+$/.test(symbol.slice(0, colonIdx))) {
+    return symbol.slice(colonIdx + 1);
+  }
+  return symbol;
+}
+
 export function splitSymbol(
   symbol: string,
   opts?: { exchangeId?: string; settlementCurrency?: string | null },
 ): { base: string; quote: string | null } {
-  const raw = symbol.startsWith("io:") ? symbol.slice(3) : symbol;
+  const raw = stripVenuePrefix(symbol);
   let base = raw;
   let inferredQuote: string | null = null;
 

@@ -75,6 +75,7 @@ type S = {
   view: StrategyUiView;
   editingId: string | null;
   draft: StrategyDraft;
+  initialDraftSnap: string;
   analyzeTarget: AnalyzeTarget | null;
   openNew: (defaultExA: string, defaultExB: string) => void;
   openEdit: (
@@ -87,25 +88,40 @@ type S = {
   setParam: (key: keyof SpreadParams, value: string) => void;
 };
 
+const INITIAL_BLANK = makeBlankDraft("", "");
+
 export const useStrategyUiStore = create<S>((set) => ({
   view: "list",
   editingId: null,
-  draft: makeBlankDraft("", ""),
+  draft: INITIAL_BLANK,
+  initialDraftSnap: JSON.stringify(INITIAL_BLANK),
   analyzeTarget: null,
-  openNew: (defaultExA, defaultExB) =>
+  openNew: (defaultExA, defaultExB) => {
+    const draft = makeBlankDraft(defaultExA, defaultExB);
     set({
       view: "edit",
       editingId: null,
-      draft: makeBlankDraft(defaultExA, defaultExB),
-    }),
-  openEdit: (instance, override) =>
+      draft,
+      initialDraftSnap: JSON.stringify(draft),
+    });
+  },
+  openEdit: (instance, override) => {
+    const draft = makeEditDraft(instance, override);
     set({
       view: "edit",
       editingId: instance.id,
-      draft: makeEditDraft(instance, override),
-    }),
+      draft,
+      initialDraftSnap: JSON.stringify(draft),
+    });
+  },
   openAnalyze: (target) => set({ view: "analyze", analyzeTarget: target }),
-  backToList: () => set({ view: "list", editingId: null, analyzeTarget: null }),
+  backToList: () =>
+    set({
+      view: "list",
+      editingId: null,
+      analyzeTarget: null,
+      initialDraftSnap: JSON.stringify(INITIAL_BLANK),
+    }),
   patchDraft: (partial) => set((s) => ({ draft: { ...s.draft, ...partial } })),
   setParam: (key, value) =>
     set((s) => ({ draft: { ...s.draft, params: { ...s.draft.params, [key]: value } } })),

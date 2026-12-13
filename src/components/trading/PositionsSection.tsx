@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -89,14 +89,23 @@ export default function PositionsSection({
   const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
+  const [freshTick, setFreshTick] = useState(0);
+  useEffect(() => {
+    if (positions.length === 0) return;
+    const t = setInterval(() => setFreshTick((n) => n + 1), 2_000);
+    return () => clearInterval(t);
+  }, [positions.length]);
+
   // Subscribe ONLY to a boolean freshness bitmap for current positions so
-  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips.
+  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips,
+  // while `freshTick` re-evaluates staleness every 2s when frames stop arriving.
   const freshnessMask = useLiveStore((s) =>
     positions.map((p) => (bookFresh(s.books[`${p.adapterId}:${p.symbol}`]) ? "1" : "0")).join(""),
   );
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
   const canTrade = (p: PositionRow) => {
     void freshnessMask;
+    void freshTick;
     return (
       tradable.has(p.adapterId) &&
       Math.abs(p.qty) > 0 &&

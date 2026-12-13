@@ -52,5 +52,5 @@
 1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`, `catalog.rs`, `stream.rs`, `rest.rs`, `order.rs`, `account_ws.rs`, `sign.rs`），实现 `Venue` 与 `ExchangeAdapter`（写路径走 `net::send_write`，精度与格式化复用 `src-tauri/src/venues/common.rs`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态数组注册 1 行（前端表单与能力判断由 `VenueSchema` 自动驱动）。
 3. 若该所存在特殊限频上限或公有 WS 路由，直接在 `Venue` trait 覆写 `order_rate_limit_per_min` 与 `mux_endpoint`（禁止在 `rate_guard.rs` 或 `realtime.rs` 硬编码 `exchange_id`）。
-4. 补齐签名向量、盘口/账户解析与下单错误映射单元测试，通过 `cargo clippy --lib -- -D warnings` 与 `cargo test`。
+4. 补齐签名向量、盘口/账户解析与下单错误映射单元测试，通过 `cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
 5. 同步更新 `docs/VENUES.md` 与 `README.md` 交易所总表。

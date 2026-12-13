@@ -1,9 +1,20 @@
 import React, { useEffect, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import { api } from "../lib/tauri";
+import type { StrategyView } from "../lib/types";
 import { useAppStore, type PageKey } from "../store/useAppStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { useThemeStore } from "../store/useThemeStore";
+
+export function hasStrategyAlert(
+  rows: Pick<StrategyView, "enabled" | "statusPhase" | "lastError">[],
+): boolean {
+  return rows.some(
+    (r) =>
+      r.enabled &&
+      (r.statusPhase === "paused" || r.statusPhase === "rescuing" || Boolean(r.lastError)),
+  );
+}
 
 const COLLAPSE_KEY = "desss:sidebar-collapsed";
 
@@ -47,9 +58,7 @@ export default function Sidebar() {
         .listStrategies()
         .then((rows) => {
           if (cancelled) return;
-          setStrategyAlert(
-            rows.some((r) => r.enabled && (r.statusPhase === "paused" || Boolean(r.lastError))),
-          );
+          setStrategyAlert(hasStrategyAlert(rows));
         })
         .catch(() => {});
     };
@@ -59,7 +68,7 @@ export default function Sidebar() {
       cancelled = true;
       clearInterval(t);
     };
-  }, [page]);
+  }, []);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {

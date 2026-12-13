@@ -59,7 +59,7 @@ npm run tauri dev                                                            # �
 
 npm run build                                                                # 前端类型检查与生产构建
 npm test                                                                     # 前端 Vitest + fast-check 测试
-cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 

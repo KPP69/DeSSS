@@ -5,7 +5,7 @@
 ## 构建与测试命令（CI 门禁：`.github/workflows/build.yml`）
 - `python scripts/gen_icon.py`（首次本地构建生成图标）
 - `npm run build` && `npm test`
-- `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib -- -D warnings`
+- `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml`
 
 ## 强制文档同步（由 `v7_props::docs_referenced_repo_paths_exist` 门禁守护）
