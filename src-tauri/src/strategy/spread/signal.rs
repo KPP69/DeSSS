@@ -281,7 +281,10 @@ pub fn evaluate_detailed(
     };
     // Inventory skew applies ONLY to the opening/adding direction;
     // closing direction always receives 0.0 inventory penalty.
-    let is_flat_pos = is_flat(net_qty, spec_a.step_size);
+    // Sub-1-step dust on leg A (`|net_qty| < spec_a.step_size`) cannot be closed
+    // by even a single step on A and counts as flat (never uses `max(step_a, step_b)`
+    // so asymmetric step pairs like 0.01 vs 1.0 are not falsely treated as flat).
+    let is_flat_pos = is_flat(net_qty, spec_a.step_size) || net_qty.abs() < spec_a.step_size;
     let sell_is_closing = !is_flat_pos && net_qty > 0.0;
     let buy_is_closing = !is_flat_pos && net_qty < 0.0;
     let open_floor = if p.min_open_net_bps.is_finite() {

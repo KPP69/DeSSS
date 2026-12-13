@@ -769,10 +769,13 @@ pub(crate) async fn check_holding_orphan_with_policy(
         }
         ExposureAnomaly::AZeroBOpen => {
             let min_b = spec_for(&deps.exec, leg_b).and_then(|s| s.min_notional);
-            let px_b = deps
-                .exec
-                .catalog
-                .get_quote_px(&leg_b.exchange_id, &leg_b.symbol)
+            let px_b = live_b
+                .positions
+                .iter()
+                .find(|p| p.symbol == leg_b.symbol)
+                .map(|p| if p.mark_price > 0.0 { p.mark_price } else { p.entry_price })
+                .filter(|&px| px > 0.0 && px.is_finite())
+                .or_else(|| deps.exec.catalog.get_quote_px(&leg_b.exchange_id, &leg_b.symbol))
                 .unwrap_or(0.0);
             if is_bump_tried(deps, &inst.id, &leg_b.symbol)
                 && min_b.is_some_and(|m| px_b > 0.0 && net_b.abs() * px_b < m)
@@ -782,10 +785,13 @@ pub(crate) async fn check_holding_orphan_with_policy(
         }
         ExposureAnomaly::BZeroAOpen => {
             let min_a = spec_for(&deps.exec, leg_a).and_then(|s| s.min_notional);
-            let px_a = deps
-                .exec
-                .catalog
-                .get_quote_px(&leg_a.exchange_id, &leg_a.symbol)
+            let px_a = live_a
+                .positions
+                .iter()
+                .find(|p| p.symbol == leg_a.symbol)
+                .map(|p| if p.mark_price > 0.0 { p.mark_price } else { p.entry_price })
+                .filter(|&px| px > 0.0 && px.is_finite())
+                .or_else(|| deps.exec.catalog.get_quote_px(&leg_a.exchange_id, &leg_a.symbol))
                 .unwrap_or(0.0);
             if is_bump_tried(deps, &inst.id, &leg_a.symbol)
                 && min_a.is_some_and(|m| px_a > 0.0 && net_a.abs() * px_a < m)
