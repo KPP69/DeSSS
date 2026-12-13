@@ -50,6 +50,15 @@ impl MarginReservations {
         margin_b: f64,
         avail_b: f64,
     ) -> Result<MarginReservationGuard, String> {
+        if !(margin_a.is_finite()
+            && margin_b.is_finite()
+            && avail_a.is_finite()
+            && avail_b.is_finite()
+            && margin_a >= 0.0
+            && margin_b >= 0.0)
+        {
+            return Err("保证金参数无效（非有限数值）".to_string());
+        }
         let mut m = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
         if acc_a == acc_b {
             let cur = m.get(acc_a).copied().unwrap_or(0.0);
@@ -88,31 +97,14 @@ impl MarginReservations {
     }
 }
 
-/// Permanent full-recording Auto pool maintenance (up to `max_len`, default 200):
-/// - All valid common symbols already in `pool` stay permanently (minute 0 through 24h),
-///   eliminating 15s eviction thrashing and batch pool wipes.
-/// - Any remaining slots up to `max_len` are filled from `ranked_bases` in order.
-#[cfg(test)]
-pub(crate) fn update_auto_recording_pool(
-    pool: &mut Vec<String>,
-    ranked_bases: &[String],
-    _progress: &HashMap<String, usize>,
-    max_len: usize,
-) {
-    let empty_quality: HashMap<String, f64> = HashMap::new();
-    update_auto_recording_pool_with_quality(pool, ranked_bases, _progress, &empty_quality, max_len);
-}
-
 /// Permanent full-recording Auto pool maintenance (no eviction / no rotation thrashing):
 /// - Removes only symbols that disappeared from `ranked_bases`.
 /// - Keeps all remaining pooled symbols permanently (from minute 0 up to 24h),
 ///   deduplicating and capping at `max_len`.
 /// - Appends any newly discovered symbols from `ranked_bases` up to `max_len`.
-pub(crate) fn update_auto_recording_pool_with_quality(
+pub(crate) fn update_auto_recording_pool_simple(
     pool: &mut Vec<String>,
     ranked_bases: &[String],
-    _progress: &HashMap<String, usize>,
-    _quality: &HashMap<String, f64>,
     max_len: usize,
 ) {
     let valid: HashSet<&str> = ranked_bases.iter().map(|s| s.as_str()).collect();
@@ -135,6 +127,27 @@ pub(crate) fn update_auto_recording_pool_with_quality(
         }
     }
     *pool = kept;
+}
+
+#[cfg(test)]
+pub(crate) fn update_auto_recording_pool(
+    pool: &mut Vec<String>,
+    ranked_bases: &[String],
+    _progress: &HashMap<String, usize>,
+    max_len: usize,
+) {
+    update_auto_recording_pool_simple(pool, ranked_bases, max_len);
+}
+
+#[cfg(test)]
+pub(crate) fn update_auto_recording_pool_with_quality(
+    pool: &mut Vec<String>,
+    ranked_bases: &[String],
+    _progress: &HashMap<String, usize>,
+    _quality: &HashMap<String, f64>,
+    max_len: usize,
+) {
+    update_auto_recording_pool_simple(pool, ranked_bases, max_len);
 }
 
 /// Pure isolated-margin top-up formula (N37):

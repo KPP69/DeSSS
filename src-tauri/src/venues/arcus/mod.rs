@@ -209,6 +209,13 @@ impl Venue for ArcusVenue {
         }
     }
 
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        Some((
+            crate::core::stream_kind::StreamKind::Arcus,
+            "wss://api.arcus.xyz/v1/ws",
+        ))
+    }
+
     fn credentials(&self) -> &'static [CredentialField] {
         ARCUS_FIELDS
     }

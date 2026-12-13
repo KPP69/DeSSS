@@ -192,9 +192,15 @@ impl OndoPerpsAdapter {
             if rem.is_zero() {
                 return Err("账户 WS 登录确认超时".to_string());
             }
-            let frame = tokio::time::timeout(rem, ws.next())
-                .await
-                .map_err(|_| "账户 WS 登录确认超时".to_string())?;
+            let frame = tokio::select! {
+                _ = self.stop.notified() => {
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
+                    return Ok(());
+                }
+                res = tokio::time::timeout(rem, ws.next()) => {
+                    res.map_err(|_| "账户 WS 登录确认超时".to_string())?
+                }
+            };
             match frame {
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -274,6 +280,9 @@ impl OndoPerpsAdapter {
                         }
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            return Err("账户 WS 收到关闭帧".to_string());
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),

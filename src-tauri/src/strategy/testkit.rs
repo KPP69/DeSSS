@@ -327,10 +327,32 @@ impl ExchangeAdapter for FakeStrategyAdapter {
 
 }
 
-/// A temp SQLite db for the strategy store tests (its own temp
-/// dir; the caller drops the dir when done, or leaves it to the
-/// OS temp cleaner).
-pub fn temp_db() -> (Arc<DataEngine>, PathBuf) {
+/// RAII temporary directory guard that automatically removes its SQLite WAL
+/// directory when dropped (prevents ~240 leaked temp dirs per `cargo test`).
+pub struct TempDirGuard(PathBuf);
+
+impl std::ops::Deref for TempDirGuard {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDirGuard {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A temp SQLite db for the strategy store tests; its temp directory is
+/// automatically cleaned up when the returned [`TempDirGuard`] drops.
+pub fn temp_db() -> (Arc<DataEngine>, TempDirGuard) {
     let root = std::env::temp_dir().join(format!("desss-strategy-test-{}", uuid::Uuid::new_v4()));
     let data = root.join("data");
     let paths = crate::portable::PortablePaths {
@@ -342,7 +364,7 @@ pub fn temp_db() -> (Arc<DataEngine>, PathBuf) {
         vault_enc_path: data.join("vault.enc"),
     };
     let db = Arc::new(DataEngine::open(paths).expect("open temp db"));
-    (db, root)
+    (db, TempDirGuard(root))
 }
 
 pub fn account_row(id: &str, exchange_id: &str) -> crate::store::accounts::AccountRow {

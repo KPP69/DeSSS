@@ -182,6 +182,13 @@ impl Venue for OndoPerpsVenue {
         }
     }
 
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        Some((
+            crate::core::stream_kind::StreamKind::OndoPerps,
+            "wss://api.ondoperps.xyz/ws",
+        ))
+    }
+
     fn validate_credentials(
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,

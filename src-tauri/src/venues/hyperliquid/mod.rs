@@ -56,7 +56,6 @@ const ASSET_META_TTL: Duration = Duration::from_secs(300);
 
 /// One-shot write timeout: an order send that hangs longer than this
 /// is an unknown outcome, not a failure — the caller reconciles.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -238,6 +237,17 @@ impl Venue for HyperliquidVenue {
             ws_trading: true,
             isolated_margin_only: self.dex.is_some(),
         }
+    }
+
+    fn order_rate_limit_per_min(&self) -> usize {
+        120
+    }
+
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        Some((
+            crate::core::stream_kind::StreamKind::Hyperliquid,
+            "wss://api.hyperliquid.xyz/ws",
+        ))
     }
 
     fn symbol_prefix(&self) -> Option<&'static str> {

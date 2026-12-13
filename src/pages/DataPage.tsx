@@ -10,6 +10,7 @@ import {
   SymbolLabel,
   TableSkeleton,
   Tooltip,
+  UnstyledButton,
   tdClsCompact,
   trCls,
 } from "../components/ui";
@@ -388,15 +389,14 @@ export default function DataPage() {
   const headers: React.ReactNode[] = [
     "交易所",
     "标的",
-    <button
+    <UnstyledButton
       key="price-sort"
-      type="button"
       onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
       className="inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1 transition-colors ds-focus-ring rounded-ds-xs"
     >
       <span>标记价</span>
       <Icon name={priceSort === "desc" ? "arrow-down" : "arrow-up"} size={12} />
-    </button>,
+    </UnstyledButton>,
     "买/卖",
     "资金费 / 年化",
     "杠杆",

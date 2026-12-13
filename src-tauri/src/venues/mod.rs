@@ -164,6 +164,14 @@ pub trait Venue: Send + Sync {
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities::default()
     }
+    /// Per-exchange sliding 60-second active order budget (opening/adding only).
+    fn order_rate_limit_per_min(&self) -> usize {
+        60
+    }
+    /// Shared multiplexed public order-book WS `(StreamKind, url)` for this venue.
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        None
+    }
     /// Validate the credentials and build a connected account's
     /// runtime handle.
     fn build(

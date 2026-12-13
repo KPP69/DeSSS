@@ -234,6 +234,9 @@ impl ArcusAdapter {
                         Some(Ok(Message::Pong(_))) => {
                             self.note_ws_frame();
                         }
+                        Some(Ok(Message::Close(_))) => {
+                            return Err("账户 WS 收到关闭帧".to_string());
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
                         None => return Err("账户 WS 已关闭".to_string()),

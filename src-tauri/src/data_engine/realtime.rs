@@ -140,22 +140,9 @@ impl StreamRegistry {
     }
 }
 
-/// Resolve the shared multiplexed WebSocket endpoint for an exchange.
+/// Resolve the shared multiplexed WebSocket endpoint for an exchange (capability-driven via `Venue`).
 pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'static str)> {
-    match exchange_id {
-        "hyperliquid" | "entropy" => Some((StreamKind::Hyperliquid, "wss://api.hyperliquid.xyz/ws")),
-        "lighter" => Some((
-            StreamKind::Lighter,
-            "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
-        )),
-        "lighter_robinhood" => Some((
-            StreamKind::Lighter,
-            "wss://api.rh.lighter.xyz/stream?readonly=true",
-        )),
-        "arcus" => Some((StreamKind::Arcus, "wss://api.arcus.xyz/v1/ws")),
-        "ondoperps" => Some((StreamKind::OndoPerps, "wss://api.ondoperps.xyz/ws")),
-        _ => None,
-    }
+    crate::venues::by_id(exchange_id).and_then(|v| v.mux_endpoint())
 }
 
 /// Build the per-venue 20s public WS heartbeat frame:

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Icon, Tooltip, type IconName } from "./ui";
+import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import { api } from "../lib/tauri";
 import { useAppStore, type PageKey } from "../store/useAppStore";
 import { useLiveStore } from "../store/useLiveStore";
@@ -103,9 +103,8 @@ export default function Sidebar() {
         {items.map((i) => {
           const active = page === i.key;
           const btn = (
-            <button
+            <UnstyledButton
               key={i.key}
-              type="button"
               onClick={() => setPage(i.key)}
               aria-current={active ? "page" : undefined}
               className={`relative w-full h-9 flex items-center ${
@@ -160,7 +159,7 @@ export default function Sidebar() {
                   </span>
                 )
               )}
-            </button>
+            </UnstyledButton>
           );
           return collapsed ? (
             <Tooltip key={i.key} content={`${i.label} (Ctrl/Cmd+${i.shortcut})`}>
@@ -185,24 +184,22 @@ export default function Sidebar() {
           </div>
         )}
         <div className={`flex items-center ${collapsed ? "flex-col gap-1.5" : "gap-1"}`}>
-          <button
-            type="button"
+          <UnstyledButton
             onClick={() => setTheme(nextTheme)}
             title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
             aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
             className="h-6 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center gap-1"
           >
             <span>{collapsed ? (theme === "dark" ? "暗" : "暖") : theme === "dark" ? "深色" : "暖纸"}</span>
-          </button>
-          <button
-            type="button"
+          </UnstyledButton>
+          <UnstyledButton
             onClick={toggleCollapsed}
             title={collapsed ? "展开侧栏" : "收起侧栏"}
             aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
             className="h-6 w-6 rounded-ds-xs border border-ds-line bg-ds-bg-2 text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center justify-center"
           >
             <Icon name={collapsed ? "chevron-right" : "chevron-left"} size={12} />
-          </button>
+          </UnstyledButton>
         </div>
       </div>
     </aside>

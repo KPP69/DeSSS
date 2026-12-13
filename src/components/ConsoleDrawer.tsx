@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Icon, SegmentedControl } from "./ui";
+import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
 import { useConsoleStore, warnCount } from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
@@ -42,14 +42,13 @@ function Row({ log }: { log: LogEntry }) {
       </span>
       <span className="shrink-0 text-ds-text-2">{log.source}</span>
       <span className="text-ds-text-1 break-words min-w-0 flex-1">{log.message}</span>
-      <button
-        type="button"
+      <UnstyledButton
         onClick={() => void copyRow()}
         title="复制此行"
         className="opacity-0 group-hover:opacity-100 focus:opacity-100 shrink-0 px-1.5 py-0.5 rounded-ds-xs text-xs text-ds-text-3 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-opacity ds-focus-ring"
       >
         {copied ? "已复制" : "复制"}
-      </button>
+      </UnstyledButton>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Button } from "../ui";
+import { Button, Icon } from "../ui";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
 import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 
@@ -296,9 +296,11 @@ function AutoPoolView({
                         <td className={`py-2.5 px-3 font-semibold ${primaryCls}`}>
                           <span className="inline-flex items-center gap-1.5">
                             <span>{r.symbol}</span>
-                            <span className="text-[10px] text-ds-text-3">
-                              {expanded ? "▾" : "▸"}
-                            </span>
+                            <Icon
+                              name={expanded ? "chevron-down" : "chevron-right"}
+                              size={12}
+                              className="text-ds-text-3"
+                            />
                           </span>
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Badge from "./Badge";
+import { pushEscape } from "../../lib/escapeStack";
 import Icon from "./Icon";
 import type { SelectOption } from "./SelectDropdown";
 import { useFloatingPosition } from "./useFloatingPosition";
@@ -56,14 +57,11 @@ export default function MultiSelectDropdown({
       const t = e.target as Node;
       if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
     window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKey);
+    const popEsc = pushEscape(close);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKey);
+      popEsc();
     };
   }, [open, close]);
 
@@ -189,7 +187,7 @@ export default function MultiSelectDropdown({
                     className={`w-4 h-4 shrink-0 rounded-ds-xs border flex items-center justify-center transition-colors duration-ds-fast ${
                       isChecked
                         ? "bg-ds-accent border-ds-accent text-white"
-                        : "bg-ds-surface-1 border-ds-line-strong"
+                        : "bg-ds-bg-1 border-ds-line-strong"
                     }`}
                   >
                     {isChecked && (

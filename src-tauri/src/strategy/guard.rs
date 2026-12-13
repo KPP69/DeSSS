@@ -124,9 +124,9 @@ pub fn live_of(exec: &ExecDeps, account_id: &str) -> Option<AccountLive> {
 pub fn net_qty(live: &AccountLive, symbol: &str) -> f64 {
     live.positions
         .iter()
-        .find(|p| p.symbol == symbol)
+        .filter(|p| p.symbol == symbol)
         .map(|p| if p.side == "short" { -p.qty } else { p.qty })
-        .unwrap_or(0.0)
+        .sum()
 }
 
 pub fn spec_for(exec: &ExecDeps, leg: &LegRef) -> Option<MarketSpec> {

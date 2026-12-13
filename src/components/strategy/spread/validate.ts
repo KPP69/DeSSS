@@ -150,11 +150,16 @@ export function validateSpreadForm(
     errors.maxPriceDiffBps = "最大价差保护不能为负数。";
   }
   if (
-    isAuto &&
     parsed.autoPoolSize !== undefined &&
     (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
+  }
+  if (
+    parsed.maxConsecutiveFailures !== undefined &&
+    (!Number.isInteger(parsed.maxConsecutiveFailures) || parsed.maxConsecutiveFailures < 0)
+  ) {
+    errors.maxConsecutiveFailures = "连续失败次数必须为非负整数。";
   }
   if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
     errors.legSlippageBps = "滑点保护不能为负数。";

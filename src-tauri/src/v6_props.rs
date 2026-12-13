@@ -26,39 +26,6 @@ fn make_spec(step: f64, tick: f64) -> MarketSpec {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// P1 (44b8733): Partial-fill Canceled/Expired IOC orders must preserve
-    /// positive `filled_quantity` and `average_fill_price` (never treated as 0).
-    #[test]
-    fn prop_partial_fill_canceled_ioc_preserves_qty_and_price(
-        qty in 0.1f64..1000.0,
-        frac in 0.01f64..0.99,
-        avg_px in 1.0f64..50_000.0,
-        is_expired in any::<bool>(),
-    ) {
-        let filled = qty * frac;
-        let status = if is_expired { OrderStatus::Expired } else { OrderStatus::Canceled };
-        let order = Order {
-            order_id: "ord-1".to_string(),
-            client_order_id: "cloid-1".to_string(),
-            exchange_id: "rh_lighter".to_string(),
-            account_id: "acc-1".to_string(),
-            symbol: "SOXL".to_string(),
-            side: "buy".to_string(),
-            order_type: "ioc".to_string(),
-            price: Some(avg_px),
-            quantity: qty,
-            filled_quantity: filled,
-            average_fill_price: Some(avg_px),
-            status,
-            ts: 1_700_000_000_000,
-            trigger_px: None,
-            tpsl: None,
-        };
-        prop_assert!(order.filled_quantity > 0.0);
-        prop_assert!((order.filled_quantity - filled).abs() < 1e-12);
-        prop_assert_eq!(order.average_fill_price, Some(avg_px));
-    }
-
     /// P3 & I-6 (44b8733, f0fe6fe):
     /// 1) Closing orders with `|net_qty| >= max(step_a, step_b)` never overshoot `|net_qty|`.
     /// 2) Sub-step dust `|net_qty| < max(step_a, step_b)` never crushes a valid opening qty to 0.
@@ -503,21 +470,6 @@ proptest! {
         } else {
             prop_assert!(!settled);
         }
-    }
-
-    /// Bug regression (quiet venue alive_ts freshness, 10s threshold):
-    /// Book freshness depends solely on `max(book_ts, alive_ts) >= now - 10_000`.
-    #[test]
-    fn prop_book_freshness_respects_max_of_book_and_alive_ts(
-        now in 1_000_000i64..2_000_000_000,
-        book_age in 0i64..30_000,
-        alive_age in 0i64..30_000,
-    ) {
-        let book_ts = now - book_age;
-        let alive_ts = now - alive_age;
-        let fresh = (now - book_ts.max(alive_ts)) <= crate::strategy::guard::BOOK_STALE_MS;
-        let expected = book_age <= 10_000 || alive_age <= 10_000;
-        prop_assert_eq!(fresh, expected);
     }
 
     /// Bug regression (aggressive reduce_only flatten price direction):

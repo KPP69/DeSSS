@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
-use crate::strategy::pool::{update_auto_recording_pool_with_quality, AutoPoolCacheEntry};
+use crate::strategy::pool::{update_auto_recording_pool_simple, AutoPoolCacheEntry};
 use crate::strategy::runtime::{
     self, invalidate_strategy_cache, log, log_auto_pool_ready, set_status_note, set_status_phase,
     skip, RunnerDeps,
@@ -81,7 +81,6 @@ fn sync_auto_spread_pool_and_sample(
             .map(|c| (c.base_symbol.as_str(), c))
             .collect();
         let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
-        let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
         let pair_keys: Vec<String> = ranked
             .iter()
             .map(|cand| {
@@ -92,48 +91,12 @@ fn sync_auto_spread_pool_and_sample(
             })
             .collect();
         premium::hydrate_rings_batch(&deps.db, &pair_keys, 24);
-        let mut progress_map: HashMap<String, usize> = HashMap::with_capacity(ranked.len());
-        let mut quality_map: HashMap<String, f64> = HashMap::with_capacity(ranked.len());
-        let mut ready_metrics: Vec<(String, f64, f64)> = Vec::new();
-        for cand in ranked {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
-            );
-            let mins = premium::recent_minute_count(&deps.db, &pk, 24);
-            progress_map.insert(cand.base_symbol.clone(), mins);
-            if mins >= 30 {
-                if let Some(prof) = premium::rolling_profile_with_thresholds(
-                    &deps.db,
-                    &pk,
-                    24,
-                    30,
-                    fees_bps,
-                    inst.params.effective_auto_min_upper_bps(),
-                    inst.params.effective_auto_min_lower_bps(),
-                ) {
-                    let space = (prof.upper_bps + prof.lower_bps).max(0.0);
-                    ready_metrics.push((cand.base_symbol.clone(), space, prof.min_freq_per_day));
-                }
-            }
-        }
-        if !ready_metrics.is_empty() {
-            let spaces: Vec<f64> = ready_metrics.iter().map(|(_, s, _)| *s).collect();
-            let freqs: Vec<f64> = ready_metrics.iter().map(|(_, _, f)| *f).collect();
-            let s_pct = premium::percentile_scores(&spaces);
-            let f_pct = premium::percentile_scores(&freqs);
-            for (idx, (base, _, _)) in ready_metrics.into_iter().enumerate() {
-                quality_map.insert(base, 0.5 * s_pct[idx] + 0.5 * f_pct[idx]);
-            }
-        }
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool_with_quality(
+            crate::strategy::pool::update_auto_recording_pool_simple(
                 pool,
                 &ranked_bases,
-                &progress_map,
-                &quality_map,
                 inst.params.effective_auto_pool_size(),
             );
             pool.clone()

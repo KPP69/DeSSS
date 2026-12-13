@@ -332,6 +332,18 @@ impl Venue for LighterVenue {
         }
     }
 
+    fn order_rate_limit_per_min(&self) -> usize {
+        30
+    }
+
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        let url = match self.network {
+            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream?readonly=true",
+        };
+        Some((crate::core::stream_kind::StreamKind::Lighter, url))
+    }
+
     fn credentials(&self) -> &'static [CredentialField] {
         match self.network {
             LighterNetwork::Mainnet => LIGHTER_FIELDS,

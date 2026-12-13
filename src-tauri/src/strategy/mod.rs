@@ -334,9 +334,6 @@ pub struct StrategyStats {
     pub status_note: Option<String>,
     /// Last timestamp (ms) when `[监控中]` heartbeat log was emitted (60s cadence).
     pub last_ready_log_ms: Option<i64>,
-    /// Book timestamp of the last filled trade; the next round requires
-    /// strictly newer books (`book.ts > last_trade_ts`).
-    pub last_trade_ts: Option<i64>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;

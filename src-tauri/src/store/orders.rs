@@ -387,20 +387,6 @@ impl OrderStore {
             .cloned()
     }
 
-    /// Legacy lookup by exchange `order_id` without account scope.
-    /// Prefer [`Self::get_by_account_oid`] in all account-scoped paths.
-    pub fn get_by_oid(&self, oid: &str) -> Option<OrderInfo> {
-        if oid.is_empty() {
-            return None;
-        }
-        self.orders
-            .read()
-            .ok()?
-            .values()
-            .find(|o| !o.order_id.is_empty() && o.order_id == oid)
-            .cloned()
-    }
-
     /// B6: O(N) read-only check without cloning or sorting all orders.
     /// Matches non-trigger in-flight orders (`Pending | Submitted | Open |
     /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection

@@ -242,9 +242,14 @@ export default function PositionsSection({
                             {fmtQty(Math.abs(p.qty))}
                           </td>
                           <td className="num px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
-                            <span className="text-ds-text-1 font-medium">{fmtPrice(p.entryPrice)}</span>
-                            <span className="text-ds-text-3 mx-1">→</span>
-                            <span className="text-ds-text-2">{fmtPrice(p.markPrice)}</span>
+                            <SplitPair
+                              left={fmtPrice(p.entryPrice)}
+                              right={fmtPrice(p.markPrice)}
+                              separator="→"
+                              leftWidth="w-[68px]"
+                              leftClassName="text-ds-text-1 font-medium"
+                              rightClassName="text-ds-text-2"
+                            />
                           </td>
                           <td className={`num font-medium px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
                             {pnlFmt.text}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ConfirmDialog, Input } from "../ui";
+import { ConfirmDialog, Input, UnstyledButton } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
@@ -104,9 +104,8 @@ export default function CloseConfirm({
               />
               <div className="mt-2 grid grid-cols-4 gap-1.5">
                 {[0.25, 0.5, 0.75, 1].map((pct) => (
-                  <button
+                  <UnstyledButton
                     key={pct}
-                    type="button"
                     disabled={closing}
                     onClick={() => {
                       const v = computeCloseFractionQty(target.qty, pct);
@@ -116,7 +115,7 @@ export default function CloseConfirm({
                     className="h-6 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs num text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring disabled:opacity-50"
                   >
                     {pct * 100}%
-                  </button>
+                  </UnstyledButton>
                 ))}
               </div>
             </div>

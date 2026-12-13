@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::{HyperliquidAdapter, HL_EXCHANGE_URL, WRITE_TIMEOUT};
+use super::{HyperliquidAdapter, HL_EXCHANGE_URL};
 use crate::core::error::VenueError;
 use crate::core::signing::{self, Mp};
 
@@ -92,17 +92,21 @@ impl HyperliquidAdapter {
                 }
             }
         }
-        let resp = self
-            .http
-            .post(HL_EXCHANGE_URL)
-            .json(&body)
-            .timeout(WRITE_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| VenueError::UnknownOutcome(format!("下单请求未收到交易所响应：{e}")))?;
+        let req = self.http.post(HL_EXCHANGE_URL).json(&body);
+        let resp = crate::net::send_write(req).await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "下单请求未收到交易所响应：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.text().await.map_err(|e| {
+                VenueError::UnknownOutcome(format!(
+                    "读取交易所错误响应失败：{}",
+                    crate::net::http_error(&e)
+                ))
+            })?;
             let snippet: String = text.chars().take(200).collect();
             return Err(match status.as_u16() {
                 429 => VenueError::RateLimited {

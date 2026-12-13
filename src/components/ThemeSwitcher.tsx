@@ -1,4 +1,5 @@
 import React from "react";
+import { UnstyledButton } from "./ui";
 import { useThemeStore, type ThemeName } from "../store/useThemeStore";
 
 const OPTIONS: {
@@ -96,9 +97,8 @@ export default function ThemeSwitcher() {
       {OPTIONS.map((o) => {
         const active = theme === o.value;
         return (
-          <button
+          <UnstyledButton
             key={o.value}
-            type="button"
             onClick={() => setTheme(o.value)}
             aria-pressed={active}
             className={`rounded-ds-md border p-2.5 text-left transition-colors ds-focus-ring ${
@@ -120,7 +120,7 @@ export default function ThemeSwitcher() {
               </div>
               {active && <span className="h-2 w-2 rounded-full bg-ds-accent shrink-0" />}
             </div>
-          </button>
+          </UnstyledButton>
         );
       })}
     </div>

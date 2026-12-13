@@ -894,6 +894,8 @@ pub async fn flatten_leg_ladder(
         80.0,
     ];
     let mut remaining = excess;
+    let mut total_filled = 0.0f64;
+    let mut total_notional = 0.0f64;
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
 
@@ -938,10 +940,24 @@ pub async fn flatten_leg_ladder(
                         crate::core::util::short_id(&info.client_order_id)
                     ));
                 }
+                if info.filled_quantity > 0.0 {
+                    let px = info.average_fill_price.or(info.price).unwrap_or(0.0);
+                    total_filled += info.filled_quantity;
+                    if px > 0.0 {
+                        total_notional += info.filled_quantity * px;
+                    }
+                }
                 remaining = (remaining - info.filled_quantity).max(0.0);
                 last_order = Some(info);
                 if crate::core::precision::is_flat(remaining, step_size) {
-                    return Ok(last_order.unwrap());
+                    let mut summary = last_order.unwrap();
+                    if total_filled > 0.0 {
+                        summary.filled_quantity = total_filled;
+                        if total_notional > 0.0 {
+                            summary.average_fill_price = Some(total_notional / total_filled);
+                        }
+                    }
+                    return Ok(summary);
                 }
             }
             Err(e) => {
@@ -954,8 +970,14 @@ pub async fn flatten_leg_ladder(
     }
 
     if crate::core::precision::is_flat(remaining, step_size) {
-        if let Some(info) = last_order {
-            return Ok(info);
+        if let Some(mut summary) = last_order {
+            if total_filled > 0.0 {
+                summary.filled_quantity = total_filled;
+                if total_notional > 0.0 {
+                    summary.average_fill_price = Some(total_notional / total_filled);
+                }
+            }
+            return Ok(summary);
         }
     }
     Err(format!(

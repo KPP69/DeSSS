@@ -72,3 +72,11 @@ export default function Button({
     </button>
   );
 }
+
+/** Bare interactive button primitive for custom chrome (sidebar, tabs, close icons) outside `ui/`. */
+export function UnstyledButton({
+  type = "button",
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button type={type} {...rest} />;
+}

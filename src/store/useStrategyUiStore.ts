@@ -8,7 +8,7 @@ import type {
   StrategyView,
 } from "../lib/types";
 
-export type StrategyUiView = "list" | "pick" | "edit" | "analyze";
+export type StrategyUiView = "list" | "edit" | "analyze";
 
 export type StrategyDraft = {
   mode: "manual" | "auto";
@@ -74,11 +74,9 @@ function makeEditDraft(
 type S = {
   view: StrategyUiView;
   editingId: string | null;
-  selectedKind: string;
   draft: StrategyDraft;
   analyzeTarget: AnalyzeTarget | null;
-  openPick: () => void;
-  selectKind: (kind: string, defaultExA: string, defaultExB: string) => void;
+  openNew: (defaultExA: string, defaultExB: string) => void;
   openEdit: (
     instance: StrategyView,
     override?: Partial<Record<keyof SpreadParams, string>>,
@@ -92,22 +90,18 @@ type S = {
 export const useStrategyUiStore = create<S>((set) => ({
   view: "list",
   editingId: null,
-  selectedKind: "spread",
-  draft: makeBlankDraft("hyperliquid", "entropy"),
+  draft: makeBlankDraft("", ""),
   analyzeTarget: null,
-  openPick: () => set({ view: "pick", editingId: null }),
-  selectKind: (kind, defaultExA, defaultExB) =>
+  openNew: (defaultExA, defaultExB) =>
     set({
       view: "edit",
       editingId: null,
-      selectedKind: kind,
       draft: makeBlankDraft(defaultExA, defaultExB),
     }),
   openEdit: (instance, override) =>
     set({
       view: "edit",
       editingId: instance.id,
-      selectedKind: instance.kind,
       draft: makeEditDraft(instance, override),
     }),
   openAnalyze: (target) => set({ view: "analyze", analyzeTarget: target }),

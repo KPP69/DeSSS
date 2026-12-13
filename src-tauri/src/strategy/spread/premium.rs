@@ -879,6 +879,18 @@ pub fn analyze_premium(
         .collect();
     let upper = round_half(quantile(&sell_rooms, 0.9));
     let lower = round_half(quantile(&buy_rooms, 0.9));
+    let (_, drift_bps, drifting) = evaluate_midline_drift(
+        valid.iter().map(|r| (r.minute_ts, r.premium_close)),
+        now_ms(),
+        midline,
+        upper,
+        lower,
+    );
+    if drifting {
+        warnings.push(format!(
+            "中枢漂移 {drift_bps:.1} bps（超阈值），当前暂停开新仓"
+        ));
+    }
     let days = (valid.len() as f64 / 1440.0).max(1.0 / 1440.0);
     let trigger_per_day = BANDWIDTHS
         .iter()

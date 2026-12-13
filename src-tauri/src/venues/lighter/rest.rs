@@ -622,12 +622,7 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
-        let syms_empty = self
-            .symbols
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if syms_empty {
+        if !self.has_market_mapping() {
             let _ = self.fetch_markets().await;
         }
         self.fetch_account().await.map(|s| Some(s.positions))

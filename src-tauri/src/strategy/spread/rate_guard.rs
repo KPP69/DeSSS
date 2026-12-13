@@ -13,15 +13,11 @@ pub const TRANSIENT_PAUSE_MS: i64 = 10_000;
 /// Consecutive miss / single-leg-rescue rounds before triggering symbol cooldown.
 pub const COOLDOWN_STRIKE_THRESHOLD: u32 = 3;
 
-/// Per-exchange sliding 60-second order budget.
-/// Lighter / RH Lighter hard ceiling is ~40/min, so cap active entries at 30/min
-/// to reserve headroom for `reduce_only` closes and exposure rescue.
+/// Per-exchange sliding 60-second order budget (capability-driven via `Venue`).
 pub fn exchange_order_limit(exchange_id: &str) -> usize {
-    match exchange_id {
-        "hyperliquid" | "entropy" => 120,
-        "lighter" | "lighter_robinhood" => 30,
-        _ => 60,
-    }
+    crate::venues::by_id(exchange_id)
+        .map(|v| v.order_rate_limit_per_min())
+        .unwrap_or(60)
 }
 
 /// True if an order error indicates exchange HTTP 429 / 418 / 405 rate throttling.

@@ -3,46 +3,51 @@ import fc from "fast-check";
 import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
 
-/** Mirrors StrategyEditor integer-only input sanitizer. */
-function sanitizeIntegerInput(raw: string): string {
-  return raw.replace(/[^0-9]/g, "");
+function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
+  const baseParams: Record<string, string> = {};
+  for (const [k, v] of Object.entries(DEFAULT_PARAMS)) {
+    baseParams[k] = String(v);
+  }
+  return {
+    id: "s-1",
+    kind: "spread",
+    mode: "auto",
+    legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "" },
+    legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "" },
+    params: baseParams as StrategyFormValues["params"],
+    enabled: false,
+    recordOnly: false,
+    ...overrides,
+  };
 }
 
-/** Mirrors backend SpreadParams::effective_auto_pool_size & frontend validation bounds. */
-function effectiveAutoPoolSize(n: number): number {
-  if (!Number.isFinite(n) || n <= 0) return 200;
-  return Math.min(200, Math.max(1, Math.trunc(n)));
-}
-
-function isValidAutoPoolSize(n: number): boolean {
-  return Number.isInteger(n) && n >= 0 && n <= 200;
-}
-
-describe("Stage 1 strategy form property tests (P10)", () => {
-  it("integer-only sanitizer strips decimals, signs, and all non-digits", () => {
+describe("Strategy form real validation property tests", () => {
+  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in BOTH auto and manual modes", () => {
     fc.assert(
-      fc.property(fc.string(), (raw) => {
-        const cleaned = sanitizeIntegerInput(raw);
-        expect(/^[0-9]*$/.test(cleaned)).toBe(true);
-        expect(cleaned.includes(".")).toBe(false);
-        expect(cleaned.includes("-")).toBe(false);
-      }),
-      { numRuns: 300 },
-    );
-  });
-
-  it("valid autoPoolSize values match backend effective_auto_pool_size identically", () => {
-    fc.assert(
-      fc.property(fc.integer({ min: -50, max: 350 }), (n) => {
-        if (isValidAutoPoolSize(n)) {
-          expect(effectiveAutoPoolSize(n)).toBe(n === 0 ? 200 : n);
-        } else {
-          const eff = effectiveAutoPoolSize(n);
-          expect(eff).toBeGreaterThanOrEqual(1);
-          expect(eff).toBeLessThanOrEqual(200);
-        }
-      }),
-      { numRuns: 300 },
+      fc.property(
+        fc.constantFrom<"auto" | "manual">("auto", "manual"),
+        fc.integer({ min: -50, max: 350 }),
+        (mode, poolSize) => {
+          const base = mkForm({
+            mode,
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: mode === "manual" ? "NVDA" : "" },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: mode === "manual" ? "NVDA" : "" },
+          });
+          base.params.autoPoolSize = String(poolSize);
+          const ranked =
+            mode === "manual"
+              ? [{ baseSymbol: "NVDA", symbolA: "NVDA-USD", symbolB: "NVDA-USD.P", spreadBps: 1, maxLeverage: 10 }]
+              : null;
+          const res = validateSpreadForm(base, ranked, null, null);
+          if (poolSize >= 0 && poolSize <= 200) {
+            expect(res.ok).toBe(true);
+          } else {
+            expect(res.ok).toBe(false);
+            if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+          }
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 
