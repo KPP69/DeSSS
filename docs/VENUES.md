@@ -12,12 +12,12 @@
 | `lighter` | Lighter | ✅ | ✅（SL/TP 触发单） | ✅（tx type 20） | ✅ | ❌ | 私有 WS + 统一对账 | 8h（已换算 1h） |
 | `lighter_robinhood` | RH Lighter | ✅ | ✅（SL/TP 触发单） | ✅（tx type 20） | ✅ | ❌ | 私有 WS + 统一对账 | 8h（已换算 1h） |
 | `arcus` | Arcus | ✅ | ✅（`batchPlaceOrders op=4`） | ✅ | ✅ | ❌ | 私有 WS + 统一对账 | 1h |
-| `ondoperps` | Ondo Perps | ✅ | ✅（`POST /v1/perps/stop_order`） | ✅ | ❌（REST 写） | ❌ | 私有 WS + 统一对账 | 按合约元信息 |
+| `ondoperps` | Ondo Perps | ✅ | ✅（市价触发，`POST /v1/perps/stop_order`） | ✅ | ❌（REST 写） | ❌ | 私有 WS + 统一对账 | 1h |
 
 ## 二、统一传输、心跳与账户对账契约
 
 1. **写路径与实时推送**：由 `VenueCapabilities.ws_trading` 决定写路径（Hyperliquid / Entropy / Lighter / RH Lighter / Arcus 走私有 WS，Ondo Perps 走 REST）；6 所全部接入私有 WS 实时推送订单/成交/持仓；主动查单与权威持仓全量同步统一走 REST。
-2. **心跳与保活**：公共与私有 WS 统一 **20s** 心跳（HL/Entropy 发 JSON `{"method":"ping"}`，其余发协议层 `Ping` 并被动回复应用层 ping）；私有 WS **30s** 无帧标降级、**50s** 静默强制断线；公共 WS **45s** 读静默断线；重连退避 `0.5s → 1s → 2s → 4s → 10s`；任意入站帧刷新 `alive_ts`。
+2. **心跳与保活**：公共与私有 WS 统一 **20s** 心跳（HL/Entropy 发 JSON `{"method":"ping"}`，Ondo Perps 发 JSON `{"op":"ping"}`，Lighter/Arcus 发协议层 `Ping` 并被动回复应用层 ping）；私有 WS **30s** 无帧标降级、**50s** 静默强制断线；公共 WS **45s** 读静默断线；重连退避 `0.5s → 1s → 2s → 4s → 10s`；任意入站帧刷新 `alive_ts`。
 3. **统一对账循环（`src-tauri/src/reconcile/mod.rs`）**：私有 WS 健康时 **20s** 全量校对一次；断线时切换 **1s** REST 账户接管（Lighter 遵守 **1.05s** 串行门禁防 429）并每 5 轮同步挂单与未决单；WS 重连（`force = true` 绕过宽限期）与交易唤醒原生合并为宽限期后 1 次权威 REST 同步。
 4. **`NaN` 安全底线**：REST 超时、断连或 5xx 一律视为未知（`NaN`），绝不将持仓覆盖为 0 或将订单判未成交；置 `degraded = true` 阻断开仓与盲目补平，鉴权失败触发通道熔断。
 
@@ -37,7 +37,7 @@
   - 拒绝协议保留账户 `account_index == 0` 与保留 `api_key_index`（`0..=3`、RH `157`）；`funding-rates` 严格过滤 `exchange == "lighter"` 并除以 `8.0` 归一为 1h 费率；`min_base_amount` 按基础币数量校验。
 
 ### 3. Arcus — `src-tauri/src/venues/arcus/`
-- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4`，`goodTilTime` ≥ now+32d，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock` 串行发送。
+- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4`，`goodTilTime` = `now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock` 串行发送。
 - **防坑要点**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；HTTP `200` 返回 `REJECTED`/`ERROR`/`MARGIN_CANCELED` 强制判失败，HTTP `202` 映射 `Submitted`；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；`mark_price` 缓存 60s；连接时预检 `/v1/time`（时钟偏差 >30s 告警）。
 
 ### 4. Ondo Perps — `src-tauri/src/venues/ondoperps/`
@@ -51,6 +51,6 @@
 
 1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`, `catalog.rs`, `stream.rs`, `rest.rs`, `order.rs`, `account_ws.rs`, `sign.rs`），实现 `Venue` 与 `ExchangeAdapter`（写路径走 `net::send_write`，精度与格式化复用 `src-tauri/src/venues/common.rs`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态数组注册 1 行（前端表单与能力判断由 `VenueSchema` 自动驱动）。
-3. 若该所存在特殊限频上限，在 `src-tauri/src/strategy/spread/rate_guard.rs` 补充 60 秒下单预算。
+3. 若该所存在特殊限频上限或公有 WS 路由，直接在 `Venue` trait 覆写 `order_rate_limit_per_min` 与 `mux_endpoint`（禁止在 `rate_guard.rs` 或 `realtime.rs` 硬编码 `exchange_id`）。
 4. 补齐签名向量、盘口/账户解析与下单错误映射单元测试，通过 `cargo clippy --lib -- -D warnings` 与 `cargo test`。
 5. 同步更新 `docs/VENUES.md` 与 `README.md` 交易所总表。

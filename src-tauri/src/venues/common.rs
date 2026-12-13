@@ -513,7 +513,7 @@ pub(crate) fn record_rest_state(
 }
 
 /// Shared `AccountLive` assembly & publication for venues whose connectivity is
-/// `rest_ok || ws_healthy` (Arcus, AsterDEX, Lighter).
+/// `rest_ok || ws_healthy` (Arcus, Lighter, Ondo Perps).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_ws_or_rest_live(
     live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,

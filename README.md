@@ -2,7 +2,7 @@
 
 便携式永续合约 DEX 桌面量化交易终端 — 基于 **Tauri v2**（Rust 后端 + React / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）。
 
-所有行情、账户、持仓与订单均直连真实交易所并由 Rust 后端统一代理，前端不直接发起外部网络请求（CSP `connect-src` 仅允许 `'self'` 与 `ipc:`）。
+所有行情、账户、持仓与订单均直连真实交易所并由 Rust 后端统一代理，前端不直接发起外部网络请求（CSP `connect-src` 仅允许 `'self'`、`ipc:` 与 `http://ipc.localhost`）。
 
 ## 核心页面
 
@@ -45,7 +45,7 @@ DeSSS/
     vault.enc         # 加密后的交易所凭证
     proxy.json        # 自定义本地代理配置（可选）
     logs/
-      app.log         # 运行日志（5 MB 滚动，与底部控制台同源）
+      app.log         # Rust tracing 诊断日志（5 MB 滚动；底部控制台展示 EventBus 运行日志）
       crash.log       # 进程 panic 崩溃日志
     webview/          # WebView2 本地缓存
 ```
@@ -53,7 +53,7 @@ DeSSS/
 ## 本地构建与测试
 
 ```bash
-npm install
+npm ci
 python scripts/gen_icon.py                                                   # 首次本地构建生成图标
 npm run tauri dev                                                            # 启动桌面端开发模式
 
@@ -63,13 +63,13 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-推送分支后，GitHub Actions（`.github/workflows/build.yml`）自动执行 `check-linux`（前端构建/测试 + Rust `check`/`clippy`/`test`）与 `build-windows`（打包便携版 `desss.exe` 产物 `DeSSS-windows-portable`）。
+推送非 `main` 分支或提交 PR 后，GitHub Actions（`.github/workflows/build.yml`）自动执行 `check-linux`（前端构建/测试 + Rust `check`/`clippy`/`test`）与 `build-windows`（打包便携版 `desss.exe` 产物 `DeSSS-windows-portable`）。
 
 ## 文档导航（4 份核心文档 + `CLAUDE.md` 入口）
 
 | 文档 | 职责 |
 | --- | --- |
 | [`README.md`](./README.md) | 用户总览、6 所能力表、策略简介、`./data` 目录与构建命令 |
-| [`AGENTS.md`](./AGENTS.md) | AI Agent 与开发者唯一工程总入口：文档同步契约、模块地图、铁律与扩展清单 |
+| [`AGENTS.md`](./AGENTS.md) | AI Agent 与开发者精简工程入口：构建命令、文档同步契约与 5 条不可机械化红线 |
 | [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 策略唯一真相源：录制、24h 标定、防漂移闸门、深度核算、执行与兜底闭环 |
 | [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 唯一真相源：能力矩阵、统一对账层、各所协议与坑点、接入清单 |

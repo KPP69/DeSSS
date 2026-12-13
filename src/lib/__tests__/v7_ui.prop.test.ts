@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 // @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { join, relative } from "node:path";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { fileURLToPath } from "node:url";
 import { computeCloseFractionQty } from "../../components/trading/CloseConfirm";
 import { matchGlobalShortcut } from "../../App";
 import { attachConsoleDragListeners } from "../../components/ConsoleDrawer";
@@ -437,5 +441,27 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("static_ui_discipline_gate: no native <button>/<input>, toast.success, Unicode icons, or banned terms outside ui/", () => {
+    const srcRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.startsWith("components/ui/") || rel.includes("__tests__/")) continue;
+      const text: string = readFileSync(file, "utf8");
+      expect(text, `native <button> forbidden outside ui/ in ${rel}`).not.toMatch(/<button\b/);
+      expect(text, `native <input> forbidden outside ui/ in ${rel}`).not.toMatch(/<input\b/);
+      expect(text, `toast.success forbidden in ${rel}`).not.toMatch(/toast\.success\b/);
+      expect(text, `Unicode UI icon forbidden in ${rel}`).not.toMatch(/[▾▸▼▲►◄✓✗✕✖]/);
+      expect(text, `banned terminology 选币/换币 in ${rel}`).not.toMatch(/选币|换币/);
+    }
   });
 });

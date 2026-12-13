@@ -1594,7 +1594,27 @@ fn docs_referenced_repo_paths_exist() {
         "strategy/instant",
         "InstantStrategyEditor",
         "lighter-signer",
+        "AsterDEX",
+        "asterdex",
+        "即时套利",
+        "Maker Notify",
+        "换币",
+        "选币",
     ];
+
+    // No orphan stale SVGs may remain in docs/assets/.
+    let assets_dir = docs_dir.join("assets");
+    if let Ok(entries) = fs::read_dir(&assets_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            assert_ne!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("svg"),
+                "unreferenced orphan SVG must not exist in docs/assets/: {}",
+                p.display()
+            );
+        }
+    }
 
     for doc_path in &doc_files {
         let content = fs::read_to_string(doc_path)
@@ -1649,4 +1669,95 @@ fn docs_referenced_repo_paths_exist() {
             }
         }
     }
+}
+
+/// Automated static architecture gates (mechanizing AGENTS.md redlines):
+/// 1) No direct `.send().await` outside `src-tauri/src/net/mod.rs` (enforces `send_write`/`send_read`).
+/// 2) No `.place_order(` or `.cancel_order(` outside `execution/` and `venues/` (single write path).
+/// 3) No hardcoded venue IDs outside `venues/` and `core/util.rs` (capability-driven).
+/// 4) `Cargo.lock` contains no `aws-lc-rs` or `native-tls` (`ring` TLS only).
+#[test]
+fn static_architecture_gates_hold() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    const VENUE_IDS: &[&str] = &[
+        "\"hyperliquid\"",
+        "\"entropy\"",
+        "\"lighter\"",
+        "\"lighter_robinhood\"",
+        "\"arcus\"",
+        "\"ondoperps\"",
+    ];
+
+    for path in &files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.contains("test") || rel.contains("props") {
+            continue;
+        }
+        let raw = fs::read_to_string(path).expect("read rust source");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+
+        if rel != "net/mod.rs" {
+            assert!(
+                !prod.contains(".send().await"),
+                "direct `.send().await` outside net/mod.rs in {rel}"
+            );
+        }
+        if !rel.starts_with("execution/") && !rel.starts_with("venues/") {
+            for line in prod.lines() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains(".place_order(") && !t.contains(".cancel_order("),
+                    "adapter write path bypassed outside execution/ in {rel}: {t}"
+                );
+            }
+        }
+        if !rel.starts_with("venues/") && rel != "core/util.rs" {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for vid in VENUE_IDS {
+                    assert!(
+                        !t.contains(vid),
+                        "hardcoded venue ID {vid} in production {rel}:{}: {t}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+
+    let lock = fs::read_to_string(manifest_dir.join("Cargo.lock")).expect("read Cargo.lock");
+    assert!(!lock.contains("name = \"aws-lc-rs\""), "aws-lc-rs forbidden (use ring)");
+    assert!(!lock.contains("name = \"native-tls\""), "native-tls forbidden (use ring)");
 }

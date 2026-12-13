@@ -54,9 +54,6 @@ pub const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
 /// exchange lists/delists a market.
 const ASSET_META_TTL: Duration = Duration::from_secs(300);
 
-/// One-shot write timeout: an order send that hangs longer than this
-/// is an unknown outcome, not a failure — the caller reconciles.
-
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Last REST snapshot, published as `AccountLive`.
