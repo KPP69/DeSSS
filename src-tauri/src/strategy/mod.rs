@@ -1322,3 +1322,377 @@ mod tests {
         assert!(!persisted.contains("spread_instant"), "cleaned list must be persisted: {persisted}");
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+
+    use super::{
+        check_strategy_account_conflict, load_strategies, reconcile_saved_leg_symbols,
+        residual_position_warn, save_strategy, set_strategy_enabled, strategy_referencing_account,
+        testkit, update_active_symbol, LegRef, SaveStrategyInput, StrategyInstance,
+        MAX_AUTO_RECORDING_SYMBOLS,
+    };
+    use crate::core::precision::is_flat;
+    use crate::core::types::LivePosition;
+    use crate::core::util::now_ms;
+
+    #[derive(Clone, Debug)]
+    enum AutoEditOp {
+        LockAutoSymbol(String),
+        EditSameExWithEmptyLegs,
+        EditSameExWithExplicitLegs(String),
+        EditDiffEx,
+        EditDiffAccount,
+        SwitchManual(String),
+        SwitchAuto,
+    }
+
+    fn op_arb() -> impl Strategy<Value = AutoEditOp> {
+        prop_oneof![
+            prop_oneof![Just("BTC".to_string()), Just("ETH".to_string()), Just("SOL".to_string())]
+                .prop_map(AutoEditOp::LockAutoSymbol),
+            Just(AutoEditOp::EditSameExWithEmptyLegs),
+            prop_oneof![Just("ARB".to_string()), Just("OP".to_string())]
+                .prop_map(AutoEditOp::EditSameExWithExplicitLegs),
+            Just(AutoEditOp::EditDiffEx),
+            Just(AutoEditOp::EditDiffAccount),
+            prop_oneof![Just("BTC".to_string()), Just("ETH".to_string())]
+                .prop_map(AutoEditOp::SwitchManual),
+            Just(AutoEditOp::SwitchAuto),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_inst(
+        id: &str,
+        mode: &str,
+        enabled: bool,
+        active_symbol: Option<&str>,
+        acc_a: &str,
+        sym_a: &str,
+        acc_b: &str,
+        sym_b: &str,
+    ) -> StrategyInstance {
+        StrategyInstance {
+            id: id.to_string(),
+            kind: "spread".to_string(),
+            mode: mode.to_string(),
+            active_symbol: active_symbol.map(|s| s.to_string()),
+            leg_a: LegRef {
+                account_id: acc_a.to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: sym_a.to_string(),
+            },
+            leg_b: LegRef {
+                account_id: acc_b.to_string(),
+                exchange_id: "entropy".to_string(),
+                symbol: sym_b.to_string(),
+            },
+            params: testkit::params(),
+            enabled,
+            record_only: false,
+            created_at: 0,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn p_i4_account_conflict_detection(
+            other_enabled in any::<bool>(),
+            target_enabled in any::<bool>(),
+            other_auto in any::<bool>(),
+            target_auto in any::<bool>(),
+            share_leg_a in any::<bool>(),
+            share_leg_b in any::<bool>(),
+        ) {
+            let other_acc_a = if share_leg_a { "acc-1" } else { "acc-3" };
+            let other_acc_b = if share_leg_b { "acc-2" } else { "acc-4" };
+            let other = mk_inst(
+                "s-other",
+                if other_auto { "auto" } else { "manual" },
+                other_enabled,
+                None,
+                other_acc_a,
+                "ETH",
+                other_acc_b,
+                "io:ETH",
+            );
+            let target = mk_inst(
+                "s-target",
+                if target_auto { "auto" } else { "manual" },
+                target_enabled,
+                None,
+                "acc-1",
+                "BTC",
+                "acc-2",
+                "io:BTC",
+            );
+
+            let res = check_strategy_account_conflict(&[other, target.clone()], &target);
+            prop_assert_eq!(res.is_err(), share_leg_a || share_leg_b);
+        }
+
+        #[test]
+        fn p7_01_auto_edit_preserves_or_clears_active_symbol_consistently(
+            ops in prop::collection::vec(op_arb(), 1..30)
+        ) {
+            let mut inst = mk_inst("s-auto", "auto", true, None, "acc-a", "", "acc-b", "");
+
+            for op in ops {
+                match op {
+                    AutoEditOp::LockAutoSymbol(sym) => {
+                        if inst.mode == "auto" {
+                            inst.active_symbol = Some(sym.clone());
+                            inst.leg_a.symbol = sym.clone();
+                            inst.leg_b.symbol = sym;
+                        }
+                    }
+                    AutoEditOp::EditSameExWithEmptyLegs => {
+                        let mut leg_a = LegRef { symbol: String::new(), ..inst.leg_a.clone() };
+                        let mut leg_b = LegRef { symbol: String::new(), ..inst.leg_b.clone() };
+                        let prev_active = inst.active_symbol.clone();
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "auto", &mut leg_a, &mut leg_b);
+                        if inst.mode == "auto" && prev_active.is_some() {
+                            prop_assert_eq!(next_active.clone(), prev_active);
+                            prop_assert!(!leg_a.symbol.is_empty());
+                            prop_assert!(!leg_b.symbol.is_empty());
+                        }
+                        inst.mode = "auto".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                    AutoEditOp::EditSameExWithExplicitLegs(sym) => {
+                        let mut leg_a = LegRef { symbol: sym.clone(), ..inst.leg_a.clone() };
+                        let mut leg_b = LegRef { symbol: sym, ..inst.leg_b.clone() };
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "auto", &mut leg_a, &mut leg_b);
+                        inst.mode = "auto".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                    AutoEditOp::EditDiffEx => {
+                        let next_ex = if inst.leg_a.exchange_id == "lighter" {
+                            "hyperliquid"
+                        } else {
+                            "lighter"
+                        };
+                        let mut leg_a = LegRef {
+                            exchange_id: next_ex.into(),
+                            symbol: String::new(),
+                            ..inst.leg_a.clone()
+                        };
+                        let mut leg_b = LegRef { symbol: String::new(), ..inst.leg_b.clone() };
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "auto", &mut leg_a, &mut leg_b);
+                        prop_assert!(next_active.is_none());
+                        prop_assert!(leg_a.symbol.is_empty());
+                        prop_assert!(leg_b.symbol.is_empty());
+                        inst.mode = "auto".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                    AutoEditOp::EditDiffAccount => {
+                        let next_acc = if inst.leg_a.account_id == "acc-a-2" {
+                            "acc-a"
+                        } else {
+                            "acc-a-2"
+                        };
+                        let mut leg_a = LegRef {
+                            account_id: next_acc.into(),
+                            symbol: String::new(),
+                            ..inst.leg_a.clone()
+                        };
+                        let mut leg_b = LegRef { symbol: String::new(), ..inst.leg_b.clone() };
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "auto", &mut leg_a, &mut leg_b);
+                        prop_assert!(next_active.is_none());
+                        inst.mode = "auto".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                    AutoEditOp::SwitchManual(sym) => {
+                        let mut leg_a = LegRef { symbol: sym.clone(), ..inst.leg_a.clone() };
+                        let mut leg_b = LegRef { symbol: sym, ..inst.leg_b.clone() };
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "manual", &mut leg_a, &mut leg_b);
+                        prop_assert!(next_active.is_none());
+                        inst.mode = "manual".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                    AutoEditOp::SwitchAuto => {
+                        let mut leg_a = LegRef { symbol: String::new(), ..inst.leg_a.clone() };
+                        let mut leg_b = LegRef { symbol: String::new(), ..inst.leg_b.clone() };
+                        let next_active = reconcile_saved_leg_symbols(Some(&inst), "auto", &mut leg_a, &mut leg_b);
+                        inst.mode = "auto".into();
+                        inst.active_symbol = next_active;
+                        inst.leg_a = leg_a;
+                        inst.leg_b = leg_b;
+                    }
+                }
+
+                if inst.mode == "auto" && inst.active_symbol.is_some() {
+                    prop_assert!(!inst.leg_a.symbol.is_empty());
+                    prop_assert!(!inst.leg_b.symbol.is_empty());
+                }
+                if inst.mode == "manual" {
+                    prop_assert!(inst.active_symbol.is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn p7_10_residual_position_warn_covers_both_kinds_and_hedged_legs(
+            pos_a in -1.0f64..1.0f64,
+            pos_b in -1.0f64..1.0f64,
+        ) {
+            let now = now_ms();
+            let env = testkit::pair_env(now, testkit::input());
+            let sym_a = env.instance.leg_a.symbol.clone();
+            let sym_b = env.instance.leg_b.symbol.clone();
+            let step_a = env.exec.catalog.get_exact("hyperliquid", &sym_a).and_then(|r| r.step_size).unwrap_or(0.0);
+            let step_b = env.exec.catalog.get_exact("entropy", &sym_b).and_then(|r| r.step_size).unwrap_or(0.0);
+
+            let mk_pos = |sym: &str, q: f64| -> Vec<LivePosition> {
+                if q.abs() < 1e-12 {
+                    vec![]
+                } else {
+                    vec![LivePosition {
+                        symbol: sym.to_string(),
+                        side: if q > 0.0 { "long" } else { "short" }.into(),
+                        qty: q.abs(),
+                        entry_price: 90000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 0.0,
+                    }]
+                }
+            };
+            {
+                let map = env.exec.sync.live_map();
+                let mut m = map.write().unwrap();
+                m.insert("acc-a".into(), testkit::live_account("acc-a", "hyperliquid", mk_pos(&sym_a, pos_a), now));
+                m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", mk_pos(&sym_b, pos_b), now));
+            }
+
+            let mut inst = env.instance.clone();
+            inst.kind = "spread".into();
+            let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
+            let expect_warn = !is_flat(pos_a, step_a) || !is_flat(pos_b, step_b);
+            prop_assert_eq!(warn.is_some(), expect_warn);
+        }
+
+        #[test]
+        fn p7_11_delete_account_blocked_while_referenced_by_any_strategy(
+            enabled in prop::bool::ANY,
+            is_auto in prop::bool::ANY,
+            query_idx in 0usize..4usize,
+        ) {
+            let (db, _dir) = testkit::temp_db();
+            let mut s = testkit::pair_env(now_ms(), testkit::input()).instance;
+            s.id = "s-ref-1".into();
+            s.enabled = enabled;
+            s.mode = if is_auto { "auto" } else { "manual" }.into();
+            s.leg_a.account_id = "acc-0".into();
+            s.leg_b.account_id = "acc-1".into();
+            let blob = serde_json::to_string(&vec![s]).unwrap();
+            db.set_setting("strategies", &blob).unwrap();
+
+            let target = format!("acc-{query_idx}");
+            let blocked = strategy_referencing_account(&db, &target).is_some();
+            prop_assert_eq!(blocked, query_idx == 0 || query_idx == 1);
+        }
+    }
+
+    #[test]
+    fn p7_02_concurrent_strategy_writes_no_lost_update() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let db = Arc::clone(&env.db);
+
+        let mut seed = Vec::new();
+        for i in 0..6 {
+            seed.push(StrategyInstance {
+                id: format!("strat-{i}"),
+                kind: "spread".into(),
+                mode: "auto".into(),
+                active_symbol: None,
+                leg_a: LegRef {
+                    exchange_id: "hyperliquid".into(),
+                    account_id: format!("acc-a-{i}"),
+                    symbol: String::new(),
+                },
+                leg_b: LegRef {
+                    exchange_id: "entropy".into(),
+                    account_id: format!("acc-b-{i}"),
+                    symbol: String::new(),
+                },
+                params: testkit::input().params,
+                enabled: false,
+                record_only: false,
+                created_at: 1000 + i as i64,
+            });
+        }
+        db.set_setting("strategies", &serde_json::to_string(&seed).unwrap())
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let db_c = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                let id = format!("strat-{i}");
+                let sym = format!("SYM{i}");
+                for _ in 0..5 {
+                    update_active_symbol(
+                        &db_c,
+                        &id,
+                        Some(sym.clone()),
+                        Some(sym.clone()),
+                        Some(sym.clone()),
+                    )
+                    .unwrap();
+                    set_strategy_enabled(&db_c, &id, true).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_list = load_strategies(&db).unwrap();
+        assert_eq!(final_list.len(), 6);
+        for i in 0..6 {
+            let id = format!("strat-{i}");
+            let sym = format!("SYM{i}");
+            let s = final_list.iter().find(|x| x.id == id).unwrap();
+            assert!(s.enabled, "strategy {id} lost its enabled=true write");
+            assert_eq!(s.active_symbol.as_deref(), Some(sym.as_str()));
+            assert_eq!(s.leg_a.symbol, sym);
+            assert_eq!(s.leg_b.symbol, sym);
+        }
+    }
+
+    #[test]
+    fn p7_06_backend_boundary_validations_reject_invalid_configs() {
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+
+        let mut bad_manual: SaveStrategyInput = testkit::input();
+        bad_manual.id = None;
+        bad_manual.mode = "manual".into();
+        bad_manual.leg_a.symbol = "  ".into();
+        let err = save_strategy(&env.db, &env.exec.sync, bad_manual).unwrap_err();
+        assert!(err.contains("手动模式"), "unexpected error: {err}");
+
+        let mut bad_pool: SaveStrategyInput = testkit::input();
+        bad_pool.id = None;
+        bad_pool.params.auto_pool_size = MAX_AUTO_RECORDING_SYMBOLS + 1;
+        let err = save_strategy(&env.db, &env.exec.sync, bad_pool).unwrap_err();
+        assert!(err.contains("标的池上限"), "unexpected error: {err}");
+    }
+}

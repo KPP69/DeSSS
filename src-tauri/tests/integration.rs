@@ -1,0 +1,691 @@
+//! Cross-module public-API integration & property-based invariants:
+//! SQLite WAL / Vault / Logging / OrderStore / SyncManager / EventBus / Reconcile / IPC DTOs.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use proptest::prelude::*;
+use ring::digest::{digest, SHA256};
+
+use desss_lib::bus::{AppEvent, EventBus};
+use desss_lib::core::types::{
+    AccountLive, LivePosition, OrderBook, OrderInfo, OrderStatus, PlaceOrderInput, PriceLevel,
+    TradeInfo,
+};
+use desss_lib::data_engine::DataEngine;
+use desss_lib::market::catalog::CommonSymbolRank;
+use desss_lib::market::sync::SyncManager;
+use desss_lib::portable::PortablePaths;
+use desss_lib::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
+use desss_lib::store::orders::OrderStore;
+use desss_lib::vault::VaultStore;
+
+fn temp_paths(tag: &str) -> PortablePaths {
+    let root = std::env::temp_dir().join(format!(
+        "desss-int-{}-{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    PortablePaths {
+        db_path: data_dir.join("desss.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root,
+        data_dir,
+    }
+}
+
+fn sample_order(
+    account_id: &str,
+    cloid: &str,
+    oid: &str,
+    status: OrderStatus,
+    updated_at: i64,
+) -> OrderInfo {
+    OrderInfo {
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: account_id.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status,
+        price: Some(90_000.0),
+        quantity: 0.1,
+        filled_quantity: 0.0,
+        remaining_quantity: 0.1,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        error: None,
+        origin: "manual".to_string(),
+        created_at: updated_at,
+        updated_at,
+    }
+}
+
+fn assert_no_snake_case_keys(v: &serde_json::Value) -> Result<(), TestCaseError> {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map {
+                prop_assert!(
+                    !k.contains('_'),
+                    "IPC JSON key must be camelCase (no '_'), got `{k}`"
+                );
+                assert_no_snake_case_keys(val)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                assert_no_snake_case_keys(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn arb_order_status() -> impl Strategy<Value = OrderStatus> {
+    prop_oneof![
+        Just(OrderStatus::Pending),
+        Just(OrderStatus::Submitted),
+        Just(OrderStatus::Open),
+        Just(OrderStatus::PartiallyFilled),
+        Just(OrderStatus::Filled),
+        Just(OrderStatus::Canceled),
+        Just(OrderStatus::Rejected),
+        Just(OrderStatus::Expired),
+        Just(OrderStatus::Failed),
+        Just(OrderStatus::Unresolved),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Storage, Vault & Logging invariants
+// ---------------------------------------------------------------------------
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn p20_vault_corruption_never_overwrites_file(
+        tag in "[a-z0-9]{4,10}",
+        flip_idx in 0usize..256,
+        xor_mask in 1u8..=255
+    ) {
+        let paths = temp_paths(&format!("vault-{tag}"));
+        {
+            let store = VaultStore::open(&paths).expect("open");
+            store
+                .set(
+                    "acc-1",
+                    serde_json::json!({"wallet_address": "0x123", "secret": "0xabc"}),
+                )
+                .expect("set");
+        }
+        let mut raw = std::fs::read(&paths.vault_enc_path).expect("read enc");
+        let idx = flip_idx % raw.len();
+        raw[idx] ^= xor_mask;
+        std::fs::write(&paths.vault_enc_path, &raw).expect("write corrupt");
+        let hash_before = digest(&SHA256, &raw);
+
+        prop_assert!(VaultStore::open(&paths).is_err());
+
+        let raw_after = std::fs::read(&paths.vault_enc_path).expect("read after");
+        let hash_after = digest(&SHA256, &raw_after);
+        prop_assert_eq!(hash_before.as_ref(), hash_after.as_ref());
+
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OrderStore, Fill Dedup, VWAP, SyncManager & Reconcile invariants
+// ---------------------------------------------------------------------------
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn p12_order_store_terminal_cap_and_immutability(extra in 1usize..40) {
+        let store = OrderStore::new();
+        let total = 500 + extra;
+        for i in 0..total {
+            let cloid = format!("c-{i}");
+            let oid = format!("oid-{i}");
+            store.record_fills(
+                &cloid,
+                vec![TradeInfo {
+                    trade_id: format!("tr-{i}"),
+                    exchange_id: "hyperliquid".into(),
+                    order_id: oid.clone(),
+                    client_order_id: cloid.clone(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    price: 90_000.0,
+                    quantity: 0.1,
+                    fee: Some(0.0),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: 1000 + i as i64,
+                }],
+            );
+            store.insert(sample_order("acc-1", &cloid, &oid, OrderStatus::Filled, 1000 + i as i64));
+        }
+        prop_assert!(store.list().len() <= 500);
+        prop_assert!(store.list_fills().len() <= 500);
+        let newest = format!("c-{}", total - 1);
+        let newest_oid = format!("oid-{}", total - 1);
+        store.insert(sample_order("acc-1", &newest, &newest_oid, OrderStatus::Open, 999_999));
+        prop_assert_eq!(store.get(&newest).unwrap().status, OrderStatus::Filled);
+    }
+
+    #[test]
+    fn p13_fill_dedup_and_cum_fill_monotonic(
+        events in prop::collection::vec(
+            (0usize..4, 0u32..5, 0.0f64..10.0, any::<bool>()),
+            1..50
+        )
+    ) {
+        let store = OrderStore::new();
+        let mut seen_ids: HashSet<(String, String)> = HashSet::new();
+        let mut max_cum: HashMap<String, f64> = HashMap::new();
+        let mut sum_delta: HashMap<String, f64> = HashMap::new();
+
+        for (ord_idx, tid_idx, cum_qty, do_snapshot) in events {
+            if do_snapshot {
+                store.note_snapshot("acc-1", Instant::now());
+                for (oid, &m) in &max_cum {
+                    let s = sum_delta.get(oid).copied().unwrap_or(0.0);
+                    prop_assert!((s - m).abs() < 1e-9, "sum={s} vs max={m}");
+                }
+                seen_ids.clear();
+                continue;
+            }
+            let oid = format!("oid-{ord_idx}");
+            let tid = format!("tid-{tid_idx}");
+            let expected_new = seen_ids.insert((oid.clone(), tid.clone()));
+            prop_assert_eq!(store.note_applied_fill_id("acc-1", &oid, &tid), expected_new);
+
+            let delta = store.note_applied_cum_fill("acc-1", &oid, cum_qty);
+            prop_assert!(delta >= 0.0);
+            *sum_delta.entry(oid.clone()).or_insert(0.0) += delta;
+            let entry = max_cum.entry(oid).or_insert(0.0);
+            if cum_qty > *entry {
+                *entry = cum_qty;
+            }
+        }
+        for (oid, &m) in &max_cum {
+            let s = sum_delta.get(oid).copied().unwrap_or(0.0);
+            prop_assert!((s - m).abs() < 1e-9, "final sum={s} vs max={m}");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn p19_ipc_dtos_camel_case_roundtrip(
+        qty in 0.001f64..1000.0,
+        price in 1.0f64..200_000.0,
+        ts in 1_600_000_000_000i64..1_900_000_000_000i64,
+        reduce_only in any::<bool>()
+    ) {
+        let input = PlaceOrderInput {
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: qty,
+            price,
+            reduce_only: Some(reduce_only),
+            trigger_px: None,
+            tpsl: None,
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+        };
+        let v = serde_json::to_value(&input).unwrap();
+        assert_no_snake_case_keys(&v)?;
+        let decoded: PlaceOrderInput = serde_json::from_value(v).unwrap();
+        prop_assert_eq!(decoded.account_id, input.account_id);
+
+        let ord = sample_order("acc-1", "cloid-p19", "oid-p19", OrderStatus::Open, ts);
+        let ov = serde_json::to_value(&ord).unwrap();
+        assert_no_snake_case_keys(&ov)?;
+        let _: OrderInfo = serde_json::from_value(ov).unwrap();
+
+        let book = OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(price, qty)],
+            asks: vec![PriceLevel(price + 1.0, qty)],
+            ts,
+        };
+        let bv = serde_json::to_value(&book).unwrap();
+        assert_no_snake_case_keys(&bv)?;
+        let _: OrderBook = serde_json::from_value(bv).unwrap();
+
+        let live = AccountLive {
+            account_id: "acc-1".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: Some("0xabc".into()),
+            status: "connected".into(),
+            latency_ms: Some(42),
+            equity_usd: 10_000.0,
+            available_usd: Some(8_000.0),
+            pnl_usd: Some(12.5),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty,
+                entry_price: price,
+                mark_price: price,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts,
+        };
+        let lv = serde_json::to_value(&live).unwrap();
+        assert_no_snake_case_keys(&lv)?;
+        let _: AccountLive = serde_json::from_value(lv).unwrap();
+
+        let rank = CommonSymbolRank {
+            base_symbol: "BTC".into(),
+            symbol_a: "BTC".into(),
+            symbol_b: "BTCUSDT".into(),
+            spread_bps: 12.5,
+            max_leverage_a: Some(40),
+            max_leverage_b: Some(20),
+            max_leverage: Some(20),
+            price_a: Some(price),
+            price_b: Some(price),
+            volume_24h_usd: 1_000_000.0,
+        };
+        let rv = serde_json::to_value(&rank).unwrap();
+        assert_no_snake_case_keys(&rv)?;
+        let _: CommonSymbolRank = serde_json::from_value(rv).unwrap();
+    }
+
+    #[test]
+    fn p21_order_status_transition_full_matrix(
+        from in arb_order_status(),
+        to in arb_order_status(),
+    ) {
+        let mut info = sample_order("acc-1", "0x01", "oid-1", from, 1000);
+        info.order_type = "ioc".to_string();
+        info.quantity = 1.0;
+        info.remaining_quantity = 1.0;
+        let res = info.transition(to, 2000);
+        if from == to {
+            prop_assert!(res.is_ok());
+        } else if from.is_terminal() {
+            prop_assert!(res.is_err(), "terminal {from:?} must reject transition to {to:?}");
+            prop_assert_eq!(info.status, from);
+        } else if from == OrderStatus::Submitted && to == OrderStatus::Expired {
+            prop_assert!(res.is_ok(), "C1: Submitted -> Expired must be allowed");
+            prop_assert_eq!(info.status, OrderStatus::Expired);
+        } else if to == OrderStatus::Unresolved {
+            prop_assert!(res.is_ok());
+            prop_assert_eq!(info.status, OrderStatus::Unresolved);
+        }
+    }
+
+    #[test]
+    fn p22_sync_apply_fill_rejects_empty_or_invalid_side(
+        qty in 0.01f64..100.0,
+        price in 1.0f64..100_000.0,
+        bad_side in prop_oneof![
+            Just("".to_string()),
+            Just("BUY".to_string()),
+            Just("unknown".to_string()),
+            "[a-z]{5,10}",
+        ],
+    ) {
+        prop_assume!(bad_side != "buy" && bad_side != "sell");
+        let sync = SyncManager::new();
+        sync.live_map().write().unwrap().insert(
+            "acc-1".to_string(),
+            AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10_000.0,
+                available_usd: Some(10_000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: vec![],
+                error: None,
+                source: "ws".to_string(),
+                degraded: false,
+                ts: 1000,
+            },
+        );
+        prop_assert!(sync.apply_fill("acc-1", "BTC", &bad_side, qty, price).is_none());
+        prop_assert!(sync.get_live("acc-1").unwrap().positions.is_empty());
+
+        let after_buy = sync.apply_fill("acc-1", "BTC", "buy", qty, price).unwrap();
+        prop_assert_eq!(after_buy.positions.len(), 1);
+        prop_assert_eq!(after_buy.positions[0].side.as_str(), "long");
+        prop_assert!((after_buy.positions[0].qty - qty).abs() < 1e-9);
+    }
+
+    #[test]
+    fn p_n13_note_applied_fill_preserves_second_equal_partial_fill(
+        oid in 1u64..1_000_000,
+        sz in 0.001f64..100.0,
+        t1 in 1_000i64..1_000_000,
+        dt in 1i64..10_000,
+    ) {
+        let store = OrderStore::new();
+        prop_assert!(store.note_applied_fill("acc-1", oid, sz, 0));
+        prop_assert!(!store.note_applied_fill("acc-1", oid, sz, t1));
+        prop_assert!(store.note_applied_fill("acc-1", oid, sz, t1 + dt));
+        prop_assert!(!store.note_applied_fill("acc-1", oid, sz, t1 + dt));
+    }
+
+    #[test]
+    fn p_n26_reconcile_monotonic_grace_window(elapsed_ms in 0u64..12_000) {
+        let rec = ReconcileState::new();
+        let t0 = Instant::now();
+        rec.note_fill_at("acc", t0);
+        let t1 = t0 + Duration::from_millis(elapsed_ms);
+        prop_assert_eq!(rec.in_grace_at("acc", t1), (elapsed_ms as i64) < RECONCILE_GRACE_MS);
+    }
+
+    #[test]
+    fn prop_fill_dedup_and_snapshot_monotonicity(
+        fills in prop::collection::vec(0.01f64..100.0, 1..15),
+        snap_offset_ms in 0u64..500,
+        fill_offset_ms in 0u64..500,
+    ) {
+        let store = OrderStore::new();
+        let mut total_delta = 0.0;
+        let mut max_seen = 0.0f64;
+        for f in &fills {
+            let d = store.note_applied_cum_fill("acc-1", "ord-1", *f);
+            prop_assert!(d >= 0.0);
+            total_delta += d;
+            if *f > max_seen {
+                max_seen = *f;
+            }
+        }
+        prop_assert!((total_delta - max_seen).abs() < 1e-9);
+
+        let base = Instant::now();
+        let snap_at = base + Duration::from_millis(snap_offset_ms);
+        let sent_at = base + Duration::from_millis(fill_offset_ms);
+        store.note_snapshot("acc-1", snap_at);
+        let is_fresh = store.fill_fresh("acc-1", sent_at);
+        prop_assert_eq!(is_fresh, sent_at > snap_at);
+    }
+
+    #[test]
+    fn prop_arcus_vwap_ignores_local_synthetic_fills(
+        real_fills in proptest::collection::vec((0.01f64..100.0, 1.0f64..50_000.0), 1..8),
+        bogus_limit_px in 60_000.0f64..90_000.0,
+    ) {
+        let store = OrderStore::new();
+        let cloid = "arcus-cloid-1";
+        let mut ord = sample_order("acc-arcus", cloid, "ord-arcus-1", OrderStatus::Filled, 1000);
+        ord.exchange_id = "arcus".to_string();
+        ord.symbol = "BTC-USD".to_string();
+        ord.order_type = "ioc".to_string();
+        ord.quantity = 1000.0;
+        ord.price = Some(bogus_limit_px);
+        ord.filled_quantity = real_fills.iter().map(|(q, _)| *q).sum();
+        ord.remaining_quantity = 0.0;
+        ord.origin = "strategy:s1".to_string();
+        store.insert(ord);
+
+        store.append_fills(
+            cloid,
+            vec![TradeInfo {
+                trade_id: "local:0".to_string(),
+                exchange_id: "arcus".to_string(),
+                order_id: "ord-arcus-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-arcus".to_string(),
+                symbol: "BTC-USD".to_string(),
+                side: "buy".to_string(),
+                price: bogus_limit_px,
+                quantity: 10.0,
+                fee: Some(0.0),
+                fee_currency: None,
+                timestamp: 1000,
+            }],
+        );
+        let trades: Vec<TradeInfo> = real_fills
+            .iter()
+            .enumerate()
+            .map(|(i, &(q, px))| TradeInfo {
+                trade_id: format!("fill-{i}"),
+                exchange_id: "arcus".to_string(),
+                order_id: "ord-arcus-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-arcus".to_string(),
+                symbol: "BTC-USD".to_string(),
+                side: "buy".to_string(),
+                price: px,
+                quantity: q,
+                fee: Some(0.0),
+                fee_currency: None,
+                timestamp: 1001 + i as i64,
+            })
+            .collect();
+        store.append_fills(cloid, trades);
+        let expected_num: f64 = real_fills.iter().map(|(q, px)| q * px).sum();
+        let expected_den: f64 = real_fills.iter().map(|(q, _)| *q).sum();
+        let expected_vwap = expected_num / expected_den;
+        let got = store
+            .get(cloid)
+            .and_then(|o| o.average_fill_price)
+            .expect("real fills must backfill average_fill_price");
+        prop_assert!(
+            (got - expected_vwap).abs() <= expected_vwap * 1e-9 + 1e-9,
+            "VWAP mismatch: got={got}, expected={expected_vwap}"
+        );
+    }
+
+    #[test]
+    fn p7_03_order_store_oid_isolated_by_account(
+        oid_num in 1u64..100_000_000u64,
+        acc_suffix_a in 1u32..50u32,
+        acc_suffix_b in 51u32..100u32,
+    ) {
+        let store = OrderStore::new();
+        let oid = oid_num.to_string();
+        let acc_a = format!("acc-{acc_suffix_a}");
+        let acc_b = format!("acc-{acc_suffix_b}");
+        let cloid_a = format!("cloid-a-{oid_num}");
+        let cloid_b = format!("cloid-b-{oid_num}");
+
+        store.insert(sample_order(&acc_a, &cloid_a, &oid, OrderStatus::Open, 1_700_000_000_000));
+        store.insert(sample_order(&acc_b, &cloid_b, &oid, OrderStatus::Open, 1_700_000_000_000));
+
+        let found_a = store.get_by_account_oid(&acc_a, &oid);
+        let found_b = store.get_by_account_oid(&acc_b, &oid);
+        let found_c = store.get_by_account_oid("acc-other", &oid);
+
+        prop_assert_eq!(found_a.map(|o| o.client_order_id), Some(cloid_a));
+        prop_assert_eq!(found_b.map(|o| o.client_order_id), Some(cloid_b));
+        prop_assert!(found_c.is_none());
+    }
+}
+
+#[test]
+fn p_phase2_leverage_cache_and_dual_bus_isolation() {
+    let sync = SyncManager::new();
+    assert_eq!(sync.cached_leverage("acc-1", "BTC"), None);
+    sync.set_cached_leverage("acc-1", "BTC", 10);
+    assert_eq!(sync.cached_leverage("acc-1", "BTC"), Some(10));
+    sync.invalidate_leverage_account("acc-1");
+    assert_eq!(sync.cached_leverage("acc-1", "BTC"), None);
+
+    let bus = EventBus::new(16);
+    let mut ctrl_rx = bus.subscribe();
+    bus.log("info", "test", "critical-control-event".to_string());
+    for i in 0..100 {
+        bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            bids: vec![PriceLevel(90000.0 + i as f64, 1.0)],
+            asks: vec![PriceLevel(90001.0 + i as f64, 1.0)],
+            ts: i as i64,
+        }));
+    }
+    let ev = ctrl_rx.try_recv().expect("control event must never be lagged by book floods");
+    assert!(matches!(ev, AppEvent::Log(_)));
+    let latest = bus.get_book("hyperliquid", "BTC").expect("zero-alloc book lookup");
+    assert_eq!(latest.ts, 99);
+}
+
+#[test]
+fn p_i5_trade_fills_persistence_and_local_replacement() {
+    let paths = temp_paths(&format!("i5-{}", uuid::Uuid::new_v4()));
+    let cloid = "cloid-i5-test";
+    let synth = TradeInfo {
+        trade_id: format!("local:{cloid}"),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-1".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acc-a".to_string(),
+        symbol: "ETH".to_string(),
+        side: "buy".to_string(),
+        price: 3000.0,
+        quantity: 1.5,
+        fee: Some(0.0),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1000,
+    };
+    let real = TradeInfo {
+        trade_id: "ws-fill-999".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-1".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acc-a".to_string(),
+        symbol: "ETH".to_string(),
+        side: "buy".to_string(),
+        price: 3001.25,
+        quantity: 1.5,
+        fee: Some(0.45),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1005,
+    };
+
+    {
+        let db = Arc::new(DataEngine::open(paths.clone()).unwrap());
+        let store = OrderStore::with_runtime(db.clone(), EventBus::new(64));
+        store.record_synthetic_fill(cloid, synth);
+        assert_eq!(store.list_fills().len(), 1);
+        assert!(store.list_fills()[0].trade_id.starts_with("local:"));
+
+        store.record_fills(cloid, vec![real]);
+        let after = store.list_fills();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].trade_id, "ws-fill-999");
+        db.flush_order_history();
+        drop(store);
+        drop(db);
+    }
+
+    let db2 = Arc::new(DataEngine::open(paths.clone()).unwrap());
+    let store2 = OrderStore::with_runtime(db2, EventBus::new(64));
+    let hydrated = store2.list_fills();
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].trade_id, "ws-fill-999");
+    assert!((hydrated[0].price - 3001.25).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn p7_15_exhaustive_invariants_order_status_and_notifiers() {
+    let all_statuses = [
+        OrderStatus::Pending,
+        OrderStatus::Submitted,
+        OrderStatus::Open,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Rejected,
+        OrderStatus::Expired,
+        OrderStatus::Failed,
+        OrderStatus::Unresolved,
+    ];
+    for &from in &all_statuses {
+        for &to in &all_statuses {
+            let mut o = sample_order("acc-a", "c1", "1", from, 0);
+            o.price = Some(100.0);
+            o.quantity = 1.0;
+            o.remaining_quantity = 1.0;
+            let res = o.transition(to, 1000);
+            if from.is_terminal() && to != from {
+                assert!(res.is_err(), "terminal state {from:?} must never transition to {to:?}");
+                assert_eq!(o.status, from);
+            }
+            if from == OrderStatus::Unresolved
+                && matches!(to, OrderStatus::Pending | OrderStatus::Submitted)
+            {
+                assert!(res.is_err(), "Unresolved must never regress to {to:?}");
+            }
+        }
+    }
+
+    let store = OrderStore::new();
+    let mut term = sample_order("acc-a", "cloid-term", "oid-term", OrderStatus::Filled, 0);
+    term.order_type = "ioc".into();
+    term.price = Some(100.0);
+    term.quantity = 1.0;
+    term.filled_quantity = 1.0;
+    term.remaining_quantity = 0.0;
+    term.average_fill_price = Some(100.0);
+    store.insert(term);
+    let n1 = store.notifier_for("cloid-term");
+    let n2 = store.notifier_for("cloid-term");
+    assert!(!Arc::ptr_eq(&n1, &n2), "terminal order must not retain notifier in map");
+
+    let bus = EventBus::new(16);
+    let book = OrderBook {
+        adapter_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        bids: vec![PriceLevel(100.0, 1.0)],
+        asks: vec![PriceLevel(101.0, 1.0)],
+        ts: 1000,
+    };
+    bus.publish(AppEvent::Book(book));
+    let active_handle = bus.book_notify("hyperliquid", "BTC");
+    bus.remove_book("hyperliquid", "BTC");
+    let still_same = bus.book_notify("hyperliquid", "BTC");
+    assert!(Arc::ptr_eq(&active_handle, &still_same));
+    drop(still_same);
+    drop(active_handle);
+    let weak_btc = {
+        let h = bus.book_notify("hyperliquid", "BTC");
+        Arc::downgrade(&h)
+    };
+    bus.remove_book("hyperliquid", "BTC");
+    assert!(
+        weak_btc.upgrade().is_none(),
+        "idle book_notifier must be dropped on remove_book"
+    );
+
+    let held_eth = bus.book_notify("hyperliquid", "ETH");
+    let weak_sol = {
+        let h = bus.book_notify("hyperliquid", "SOL");
+        Arc::downgrade(&h)
+    };
+    bus.clear_exchange_books("hyperliquid");
+    assert!(Arc::ptr_eq(&held_eth, &bus.book_notify("hyperliquid", "ETH")));
+    assert!(
+        weak_sol.upgrade().is_none(),
+        "idle book_notifier must be dropped on clear_exchange_books"
+    );
+}

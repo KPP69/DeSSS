@@ -2301,3 +2301,64 @@ mod tests {
         assert_eq!(mkt.price, Some(58200.0)); // 60000 * 0.97
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{aggressive_flatten_price, order_is_settled};
+    use crate::core::types::{OrderBook, OrderStatus, PriceLevel};
+
+    proptest! {
+        #[test]
+        fn prop_order_settle_predicate_distinguishes_resting_and_ioc(
+            status in prop_oneof![
+                Just(OrderStatus::Pending),
+                Just(OrderStatus::Submitted),
+                Just(OrderStatus::Open),
+                Just(OrderStatus::PartiallyFilled),
+                Just(OrderStatus::Filled),
+                Just(OrderStatus::Canceled),
+                Just(OrderStatus::Rejected),
+                Just(OrderStatus::Expired),
+                Just(OrderStatus::Failed),
+                Just(OrderStatus::Unresolved),
+            ],
+            is_resting in any::<bool>(),
+        ) {
+            let settled = order_is_settled(&status, is_resting);
+            if status.is_terminal() {
+                prop_assert!(settled);
+            } else if status == OrderStatus::Open {
+                prop_assert_eq!(settled, is_resting);
+            } else {
+                prop_assert!(!settled);
+            }
+        }
+
+        #[test]
+        fn prop_aggressive_flatten_price_crosses_book_monotonically(
+            bid in 10.0f64..100_000.0,
+            spread in 0.01f64..50.0,
+            slip1 in 0.0f64..75.0,
+            slip2 in 75.0f64..150.0,
+        ) {
+            let ask = bid + spread;
+            let book = OrderBook {
+                adapter_id: "test".to_string(),
+                symbol: "BTC".to_string(),
+                bids: vec![PriceLevel(bid, 10.0)],
+                asks: vec![PriceLevel(ask, 10.0)],
+                ts: 1000,
+            };
+            let buy1 = aggressive_flatten_price(Some(&book), "buy", ask, slip1);
+            let buy2 = aggressive_flatten_price(Some(&book), "buy", ask, slip2);
+            prop_assert!(buy1 >= ask && buy2 >= buy1);
+
+            let sell1 = aggressive_flatten_price(Some(&book), "sell", bid, slip1);
+            let sell2 = aggressive_flatten_price(Some(&book), "sell", bid, slip2);
+            prop_assert!(sell1 <= bid && sell2 <= sell1);
+        }
+    }
+}

@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { readdirSync, readFileSync } from "node:fs";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { join, relative } from "node:path";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { fileURLToPath } from "node:url";
+import { originLabel } from "../hooks/useTradingData";
+import { KIND_LABEL, REASON_LABEL } from "../components/trading/StrategyRecordsSection";
+
+describe("Frontend repo-wide static & design gates", () => {
+  it("prop_ui_enum_labels_total_chinese: all known origins, strategy kinds, and close reasons map to Chinese", () => {
+    const hasCjk = (s: string) => /[一-鿿]/.test(s);
+    const knownReasons = [
+      "signal_close",
+      "reversion",
+      "mean_reversion",
+      "mean_revert",
+      "orphan_flatten",
+      "manual",
+      "manual_strategy_close",
+    ];
+    const knownKinds = ["spread"];
+    fc.assert(
+      fc.property(
+        fc.constantFrom("manual", "external", "strategy:abcdef123456"),
+        fc.constantFrom(...knownReasons),
+        fc.constantFrom(...knownKinds),
+        (origin, reason, kind) => {
+          expect(hasCjk(originLabel(origin))).toBe(true);
+          expect(hasCjk(REASON_LABEL[reason] ?? "")).toBe(true);
+          expect(hasCjk(KIND_LABEL[kind] ?? "")).toBe(true);
+        },
+      ),
+      { numRuns: 100 },
+    );
+
+    const themeSwitcherSrc: string = readFileSync(
+      new URL("../components/ThemeSwitcher.tsx", import.meta.url),
+      "utf-8",
+    );
+    const accountStoreSrc: string = readFileSync(
+      new URL("../store/useAccountStore.ts", import.meta.url),
+      "utf-8",
+    );
+    expect(themeSwitcherSrc).not.toContain("Obsidian Graphite");
+    expect(themeSwitcherSrc).not.toContain("Refined Xuan Paper");
+    expect(accountStoreSrc).not.toContain('source: "DeSSS"');
+  });
+
+  it("prop_theme_tokens_contrast_bounds: both themes pass WCAG AA (>=4.5:1) and dark text-1 stays anti-glare [9.0, 13.0]", () => {
+    const css: string = readFileSync(new URL("../styles/tokens.css", import.meta.url), "utf-8");
+    const parseBlock = (selector: string): Record<string, [number, number, number]> => {
+      const idx = css.indexOf(selector);
+      expect(idx).toBeGreaterThan(-1);
+      const start = css.indexOf("{", idx);
+      const end = css.indexOf("}", start);
+      const body = css.slice(start + 1, end);
+      const map: Record<string, [number, number, number]> = {};
+      for (const m of body.matchAll(/(--ds-[a-z0-9-]+)\s*:\s*(\d+)\s+(\d+)\s+(\d+)\s*;/g)) {
+        map[m[1]] = [Number(m[2]), Number(m[3]), Number(m[4])];
+      }
+      return map;
+    };
+    const relLum = ([r, g, b]: [number, number, number]) => {
+      const toLin = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+    };
+    const contrast = (a: [number, number, number], b: [number, number, number]) => {
+      const l1 = Math.max(relLum(a), relLum(b));
+      const l2 = Math.min(relLum(a), relLum(b));
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+
+    const dark = parseBlock(':root[data-theme="dark"]');
+    const warm = parseBlock(':root[data-theme="warm"]');
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom("dark", "warm"),
+        fc.constantFrom("--ds-text-1", "--ds-text-2", "--ds-text-3"),
+        fc.constantFrom("--ds-bg", "--ds-panel", "--ds-panel-2"),
+        (themeName, textKey, surfaceKey) => {
+          const palette = themeName === "dark" ? dark : warm;
+          const ratio = contrast(palette[textKey], palette[surfaceKey]);
+          expect(ratio).toBeGreaterThanOrEqual(4.5);
+          if (
+            themeName === "dark" &&
+            textKey === "--ds-text-1" &&
+            (surfaceKey === "--ds-panel" || surfaceKey === "--ds-panel-2")
+          ) {
+            expect(ratio).toBeGreaterThanOrEqual(9.0);
+            expect(ratio).toBeLessThanOrEqual(13.0);
+          }
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
+
+  it("static_ui_discipline_gate: no native <button>/<input>, toast.success, Unicode icons, or banned terms outside ui/", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.startsWith("components/ui/") || rel.includes("__tests__/")) continue;
+      const text: string = readFileSync(file, "utf8");
+      expect(text, `native <button> forbidden outside ui/ in ${rel}`).not.toMatch(/<button\b/);
+      expect(text, `native <input> forbidden outside ui/ in ${rel}`).not.toMatch(/<input\b/);
+      expect(text, `toast.success forbidden in ${rel}`).not.toMatch(/toast\.success\b/);
+      expect(text, `Unicode UI icon forbidden in ${rel}`).not.toMatch(/[▾▸▼▲►◄✓✗✕✖]/);
+      expect(text, `banned terminology 选币/换币 in ${rel}`).not.toMatch(/选币|换币/);
+    }
+  });
+});

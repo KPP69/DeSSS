@@ -630,3 +630,62 @@ mod tests {
         assert_eq!(format_delay(Duration::from_secs(10)), "10s");
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use futures_util::Sink;
+
+    use super::{remaining_budget, ws_close_with_timeout, ws_send_with_timeout};
+
+    #[tokio::test]
+    async fn p7_07_ws_send_and_close_timeout_never_hang() {
+        struct HangingSink;
+        impl Sink<String> for HangingSink {
+            type Error = &'static str;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _item: String) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+        }
+
+        let mut sink = HangingSink;
+        let t0 = Instant::now();
+        let err = ws_send_with_timeout(&mut sink, "ping".to_string(), Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert!(err.contains("超时"), "unexpected error: {err}");
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        let t1 = Instant::now();
+        ws_close_with_timeout::<_, String, _>(&mut sink, Duration::from_millis(30)).await;
+        assert!(t1.elapsed() < Duration::from_millis(300));
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(remaining_budget(expired, "TLS 握手").is_err());
+        let live = Instant::now() + Duration::from_millis(200);
+        let rem = remaining_budget(live, "TLS 握手").unwrap();
+        assert!(rem <= Duration::from_millis(200));
+    }
+}

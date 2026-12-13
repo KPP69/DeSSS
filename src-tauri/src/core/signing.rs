@@ -552,3 +552,24 @@ mod tests {
         assert_ne!(generate_cloid(), generate_cloid());
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{decode_agent_secret, try_address_from_secret};
+
+    proptest! {
+        #[test]
+        fn p_n7_evm_secret_decode_never_panics(bytes in prop::array::uniform32(any::<u8>())) {
+            let hex_str = format!("0x{}", hex::encode(bytes));
+            let dec = decode_agent_secret(&hex_str);
+            let addr = try_address_from_secret(&bytes);
+            prop_assert_eq!(dec.is_ok(), addr.is_ok());
+            if let Ok(a) = addr {
+                prop_assert!(a.starts_with("0x") && a.len() == 42);
+            }
+        }
+    }
+}

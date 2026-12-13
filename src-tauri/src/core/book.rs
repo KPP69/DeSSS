@@ -357,3 +357,90 @@ mod tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{BookGap, BookState};
+
+    proptest! {
+        #[test]
+        fn p20_book_state_random_snapshots_and_deltas_never_panic(
+            snap_bids in prop::collection::vec((prop::num::f64::ANY, prop::num::f64::ANY), 0..20),
+            snap_asks in prop::collection::vec((prop::num::f64::ANY, prop::num::f64::ANY), 0..20),
+            delta_bids in prop::collection::vec((prop::num::f64::ANY, prop::num::f64::ANY), 0..20),
+            delta_asks in prop::collection::vec((prop::num::f64::ANY, prop::num::f64::ANY), 0..20),
+        ) {
+            let mut book = BookState::new();
+            book.apply_snapshot(&snap_bids, &snap_asks);
+            let _ = book.apply_delta(&delta_bids, &delta_asks, None, None);
+            let out = book.to_book("hl", "BTC", 20, 1);
+
+            for w in out.bids.windows(2) {
+                prop_assert!(w[0].0 >= w[1].0, "bids must be descending");
+            }
+            for w in out.asks.windows(2) {
+                prop_assert!(w[0].0 <= w[1].0, "asks must be ascending");
+            }
+            for lvl in out.bids.iter().chain(out.asks.iter()) {
+                prop_assert!(lvl.0.is_finite() && lvl.0 > 0.0);
+                prop_assert!(lvl.1.is_finite() && lvl.1 > 0.0);
+            }
+        }
+
+        #[test]
+        fn p_n2_book_state_awaiting_snapshot_ignores_deltas(
+            px in 1.0f64..100_000.0,
+            qty in 0.001f64..100.0,
+            nonce in 1u64..10_000,
+        ) {
+            let mut book = BookState::new();
+            prop_assert!(!book.is_synced());
+            prop_assert!(book.apply_delta(&[(px, qty)], &[(px + 1.0, qty)], Some(nonce), Some(nonce + 1)).is_ok());
+            prop_assert!(book.is_empty());
+
+            book.apply_snapshot_with_nonce(Some(nonce), &[(px, qty)], &[(px + 1.0, qty)]);
+            prop_assert!(book.is_synced());
+            prop_assert!(!book.is_empty());
+
+            book.clear();
+            prop_assert!(!book.is_synced());
+            prop_assert!(book.is_empty());
+            prop_assert!(book.apply_delta(&[(px, qty)], &[(px + 1.0, qty)], Some(nonce + 1), Some(nonce + 2)).is_ok());
+            prop_assert!(book.is_empty());
+        }
+
+        #[test]
+        fn prop_lighter_crossed_book_always_detected_and_capped(
+            mid in 10.0f64..10_000.0,
+            n_levels in 210usize..280,
+            cross_bump in 0.0f64..5.0,
+            nonce in 1u64..100_000,
+        ) {
+            let mut st = BookState::new();
+            let bids: Vec<(f64, f64)> = (1..=n_levels)
+                .map(|i| (mid - i as f64 * 0.01, 1.0))
+                .collect();
+            let asks: Vec<(f64, f64)> = (1..=n_levels)
+                .map(|i| (mid + i as f64 * 0.01, 1.0))
+                .collect();
+            st.apply_snapshot_with_nonce(Some(nonce), &bids, &asks);
+            let snap = st.to_book("lighter", "BTC", 500, 1000);
+            prop_assert!(snap.bids.len() <= 200, "bids exceeded 200 cap: {}", snap.bids.len());
+            prop_assert!(snap.asks.len() <= 200, "asks exceeded 200 cap: {}", snap.asks.len());
+            let best_ask = snap.asks[0].0;
+            let res = st.apply_delta(
+                &[(best_ask + cross_bump, 2.0)],
+                &[],
+                Some(nonce),
+                Some(nonce + 1),
+            );
+            prop_assert!(
+                matches!(res, Err(BookGap::Crossed { .. })),
+                "contiguous delta crossing best_bid >= best_ask must return BookGap::Crossed, got {res:?}"
+            );
+        }
+    }
+}

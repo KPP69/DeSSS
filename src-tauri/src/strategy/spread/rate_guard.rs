@@ -298,3 +298,130 @@ mod tests {
         assert!(!is_margin_error("invalid margin mode: cross not supported"));
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{
+        exchange_order_limit, is_margin_error, is_symbol_limit_error, SpreadGuard,
+        ORDER_BUDGET_WINDOW_MS,
+    };
+
+    proptest! {
+        #[test]
+        fn prop_spread_guard_60s_sliding_budget_and_recovery(
+            ex in prop_oneof![
+                Just("hyperliquid"),
+                Just("entropy"),
+                Just("lighter"),
+                Just("lighter_robinhood"),
+                Just("ondoperps"),
+                Just("arcus"),
+            ],
+            offsets in proptest::collection::vec(0i64..59_999, 1..40),
+        ) {
+            let mut g = SpreadGuard::default();
+            let base = 1_000_000i64;
+            let mut sorted = offsets;
+            sorted.sort_unstable();
+            for &off in &sorted {
+                g.record_send(ex, base + off);
+            }
+            let max_ts = base + *sorted.last().unwrap();
+            let (used, limit) = g.budget_usage(ex, max_ts);
+            prop_assert_eq!(used, sorted.len());
+            prop_assert_eq!(limit, exchange_order_limit(ex));
+            let other = if ex == "lighter" { "hyperliquid" } else { "lighter" };
+            prop_assert_eq!(g.budget_usage(other, max_ts).0, 0);
+            prop_assert_eq!(g.budget_usage(ex, max_ts + ORDER_BUDGET_WINDOW_MS).0, 0);
+        }
+
+        #[test]
+        fn prop_spread_guard_three_strike_cooldown_and_symbol_isolation(
+            cooldown_sec in 1.0f64..120.0,
+            now in 100_000i64..10_000_000,
+        ) {
+            let mut g = SpreadGuard::default();
+            for i in 0..5 {
+                prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", 0.0, now + i), None);
+            }
+            prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now), None);
+            prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 10), None);
+            prop_assert_eq!(g.symbol_cooldown_remaining_ms("s1", "BTC", now + 20), None);
+            g.reset_strikes("s1", "BTC");
+            prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 30), None);
+            prop_assert_eq!(g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 40), None);
+            let expected_ms = (cooldown_sec * 1000.0).round() as i64;
+            prop_assert_eq!(
+                g.record_miss_or_rescue("s1", "BTC", cooldown_sec, now + 50),
+                Some(expected_ms)
+            );
+            prop_assert_eq!(
+                g.symbol_cooldown_remaining_ms("s1", "BTC", now + 50),
+                Some(expected_ms)
+            );
+            prop_assert_eq!(g.symbol_cooldown_remaining_ms("s1", "ETH", now + 50), None);
+            prop_assert_eq!(
+                g.symbol_cooldown_remaining_ms("s1", "BTC", now + 50 + expected_ms),
+                None
+            );
+        }
+
+        #[test]
+        fn prop_spread_guard_margin_error_never_misclassifies_config_errors(
+            config_err in prop_oneof![
+                Just("invalid margin mode"),
+                Just("cross margin not supported for this asset"),
+                Just("failed to update isolated margin leverage"),
+                Just("margin tier mismatch"),
+            ],
+            shortfall_err in prop_oneof![
+                Just("Insufficient margin to open position"),
+                Just("HTTP 400: insufficient balance"),
+                Just("not enough margin available"),
+                Just("账户保证金不足"),
+                Just("余额不足"),
+            ],
+        ) {
+            prop_assert!(!is_margin_error(config_err), "config error misclassified: {config_err}");
+            prop_assert!(is_margin_error(shortfall_err), "real shortfall missed: {shortfall_err}");
+        }
+
+        #[test]
+        fn prop_spread_guard_last_send_book_ts_isolated_across_pairs(
+            ts_a in 1_000i64..10_000_000,
+            ts_b in 1_000i64..10_000_000,
+        ) {
+            let mut g = SpreadGuard::default();
+            g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), None);
+            g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_b);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some(ts_b));
+        }
+
+        #[test]
+        fn prop_symbol_limit_error_classifier(
+            sym_err in prop_oneof![
+                Just("Order price too far from oracle."),
+                Just("Order would increase open interest while open interest is capped."),
+                Just("Order must have minimum value of $10."),
+                Just("21753: order price is too far from the index price"),
+                Just("21638: order book is frozen"),
+                Just("-4164: Order's notional must be no smaller than 5"),
+            ],
+            hard_err in prop_oneof![
+                Just("Invalid signature"),
+                Just("21108: invalid PublicKey"),
+                Just("HTTP 502 Bad Gateway"),
+                Just("AuthenticationError"),
+            ],
+        ) {
+            prop_assert!(is_symbol_limit_error(sym_err), "missed symbol limit: {sym_err}");
+            prop_assert!(!is_symbol_limit_error(hard_err), "misclassified hard err: {hard_err}");
+        }
+    }
+}

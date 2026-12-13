@@ -236,3 +236,104 @@ mod tests {
         assert_eq!(align_up(Decimal::MAX, tiny), Decimal::MAX);
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+    use rust_decimal::Decimal;
+
+    use super::{
+        align_down, align_price_for_order_type, align_up, is_aligned, is_flat, lcm_decimal,
+        to_decimal,
+    };
+
+    proptest! {
+        #[test]
+        fn p7_precision_alignment_invariants(
+            price_units in 1i64..10_000_000,
+            tick_exp in 0u32..=4,
+            tick_mantissa in prop::sample::select(vec![1i64, 2, 5]),
+            is_buy in any::<bool>()
+        ) {
+            let price = Decimal::new(price_units, 4);
+            let tick = Decimal::new(tick_mantissa, tick_exp);
+
+            let taker = align_price_for_order_type(price, tick, is_buy, "ioc");
+            let maker = align_price_for_order_type(price, tick, is_buy, "limit");
+
+            prop_assert!(is_aligned(taker, tick));
+            prop_assert!(is_aligned(maker, tick));
+            prop_assert_eq!(align_price_for_order_type(taker, tick, is_buy, "ioc"), taker);
+            prop_assert_eq!(align_price_for_order_type(maker, tick, is_buy, "limit"), maker);
+            if is_buy {
+                prop_assert!(taker >= price);
+                prop_assert!(maker <= price);
+            } else {
+                prop_assert!(taker <= price);
+                prop_assert!(maker >= price);
+            }
+            prop_assert!(align_down(price, tick) <= price);
+            prop_assert!(align_up(price, tick) >= price);
+            let s = taker.to_string();
+            prop_assert!(!s.contains('e') && !s.contains('E'));
+        }
+
+        #[test]
+        fn p7_is_flat_invariants(
+            qty in -1000.0f64..1000.0,
+            step in 0.0f64..10.0
+        ) {
+            let flat = is_flat(qty, step);
+            let thresh = (step * 0.5).max(1e-12);
+            prop_assert_eq!(flat, qty.abs() < thresh);
+            prop_assert_eq!(is_flat(-qty, step), flat);
+        }
+
+        #[test]
+        fn p_n17_is_aligned_extreme_decimals_never_panic(
+            lo in any::<u32>(),
+            mid in any::<u32>(),
+            hi in any::<u32>(),
+            neg in any::<bool>(),
+            scale in 0u32..=28,
+            step_mant in 1i128..1_000_000,
+            step_scale in 0u32..=12,
+        ) {
+            let val = Decimal::from_parts(lo, mid, hi, neg, scale);
+            let step = Decimal::from_i128_with_scale(step_mant, step_scale);
+            let _ = is_aligned(val, step);
+        }
+
+        #[test]
+        fn prop_lcm_decimal_never_panics(
+            ma in 1i64..=1_000_000_000_000i64,
+            sa in 0u32..=18u32,
+            mb in 1i64..=1_000_000_000_000i64,
+            sb in 0u32..=18u32,
+        ) {
+            let a = Decimal::new(ma, sa);
+            let b = Decimal::new(mb, sb);
+            if let Some(l) = lcm_decimal(a, b) {
+                prop_assert!(l > Decimal::ZERO);
+                prop_assert_eq!(l % a, Decimal::ZERO);
+                prop_assert_eq!(l % b, Decimal::ZERO);
+            }
+        }
+
+        #[test]
+        fn prop_align_qty_decimal_aligned_both_legs(
+            raw in 0.001f64..500.0,
+            step_a in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+            step_b in prop_oneof![Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
+        ) {
+            let qty = crate::strategy::spread::align_qty(raw, step_a, step_b);
+            prop_assert!(qty <= raw + 1e-12);
+            if qty > 0.0 {
+                let qd = to_decimal(qty);
+                prop_assert!(is_aligned(qd, to_decimal(step_a)), "qty {qty} not aligned to step_a {step_a}");
+                prop_assert!(is_aligned(qd, to_decimal(step_b)), "qty {qty} not aligned to step_b {step_b}");
+            }
+        }
+    }
+}

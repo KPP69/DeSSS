@@ -2101,3 +2101,115 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{
+        hydrate_rings_batch, insert_minutes_batch, invalidate_midline_cache, percentile_scores,
+        recent_minute_count, Recorder,
+    };
+    use crate::core::types::{OrderBook, PriceLevel};
+    use crate::core::util::now_ms;
+    use crate::strategy::testkit;
+
+    #[test]
+    fn p7_08_premium_batch_write_and_batch_hydration() {
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let mut rec = Recorder::new();
+
+        let base_min = (now / 60_000) * 60_000 - 120_000;
+        let pks = ["hyperliquid|BTC|entropy|BTC", "hyperliquid|ETH|entropy|ETH"];
+        let book_a = OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(100.0, 1.0)],
+            asks: vec![PriceLevel(100.2, 1.0)],
+            ts: base_min,
+        };
+        let book_b = OrderBook {
+            adapter_id: "entropy".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(99.8, 1.0)],
+            asks: vec![PriceLevel(100.0, 1.0)],
+            ts: base_min,
+        };
+
+        for sec in 0..12 {
+            for pk in pks {
+                assert!(rec
+                    .sample_collect_finished(pk, &book_a, &book_b, base_min + sec * 1000)
+                    .is_none());
+            }
+        }
+        let mut finished = Vec::new();
+        for pk in pks {
+            if let Some(done) = rec.sample_collect_finished(pk, &book_a, &book_b, base_min + 60_000)
+            {
+                finished.push(done);
+            }
+        }
+        assert_eq!(finished.len(), 2);
+
+        insert_minutes_batch(&env.db, &finished).unwrap();
+        for pk in pks {
+            invalidate_midline_cache(&env.db, pk);
+        }
+        let pk_vec: Vec<String> = pks.iter().map(|s| s.to_string()).collect();
+        hydrate_rings_batch(&env.db, &pk_vec, 24);
+        for pk in pks {
+            assert_eq!(recent_minute_count(&env.db, pk, 24), 1);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn p7_18_percentile_scores_bounded_and_monotonic(
+            raw in prop::collection::vec(
+                prop_oneof![
+                    3 => -1000.0f64..1000.0f64,
+                    1 => prop::sample::select(vec![-10.0, 0.0, 0.0, 5.0, 5.0, f64::NAN, f64::NEG_INFINITY]),
+                ],
+                0..40,
+            )
+        ) {
+            let scores = percentile_scores(&raw);
+            prop_assert_eq!(scores.len(), raw.len());
+            for &s in &scores {
+                prop_assert!(s.is_finite(), "score must be finite, got {s}");
+                prop_assert!((0.0..=100.0).contains(&s), "score out of [0, 100]: {s}");
+            }
+            let norm = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+            for i in 0..raw.len() {
+                for j in 0..raw.len() {
+                    let a = norm(raw[i]);
+                    let b = norm(raw[j]);
+                    if a.is_finite() && b.is_finite() {
+                        if b - a >= 1e-6 {
+                            prop_assert!(
+                                scores[i] < scores[j],
+                                "strict order violated: raw[{i}]={a} (s={}) vs raw[{j}]={b} (s={})",
+                                scores[i],
+                                scores[j]
+                            );
+                        } else if (b - a).abs() < 1e-12 {
+                            prop_assert!(
+                                (scores[i] - scores[j]).abs() < 1e-9,
+                                "tie equality violated: raw[{i}]={a} (s={}) vs raw[{j}]={b} (s={})",
+                                scores[i],
+                                scores[j]
+                            );
+                        }
+                    } else if !a.is_finite() && b.is_finite() {
+                        prop_assert!(scores[i] < scores[j]);
+                    } else if !a.is_finite() && !b.is_finite() {
+                        prop_assert!((scores[i] - scores[j]).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+}

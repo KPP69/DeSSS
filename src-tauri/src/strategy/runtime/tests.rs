@@ -792,3 +792,416 @@ pub(crate) fn auto_test_row(
     };
     crate::core::market::MarketInfo::assemble(&ins, &q)
 }
+
+
+mod prop_tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use proptest::prelude::*;
+
+    use crate::bus::EventBus;
+    use crate::core::types::{AccountLive, LivePosition, OrderInfo, OrderStatus};
+    use crate::core::util::now_ms;
+    use crate::data_engine::realtime::RealtimeEngine;
+    use crate::data_engine::DataEngine;
+    use crate::market::catalog::MarketCatalog;
+    use crate::market::sync::SyncManager;
+    use crate::portable::PortablePaths;
+    use crate::store::orders::OrderStore;
+    use crate::strategy::round_tracker::{record_round_close, record_round_open, OpenRound};
+    use crate::strategy::runtime::{
+        close_strategy_positions_with_rounds, strategy_round_lock, RunnerDeps,
+    };
+    use crate::strategy::{spread, testkit, LegRef, StrategyInstance};
+
+    fn mk_paths(root: PathBuf) -> PortablePaths {
+        let data_dir = root.join("data");
+        PortablePaths {
+            root,
+            log_dir: data_dir.join("logs"),
+            db_path: data_dir.join("desss.db"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            data_dir,
+        }
+    }
+
+    fn mk_deps(dir: PathBuf) -> (Arc<DataEngine>, RunnerDeps) {
+        let db = Arc::new(DataEngine::open(mk_paths(dir)).unwrap());
+        let bus = EventBus::new(64);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
+        let orders = Arc::new(OrderStore::new());
+        let exec = crate::execution::ExecDeps {
+            orders,
+            sync: Arc::new(SyncManager::new()),
+            streams,
+            catalog,
+            bus,
+        };
+        let deps = RunnerDeps::new(exec, db.clone(), Default::default());
+        (db, deps)
+    }
+
+    fn mk_inst(id: &str, sym_a: &str, sym_b: &str) -> StrategyInstance {
+        StrategyInstance {
+            id: id.to_string(),
+            kind: "spread".to_string(),
+            mode: "manual".to_string(),
+            active_symbol: None,
+            leg_a: LegRef {
+                account_id: "acc-a".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: sym_a.to_string(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".to_string(),
+                exchange_id: "entropy".to_string(),
+                symbol: sym_b.to_string(),
+            },
+            params: testkit::params(),
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        }
+    }
+
+    fn mk_live(acc_id: &str, sym: &str, side: &str, qty: f64, entry_px: f64) -> AccountLive {
+        AccountLive {
+            account_id: acc_id.to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: None,
+            status: "connected".to_string(),
+            latency_ms: Some(10),
+            equity_usd: 1000.0,
+            available_usd: Some(1000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: vec![LivePosition {
+                symbol: sym.to_string(),
+                side: side.to_string(),
+                qty,
+                entry_price: entry_px,
+                mark_price: entry_px,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".to_string(),
+            degraded: false,
+            ts: 1,
+        }
+    }
+
+    fn sample_order(account_id: &str, cloid: &str, oid: &str, status: OrderStatus) -> OrderInfo {
+        OrderInfo {
+            order_id: oid.to_string(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: account_id.to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: Some(90000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "strategy:s1".to_string(),
+            error: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn p_i1_post_restart_full_close_pnl_exact(
+            entry_a in 10.0f64..1000.0,
+            entry_b in 10.0f64..1000.0,
+            exit_a in 10.0f64..1000.0,
+            exit_b in 10.0f64..1000.0,
+            qty in 0.01f64..50.0,
+            long_a in any::<bool>(),
+        ) {
+            let dir = std::env::temp_dir().join(format!("desss_p_i1_{}", uuid::Uuid::new_v4()));
+            let (db, deps) = mk_deps(dir.clone());
+            let inst = mk_inst("s-i1", "ETH", "io:ETH");
+
+            let (side_a, side_b) = if long_a { ("long", "short") } else { ("short", "long") };
+            let pre_a = mk_live("acc-a", "ETH", side_a, qty, entry_a);
+            let pre_b = mk_live("acc-b", "io:ETH", side_b, qty, entry_b);
+
+            record_round_close(
+                &deps,
+                &inst,
+                Some(qty),
+                exit_a,
+                exit_b,
+                "signal_close",
+                10_000,
+                Some(&pre_a),
+                Some(&pre_b),
+            );
+
+            let recs = db.list_strategy_records(5).unwrap();
+            prop_assert_eq!(recs.len(), 1);
+            let expected_a = if long_a { (exit_a - entry_a) * qty } else { (entry_a - exit_a) * qty };
+            let expected_b = if long_a { (entry_b - exit_b) * qty } else { (exit_b - entry_b) * qty };
+            let expected = expected_a + expected_b;
+            prop_assert!((recs[0].net_pnl_usd - expected).abs() < 1e-5);
+            drop(deps);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn p_i2_open_round_manual_clear_prevents_stale_leak(
+            px_a1 in 10.0f64..500.0,
+            px_b1 in 10.0f64..500.0,
+            px_a2 in 10.0f64..500.0,
+            px_b2 in 10.0f64..500.0,
+            qty1 in 0.1f64..10.0,
+            qty2 in 0.1f64..10.0,
+        ) {
+            let dir = std::env::temp_dir().join(format!("desss_p_i2_{}", uuid::Uuid::new_v4()));
+            let (db, deps) = mk_deps(dir.clone());
+            let inst = mk_inst("s-i2", "BTC", "io:BTC");
+
+            record_round_open(&deps, &inst, "buy", qty1, px_a1, px_b1, 1000);
+            prop_assert!(deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+
+            deps.open_rounds.lock().unwrap().remove(&inst.id);
+            prop_assert!(!deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+
+            record_round_open(&deps, &inst, "sell", qty2, px_a2, px_b2, 2000);
+            let r = deps.open_rounds.lock().unwrap().get(&inst.id).cloned().unwrap();
+            prop_assert!((r.qty - qty2).abs() < 1e-9);
+            prop_assert!((r.entry_px_a - px_a2).abs() < 1e-9);
+            prop_assert!((r.entry_px_b - px_b2).abs() < 1e-9);
+            prop_assert_eq!(r.side_a, "sell");
+            drop(deps);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn p7_13_auto_existing_position_filters_dust_but_locks_real_pos(
+            is_dust in prop::bool::ANY,
+            mult in 1.0f64..10.0f64,
+        ) {
+            let now = now_ms();
+            let mut inp = testkit::input();
+            inp.mode = "auto".into();
+            inp.leg_a.symbol = String::new();
+            inp.leg_b.symbol = String::new();
+            let env = testkit::pair_env(now, inp);
+            let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
+
+            let step = deps
+                .exec
+                .catalog
+                .get_exact("hyperliquid", "BTC")
+                .and_then(|r| r.step_size)
+                .unwrap_or(0.001);
+            let qty = if is_dust { step * 0.25 } else { step * mult };
+
+            {
+                let map = deps.exec.sync.live_map();
+                let mut m = map.write().unwrap();
+                m.insert(
+                    "acc-a".into(),
+                    testkit::live_account(
+                        "acc-a",
+                        "hyperliquid",
+                        vec![LivePosition {
+                            symbol: "BTC".into(),
+                            side: "long".into(),
+                            qty,
+                            entry_price: 90000.0,
+                            mark_price: 90000.0,
+                            unrealized_pnl: 0.0,
+                        }],
+                        now,
+                    ),
+                );
+                m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
+            }
+
+            let mut s_inst = env.instance.clone();
+            s_inst.kind = "spread".into();
+            s_inst.mode = "auto".into();
+            s_inst.active_symbol = None;
+            s_inst.leg_a.symbol.clear();
+            s_inst.leg_b.symbol.clear();
+            let s_res = spread::auto_pool::resolve_auto(&deps, &s_inst, now);
+            if is_dust {
+                prop_assert!(s_res.is_none());
+            } else {
+                let r = s_res.expect("real existing position must trigger spread auto lock");
+                prop_assert_eq!(r.inst.active_symbol.as_deref(), Some("BTC"));
+            }
+        }
+
+        #[test]
+        fn prop_single_disable_cancels_active_strategy_orders(
+            n_target in 1usize..=5,
+            n_other_strat in 0usize..=4,
+            n_manual in 0usize..=3,
+            n_external in 0usize..=3,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let now = now_ms();
+                let env = testkit::pair_env(now, testkit::input());
+                let target_origin = format!("strategy:{}", env.instance.id);
+                let mut expected_canceled = Vec::new();
+                let mut seq = 1usize;
+
+                let mut push_ord = |origin: &str, record_target: bool| {
+                    let oid = format!("oid-{seq}");
+                    let cloid = format!("cloid-{seq}");
+                    seq += 1;
+                    let mut o = sample_order("acc-a", &cloid, &oid, OrderStatus::Open);
+                    o.origin = origin.to_string();
+                    env.exec.orders.insert(o);
+                    if record_target {
+                        expected_canceled.push(cloid);
+                    }
+                };
+
+                for _ in 0..n_target {
+                    push_ord(&target_origin, true);
+                }
+                for _ in 0..n_other_strat {
+                    push_ord("strategy:other-strat-99", false);
+                }
+                for _ in 0..n_manual {
+                    push_ord("manual", false);
+                }
+                for _ in 0..n_external {
+                    push_ord("external", false);
+                }
+
+                let canceled_count = crate::commands::strategy::cancel_open_orders_for_origin(
+                    &env.exec,
+                    Some(&target_origin),
+                )
+                .await;
+                assert_eq!(canceled_count, n_target);
+
+                let recorded: Vec<String> = env
+                    .fake_a
+                    .cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(oid, _)| oid.clone())
+                    .collect();
+                assert_eq!(recorded.len(), expected_canceled.len());
+                for oid in &expected_canceled {
+                    assert!(recorded.contains(oid));
+                }
+                for id in &recorded {
+                    assert!(expected_canceled.contains(id));
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn p7_14_round_lock_and_close_uses_persisted_open_round() {
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        env.fake_a.fill_fraction.lock().unwrap().insert("acc-a".into(), 1.0);
+        env.fake_b.fill_fraction.lock().unwrap().insert("acc-b".into(), 1.0);
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-a".into(),
+                testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 0.1,
+                        entry_price: 89000.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 100.0,
+                    }],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".into(),
+                testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![LivePosition {
+                        symbol: "BTC".into(),
+                        side: "short".into(),
+                        qty: 0.1,
+                        entry_price: 90500.0,
+                        mark_price: 90000.0,
+                        unrealized_pnl: 50.0,
+                    }],
+                    now,
+                ),
+            );
+        }
+
+        let open_ts = now - 600_000;
+        let open_rounds = Arc::new(Mutex::new(HashMap::new()));
+        open_rounds.lock().unwrap().insert(
+            env.instance.id.clone(),
+            OpenRound {
+                opened_at: open_ts,
+                symbol: "BTC".into(),
+                exchange_a: "hyperliquid".into(),
+                exchange_b: "entropy".into(),
+                entry_px_a: 89000.0,
+                entry_px_b: 90500.0,
+                qty: 0.1,
+                side_a: "buy".into(),
+                notional_usd: 8975.0,
+                entry_fee_usd: 1.5,
+            },
+        );
+
+        let lock = strategy_round_lock(&env.instance.id);
+        let guard = lock.lock_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(guard);
+        });
+
+        let t0 = Instant::now();
+        let res = close_strategy_positions_with_rounds(
+            &env.exec,
+            &env.db,
+            &env.instance.id,
+            Some(&open_rounds),
+        )
+        .await;
+        assert!(res.is_ok(), "manual close should succeed: {res:?}");
+        assert!(t0.elapsed() >= Duration::from_millis(70));
+        assert!(open_rounds.lock().unwrap().is_empty());
+
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].opened_at, open_ts);
+        assert_eq!(recs[0].close_reason, "manual_strategy_close");
+    }
+}

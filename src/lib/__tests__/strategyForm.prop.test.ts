@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
+import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
 function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
   const baseParams: Record<string, string> = {};
@@ -107,5 +108,55 @@ describe("Strategy form real validation property tests", () => {
       expect(preserved.input.legA.symbol).toBe("NVDA-USD");
       expect(preserved.input.legB.symbol).toBe("NVDA-USD.P");
     }
+  });
+
+  it("validateSpreadForm enforces orderSliceFrac in (0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ min: -10, max: 0, noNaN: true }),
+          fc.double({ min: 1.001, max: 10, noNaN: true }),
+        ),
+        (badSlice) => {
+          const form = mkForm();
+          form.params.orderSliceFrac = String(badSlice);
+          const res = validateSpreadForm(form, null, null);
+          expect(res.ok).toBe(false);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("validateSpreadForm rejects choosing the same accountId for legA and legB", () => {
+    fc.assert(
+      fc.property(fc.string({ minLength: 1, maxLength: 24 }), (sameAcc) => {
+        const res = validateSpreadForm(
+          mkForm({
+            legA: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "" },
+            legB: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "" },
+          }),
+          null,
+          null,
+        );
+        expect(res.ok).toBe(false);
+      }),
+      { numRuns: 50 },
+    );
+  });
+
+  it("useStrategyUiStore supports pick -> edit -> backToList and persists initialDraftSnap", () => {
+    const store = useStrategyUiStore.getState();
+    store.openPick();
+    expect(useStrategyUiStore.getState().view).toBe("pick");
+    store.openNew("hyperliquid", "entropy");
+    expect(useStrategyUiStore.getState().view).toBe("edit");
+    const snap0 = useStrategyUiStore.getState().initialDraftSnap;
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).toBe(snap0);
+    useStrategyUiStore.getState().patchDraft({ symbol: "BTC" });
+    expect(useStrategyUiStore.getState().initialDraftSnap).toBe(snap0);
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
+    useStrategyUiStore.getState().backToList();
+    expect(useStrategyUiStore.getState().view).toBe("list");
   });
 });

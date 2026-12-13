@@ -1517,3 +1517,238 @@ mod tests {
         ));
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+
+    use super::{RealtimeEngine, StreamKey};
+    use crate::bus::EventBus;
+    use crate::core::types::{OrderBook, PriceLevel};
+    use crate::market::catalog::MarketCatalog;
+
+    #[derive(Clone, Debug)]
+    enum StreamOp {
+        SetUi(Vec<usize>),
+        Pin(usize, Vec<usize>),
+        Release(usize, Vec<usize>),
+        ReleaseAll(usize),
+    }
+
+    fn stream_op_strategy() -> impl Strategy<Value = StreamOp> {
+        prop_oneof![
+            prop::collection::vec(0usize..4, 0..=4).prop_map(StreamOp::SetUi),
+            (0usize..3, prop::collection::vec(0usize..4, 1..=3))
+                .prop_map(|(o, ks)| StreamOp::Pin(o, ks)),
+            (0usize..3, prop::collection::vec(0usize..4, 1..=3))
+                .prop_map(|(o, ks)| StreamOp::Release(o, ks)),
+            (0usize..3).prop_map(StreamOp::ReleaseAll),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn p5_realtime_owner_pinned_state_machine(
+            ops in prop::collection::vec(stream_op_strategy(), 1..25)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
+                let universe: Vec<StreamKey> = vec![
+                    ("hyperliquid".into(), "BTC".into()),
+                    ("hyperliquid".into(), "ETH".into()),
+                    ("entropy".into(), "io:NVDA".into()),
+                    ("arcus".into(), "SOL-USD".into()),
+                ];
+                let owners = ["strategy:a", "strategy:b", "order:1"];
+                let bus = EventBus::new(64);
+                let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+                let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+                let mut model_ui: HashSet<StreamKey> = HashSet::new();
+                let mut model_pinned: HashMap<StreamKey, HashSet<String>> = HashMap::new();
+
+                for op in ops {
+                    match op {
+                        StreamOp::SetUi(idxs) => {
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.set_wanted(ks.clone());
+                            model_ui = ks.into_iter().collect();
+                        }
+                        StreamOp::Pin(o_idx, idxs) => {
+                            let owner = owners[o_idx];
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.ensure_wanted_for(owner, ks.clone());
+                            for k in ks {
+                                model_pinned.entry(k).or_default().insert(owner.to_string());
+                            }
+                        }
+                        StreamOp::Release(o_idx, idxs) => {
+                            let owner = owners[o_idx];
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.release_pinned_for(owner, &ks);
+                            for k in ks {
+                                if let Some(set) = model_pinned.get_mut(&k) {
+                                    set.remove(owner);
+                                    if set.is_empty() {
+                                        model_pinned.remove(&k);
+                                    }
+                                }
+                            }
+                        }
+                        StreamOp::ReleaseAll(o_idx) => {
+                            let owner = owners[o_idx];
+                            engine.release_all_for(owner);
+                            model_pinned.retain(|_, set| {
+                                set.remove(owner);
+                                !set.is_empty()
+                            });
+                        }
+                    }
+                    for k in &universe {
+                        let expected = model_ui.contains(k)
+                            || model_pinned.get(k).map(|s| !s.is_empty()).unwrap_or(false);
+                        assert_eq!(engine.is_wanted(k), expected, "mismatch for {k:?}");
+                    }
+                }
+                engine.set_wanted(vec![]);
+                for owner in owners {
+                    engine.release_all_for(owner);
+                }
+            });
+        }
+
+        #[test]
+        fn p23_ws_disconnect_and_nonce_gap_clear_book_and_primed(
+            sym_a in "[A-Z]{2,6}",
+            sym_b in "[A-Z]{2,6}",
+            bid in 10.0f64..1000.0,
+        ) {
+            prop_assume!(sym_a != sym_b);
+            let bus = EventBus::new(64);
+            let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+            let rt = RealtimeEngine::new(bus.clone(), catalog, None);
+            let key_a = ("lighter".to_string(), sym_a.clone());
+            let key_b = ("lighter".to_string(), sym_b.clone());
+            let mk_book = |sym: &str| OrderBook {
+                adapter_id: "lighter".to_string(),
+                symbol: sym.to_string(),
+                bids: vec![PriceLevel(bid, 5.0)],
+                asks: vec![PriceLevel(bid + 1.0, 5.0)],
+                ts: crate::core::util::now_ms(),
+            };
+            rt.inject_book(&key_a, mk_book(&sym_a));
+            rt.inject_book(&key_b, mk_book(&sym_b));
+            prop_assert!(bus.get_book("lighter", &sym_a).is_some());
+            prop_assert!(rt.last_update_at(&key_a).is_some());
+
+            rt.clear_stream_state(&key_a);
+            prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+            prop_assert!(rt.last_update_at(&key_a).is_none());
+            prop_assert!(bus.get_book("lighter", &sym_b).is_some());
+
+            let mut sub = HashSet::new();
+            sub.insert(sym_a.clone());
+            sub.insert(sym_b.clone());
+            rt.touch_alive_all("lighter", &sub);
+            prop_assert!(rt.last_update_at(&key_a).is_none());
+            prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+            prop_assert!(rt.last_update_at(&key_b).is_some());
+
+            rt.clear_exchange_state("lighter");
+            prop_assert!(bus.get_book("lighter", &sym_b).is_none());
+            prop_assert!(rt.last_update_at(&key_b).is_none());
+        }
+
+        #[test]
+        fn p7_16_realtime_engine_page_owner_isolation(
+            ops in prop::collection::vec(
+                (
+                    prop::bool::ANY,
+                    prop::collection::hash_set(
+                        prop::sample::select(vec!["BTC", "ETH", "SOL", "ARB", "DOGE"]),
+                        0..4,
+                    ),
+                ),
+                2..20,
+            )
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = rt.enter();
+            let bus = EventBus::new(16);
+            let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+            let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+            let ex = "test_owner_iso";
+            let mut model: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
+
+            for (is_data, syms) in ops {
+                let owner = if is_data { "page:data" } else { "page:trading" };
+                let other = if is_data { "page:trading" } else { "page:data" };
+                let other_before: HashSet<&'static str> =
+                    model.get(other).cloned().unwrap_or_default();
+
+                if syms.is_empty() {
+                    streams.release_all_for(owner);
+                    model.remove(owner);
+                } else {
+                    let keys: Vec<(String, String)> =
+                        syms.iter().map(|s| (ex.to_string(), (*s).to_string())).collect();
+                    streams.replace_wanted_for(owner, keys);
+                    model.insert(owner, syms);
+                }
+
+                for s in &other_before {
+                    let key = (ex.to_string(), (*s).to_string());
+                    prop_assert!(
+                        streams.is_wanted(&key),
+                        "updating {owner} must never drop {s} still owned by {other}"
+                    );
+                }
+                for s in ["BTC", "ETH", "SOL", "ARB", "DOGE"] {
+                    let key = (ex.to_string(), s.to_string());
+                    let expected = model.values().any(|set| set.contains(s));
+                    prop_assert_eq!(streams.is_wanted(&key), expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p_realtime_owner_isolation_and_replace_idempotence() {
+        let bus = EventBus::new(64);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let rt = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+        let k1 = ("hyperliquid".to_string(), "BTC".to_string());
+        let k2 = ("hyperliquid".to_string(), "ETH".to_string());
+        let k3 = ("entropy".to_string(), "io:SOL".to_string());
+
+        rt.replace_wanted_for("strategy:a", vec![k1.clone(), k2.clone()]);
+        rt.replace_wanted_for("strategy:b", vec![k2.clone(), k3.clone()]);
+        assert!(rt.is_wanted(&k1) && rt.is_wanted(&k2) && rt.is_wanted(&k3));
+
+        rt.replace_wanted_for("strategy:a", vec![k2.clone(), k1.clone()]);
+        assert!(rt.is_wanted(&k1) && rt.is_wanted(&k2) && rt.is_wanted(&k3));
+
+        rt.release_all_for("strategy:a");
+        assert!(!rt.is_wanted(&k1));
+        assert!(rt.is_wanted(&k2));
+        assert!(rt.is_wanted(&k3));
+
+        rt.release_all_for("strategy:b");
+        assert!(!rt.is_wanted(&k2));
+        assert!(!rt.is_wanted(&k3));
+    }
+}

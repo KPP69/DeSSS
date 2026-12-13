@@ -14,17 +14,6 @@ pub mod strategy;
 pub mod vault;
 pub mod venues;
 
-#[cfg(test)]
-mod core_props;
-#[cfg(test)]
-mod v4_props;
-#[cfg(test)]
-mod v5_props;
-#[cfg(test)]
-mod v6_props;
-#[cfg(test)]
-mod v7_props;
-
 use std::sync::Arc;
 use std::time::Duration;
 

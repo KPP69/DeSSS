@@ -830,3 +830,89 @@ mod tests {
         assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{apply_flash0_stickiness, merge_perp, merge_spot, SpotBalance};
+    use crate::core::types::LivePosition;
+    use crate::venues::hyperliquid::Snapshot;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p_i3_hl_unified_equity_conservation(
+            margin_1 in 0.0f64..5_000.0,
+            margin_2 in 0.0f64..5_000.0,
+            upnl_1 in -4_000.0f64..4_000.0,
+            upnl_2 in -4_000.0f64..4_000.0,
+            free_spot in 0.0f64..20_000.0,
+        ) {
+            let total_margin = margin_1 + margin_2;
+            let spot_total = total_margin + free_spot;
+
+            let p1 = Snapshot {
+                equity_usd: margin_1 + upnl_1,
+                available_usd: 0.0,
+                margin_used_usd: margin_1,
+                pnl_usd: upnl_1,
+                positions: vec![],
+            };
+            let p2 = Snapshot {
+                equity_usd: margin_2 + upnl_2,
+                available_usd: 0.0,
+                margin_used_usd: margin_2,
+                pnl_usd: upnl_2,
+                positions: vec![],
+            };
+            let spot = vec![SpotBalance {
+                coin: "USDC".to_string(),
+                total: spot_total,
+                hold: total_margin,
+                entry_ntl: 0.0,
+            }];
+            let merged = merge_spot(merge_perp(p1, p2), &spot, &|_| None);
+
+            let expected_eq = spot_total + upnl_1 + upnl_2;
+            prop_assert!(
+                (merged.equity_usd - expected_eq).abs() < 1e-6,
+                "got {}, expected {}",
+                merged.equity_usd,
+                expected_eq
+            );
+            prop_assert!((merged.available_usd - free_spot).abs() < 1e-6);
+
+            let pure_spot = merge_spot(Snapshot::default(), &spot, &|_| None);
+            prop_assert!((pure_spot.equity_usd - spot_total).abs() < 1e-6);
+        }
+
+        #[test]
+        fn prop_flash0_never_resurrects_intentional_close(
+            qty in 0.01f64..100.0,
+            px in 1.0f64..100_000.0,
+            live_is_empty in any::<bool>(),
+        ) {
+            let prev = vec![LivePosition {
+                symbol: "BTC".to_string(),
+                side: "long".to_string(),
+                qty,
+                entry_price: px,
+                mark_price: px,
+                unrealized_pnl: 0.0,
+            }];
+            let mut streak = 0u8;
+            let mut snap = Snapshot::default();
+            apply_flash0_stickiness(&prev, live_is_empty, &mut snap, &mut streak);
+            if live_is_empty {
+                prop_assert!(snap.positions.is_empty(), "C5: intentional close must stay flat");
+                prop_assert_eq!(streak, 0);
+            } else {
+                prop_assert_eq!(snap.positions.len(), 1, "single REST glitch must keep open position");
+                prop_assert_eq!(streak, 1);
+            }
+        }
+    }
+}

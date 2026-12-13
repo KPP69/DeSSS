@@ -1,6 +1,6 @@
 # DeSSS Agent Guide (`AGENTS.md`)
 
-面向 AI Agent 与开发者的**精简工程入口**（可静态检查的约束已全部下沉至 `src-tauri/src/v7_props.rs` 与 `src/lib/__tests__/v7_ui.prop.test.ts` 的 CI 门禁）。
+面向 AI Agent 与开发者的**精简工程入口**（可静态检查的约束已全部下沉至 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 的 CI 门禁）。
 
 ## 构建与测试（CI 门禁：`.github/workflows/build.yml`）
 
@@ -9,7 +9,7 @@
 - `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml`
 
-## 文档同步规则（由 `v7_props::docs_referenced_repo_paths_exist` 门禁守护）
+## 文档同步规则（由 `src-tauri/tests/gates.rs` 门禁守护）
 
 - 策略逻辑、标定/漂移算法、信号/深度、参数或救援闭环变更 → 同步 `docs/STRATEGIES.md`
 - 增删交易所、修改签名/认证、费率、下单预算、限频或能力声明 → 同步 `docs/VENUES.md` 与 `README.md`

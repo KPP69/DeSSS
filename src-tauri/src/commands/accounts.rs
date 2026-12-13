@@ -349,3 +349,160 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
 pub fn get_vault_status(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
     Ok(state.vault.init_error().map(|e| e.to_string()))
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::update_account_inner;
+    use crate::core::util::now_ms;
+    use crate::strategy::testkit;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_update_account_rotation_order_and_label(
+            new_label in r"[A-Za-z][A-Za-z0-9_-]{0,10}",
+            case_kind in 0u8..3,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let now = now_ms();
+                let env = testkit::pair_env(now, testkit::input());
+                let vault = crate::vault::VaultStore::open(&env.db.paths).expect("open vault");
+
+                let mut init_creds = serde_json::Map::new();
+                init_creds.insert(
+                    "wallet_address".into(),
+                    serde_json::Value::String("0x1111111111111111111111111111111111111111".into()),
+                );
+                init_creds.insert(
+                    "agent_private_key".into(),
+                    serde_json::Value::String(
+                        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ),
+                );
+                let created = crate::accounts::create_account(
+                    &env.db,
+                    &vault,
+                    "InitialAcc",
+                    "hyperliquid",
+                    init_creds,
+                    Some(0.01),
+                    Some(0.03),
+                )
+                .expect("create account");
+
+                env.exec.sync.insert(created.id.clone(), env.fake_a.clone());
+                assert!(env.exec.sync.adapter(&created.id).is_some());
+
+                match case_kind {
+                    0 => {
+                        let mut rot = serde_json::Map::new();
+                        rot.insert(
+                            "wallet_address".into(),
+                            serde_json::Value::String("0x2222222222222222222222222222222222222222".into()),
+                        );
+                        rot.insert(
+                            "agent_private_key".into(),
+                            serde_json::Value::String(
+                                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                    .into(),
+                            ),
+                        );
+                        let res = update_account_inner(
+                            &env.db,
+                            &vault,
+                            &env.exec.sync,
+                            &env.exec.bus,
+                            &created.id,
+                            "   ",
+                            "hyperliquid",
+                            Some(rot),
+                            None,
+                            None,
+                        )
+                        .await;
+                        assert!(res.is_err(), "blank label must fail validation");
+                        assert!(
+                            env.exec.sync.adapter(&created.id).is_some(),
+                            "validation failure must NOT disconnect healthy live adapter"
+                        );
+                    }
+                    1 => {
+                        let mut empty_creds = serde_json::Map::new();
+                        empty_creds.insert("wallet_address".into(), serde_json::Value::String("".into()));
+                        empty_creds.insert("agent_private_key".into(), serde_json::Value::String("   ".into()));
+                        let res = update_account_inner(
+                            &env.db,
+                            &vault,
+                            &env.exec.sync,
+                            &env.exec.bus,
+                            &created.id,
+                            &new_label,
+                            "hyperliquid",
+                            Some(empty_creds),
+                            None,
+                            None,
+                        )
+                        .await;
+                        assert!(res.is_ok(), "empty creds metadata edit must succeed: {:?}", res);
+                        assert!(
+                            env.exec.sync.adapter(&created.id).is_some(),
+                            "empty credential strings must NOT disconnect active adapter"
+                        );
+                        let expected_tag = format!(
+                            "{} · {}",
+                            new_label,
+                            crate::core::util::exchange_label("hyperliquid")
+                        );
+                        assert_eq!(env.exec.bus.account_tag(&created.id), expected_tag);
+                    }
+                    _ => {
+                        let mut rot = serde_json::Map::new();
+                        rot.insert(
+                            "wallet_address".into(),
+                            serde_json::Value::String("0x3333333333333333333333333333333333333333".into()),
+                        );
+                        rot.insert(
+                            "agent_private_key".into(),
+                            serde_json::Value::String(
+                                "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                    .into(),
+                            ),
+                        );
+                        let res = update_account_inner(
+                            &env.db,
+                            &vault,
+                            &env.exec.sync,
+                            &env.exec.bus,
+                            &created.id,
+                            &new_label,
+                            "hyperliquid",
+                            Some(rot),
+                            None,
+                            None,
+                        )
+                        .await;
+                        assert!(res.is_ok(), "valid credential rotation must succeed: {:?}", res);
+                        assert!(
+                            env.exec.sync.adapter(&created.id).is_none(),
+                            "valid credential rotation must disconnect old adapter"
+                        );
+                        let expected_tag = format!(
+                            "{} · {}",
+                            new_label,
+                            crate::core::util::exchange_label("hyperliquid")
+                        );
+                        assert_eq!(env.exec.bus.account_tag(&created.id), expected_tag);
+                    }
+                }
+            });
+        }
+    }
+}

@@ -233,3 +233,155 @@ mod tests {
         assert_eq!(pool, vec!["A".to_string(), "B".to_string(), "C".to_string()]);
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+
+    use super::{isolated_margin_top_up_usd, update_auto_recording_pool, MarginReservations};
+    use crate::strategy::testkit;
+    use crate::venues::hyperliquid::sign::{
+        update_isolated_margin_action_json, update_isolated_margin_action_mp, usd_to_ntli,
+    };
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn p_i4_margin_reservations_conservation(
+            avail_a in 10.0f64..1000.0,
+            avail_b in 10.0f64..1000.0,
+            reqs in prop::collection::vec((1.0f64..300.0, 1.0f64..300.0, any::<bool>()), 1..20),
+        ) {
+            let pool = Arc::new(MarginReservations::default());
+            let mut guards = Vec::new();
+            let mut used_a = 0.0;
+            let mut used_b = 0.0;
+
+            for (ma, mb, same_acc) in reqs {
+                if same_acc {
+                    let res = pool.try_reserve_pair("acc-a", ma, avail_a, "acc-a", mb, avail_a);
+                    let fits = ma + mb <= (avail_a - used_a).max(0.0) + 1e-9;
+                    prop_assert_eq!(res.is_ok(), fits);
+                    if let Ok(g) = res {
+                        used_a += ma + mb;
+                        guards.push(g);
+                    }
+                } else {
+                    let res = pool.try_reserve_pair("acc-a", ma, avail_a, "acc-b", mb, avail_b);
+                    let fits = ma <= (avail_a - used_a).max(0.0) + 1e-9
+                        && mb <= (avail_b - used_b).max(0.0) + 1e-9;
+                    prop_assert_eq!(res.is_ok(), fits);
+                    if let Ok(g) = res {
+                        used_a += ma;
+                        used_b += mb;
+                        guards.push(g);
+                    }
+                }
+                prop_assert!(used_a <= avail_a + 1e-6);
+                prop_assert!(used_b <= avail_b + 1e-6);
+            }
+
+            drop(guards);
+            let full = pool.try_reserve_pair("acc-a", avail_a, avail_a, "acc-b", avail_b, avail_b);
+            prop_assert!(full.is_ok(), "after releasing all guards, full balance must be reservable");
+        }
+
+        #[test]
+        fn p_i6_auto_recording_pool_invariants(
+            max_len1 in 1usize..=20,
+            max_len2 in 1usize..=20,
+            universe_sz in 1usize..=30,
+            init_indices in prop::collection::vec(0usize..30, 0..10),
+            mins in prop::collection::vec(0usize..90, 30..=30),
+        ) {
+            let ranked: Vec<String> = (0..universe_sz).map(|i| format!("SYM{i}")).collect();
+            let mut progress: HashMap<String, usize> = HashMap::new();
+            for (i, sym) in ranked.iter().enumerate() {
+                progress.insert(sym.clone(), mins[i]);
+            }
+            let mut pool: Vec<String> = init_indices
+                .into_iter()
+                .map(|i| format!("SYM{i}"))
+                .collect();
+            let valid_set: HashSet<&str> = ranked.iter().map(|s| s.as_str()).collect();
+            let prev_valid: Vec<String> = {
+                let mut seen = HashSet::new();
+                pool.iter()
+                    .filter(|s| valid_set.contains(s.as_str()) && seen.insert((*s).clone()))
+                    .cloned()
+                    .collect()
+            };
+
+            update_auto_recording_pool(&mut pool, &ranked, &progress, max_len1);
+            prop_assert_eq!(pool.len(), ranked.len().min(max_len1));
+            let uniq: HashSet<&str> = pool.iter().map(|s| s.as_str()).collect();
+            prop_assert_eq!(uniq.len(), pool.len());
+            for s in &pool {
+                prop_assert!(valid_set.contains(s.as_str()));
+            }
+            for s in prev_valid.iter().take(max_len1) {
+                prop_assert!(pool.contains(s));
+            }
+
+            let mut reversed = ranked.clone();
+            reversed.reverse();
+            let before_rev = pool.clone();
+            update_auto_recording_pool(&mut pool, &reversed, &progress, max_len2);
+            prop_assert!(pool.len() <= max_len2);
+            for s in before_rev.iter().take(max_len2) {
+                prop_assert!(pool.contains(s));
+            }
+        }
+
+        #[test]
+        fn prop_effective_auto_pool_size_bounds(raw in 0usize..500) {
+            let mut p = testkit::params();
+            p.auto_pool_size = raw;
+            let eff = p.effective_auto_pool_size();
+            if raw == 0 {
+                prop_assert_eq!(eff, 200);
+            } else if raw <= 200 {
+                prop_assert_eq!(eff, raw);
+            } else {
+                prop_assert_eq!(eff, 200);
+            }
+        }
+
+        #[test]
+        fn p_n37_isolated_margin_top_up_and_ntli_invariants(
+            avail in 0.0f64..100_000.0,
+            delta_avail in 0.0f64..1_000.0,
+            rem_pairs in 0.0f64..20.0,
+            margin in 1.0f64..5_000.0,
+            consumed in 0.0f64..5_000.0,
+        ) {
+            let top_up = isolated_margin_top_up_usd(avail, rem_pairs, margin, consumed);
+            prop_assert!(top_up >= 0.0 && top_up.is_finite());
+            prop_assert!(isolated_margin_top_up_usd(avail + delta_avail, rem_pairs, margin, consumed) + 1e-9 >= top_up);
+            prop_assert!(isolated_margin_top_up_usd(avail, rem_pairs + 1.0, margin, consumed) <= top_up + 1e-9);
+            prop_assert!(isolated_margin_top_up_usd(avail, rem_pairs, margin, consumed + 10.0) <= top_up + 1e-9);
+            prop_assert_eq!(isolated_margin_top_up_usd(f64::NAN, rem_pairs, margin, consumed), 0.0);
+            prop_assert_eq!(isolated_margin_top_up_usd(f64::INFINITY, rem_pairs, margin, consumed), 0.0);
+
+            if top_up > 0.0 {
+                let eff_avail = (avail - consumed).max(0.0);
+                let left = eff_avail - top_up;
+                prop_assert!(left + 1e-6 >= rem_pairs * margin + 1.0);
+                let ntli = usd_to_ntli(top_up).expect("finite USD must encode to ntli");
+                prop_assert!(ntli >= 0);
+                let mp = update_isolated_margin_action_mp(0, true, ntli);
+                let mut buf = Vec::new();
+                crate::core::signing::encode_msgpack(&mp, &mut buf);
+                prop_assert!(!buf.is_empty());
+                let j = update_isolated_margin_action_json(0, true, ntli);
+                prop_assert_eq!(j["type"].as_str(), Some("updateIsolatedMargin"));
+                prop_assert_eq!(j["ntli"].as_i64(), Some(ntli));
+            }
+        }
+    }
+}

@@ -370,3 +370,68 @@ mod tests {
         assert!(msg.contains("对端主动断开（EOF）"), "EOF should be human-readable: {msg}");
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{f64_from, sanitize_console_message, sanitize_error};
+
+    proptest! {
+        #[test]
+        fn p24_f64_from_always_finite(
+            raw in prop_oneof![
+                Just(serde_json::json!("NaN")),
+                Just(serde_json::json!("-NaN")),
+                Just(serde_json::json!("Infinity")),
+                Just(serde_json::json!("-Infinity")),
+                Just(serde_json::json!("inf")),
+                Just(serde_json::json!("-inf")),
+                Just(serde_json::Value::Null),
+                (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v)),
+                (-1e12f64..1e12f64).prop_map(|v| serde_json::json!(v.to_string())),
+            ],
+        ) {
+            let out = f64_from(&raw);
+            prop_assert!(out.is_finite(), "f64_from({raw:?}) returned non-finite {out}");
+        }
+
+        #[test]
+        fn prop_console_sanitizer_never_leaks_urls(
+            prefix in "[a-zA-Z0-9_ ]{0,20}",
+            host in r"[a-z]{3,10}\.[a-z]{2,4}",
+            path in "[a-z0-9/_-]{1,20}",
+        ) {
+            let raw = format!("{prefix} https://{host}/{path}，1s 后重连");
+            let clean = sanitize_console_message(&raw);
+            prop_assert!(!clean.contains("https://"));
+            prop_assert!(!clean.contains("http://"));
+        }
+
+        #[test]
+        fn prop_sanitize_error_idempotent_no_urls_and_utf8_safe(
+            head in "[\\u{4e00}-\\u{9fa5}a-zA-Z0-9 _:-]{0,40}",
+            scheme in prop_oneof![Just("https://"), Just("http://"), Just("wss://"), Just("ws://")],
+            host in r"[a-z]{3,10}\.[a-z]{2,4}",
+            path in "[a-z0-9/_#?-]{1,30}",
+            tail in "[\\u{4e00}-\\u{9fa5}a-zA-Z0-9 _，。]{0,40}",
+        ) {
+            let raw = format!("{head} {scheme}{host}/{path} {tail}");
+            let err_clean = sanitize_error(&raw);
+            prop_assert!(!err_clean.contains("http://"));
+            prop_assert!(!err_clean.contains("https://"));
+            prop_assert!(!err_clean.contains("ws://"));
+            prop_assert!(!err_clean.contains("wss://"));
+            prop_assert!(err_clean.chars().count() <= 81);
+
+            let msg1 = sanitize_console_message(&raw);
+            let msg2 = sanitize_console_message(&msg1);
+            prop_assert_eq!(msg1.clone(), msg2);
+            prop_assert!(!msg1.contains("http://"));
+            prop_assert!(!msg1.contains("https://"));
+            prop_assert!(!msg1.contains("ws://"));
+            prop_assert!(!msg1.contains("wss://"));
+        }
+    }
+}

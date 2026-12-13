@@ -985,3 +985,33 @@ mod tests {
         assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::time::{Duration, Instant};
+
+    use proptest::prelude::*;
+
+    use super::WsState;
+
+    proptest! {
+        #[test]
+        fn p_n1_hl_ws_session_state_machine(
+            old_silence_s in 50u64..600,
+            new_age_s in 0u64..49,
+        ) {
+            let mut st = WsState::default();
+            let t0 = Instant::now();
+            st.on_connect(t0);
+            st.on_frame(t0);
+            let t_zombie = t0 + Duration::from_secs(old_silence_s);
+            prop_assert!(st.is_zombie_at(t_zombie));
+            st.on_disconnect();
+            prop_assert!(!st.is_zombie_at(t_zombie));
+            st.on_connect(t_zombie);
+            prop_assert!(!st.is_zombie_at(t_zombie + Duration::from_secs(new_age_s)));
+            prop_assert!(st.is_zombie_at(t_zombie + Duration::from_secs(50)));
+        }
+    }
+}
