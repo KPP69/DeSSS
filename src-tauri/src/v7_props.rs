@@ -1562,6 +1562,18 @@ fn docs_referenced_repo_paths_exist() {
             if in_fence {
                 continue;
             }
+            // Reject wide Markdown tables (>3 columns) that require horizontal scrolling.
+            if trimmed.starts_with('|') && trimmed.contains("---") {
+                let cols = trimmed
+                    .trim_matches('|')
+                    .split('|')
+                    .filter(|c| c.contains("---"))
+                    .count();
+                assert!(
+                    cols <= 3,
+                    "wide markdown table ({cols} cols > 3) forbidden in {rel_doc}: {trimmed}"
+                );
+            }
             let mut rest = line;
             while let Some(start) = rest.find('`') {
                 let after = &rest[start + 1..];

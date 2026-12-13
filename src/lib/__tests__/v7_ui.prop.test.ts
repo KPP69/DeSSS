@@ -477,15 +477,19 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: null }])).toBe(false);
   });
 
-  it("batch4: useStrategyUiStore persists initialDraftSnap across edits so tab switching keeps isDirty", () => {
+  it("batch4: useStrategyUiStore supports pick -> edit -> backToList and persists initialDraftSnap", () => {
     const store = useStrategyUiStore.getState();
+    store.openPick();
+    expect(useStrategyUiStore.getState().view).toBe("pick");
     store.openNew("hyperliquid", "entropy");
+    expect(useStrategyUiStore.getState().view).toBe("edit");
     const snap0 = useStrategyUiStore.getState().initialDraftSnap;
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).toBe(snap0);
     useStrategyUiStore.getState().patchDraft({ symbol: "BTC" });
     expect(useStrategyUiStore.getState().initialDraftSnap).toBe(snap0);
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
     useStrategyUiStore.getState().backToList();
+    expect(useStrategyUiStore.getState().view).toBe("list");
   });
 
   it("batch4: splitSymbol strips arbitrary <venue>: prefixes and fmtNum1 handles finite/non-finite", () => {

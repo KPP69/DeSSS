@@ -18,8 +18,7 @@ const GROUP_HEADER_CLS =
   "text-xs font-medium text-ds-text-3 pb-1 mb-2 border-b border-ds-line/60";
 
 /**
- * Independent 2-column editor for Strategy 1 (`spread` — mean reversion).
- * Strictly isolated from `InstantStrategyEditor`.
+ * Independent 2-column editor for the mean-reversion spread (`spread`) strategy.
  */
 export default function SpreadStrategyEditor({
   instance,

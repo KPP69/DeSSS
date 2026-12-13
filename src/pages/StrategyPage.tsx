@@ -1,25 +1,40 @@
-import React, { useLayoutEffect, useState } from "react";
-import { Button, ConfirmDialog, RefreshButton } from "../components/ui";
+import React, { useEffect, useLayoutEffect, useState } from "react";
+import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
 import StrategyList from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
+import { pushEscape } from "../lib/escapeStack";
 import { displaySymbol } from "../lib/symbol";
 import type { StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
 import { useStrategyUiStore } from "../store/useStrategyUiStore";
+
+const STRATEGY_CARDS = [
+  {
+    kind: "spread",
+    title: "价差均值回归",
+    desc: "监控两所同一标的价差偏离 24h 中线时开仓、回归时按 50% 对侧轨平仓，支持手动标的与自动池 24h 标定分析。",
+  },
+] as const;
 
 export default function StrategyPage() {
   const s = useStrategies();
   const view = useStrategyUiStore((x) => x.view);
   const editingId = useStrategyUiStore((x) => x.editingId);
   const analyzeTarget = useStrategyUiStore((x) => x.analyzeTarget);
+  const openPick = useStrategyUiStore((x) => x.openPick);
   const openNew = useStrategyUiStore((x) => x.openNew);
   const openEdit = useStrategyUiStore((x) => x.openEdit);
   const openAnalyze = useStrategyUiStore((x) => x.openAnalyze);
   const backToList = useStrategyUiStore((x) => x.backToList);
 
   const [confirmDisableAll, setConfirmDisableAll] = useState(false);
+
+  useEffect(() => {
+    if (view !== "pick") return;
+    return pushEscape(backToList);
+  }, [view, backToList]);
 
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
@@ -60,9 +75,7 @@ export default function StrategyPage() {
           <Button
             onClick={() => {
               s.resetSymbols();
-              const exA = s.tradable[0]?.id ?? "";
-              const exB = s.tradable[1]?.id ?? exA;
-              openNew(exA, exB);
+              openPick();
             }}
           >
             新建策略
@@ -83,7 +96,7 @@ export default function StrategyPage() {
     });
     return () => unregister("strategy");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openNew, s.tradable]);
+  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openPick]);
 
   return (
     <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>
@@ -105,6 +118,37 @@ export default function StrategyPage() {
           names={s.names}
           accounts={s.accounts}
         />
+      )}
+
+      {view === "pick" && (
+        <div>
+          <div className="flex items-center justify-between pb-3 mb-4 border-b border-ds-line">
+            <div className="text-base font-semibold text-ds-text-1">选择策略类型</div>
+            <Button variant="secondary" size="sm" onClick={backToList}>
+              返回列表
+            </Button>
+          </div>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {STRATEGY_CARDS.map((card) => (
+              <UnstyledButton
+                key={card.kind}
+                onClick={() => {
+                  s.resetSymbols();
+                  const exA = s.tradable[0]?.id ?? "";
+                  const exB = s.tradable[1]?.id ?? exA;
+                  openNew(exA, exB);
+                }}
+                className="w-full text-left cursor-pointer rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card transition-colors duration-ds-fast hover:border-ds-accent ds-focus-ring"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <div className="text-base font-semibold text-ds-text-1">{card.title}</div>
+                  <Badge tone="up">可用</Badge>
+                </div>
+                <p className="text-[13px] text-ds-text-2 leading-relaxed">{card.desc}</p>
+              </UnstyledButton>
+            ))}
+          </div>
+        </div>
       )}
 
       {view === "edit" && (

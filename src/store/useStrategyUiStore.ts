@@ -8,7 +8,7 @@ import type {
   StrategyView,
 } from "../lib/types";
 
-export type StrategyUiView = "list" | "edit" | "analyze";
+export type StrategyUiView = "list" | "pick" | "edit" | "analyze";
 
 export type StrategyDraft = {
   mode: "manual" | "auto";
@@ -77,6 +77,7 @@ type S = {
   draft: StrategyDraft;
   initialDraftSnap: string;
   analyzeTarget: AnalyzeTarget | null;
+  openPick: () => void;
   openNew: (defaultExA: string, defaultExB: string) => void;
   openEdit: (
     instance: StrategyView,
@@ -96,6 +97,7 @@ export const useStrategyUiStore = create<S>((set) => ({
   draft: INITIAL_BLANK,
   initialDraftSnap: JSON.stringify(INITIAL_BLANK),
   analyzeTarget: null,
+  openPick: () => set({ view: "pick", editingId: null, analyzeTarget: null }),
   openNew: (defaultExA, defaultExB) => {
     const draft = makeBlankDraft(defaultExA, defaultExB);
     set({
