@@ -889,6 +889,7 @@ mod tests {
     /// must still run and observe the terminal `Filled` state.
     #[tokio::test]
     async fn confirm_order_survives_rapid_non_terminal_ws_frames() {
+        use crate::core::error::{VenueError, VenueResult};
         use crate::venues::ExchangeAdapter;
         use async_trait::async_trait;
         use std::sync::atomic::AtomicUsize;
@@ -900,16 +901,16 @@ mod tests {
         impl ExchangeAdapter for PollOnceFilled {
             fn id(&self) -> &str { "mock" }
             fn name(&self) -> &str { "Mock" }
-            async fn connect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
-            async fn disconnect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
-            async fn get_open_orders(&self, _account_id: &str) -> crate::venues::VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
-            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> crate::venues::VenueResult<crate::core::types::Order> {
-                Err(crate::venues::VenueError::unsupported("place"))
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
             }
-            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> crate::venues::VenueResult<()> {
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
                 Ok(())
             }
-            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> crate::venues::VenueResult<OrderInfo> {
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
                 self.queries.fetch_add(1, Ordering::SeqCst);
                 let mut o = OrderInfo {
                     order_id: "oid-1".into(),
@@ -977,9 +978,15 @@ mod tests {
             }
         });
 
-        let adapter_dyn: Arc<dyn ExchangeAdapter> = adapter.clone();
-        let final_order =
-            confirm_order_after_submit(&adapter_dyn, &orders, &sync, &bus, initial, false).await;
+        let final_order = confirm_order_after_submit(
+            adapter.as_ref(),
+            &orders,
+            Some(sync.as_ref()),
+            &bus,
+            initial,
+            false,
+        )
+        .await;
         let _ = bg.await;
         assert_eq!(final_order.status, OrderStatus::Filled);
         assert!(adapter.queries.load(Ordering::SeqCst) >= 1);

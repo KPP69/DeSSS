@@ -2104,23 +2104,23 @@ mod tests {
             }
 
             // NaN quotes must never poison MinuteAgg.
-            let mut rec = PremiumRecorder::default();
+            let mut rec = Recorder::default();
             let bad_a = OrderBook {
                 adapter_id: "hl".into(),
                 symbol: "BTC".into(),
-                bids: vec![(f64::NAN, 1.0)],
-                asks: vec![(100.0, 1.0)],
+                bids: vec![crate::core::types::PriceLevel(f64::NAN, 1.0)],
+                asks: vec![crate::core::types::PriceLevel(100.0, 1.0)],
                 ts: now,
             };
             let good_b = OrderBook {
                 adapter_id: "lt".into(),
                 symbol: "BTC".into(),
-                bids: vec![(99.9, 1.0)],
-                asks: vec![(100.1, 1.0)],
+                bids: vec![crate::core::types::PriceLevel(99.9, 1.0)],
+                asks: vec![crate::core::types::PriceLevel(100.1, 1.0)],
                 ts: now,
             };
             let _ = rec.sample_collect_finished("hl|BTC|lt|BTC", &bad_a, &good_b, now);
-            proptest::prop_assert!(rec.buckets.get("hl|BTC|lt|BTC").is_none_or(|b| b.samples == 0));
+            proptest::prop_assert_eq!(rec.samples_for("hl|BTC|lt|BTC"), 0);
         }
     }
 }

@@ -1234,14 +1234,16 @@ mod tests {
         /// 2) arbitrary canonical secret & Fp5 message matches `goldilocks_crypto` byte-for-byte and verifies.
         #[test]
         fn prop_lighter_fast_signer_matches_reference_and_verifies(
-            raw_secret in proptest::array::uniform40(proptest::prelude::any::<u8>()),
-            raw_msg in proptest::array::uniform40(proptest::prelude::any::<u8>()),
+            raw_secret_vec in proptest::collection::vec(proptest::prelude::any::<u8>(), 40),
+            raw_msg_vec in proptest::collection::vec(proptest::prelude::any::<u8>(), 40),
             fresh in proptest::array::uniform32(proptest::prelude::any::<u8>()),
             limbs_hi in proptest::array::uniform5(0xffff_fffe_0000_0000u64..=0xffff_ffff_0000_0000u64),
         ) {
             use goldilocks_crypto::{Goldilocks, ScalarField, Fp5Element};
             use num_bigint::BigUint;
 
+            let raw_secret: [u8; 40] = raw_secret_vec.try_into().unwrap();
+            let raw_msg: [u8; 40] = raw_msg_vec.try_into().unwrap();
             let order = BigUint::parse_bytes(ORDER_HEX.as_bytes(), 16).unwrap();
             let to_le40 = |v: &BigUint| -> [u8; 40] {
                 let mut out = [0u8; 40];
@@ -1274,7 +1276,7 @@ mod tests {
             let reference = goldilocks_crypto::sign_hashed_message(&sec, &msg, &nonce).unwrap();
             proptest::prop_assert_eq!(fast.as_slice(), reference.as_slice());
             let pk = canonicalize_fp5(mul_generator(&sec).encode()).to_bytes_le();
-            let sc_pk = ScalarField::from_bytes_le(&sec).to_bytes_le();
+            let sc_pk = ScalarField::from_bytes_le(&sec).unwrap().to_bytes_le();
             proptest::prop_assert_eq!(sc_pk, sec);
             proptest::prop_assert!(verify(&pk, &msg, &fast));
         }

@@ -614,7 +614,7 @@ async fn http_429_pause_blocks_open_but_never_blocks_reduce_only_close() {
     // Simulate an active HTTP 429 rate-limit pause on leg A's exchange.
     {
         let mut g = h.deps.spread_guard.lock().unwrap();
-        g.note_rate_limit("hyperliquid", now);
+        g.pause_rate_limit("hyperliquid", now);
     }
     // Harness holds Long A (+2.21) / Short B (-2.20) with a closing SellA signal.
     // Closing MUST NOT be blocked by the 429 pause.

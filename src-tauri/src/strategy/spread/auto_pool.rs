@@ -530,7 +530,7 @@ pub(crate) fn resolve_auto(
             });
         }
         // Confirmed flat on both healthy legs: release lock and clear any stale dust flags.
-        crate::strategy::rescue::clear_dust_state(deps, &inst.id);
+        crate::strategy::runtime::clear_dust_state(deps, &inst.id);
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
         invalidate_strategy_cache(&deps.db);
     }

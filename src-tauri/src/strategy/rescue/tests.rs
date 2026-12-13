@@ -685,25 +685,29 @@ async fn dust_step_5_bump_and_flatten_runs_once_and_guards_zero_fill() {
     // P0-3 regression: if the naked position is now enlarged (>= min_notional, e.g.
     // after a filled Step-5 bump whose flatten failed transiently), `dust_bump_tried`
     // MUST NOT strand it — direct `reduce_only` flatten must still execute!
-    fake_b.set_rest_positions(vec![LivePosition {
-        symbol: "BTC".into(),
-        side: "short".into(),
-        qty: 0.15, // 0.15 * $100 = $15 >= $10 min_notional
-        entry_price: 100.0,
-        mark_price: 100.0,
-        unrealized_pnl: 0.0,
-    }]);
-    let mut live_b2 = deps.exec.sync.live_map().read().unwrap().get("acc-b").unwrap().clone();
-    live_b2.positions = vec![LivePosition {
-        symbol: "BTC".into(),
-        side: "short".into(),
-        qty: 0.15,
-        entry_price: 100.0,
-        mark_price: 100.0,
-        unrealized_pnl: 0.0,
-    }];
-    deps.exec.sync.live_map().write().unwrap().insert("acc-b".into(), live_b2);
-    fake_b.min_notional_reject_reduce_only.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let map = deps.exec.sync.live_map();
+        let mut m = map.write().unwrap();
+        m.insert(
+            "acc-b".to_string(),
+            make_live(
+                "acc-b",
+                "entropy",
+                Some(LivePosition {
+                    symbol: "io:BTC".into(),
+                    side: "long".into(),
+                    qty: 0.15, // 0.15 * $100 = $15 >= $10 min_notional
+                    entry_price: 100.0,
+                    mark_price: 100.0,
+                    unrealized_pnl: 0.0,
+                }),
+                now,
+            ),
+        );
+    }
+    fake_b
+        .ioc_miss_canceled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, policy).await;
     let b_orders = fake_b.placed.lock().unwrap().clone();
     assert_eq!(
