@@ -102,8 +102,6 @@ pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>
 
 pub use super::pool::{AutoPoolCacheEntry, MarginReservationGuard, MarginReservations};
 pub(crate) use super::pool::isolated_margin_top_up_usd;
-#[cfg(test)]
-pub(crate) use super::pool::update_auto_recording_pool;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::record_round_close;
 
