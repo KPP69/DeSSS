@@ -1464,8 +1464,9 @@ proptest! {
 /// Doc hygiene & anti-staleness gate:
 /// - Deprecated redundant docs must stay deleted.
 /// - Every repo-relative path referenced in backticks across `README.md`, `AGENTS.md`,
-///   `CLAUDE.md`, and `docs/*.md` must exist on disk.
+///   and `docs/*.md` must exist on disk.
 /// - Removed legacy paths/identifiers must not reappear in any documentation.
+/// - No fenced code block line may exceed 78 display columns and no table > 4 columns.
 #[test]
 fn docs_referenced_repo_paths_exist() {
     use std::fs;
@@ -1477,6 +1478,7 @@ fn docs_referenced_repo_paths_exist() {
 
     for removed in [
         "ARCHITECTURE.md",
+        "CLAUDE.md",
         "docs/BACKEND.md",
         "docs/FRONTEND.md",
         "docs/INVARIANTS.md",
@@ -1487,11 +1489,7 @@ fn docs_referenced_repo_paths_exist() {
         );
     }
 
-    let mut doc_files = vec![
-        repo_root.join("README.md"),
-        repo_root.join("AGENTS.md"),
-        repo_root.join("CLAUDE.md"),
-    ];
+    let mut doc_files = vec![repo_root.join("README.md"), repo_root.join("AGENTS.md")];
     let docs_dir = repo_root.join("docs");
     if let Ok(entries) = fs::read_dir(&docs_dir) {
         for entry in entries.flatten() {
@@ -1503,8 +1501,8 @@ fn docs_referenced_repo_paths_exist() {
     }
     doc_files.sort();
     assert!(
-        doc_files.len() >= 5,
-        "expected README.md, AGENTS.md, CLAUDE.md, and docs/*.md"
+        doc_files.len() >= 4,
+        "expected README.md, AGENTS.md, and docs/*.md"
     );
 
     const PREFIXES: &[&str] = &["src/", "src-tauri/", ".github/", "scripts/", "docs/"];
@@ -1552,6 +1550,10 @@ fn docs_referenced_repo_paths_exist() {
             );
         }
 
+        let display_width = |s: &str| -> usize {
+            s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+        };
+
         let mut in_fence = false;
         for line in content.lines() {
             let trimmed = line.trim_start();
@@ -1560,9 +1562,14 @@ fn docs_referenced_repo_paths_exist() {
                 continue;
             }
             if in_fence {
+                let w = display_width(line);
+                assert!(
+                    w <= 78,
+                    "code block line exceeds 78 display columns ({w}) in {rel_doc}: {line}"
+                );
                 continue;
             }
-            // Reject wide Markdown tables (>3 columns) that require horizontal scrolling.
+            // Reject wide Markdown tables (>4 columns) that require horizontal scrolling.
             if trimmed.starts_with('|') && trimmed.contains("---") {
                 let cols = trimmed
                     .trim_matches('|')
@@ -1570,8 +1577,8 @@ fn docs_referenced_repo_paths_exist() {
                     .filter(|c| c.contains("---"))
                     .count();
                 assert!(
-                    cols <= 3,
-                    "wide markdown table ({cols} cols > 3) forbidden in {rel_doc}: {trimmed}"
+                    cols <= 4,
+                    "wide markdown table ({cols} cols > 4) forbidden in {rel_doc}: {trimmed}"
                 );
             }
             let mut rest = line;

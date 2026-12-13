@@ -53,26 +53,20 @@
 
 ## 五、参数说明（`SpreadParams` 与前端默认值）
 
-### 资金与仓位
-
-- `marginPerLegUsd`（默认 `10.0`）：每腿保证金（USD），总仓名义上限 = `margin × min(lev_a, lev_b)`。
-- `leverageA` / `leverageB`（默认 `1` / 自动）：手动模式指定杠杆；自动模式取双所共同最大杠杆 `min(max_lev_a, max_lev_b)`。
-- `orderSliceFrac`（默认 `0.5`）：单笔开仓/加仓占总仓上限比例，范围 `(0, 1]`。
-- `inventoryScaleBps`（默认 `5.0`）：满仓时的最大加仓门槛偏移（bps），仅加仓方向生效。
-- `inventoryFloorFrac`（默认 `0`）：触发加仓偏移的仓位利用率起点，范围 `[0, 1]`。
-
-### 标定与自动标的池
-
-- `autoPoolSize`（默认 `200`）：自动模式全池并发录制上限，范围 `1..=200`（填 `0` 按 `200`）。
-- `autoMinUpperBps`（默认 `4.0`）：上轨（卖 A 买 B）p90 净空间门槛（bps）。
-- `autoMinLowerBps`（默认 `4.0`）：下轨（买 A 卖 B）p90 净空间门槛（bps）。
-
-### 执行、滑点与保护
-
-- `persistSec`（默认 `0.3`）：L1 信号连续满足的持续确认秒数。
-- `takeFraction`（默认 `0.5`）：每次按可用合格深度吃单的比例，范围 `(0, 1]`。
-- `legSlippageBps`（默认 `20.0`）：开平仓双腿 IOC 限价保护滑点（bps）。
-- `hedgeSlippageBps`（默认 `20.0`）：异常敞口单腿补平的起始保护滑点（bps）。
-- `maxPriceDiffBps`（默认 `500.0`）：跨所异常价差熔断阈值（bps，默认 5%）。
-- `cooldownSec`（默认 `10.0`）：连续未成交/补平冷却秒数（`0` 关闭）。
-- `maxConsecutiveFailures`（默认 `3`）：连续失败自动停用阈值（`0` 关闭）。
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `marginPerLegUsd` | `10.0` | 每腿保证金（USD），总仓上限 = `margin × min(lev_a, lev_b)` |
+| `leverageA` / `leverageB` | `1` / 自动 | 手动指定杠杆；自动模式取双所共同最大杠杆 |
+| `orderSliceFrac` | `0.5` | 单笔开仓/加仓占总仓上限比例，范围 `(0, 1]` |
+| `inventoryScaleBps` | `5.0` | 满仓时最大加仓门槛偏移（bps），仅加仓方向生效 |
+| `inventoryFloorFrac` | `0` | 触发加仓偏移的仓位利用率起点，范围 `[0, 1]` |
+| `autoPoolSize` | `200` | 自动模式全池录制上限 `1..=200`（`0` 按 `200`） |
+| `autoMinUpperBps` | `4.0` | 上轨（卖 A 买 B）p90 净空间门槛（bps） |
+| `autoMinLowerBps` | `4.0` | 下轨（买 A 卖 B）p90 净空间门槛（bps） |
+| `persistSec` | `0.3` | L1 信号连续满足的持续确认秒数 |
+| `takeFraction` | `0.5` | 按可用合格深度吃单的比例，范围 `(0, 1]` |
+| `legSlippageBps` | `20.0` | 开平仓双腿 IOC 限价保护滑点（bps） |
+| `hedgeSlippageBps` | `20.0` | 异常敞口单腿补平起始保护滑点（bps） |
+| `maxPriceDiffBps` | `500.0` | 跨所异常价差熔断阈值（bps，默认 5%） |
+| `cooldownSec` | `10.0` | 连续未成交或补平冷却秒数（`0` 关闭） |
+| `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭） |
