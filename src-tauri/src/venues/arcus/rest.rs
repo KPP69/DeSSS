@@ -378,7 +378,7 @@ impl ArcusAdapter {
             self.address.to_lowercase()
         );
         let req = self
-            .http
+            .http()
             .post(&url)
             .header("X-API-Key", self.signer.public_key_hex())
             .header("X-Timestamp", ts_ns.to_string())

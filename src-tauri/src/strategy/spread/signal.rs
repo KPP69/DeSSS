@@ -511,9 +511,6 @@ pub fn evaluate_detailed(
         }
         _ => 0.0,
     };
-    if !is_closing && open_floor > 0.0 && exec_net_bps < open_floor {
-        return None;
-    }
     st.clear();
     let (intent_a, intent_b) = match dir {
         Dir::SellA => (

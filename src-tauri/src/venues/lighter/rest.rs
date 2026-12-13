@@ -489,7 +489,7 @@ impl LighterAdapter {
         }
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
-            .http
+            .http()
             .post(&url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .form(&[

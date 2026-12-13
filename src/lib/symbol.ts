@@ -33,7 +33,7 @@ import { useVenueStore } from "../store/useVenueStore";
 /** Strip any venue namespace prefix (e.g. `io:`, `xyz:`) using loaded venue
  * schemas first, falling back to generic `<lowercase_alnum>:` stripping. */
 function stripVenuePrefix(symbol: string): string {
-  const schemas = useVenueStore.getState().schemas;
+  const schemas = useVenueStore.getState().schemas ?? [];
   for (const s of schemas) {
     if (s.symbolPrefix && symbol.startsWith(s.symbolPrefix)) {
       return symbol.slice(s.symbolPrefix.length);

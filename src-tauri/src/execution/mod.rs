@@ -512,15 +512,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     .min(info.quantity);
                     let fill_px = order.average_fill_price.or(order.price);
                     let order_key = if !order.order_id.is_empty() {
-                        order.order_id.as_str()
+                        order.order_id.clone()
                     } else {
-                        info.client_order_id.as_str()
+                        info.client_order_id.clone()
                     };
                     if filled > 0.0 {
                         apply_cum_fill_deduped(
                             deps,
                             &info.account_id,
-                            order_key,
+                            &order_key,
                             &info.symbol,
                             &info.side,
                             filled,
@@ -538,7 +538,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     crate::reconcile::record_synthetic_fill_for(
                         &deps.orders,
                         &info,
-                        order_key,
+                        &order_key,
                         &info.side,
                         info.filled_quantity,
                         info.average_fill_price.or(info.price).unwrap_or(0.0),
@@ -557,14 +557,14 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     if filled > 0.0 {
                         let fill_px = order.average_fill_price.or(order.price);
                         let order_key = if !order.order_id.is_empty() {
-                            order.order_id.as_str()
+                            order.order_id.clone()
                         } else {
-                            info.client_order_id.as_str()
+                            info.client_order_id.clone()
                         };
                         apply_cum_fill_deduped(
                             deps,
                             &info.account_id,
-                            order_key,
+                            &order_key,
                             &info.symbol,
                             &info.side,
                             filled,
@@ -578,7 +578,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         crate::reconcile::record_synthetic_fill_for(
                             &deps.orders,
                             &info,
-                            order_key,
+                            &order_key,
                             &info.side,
                             filled,
                             fill_px.unwrap_or(0.0),
