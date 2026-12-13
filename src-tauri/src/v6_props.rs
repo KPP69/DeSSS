@@ -393,7 +393,8 @@ proptest! {
 
     /// Bug regression (SUI +2.2/-187 incident + asymmetric step counterexample):
     /// `detect_anomaly` must catch single-leg exposure, same-direction double
-    /// exposure, and opposite-direction imbalance >= the heavier leg's step size.
+    /// exposure, and opposite-direction imbalance >= min(step_a, step_b) so
+    /// asymmetric step pairs (e.g. step_a=0.01, step_b=1.0) never hide 99% naked exposure.
     #[test]
     fn prop_detect_anomaly_complete_classification(
         net_a in -500.0f64..500.0,
@@ -419,12 +420,30 @@ proptest! {
         } else {
             let a_heavier = net_a.abs() > net_b.abs();
             let diff = (net_a.abs() - net_b.abs()).abs();
-            let heavier_step = if a_heavier { step_a } else { step_b };
-            if diff >= heavier_step.max(1e-9) {
+            let eff_step = step_a.min(step_b).max(1e-9);
+            if diff >= eff_step + 1e-12 {
                 prop_assert_eq!(res, Some(ExposureAnomaly::Imbalanced { a_heavier }));
-            } else {
+            } else if diff + 1e-12 < eff_step {
                 prop_assert_eq!(res, None);
             }
+        }
+    }
+
+    /// `lcm_decimal` must never panic even on extreme 30-order scale spreads
+    /// whose integer LCM exceeds Decimal's 96-bit mantissa (`2^96 - 1`).
+    #[test]
+    fn prop_lcm_decimal_never_panics(
+        ma in 1i64..=1_000_000_000_000i64,
+        sa in 0u32..=18u32,
+        mb in 1i64..=1_000_000_000_000i64,
+        sb in 0u32..=18u32,
+    ) {
+        let a = rust_decimal::Decimal::new(ma, sa);
+        let b = rust_decimal::Decimal::new(mb, sb);
+        if let Some(l) = crate::core::precision::lcm_decimal(a, b) {
+            prop_assert!(l > rust_decimal::Decimal::ZERO);
+            prop_assert_eq!(l % a, rust_decimal::Decimal::ZERO);
+            prop_assert_eq!(l % b, rust_decimal::Decimal::ZERO);
         }
     }
 

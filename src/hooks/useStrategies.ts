@@ -64,7 +64,10 @@ export function useStrategies() {
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
-    const validated = validateSpreadForm(form, ranked, venueSchemas);
+    const existing = form.id
+      ? instances.find((i) => i.id === form.id) ?? null
+      : null;
+    const validated = validateSpreadForm(form, ranked, venueSchemas, existing);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
     }

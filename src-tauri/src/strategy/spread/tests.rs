@@ -606,3 +606,56 @@ async fn asymmetric_dust_full_close_partial_fill_rescues_exact_unfill_and_zero_f
     assert!((p0_a[0].quantity - 2.21).abs() < 1e-12);
     assert!((p0_b[0].quantity - 2.20).abs() < 1e-12);
 }
+
+#[tokio::test]
+async fn http_429_pause_blocks_open_but_never_blocks_reduce_only_close() {
+    let now = 1_700_000_010_000i64;
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    // Simulate an active HTTP 429 rate-limit pause on leg A's exchange.
+    {
+        let mut g = h.deps.spread_guard.lock().unwrap();
+        g.note_rate_limit("hyperliquid", now);
+    }
+    // Harness holds Long A (+2.21) / Short B (-2.20) with a closing SellA signal.
+    // Closing MUST NOT be blocked by the 429 pause.
+    run_round(&h.deps, now).await;
+    assert_eq!(
+        placed(&h.fake_a).len(),
+        1,
+        "429 pause must never block reduce_only close on leg A"
+    );
+    assert_eq!(
+        placed(&h.fake_b).len(),
+        1,
+        "429 pause must never block reduce_only close on leg B"
+    );
+    assert!(placed(&h.fake_a)[0].reduce_only);
+    assert!(placed(&h.fake_b)[0].reduce_only);
+}
+
+proptest::proptest! {
+    /// P0-6 / de38149 invariant: `close_rescue_amounts` always aligns post-rescue
+    /// remaining positions exactly across arbitrary asymmetric dust sizes and partial fills.
+    #[test]
+    fn prop_asymmetric_close_rescue_conserves_hedge(
+        base_units in 10u32..500,
+        dust_a_units in 0u32..9,
+        fill_a_units in 0u32..509,
+        fill_b_steps in 0u32..50,
+    ) {
+        use rust_decimal::Decimal;
+        let ia_q = Decimal::new((base_units * 10 + dust_a_units) as i64, 2);
+        let ib_q = Decimal::new(base_units as i64, 1);
+        let fa = Decimal::new(fill_a_units.min(base_units * 10 + dust_a_units) as i64, 2);
+        let fb = Decimal::new(fill_b_steps.min(base_units) as i64, 1);
+        let (ra, rb) = super::engine::close_rescue_amounts(ia_q, ib_q, fa, fb);
+        if fa.is_zero() && fb.is_zero() {
+            proptest::prop_assert!(ra.is_zero() && rb.is_zero());
+        } else {
+            let rem_a = ia_q - fa - ra;
+            let rem_b = ib_q - fb - rb;
+            proptest::prop_assert!(rem_a >= Decimal::ZERO && rem_b >= Decimal::ZERO);
+            proptest::prop_assert_eq!(rem_a, rem_b);
+        }
+    }
+}

@@ -72,9 +72,30 @@ pub(crate) fn parse_ws_fill(
     })
 }
 
+/// Replace existing positions with a full WS `"snapshot"`/`"partial"` frame:
+/// any symbol omitted from the snapshot is dropped (prevents retaining phantom
+/// closed positions after reconnect).
+pub(crate) fn replace_ws_positions(arr: &[Value]) -> Vec<LivePosition> {
+    let mut next = Vec::with_capacity(arr.len());
+    for p in arr {
+        let sym = p["market"].as_str().unwrap_or("");
+        if sym.is_empty() || f64_from(&p["netQuantity"]).abs() == 0.0 {
+            continue;
+        }
+        if let Some(pos) = parse_position(p) {
+            if let Some(slot) = next.iter_mut().find(|x: &&mut LivePosition| x.symbol == pos.symbol) {
+                *slot = pos;
+            } else {
+                next.push(pos);
+            }
+        }
+    }
+    next
+}
+
 /// Merge incoming `positionsPerps` rows into existing positions by symbol:
 /// `netQuantity == 0` removes that symbol; non-zero upserts it; untouched symbols
-/// are preserved (handles both incremental and full-snapshot WS frames).
+/// are preserved (for incremental `"update"` WS frames).
 pub(crate) fn merge_ws_positions(existing: &[LivePosition], arr: &[Value]) -> Vec<LivePosition> {
     let mut merged = existing.to_vec();
     for p in arr {
@@ -320,12 +341,13 @@ impl OndoPerpsAdapter {
             "update" | "snapshot" | "partial" => {}
             _ => return,
         }
+        let is_snapshot = matches!(msg_type, "snapshot" | "partial");
         let channel = v["channel"].as_str().unwrap_or("");
         let data = &v["data"];
         let recv = Instant::now();
         match channel {
             "balancePerps" => self.on_balance_frame(data, recv),
-            "positionsPerps" => self.on_positions_frame(data, recv),
+            "positionsPerps" => self.on_positions_frame(data, is_snapshot, recv),
             "ordersPerps" => self.on_orders_frame(data),
             "fillsPerps" => self.on_fills_frame(data),
             _ => {}
@@ -350,14 +372,18 @@ impl OndoPerpsAdapter {
         self.maybe_log_first_frame(recv);
     }
 
-    fn on_positions_frame(&self, data: &Value, recv: Instant) {
+    fn on_positions_frame(&self, data: &Value, is_snapshot: bool, recv: Instant) {
         let Some(arr) = data.as_array() else {
             return;
         };
         self.note_ws_frame();
         {
             let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.positions = merge_ws_positions(&snap.positions, arr);
+            snap.positions = if is_snapshot {
+                replace_ws_positions(arr)
+            } else {
+                merge_ws_positions(&snap.positions, arr)
+            };
         }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
@@ -439,6 +465,7 @@ impl OndoPerpsAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
+            self.publish_live("ws");
             self.log(
                 "info",
                 format!("[私有 WS] {} 数据已恢复", self.account_tag()),
@@ -543,5 +570,50 @@ mod tests {
         assert!(merged.iter().any(|p| p.symbol == "AAPL-USD.P" && p.qty == 10.0));
         assert!(merged.iter().any(|p| p.symbol == "BTC-USD.P" && p.qty == 0.5));
         assert!(!merged.iter().any(|p| p.symbol == "NVDA-USD.P"));
+    }
+
+    proptest::proptest! {
+        /// P0-12 invariant: `"snapshot"` replacement (`replace_ws_positions`) drops
+        /// omitted closed positions completely (no phantom positions), while
+        /// `"update"` (`merge_ws_positions`) preserves untouched symbols.
+        #[test]
+        fn prop_ondo_ws_snapshot_replaces_and_update_merges(
+            keep_qty in 0.1f64..100.0,
+            drop_qty in 0.1f64..100.0,
+        ) {
+            let existing = vec![
+                LivePosition {
+                    symbol: "AAPL-USD.P".into(),
+                    side: "long".into(),
+                    qty: drop_qty,
+                    entry_price: 200.0,
+                    mark_price: 201.0,
+                    unrealized_pnl: 1.0,
+                },
+                LivePosition {
+                    symbol: "NVDA-USD.P".into(),
+                    side: "short".into(),
+                    qty: keep_qty,
+                    entry_price: 130.0,
+                    mark_price: 129.0,
+                    unrealized_pnl: 1.0,
+                },
+            ];
+            let snap_rows = vec![serde_json::json!({
+                "market": "NVDA-USD.P",
+                "direction": "short",
+                "netQuantity": format!("-{keep_qty}"),
+                "averageEntryPrice": "130.0",
+                "markPrice": "129.0",
+                "unrealizedPnl": "1.0"
+            })];
+            let replaced = replace_ws_positions(&snap_rows);
+            proptest::prop_assert_eq!(replaced.len(), 1);
+            proptest::prop_assert_eq!(replaced[0].symbol.as_str(), "NVDA-USD.P");
+
+            let merged = merge_ws_positions(&existing, &snap_rows);
+            proptest::prop_assert_eq!(merged.len(), 2);
+            proptest::prop_assert!(merged.iter().any(|p| p.symbol == "AAPL-USD.P"));
+        }
     }
 }

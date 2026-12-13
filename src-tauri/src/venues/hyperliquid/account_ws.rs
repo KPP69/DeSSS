@@ -606,6 +606,8 @@ impl HyperliquidAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.publish_live("ws");
             self.log(
                 "info",
                 format!("[私有 WS] {} 数据已恢复", self.account_tag()),

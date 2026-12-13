@@ -411,7 +411,15 @@ impl Recorder {
         ) else {
             return finished;
         };
-        if bid_a <= 0.0 || ask_a <= 0.0 || bid_b <= 0.0 || ask_b <= 0.0 {
+        if !(bid_a > 0.0
+            && ask_a > 0.0
+            && bid_b > 0.0
+            && ask_b > 0.0
+            && bid_a.is_finite()
+            && ask_a.is_finite()
+            && bid_b.is_finite()
+            && ask_b.is_finite())
+        {
             return finished;
         }
         let mid_a = (bid_a + ask_a) / 2.0;
@@ -860,13 +868,14 @@ pub fn analyze_premium(
     }
     let closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
     let midline = round1(median(&closes));
+    let buy_midline = super::signal::reciprocal_midline_bps(midline);
     let sell_rooms: Vec<f64> = valid
         .iter()
         .map(|r| r.sell_edge_max - midline - fees_bps)
         .collect();
     let buy_rooms: Vec<f64> = valid
         .iter()
-        .map(|r| r.buy_edge_max + midline - fees_bps)
+        .map(|r| r.buy_edge_max - buy_midline - fees_bps)
         .collect();
     let upper = round_half(quantile(&sell_rooms, 0.9));
     let lower = round_half(quantile(&buy_rooms, 0.9));
@@ -1019,8 +1028,9 @@ pub fn rolling_profile_with_thresholds(
                 return None;
             }
             let midline_bps = round1(median_in_place(&mut closes));
+            let buy_midline_bps = super::signal::reciprocal_midline_bps(midline_bps);
             let sell_rooms: Vec<f64> = sells.iter().map(|&s| s - midline_bps - fees).collect();
-            let buy_rooms: Vec<f64> = buys.iter().map(|&b| b + midline_bps - fees).collect();
+            let buy_rooms: Vec<f64> = buys.iter().map(|&b| b - buy_midline_bps - fees).collect();
             let upper_bps = round_half(quantile(&sell_rooms, 0.9));
             let lower_bps = round_half(quantile(&buy_rooms, 0.9));
             let (midline_2h_bps, drift_bps, drifting) = evaluate_midline_drift(
@@ -1221,13 +1231,14 @@ pub fn analyze_auto_pool(
         }
         let mut closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
         let midline = round1(median_in_place(&mut closes));
+        let buy_midline = super::signal::reciprocal_midline_bps(midline);
         let sell_rooms: Vec<f64> = valid
             .iter()
             .map(|r| r.sell_edge_max - midline - fees)
             .collect();
         let buy_rooms: Vec<f64> = valid
             .iter()
-            .map(|r| r.buy_edge_max + midline - fees)
+            .map(|r| r.buy_edge_max - buy_midline - fees)
             .collect();
         let upper = round_half(quantile(&sell_rooms, 0.9));
         let lower = round_half(quantile(&buy_rooms, 0.9));
@@ -2061,6 +2072,55 @@ mod tests {
                 proptest::prop_assert!((u.1 - r.1).abs() < 1e-9);
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 2h-vs-24h drift gate (`2425c1e`) + NaN quote guard (`premium.rs:414`).
+        #[test]
+        fn prop_midline_drift_gate_and_nan_quote_guard(
+            old_closes in proptest::collection::vec(-80.0f64..=80.0f64, 30..60),
+            recent_shift in -60.0f64..=60.0f64,
+            recent_n in 0usize..25,
+            upper in 0.0f64..=40.0f64,
+            lower in 0.0f64..=40.0f64,
+        ) {
+            let now = 1_800_000_000_000i64;
+            let mut pts: Vec<(i64, f64)> = old_closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (now - (20 * 60 - i as i64) * 60_000, c))
+                .collect();
+            let mid_24h = round1(median(&old_closes));
+            for i in 1..=recent_n {
+                pts.push((now - (i as i64) * 60_000, mid_24h + recent_shift));
+            }
+            let (mid_2h, drift, drifting) =
+                evaluate_midline_drift(pts, now, mid_24h, upper, lower);
+            if recent_n < DRIFT_MIN_MINUTES {
+                proptest::prop_assert!(mid_2h.is_none() && drift == 0.0 && !drifting);
+            } else {
+                let limit = upper.min(lower).max(DRIFT_FLOOR_BPS);
+                proptest::prop_assert!(mid_2h.is_some() && drift.is_finite());
+                proptest::prop_assert_eq!(drifting, drift > limit);
+            }
+
+            // NaN quotes must never poison MinuteAgg.
+            let mut rec = PremiumRecorder::default();
+            let bad_a = OrderBook {
+                adapter_id: "hl".into(),
+                symbol: "BTC".into(),
+                bids: vec![(f64::NAN, 1.0)],
+                asks: vec![(100.0, 1.0)],
+                ts: now,
+            };
+            let good_b = OrderBook {
+                adapter_id: "lt".into(),
+                symbol: "BTC".into(),
+                bids: vec![(99.9, 1.0)],
+                asks: vec![(100.1, 1.0)],
+                ts: now,
+            };
+            let _ = rec.sample_collect_finished("hl|BTC|lt|BTC", &bad_a, &good_b, now);
+            proptest::prop_assert!(rec.buckets.get("hl|BTC|lt|BTC").is_none_or(|b| b.samples == 0));
         }
     }
 }

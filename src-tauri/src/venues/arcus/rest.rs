@@ -231,7 +231,9 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
+        })?;
         if status.as_u16() == 429 || status.is_server_error() {
             self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {
@@ -399,7 +401,12 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Arcus {path} 读取响应体失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
         if status.as_u16() == 429 || status.is_server_error() {
             self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {

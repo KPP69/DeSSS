@@ -174,6 +174,7 @@ impl Venue for OndoPerpsVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
+            trigger_limit_orders: false,
             account_ws: true,
             set_leverage: true,
             ws_trading: false,

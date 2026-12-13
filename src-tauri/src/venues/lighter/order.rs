@@ -564,7 +564,8 @@ impl LighterAdapter {
         };
         self.remember_tx_hash(&cloid, &tx_hash);
 
-        let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
+        let is_taker =
+            req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         if is_taker {
             // Poll sequencer execution via `/api/v1/tx` + `/api/v1/accountOrders`
             // (Standard tier taker queue ~300ms; poll up to ~2.0s).

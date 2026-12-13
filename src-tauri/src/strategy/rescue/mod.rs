@@ -209,8 +209,14 @@ pub(crate) fn detect_anomaly(
     } else if !flat_a && !flat_b {
         let a_heavier = net_a.abs() > net_b.abs();
         let diff = exact_excess(net_a, net_b);
-        let heavier_step = if a_heavier { step_a } else { step_b };
-        let tol = heavier_step.max(1e-9);
+        let eff_step = if step_a > 0.0 && step_b > 0.0 {
+            step_a.min(step_b)
+        } else if a_heavier {
+            step_a
+        } else {
+            step_b
+        };
+        let tol = eff_step.max(1e-9);
         if diff >= tol {
             Some(ExposureAnomaly::Imbalanced { a_heavier })
         } else {
@@ -350,9 +356,6 @@ async fn execute_anomaly_rescue(
                 } else {
                     (leg_a, net_a, mark_a, policy.leverage_a)
                 };
-            if is_bump_tried(deps, &inst.id, &naked_leg.symbol) {
-                return true;
-            }
             let orig_side = if naked_qty > 0.0 { "buy" } else { "sell" };
             let record_naked = |info: &crate::core::types::OrderInfo| {
                 if let Some(ts) = record_close_now {
@@ -461,21 +464,30 @@ async fn execute_anomaly_rescue(
                 } else {
                     (leg_b, net_b, mark_b, step_b, leg_a, net_a, mark_a, step_a, policy.leverage_a)
                 };
-            if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, heavy_step) {
+            let exempt_step = if heavy_step > 0.0 && lighter_step > 0.0 {
+                heavy_step.min(lighter_step)
+            } else {
+                heavy_step
+            };
+            if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, exempt_step) {
                 return false;
             }
             let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
-            match rescue_orphan_with_base(
-                &deps.exec,
-                heavy_leg,
-                orig_side,
-                excess,
-                heavy_px,
-                &origin,
-                policy.base_slippage_bps,
-            )
-            .await
-            {
+            let step1_res = if heavy_step > 0.0 && excess < heavy_step {
+                Err("sub_step_imbalance".to_string())
+            } else {
+                rescue_orphan_with_base(
+                    &deps.exec,
+                    heavy_leg,
+                    orig_side,
+                    excess,
+                    heavy_px,
+                    &origin,
+                    policy.base_slippage_bps,
+                )
+                .await
+            };
+            match step1_res {
                 Ok(_) => {
                     clear_dust_exempt(deps, &inst.id);
                     adapter_a.wake_sync();
@@ -493,7 +505,7 @@ async fn execute_anomaly_rescue(
                         ),
                     );
                 }
-                Err(e) if execution::is_min_notional_rejection(&e) => {
+                Err(e) if e == "sub_step_imbalance" || execution::is_min_notional_rejection(&e) => {
                     let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
                     match execution::top_up_lighter_leg(
                         &deps.exec,
@@ -739,22 +751,45 @@ pub(crate) async fn check_holding_orphan_with_policy(
     match anomaly1 {
         ExposureAnomaly::Imbalanced { a_heavier } => {
             let excess1 = exact_excess(net_a, net_b);
-            let (heavy_sym, heavy_step) = if a_heavier {
-                (&leg_a.symbol, step_a)
+            let heavy_sym = if a_heavier {
+                &leg_a.symbol
             } else {
-                (&leg_b.symbol, step_b)
+                &leg_b.symbol
             };
-            if is_dust_exempt(deps, &inst.id, heavy_sym, excess1, heavy_step) {
+            let exempt_step = if step_a > 0.0 && step_b > 0.0 {
+                step_a.min(step_b)
+            } else if a_heavier {
+                step_a
+            } else {
+                step_b
+            };
+            if is_dust_exempt(deps, &inst.id, heavy_sym, excess1, exempt_step) {
                 return false;
             }
         }
         ExposureAnomaly::AZeroBOpen => {
-            if is_bump_tried(deps, &inst.id, &leg_b.symbol) {
+            let min_b = spec_for(&deps.exec, leg_b).and_then(|s| s.min_notional);
+            let px_b = deps
+                .exec
+                .catalog
+                .get_quote_px(&leg_b.exchange_id, &leg_b.symbol)
+                .unwrap_or(0.0);
+            if is_bump_tried(deps, &inst.id, &leg_b.symbol)
+                && min_b.is_some_and(|m| px_b > 0.0 && net_b.abs() * px_b < m)
+            {
                 return true;
             }
         }
         ExposureAnomaly::BZeroAOpen => {
-            if is_bump_tried(deps, &inst.id, &leg_a.symbol) {
+            let min_a = spec_for(&deps.exec, leg_a).and_then(|s| s.min_notional);
+            let px_a = deps
+                .exec
+                .catalog
+                .get_quote_px(&leg_a.exchange_id, &leg_a.symbol)
+                .unwrap_or(0.0);
+            if is_bump_tried(deps, &inst.id, &leg_a.symbol)
+                && min_a.is_some_and(|m| px_a > 0.0 && net_a.abs() * px_a < m)
+            {
                 return true;
             }
         }

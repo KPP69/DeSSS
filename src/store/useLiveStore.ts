@@ -12,8 +12,9 @@ const LIVE_FLUSH_MS = 100;
 /** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
 export const MAX_ORDER_QUEUE = 200;
 
-/** H16: match two OrderInfo records by either clientOrderId or orderId. */
+/** H16: match two OrderInfo records within the same account by clientOrderId or orderId. */
 export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
+  if (a.accountId && b.accountId && a.accountId !== b.accountId) return false;
   return (
     (Boolean(a.clientOrderId) && a.clientOrderId === b.clientOrderId) ||
     (Boolean(a.orderId) && a.orderId === b.orderId)
@@ -59,6 +60,7 @@ type S = {
   orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
   setLive: (a: AccountLive) => void;
+  hydrateLiveBatch: (list: AccountLive[]) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
@@ -108,6 +110,25 @@ export const useLiveStore = create<S>((set) => {
       pendingLive.set(a.accountId, mergeLiveUpdate(pendingLive.get(a.accountId), a));
       if (liveTimer === null) liveTimer = setTimeout(flushLive, LIVE_FLUSH_MS);
     },
+    hydrateLiveBatch: (list) => {
+      if (list.length === 0) return;
+      if (liveTimer !== null) {
+        clearTimeout(liveTimer);
+        liveTimer = null;
+      }
+      const batch = pendingLive;
+      pendingLive = new Map();
+      for (const a of list) {
+        batch.set(a.accountId, mergeLiveUpdate(batch.get(a.accountId), a));
+      }
+      set((s) => {
+        const nextLive = { ...s.live };
+        batch.forEach((acc, id) => {
+          nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
+        });
+        return { live: nextLive };
+      });
+    },
     removeLive: (accountId) => {
       pendingLive.delete(accountId);
       set((s) => {
@@ -123,7 +144,10 @@ export const useLiveStore = create<S>((set) => {
     },
     pushOrderUpdate: (o) =>
       set((s) => {
-        const isFill = o.status === "filled" || o.status === "partially_filled";
+        const isFill =
+          o.status === "filled" ||
+          o.status === "partially_filled" ||
+          ((o.status === "canceled" || o.status === "expired") && o.filledQuantity > 0);
         const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
         let next: OrderInfo[];
         if (idx >= 0) {

@@ -201,6 +201,7 @@ impl Venue for ArcusVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
+            trigger_limit_orders: true,
             account_ws: true,
             set_leverage: true,
             ws_trading: true,

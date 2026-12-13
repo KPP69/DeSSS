@@ -677,8 +677,49 @@ async fn dust_step_5_bump_and_flatten_runs_once_and_guards_zero_fill() {
     assert!(!pb[1].reduce_only);
     assert!(deps.dust_bump_tried.lock().unwrap().contains_key(&inst.id));
 
-    // Second tick: already tried -> ZERO additional orders (no infinite loop)!
+    // Second tick: already tried AND still below min_notional -> ZERO additional orders!
     let _ = check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, policy).await;
     assert_eq!(fake_b.placed.lock().unwrap().len(), 2);
     assert!(fake_a.placed.lock().unwrap().is_empty());
+
+    // P0-3 regression: if the naked position is now enlarged (>= min_notional, e.g.
+    // after a filled Step-5 bump whose flatten failed transiently), `dust_bump_tried`
+    // MUST NOT strand it — direct `reduce_only` flatten must still execute!
+    fake_b.set_rest_positions(vec![LivePosition {
+        symbol: "BTC".into(),
+        side: "short".into(),
+        qty: 0.15, // 0.15 * $100 = $15 >= $10 min_notional
+        entry_price: 100.0,
+        mark_price: 100.0,
+        unrealized_pnl: 0.0,
+    }]);
+    let mut live_b2 = deps.exec.sync.live_map().read().unwrap().get("acc-b").unwrap().clone();
+    live_b2.positions = vec![LivePosition {
+        symbol: "BTC".into(),
+        side: "short".into(),
+        qty: 0.15,
+        entry_price: 100.0,
+        mark_price: 100.0,
+        unrealized_pnl: 0.0,
+    }];
+    deps.exec.sync.live_map().write().unwrap().insert("acc-b".into(), live_b2);
+    fake_b.min_notional_reject_reduce_only.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = check_holding_orphan_with_delay(&deps, &inst, &inst.leg_a, &inst.leg_b, 10, policy).await;
+    let b_orders = fake_b.placed.lock().unwrap().clone();
+    assert_eq!(
+        b_orders.len(),
+        3,
+        "enlarged naked position (>= min_notional) must be flattened via reduce_only even when dust_bump_tried is set"
+    );
+    assert!(b_orders[2].reduce_only);
+    assert!((b_orders[2].quantity - 0.15).abs() < 1e-9);
+}
+
+#[test]
+fn detect_anomaly_catches_asymmetric_step_99pct_naked_exposure() {
+    // P0-4 counterexample: step_a=0.01, step_b=1.0, net_a=+0.01, net_b=-1.00
+    assert_eq!(
+        detect_anomaly(0.01, 0.01, -1.00, 1.0),
+        Some(ExposureAnomaly::Imbalanced { a_heavier: false })
+    );
 }

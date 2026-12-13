@@ -171,7 +171,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
     hydrateLive: async () => {
       try {
         const list = await api.listAccountLive();
-        list.forEach((a) => useLiveStore.getState().setLive(a));
+        useLiveStore.getState().hydrateLiveBatch(list);
       } catch {
         // Live states hydrate again on the next list load.
       }

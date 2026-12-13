@@ -28,6 +28,8 @@ pub mod ondoperps;
 pub struct VenueCapabilities {
     pub trading: bool,
     pub trigger_orders: bool,
+    /// True when native TP/SL trigger orders support limit execution (`trigger_is_market == false`).
+    pub trigger_limit_orders: bool,
     pub account_ws: bool,
     pub set_leverage: bool,
     /// True when the venue supports submitting orders/cancels over private WS RPC.

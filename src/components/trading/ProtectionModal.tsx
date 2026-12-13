@@ -6,6 +6,7 @@ import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
 import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
 import { toast } from "../../store/useToastStore";
+import { useVenueStore } from "../../store/useVenueStore";
 
 /** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
@@ -30,6 +31,12 @@ export default function ProtectionModal({
   const [slQtyError, setSlQtyError] = useState<string | undefined>(undefined);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const venueSchemas = useVenueStore((s) => s.schemas);
+  const supportsLimitTrigger =
+    target == null
+      ? true
+      : (venueSchemas?.find((v) => v.id === target.exchangeId)?.capabilities?.triggerLimitOrders ??
+        true);
 
   useEffect(() => {
     if (!target) return;
@@ -74,7 +81,7 @@ export default function ProtectionModal({
 
     const { accountId, symbol, side } = target;
     const closeSide = side === "long" ? "sell" : "buy";
-    const isMarket = mode === "market";
+    const isMarket = !supportsLimitTrigger || mode === "market";
     let cancelled = 0;
 
     try {
@@ -161,15 +168,17 @@ export default function ProtectionModal({
             <span className="text-base font-semibold text-ds-text-1 num">
               {displaySymbol(target.symbol)}
             </span>
-            <SegmentedControl
-              ariaLabel="触发方式"
-              options={[
-                { value: "market", label: "市价" },
-                { value: "limit", label: "限价" },
-              ]}
-              value={mode}
-              onChange={(v) => setMode(v as "market" | "limit")}
-            />
+            {supportsLimitTrigger && (
+              <SegmentedControl
+                ariaLabel="触发方式"
+                options={[
+                  { value: "market", label: "市价" },
+                  { value: "limit", label: "限价" },
+                ]}
+                value={mode}
+                onChange={(v) => setMode(v as "market" | "limit")}
+              />
+            )}
           </div>
 
           <div className="rounded-ds-sm bg-ds-bg-2 border border-ds-line px-3 py-2 flex items-center justify-between gap-3 text-xs text-ds-text-2">

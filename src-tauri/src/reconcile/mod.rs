@@ -451,35 +451,38 @@ pub async fn confirm_order_after_submit(
     let mut latest = initial;
 
     for delay_ms in DELAYS_MS {
-        let notified = notifier.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        loop {
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-        if let Some(cur) = orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                log_order_outcome(bus, "[私有 WS]", &latest);
-                return latest;
+            if let Some(cur) = orders.get(&cloid) {
+                latest = cur;
+                if is_settled(&latest.status) {
+                    adapter.wake_sync();
+                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    return latest;
+                }
             }
-        }
 
-        let woke_by_ws = tokio::select! {
-            _ = notified => true,
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
-        };
+            let woke_by_ws = tokio::select! {
+                _ = notified => true,
+                _ = tokio::time::sleep_until(deadline) => false,
+            };
 
-        if let Some(cur) = orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                log_order_outcome(bus, "[私有 WS]", &latest);
-                return latest;
+            if let Some(cur) = orders.get(&cloid) {
+                latest = cur;
+                if is_settled(&latest.status) {
+                    adapter.wake_sync();
+                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    return latest;
+                }
             }
-        }
 
-        if woke_by_ws {
-            continue;
+            if !woke_by_ws {
+                break;
+            }
         }
 
         latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false).await;
@@ -879,5 +882,101 @@ mod tests {
         let seen = flags.lock().unwrap().clone();
         assert_eq!(seen.first().copied(), Some(false), "initial poll must pass force=false");
         assert!(seen.contains(&true), "woken poll must pass force=true, got {seen:?}");
+    }
+
+    /// P1-B regression: 6 rapid non-terminal WS frames must NOT burn through
+    /// `confirm_order_after_submit`'s 4 delay slots — the REST fallback poll
+    /// must still run and observe the terminal `Filled` state.
+    #[tokio::test]
+    async fn confirm_order_survives_rapid_non_terminal_ws_frames() {
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+        use std::sync::atomic::AtomicUsize;
+
+        struct PollOnceFilled {
+            queries: AtomicUsize,
+        }
+        #[async_trait]
+        impl ExchangeAdapter for PollOnceFilled {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            fn account_id(&self) -> &str { "acc-1" }
+            async fn connect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> crate::venues::VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
+            async fn query_order_by_cloid(&self, cloid: &str) -> crate::venues::VenueResult<OrderInfo> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                let mut o = OrderInfo {
+                    order_id: "oid-1".into(),
+                    client_order_id: cloid.into(),
+                    exchange_id: "mock".into(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    order_type: "ioc".into(),
+                    status: OrderStatus::Filled,
+                    price: Some(100.0),
+                    quantity: 1.0,
+                    filled_quantity: 1.0,
+                    remaining_quantity: 0.0,
+                    average_fill_price: Some(100.0),
+                    error: None,
+                    trigger_px: None,
+                    tpsl: None,
+                    origin: "test".into(),
+                    created_at: 1000,
+                    updated_at: 1001,
+                };
+                o.status = OrderStatus::Filled;
+                Ok(o)
+            }
+        }
+
+        let orders = Arc::new(OrderStore::new());
+        let sync = Arc::new(SyncManager::new());
+        let bus = Arc::new(EventBus::new());
+        let adapter = Arc::new(PollOnceFilled { queries: AtomicUsize::new(0) });
+        let initial = OrderInfo {
+            order_id: "".into(),
+            client_order_id: "cloid-ws-burst".into(),
+            exchange_id: "mock".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Submitted,
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "test".into(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        orders.insert(initial.clone());
+
+        // Fire 6 rapid non-terminal updates via OrderStore notifier while confirm_order_after_submit runs.
+        let orders_bg = Arc::clone(&orders);
+        let init_bg = initial.clone();
+        let bg = tokio::spawn(async move {
+            for i in 1..=6 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let mut u = init_bg.clone();
+                u.status = OrderStatus::Open;
+                u.updated_at = 1000 + i;
+                orders_bg.apply_query(&u);
+            }
+        });
+
+        let adapter_dyn: Arc<dyn ExchangeAdapter> = adapter.clone();
+        let final_order =
+            confirm_order_after_submit(&adapter_dyn, &orders, &sync, &bus, initial, false).await;
+        let _ = bg.await;
+        assert_eq!(final_order.status, OrderStatus::Filled);
+        assert!(adapter.queries.load(Ordering::SeqCst) >= 1);
     }
 }

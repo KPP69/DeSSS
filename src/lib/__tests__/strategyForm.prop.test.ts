@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS } from "../types";
+import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
+import { validateSpreadForm } from "../../components/strategy/spread/validate";
 
 /** Mirrors StrategyEditor integer-only input sanitizer. */
 function sanitizeIntegerInput(raw: string): string {
@@ -57,5 +58,36 @@ describe("Stage 1 strategy form property tests (P10)", () => {
     expect(DEFAULT_PARAMS.orderSliceFrac).toBe(0.5);
     expect(DEFAULT_PARAMS.inventoryFloorFrac).toBe(0);
     expect(DEFAULT_PARAMS.inventoryScaleBps).toBe(5);
+  });
+
+  it("P0-15: validateSpreadForm rejects new manual save while ranked===null and preserves existing suffixed symbols", () => {
+    const baseParams: Record<string, string> = {};
+    for (const [k, v] of Object.entries(DEFAULT_PARAMS)) {
+      baseParams[k] = String(v);
+    }
+    const form: StrategyFormValues = {
+      id: "s-1",
+      kind: "spread",
+      mode: "manual",
+      legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
+      legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
+      params: baseParams as StrategyFormValues["params"],
+      enabled: false,
+      recordOnly: false,
+    };
+    // Without existingInstance and ranked === null, must NOT strip suffixes via fallback.
+    const rejected = validateSpreadForm(form, null, null, null);
+    expect(rejected.ok).toBe(false);
+
+    // With matching existingInstance and ranked === null, preserves exact wire suffixes.
+    const preserved = validateSpreadForm(form, null, null, {
+      legA: { exchangeId: "arcus", symbol: "NVDA-USD" },
+      legB: { exchangeId: "ondoperps", symbol: "NVDA-USD.P" },
+    });
+    expect(preserved.ok).toBe(true);
+    if (preserved.ok) {
+      expect(preserved.input.legA.symbol).toBe("NVDA-USD");
+      expect(preserved.input.legB.symbol).toBe("NVDA-USD.P");
+    }
   });
 });

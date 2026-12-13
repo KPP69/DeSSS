@@ -327,21 +327,25 @@ pub(crate) fn resolve_auto(
                     out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
                     out.params.min_open_net_bps = 0.0;
+                    out.params.close_only = prof.drifting || !prof.qualified;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
                     out.params.min_open_net_bps = 0.0;
+                    out.params.close_only = true;
                 } else {
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
+                    out.params.close_only = true;
                 }
                 set_status_phase(deps, &inst.id, "holding");
-                set_status_note(
-                    deps,
-                    &inst.id,
-                    Some(format!("持仓监控：中 {:.1} bps", out.params.midline_bps)),
-                );
+                let hold_note = if prof_opt.is_some_and(|p| p.drifting) {
+                    format!("持仓止加（漂移）：中 {:.1} bps", out.params.midline_bps)
+                } else {
+                    format!("持仓监控：中 {:.1} bps", out.params.midline_bps)
+                };
+                set_status_note(deps, &inst.id, Some(hold_note));
                 return Some(ResolvedSpreadAuto {
                     inst: out,
                     precomputed: None,
@@ -458,7 +462,7 @@ pub(crate) fn resolve_auto(
             let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
             let min_upper_bps = locked.params.effective_auto_min_upper_bps();
             let min_lower_bps = locked.params.effective_auto_min_lower_bps();
-            if let Some(prof) = premium::rolling_profile_with_thresholds(
+            let prof_opt = premium::rolling_profile_with_thresholds(
                 &deps.db,
                 &pk,
                 24,
@@ -466,19 +470,23 @@ pub(crate) fn resolve_auto(
                 fees_bps,
                 min_upper_bps,
                 min_lower_bps,
-            ) {
+            );
+            if let Some(prof) = prof_opt {
                 locked.params.midline_bps = prof.midline_bps;
                 locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
                 locked.params.min_open_net_bps = 0.0;
+                locked.params.close_only = prof.drifting || !prof.qualified;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
                 locked.params.min_open_net_bps = 0.0;
+                locked.params.close_only = true;
             } else {
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
+                locked.params.close_only = true;
             }
             set_status_note(
                 deps,
@@ -521,7 +529,8 @@ pub(crate) fn resolve_auto(
                 precomputed: None,
             });
         }
-        // Confirmed flat on both healthy legs: release lock.
+        // Confirmed flat on both healthy legs: release lock and clear any stale dust flags.
+        crate::strategy::rescue::clear_dust_state(deps, &inst.id);
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
         invalidate_strategy_cache(&deps.db);
     }

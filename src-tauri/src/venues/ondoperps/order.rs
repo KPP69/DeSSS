@@ -354,6 +354,9 @@ impl OndoPerpsAdapter {
 
         // Trigger (TP/SL) order -> POST /v1/perps/stop_order
         if let Some(trigger_px) = req.trigger_px {
+            if req.trigger_is_market.or(req.is_market) == Some(false) {
+                return Err(VenueError::rejected("Ondo Perps 止盈止损仅支持市价触发"));
+            }
             if trigger_px <= 0.0 || !trigger_px.is_finite() {
                 return Err(VenueError::rejected("触发价必须大于 0"));
             }
@@ -506,7 +509,10 @@ impl OndoPerpsAdapter {
         if !status.is_success() {
             return Err(map_write_error(status, &resp_body));
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&resp_body) {
+        if !resp_body.trim().is_empty() {
+            let v: Value = serde_json::from_str(&resp_body).map_err(|e| {
+                VenueError::UnknownOutcome(format!("Ondo Perps 撤单响应解析失败：{e}"))
+            })?;
             if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
                 return Err(map_write_error(status, &resp_body));
             }
@@ -590,7 +596,10 @@ impl OndoPerpsAdapter {
         if !status.is_success() {
             return Err(map_write_error(status, &resp_body));
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&resp_body) {
+        if !resp_body.trim().is_empty() {
+            let v: Value = serde_json::from_str(&resp_body).map_err(|e| {
+                VenueError::UnknownOutcome(format!("Ondo Perps 杠杆响应解析失败：{e}"))
+            })?;
             if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
                 return Err(map_write_error(status, &resp_body));
             }
@@ -693,5 +702,21 @@ mod tests {
             r#"{"success":false,"error":"rate limit"}"#,
         );
         assert!(matches!(rate, VenueError::RateLimited { .. }));
+    }
+
+    proptest::proptest! {
+        /// Ondo Perps `align_price` always produces tick-aligned Decimal prices.
+        #[test]
+        fn prop_ondo_align_price_always_aligned(
+            px in 0.05f64..100_000.0,
+            tick in proptest::sample::select(vec![0.001f64, 0.01, 0.1, 0.5, 1.0]),
+            is_buy in proptest::prelude::any::<bool>(),
+            is_taker in proptest::prelude::any::<bool>(),
+        ) {
+            let aligned = align_price(px, tick, is_buy, is_taker);
+            let tick_d = crate::core::precision::to_decimal(tick);
+            proptest::prop_assert!(aligned > rust_decimal::Decimal::ZERO);
+            proptest::prop_assert_eq!(aligned % tick_d, rust_decimal::Decimal::ZERO);
+        }
     }
 }

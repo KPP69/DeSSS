@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fc from "fast-check";
-import { MAX_ORDER_QUEUE, useLiveStore } from "../useLiveStore";
+import { MAX_ORDER_QUEUE, sameOrder, useLiveStore } from "../useLiveStore";
 import { applyOrderUpdates } from "../../hooks/useTradingData";
 import type { OrderInfo, OrderStatus } from "../../lib/types";
 
@@ -116,5 +116,61 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     expect(drained.length).toBe(MAX_ORDER_QUEUE);
     expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
     expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+  });
+
+  it("P0-16: isolates identical numeric orderId across distinct accounts and sets sawFill on partial-fill canceled/expired IOC", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 1_000_000 }).map(String),
+        fc.constantFrom<OrderStatus>("canceled", "expired"),
+        fc.double({ min: 0.001, max: 10, noNaN: true, noDefaultInfinity: true }),
+        (sharedOid, termStatus, partialQty) => {
+          const a = mkOrder({
+            accountId: "acc-1",
+            clientOrderId: "c-1",
+            orderId: sharedOid,
+            status: "open",
+          });
+          const b = mkOrder({
+            accountId: "acc-2",
+            clientOrderId: "c-2",
+            orderId: sharedOid,
+            status: termStatus,
+            filledQuantity: partialQty,
+          });
+          expect(sameOrder(a, b)).toBe(false);
+          useLiveStore.getState().drainOrderUpdates();
+          useLiveStore.getState().consumeOrderFillFlag();
+          useLiveStore.getState().pushOrderUpdate(a);
+          useLiveStore.getState().pushOrderUpdate(b);
+          expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(2);
+          expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
+
+  it("P0-14: hydrateLiveBatch updates live store synchronously so autoConnect sees connected accounts immediately", () => {
+    useLiveStore.getState().removeLive("acc-sync-1");
+    useLiveStore.getState().hydrateLiveBatch([
+      {
+        accountId: "acc-sync-1",
+        adapterId: "hyperliquid",
+        status: "connected",
+        latencyMs: 12,
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 0,
+        currency: "USDC",
+        positions: [],
+        source: "rest",
+        degraded: false,
+        error: null,
+        ts: Date.now(),
+      },
+    ]);
+    expect(useLiveStore.getState().live["acc-sync-1"]?.status).toBe("connected");
+    useLiveStore.getState().removeLive("acc-sync-1");
   });
 });

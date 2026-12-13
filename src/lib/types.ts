@@ -35,6 +35,7 @@ export type VenueSchemaField = {
 export type VenueCapabilities = {
   trading: boolean;
   triggerOrders: boolean;
+  triggerLimitOrders?: boolean;
   accountWs: boolean;
   setLeverage?: boolean;
   wsTrading?: boolean;

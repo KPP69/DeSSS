@@ -1,3 +1,4 @@
+import { displaySymbol } from "../../../lib/symbol";
 import { DEFAULT_PARAMS, PARAM_KEYS, toNativeSymbol } from "../../../lib/types";
 import type {
   CommonSymbolRank,
@@ -40,11 +41,17 @@ export type ValidationResult =
   | { ok: true; input: SaveStrategyInput }
   | { ok: false; errors: Record<string, string> };
 
+export type ExistingLegsRef = {
+  legA: { exchangeId: string; symbol: string };
+  legB: { exchangeId: string; symbol: string };
+};
+
 /** Strategy 1 (`spread` — mean reversion) independent form parser & validator. */
 export function validateSpreadForm(
   form: StrategyFormValues,
   ranked: CommonSymbolRank[] | null,
   venueSchemas: VenueSchema[] | null,
+  existingInstance?: ExistingLegsRef | null,
 ): ValidationResult {
   const isAuto = form.mode === "auto";
   const errors: Record<string, string> = {};
@@ -58,11 +65,24 @@ export function validateSpreadForm(
   ) {
     errors.legB = "A/B 腿不能选择同一个账户。";
   }
+  const existingMatchesBase = (base: string): boolean =>
+    existingInstance != null &&
+    existingInstance.legA.exchangeId === form.legA.exchangeId &&
+    existingInstance.legB.exchangeId === form.legB.exchangeId &&
+    Boolean(existingInstance.legA.symbol) &&
+    Boolean(existingInstance.legB.symbol) &&
+    displaySymbol(existingInstance.legA.symbol) === base &&
+    displaySymbol(existingInstance.legB.symbol) === base;
+
   if (!isAuto) {
     const sym = form.legA.symbol.trim();
     if (!sym) {
       errors.symbol = "请选择交易标的。";
-    } else if (ranked !== null && !ranked.some((r) => r.baseSymbol === sym)) {
+    } else if (ranked === null) {
+      if (!existingMatchesBase(sym)) {
+        errors.symbol = "共同标的列表尚未加载完成，请稍候再保存。";
+      }
+    } else if (!ranked.some((r) => r.baseSymbol === sym)) {
       errors.symbol = "所选标的不在两所共同标的中。";
     }
   }
@@ -167,12 +187,19 @@ export function validateSpreadForm(
 
   const base = isAuto ? "" : form.legA.symbol.trim();
   const matched = ranked?.find((r) => r.baseSymbol === base);
+  const preserveExisting = !isAuto && !matched && existingMatchesBase(base);
   const symA = isAuto
     ? ""
-    : matched?.symbolA ?? toNativeSymbol(form.legA.exchangeId, base, venueSchemas);
+    : matched?.symbolA ??
+      (preserveExisting
+        ? existingInstance!.legA.symbol
+        : toNativeSymbol(form.legA.exchangeId, base, venueSchemas));
   const symB = isAuto
     ? ""
-    : matched?.symbolB ?? toNativeSymbol(form.legB.exchangeId, base, venueSchemas);
+    : matched?.symbolB ??
+      (preserveExisting
+        ? existingInstance!.legB.symbol
+        : toNativeSymbol(form.legB.exchangeId, base, venueSchemas));
 
   return {
     ok: true,

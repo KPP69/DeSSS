@@ -1226,4 +1226,57 @@ mod tests {
         assert_eq!(to_price_int(3000.25, 2), Ok(300025));
         assert_eq!(to_base_amount(0.0, 5), Ok(0));
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        /// Pure-Rust Lighter ECgFp5/Poseidon2 signer property:
+        /// 1) `fp5_to_scalar` boundary reduction in `[2*N, 2^320)` equals exact `BigUint % order()`;
+        /// 2) arbitrary canonical secret & Fp5 message matches `goldilocks_crypto` byte-for-byte and verifies.
+        #[test]
+        fn prop_lighter_fast_signer_matches_reference_and_verifies(
+            raw_secret in proptest::array::uniform40(proptest::prelude::any::<u8>()),
+            raw_msg in proptest::array::uniform40(proptest::prelude::any::<u8>()),
+            fresh in proptest::array::uniform32(proptest::prelude::any::<u8>()),
+            limbs_hi in proptest::array::uniform5(0xffff_fffe_0000_0000u64..=0xffff_ffff_0000_0000u64),
+        ) {
+            use goldilocks_crypto::{Goldilocks, ScalarField, Fp5Element};
+            use num_bigint::BigUint;
+
+            let order = BigUint::parse_bytes(ORDER_HEX.as_bytes(), 16).unwrap();
+            let to_le40 = |v: &BigUint| -> [u8; 40] {
+                let mut out = [0u8; 40];
+                let b = v.to_bytes_le();
+                let n = b.len().min(40);
+                out[..n].copy_from_slice(&b[..n]);
+                out
+            };
+
+            // 1) Boundary fp5_to_scalar reduction
+            let fp5 = Fp5Element(limbs_hi.map(Goldilocks::from_canonical_u64));
+            let fast_sc = fp5_to_scalar(&fp5).to_bytes_le();
+            let ref_sc = to_le40(&(BigUint::from_bytes_le(&fp5.to_bytes_le()) % &order));
+            proptest::prop_assert_eq!(fast_sc, ref_sc);
+
+            // 2) Fast signer vs goldilocks_crypto reference + verify
+            let mut sec_int = BigUint::from_bytes_le(&raw_secret) % &order;
+            if sec_int == BigUint::from(0u32) {
+                sec_int = BigUint::from(1u32);
+            }
+            let sec = to_le40(&sec_int);
+            let msg_fp5 = Fp5Element(std::array::from_fn(|i| {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&raw_msg[i * 8..(i + 1) * 8]);
+                Goldilocks::from_noncanonical_u64(u64::from_le_bytes(b))
+            }));
+            let msg = canonicalize_fp5(msg_fp5).to_bytes_le();
+            let nonce = hedged_nonce(&sec, &[9u8; 32], &msg, &fresh).unwrap();
+            let fast = sign_hashed_message_fast(&sec, &msg, &nonce).unwrap();
+            let reference = goldilocks_crypto::sign_hashed_message(&sec, &msg, &nonce).unwrap();
+            proptest::prop_assert_eq!(fast.as_slice(), reference.as_slice());
+            let pk = canonicalize_fp5(mul_generator(&sec).encode()).to_bytes_le();
+            let sc_pk = ScalarField::from_bytes_le(&sec).to_bytes_le();
+            proptest::prop_assert_eq!(sc_pk, sec);
+            proptest::prop_assert!(verify(&pk, &msg, &fast));
+        }
+    }
 }

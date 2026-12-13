@@ -186,9 +186,30 @@ fn net_edge_bps(
     let edge = if side_a == "sell" {
         ((px_a * (1.0 - fa)) / (px_b * (1.0 + fb)) - 1.0) * 10_000.0 - midline_bps
     } else {
-        ((px_b * (1.0 - fb)) / (px_a * (1.0 + fa)) - 1.0) * 10_000.0 + midline_bps
+        ((px_b * (1.0 - fb)) / (px_a * (1.0 + fa)) - 1.0) * 10_000.0
+            - signal::reciprocal_midline_bps(midline_bps)
     };
     edge.is_finite().then_some(edge)
+}
+
+/// Pure decimal conservation formula for closing-round rescue quantities:
+/// given intended close sizes `(ia_q, ib_q)` and actual fills `(fa, fb)`,
+/// returns `(rescue_a, rescue_b)` so post-rescue remainders align exactly.
+pub(crate) fn close_rescue_amounts(
+    ia_q: rust_decimal::Decimal,
+    ib_q: rust_decimal::Decimal,
+    fa: rust_decimal::Decimal,
+    fb: rust_decimal::Decimal,
+) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    if fa <= rust_decimal::Decimal::ZERO && fb <= rust_decimal::Decimal::ZERO {
+        return (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO);
+    }
+    let unfill_a = (ia_q - fa).max(rust_decimal::Decimal::ZERO);
+    let unfill_b = (ib_q - fb).max(rust_decimal::Decimal::ZERO);
+    (
+        (unfill_a - unfill_b).max(rust_decimal::Decimal::ZERO),
+        (unfill_b - unfill_a).max(rust_decimal::Decimal::ZERO),
+    )
 }
 
 pub(crate) async fn execute(
@@ -227,19 +248,6 @@ pub(crate) async fn execute(
         }
         ReadyResult::Ready(ctx) => *ctx,
     };
-    {
-        let guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        for leg in [&inst.leg_a, &inst.leg_b] {
-            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
-                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
-                return skip(
-                    deps,
-                    inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
-                );
-            }
-        }
-    }
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
     if is_flat(net, spec_a.step_size) && is_flat(net_b, spec_b.step_size) {
@@ -355,6 +363,26 @@ pub(crate) async fn execute(
             .to_f64()
             .unwrap_or(0.0);
         if adj_a > 0.0 && adj_b > 0.0 {
+            let prot = inst.params.effective_leg_slippage_bps() / 10_000.0;
+            let (levels_a, levels_b) = if ia.side == "sell" {
+                (&snap_a.bids, &snap_b.asks)
+            } else {
+                (&snap_a.asks, &snap_b.bids)
+            };
+            if let Some(lim_a) = signal::marginal_px_for_qty(levels_a, adj_a) {
+                ia.price = if ia.side == "sell" {
+                    lim_a * (1.0 - prot)
+                } else {
+                    lim_a * (1.0 + prot)
+                };
+            }
+            if let Some(lim_b) = signal::marginal_px_for_qty(levels_b, adj_b) {
+                ib.price = if ib.side == "sell" {
+                    lim_b * (1.0 - prot)
+                } else {
+                    lim_b * (1.0 + prot)
+                };
+            }
             ia.quantity = adj_a;
             ib.quantity = adj_b;
         }
@@ -362,6 +390,19 @@ pub(crate) async fn execute(
     let (ia, ib) = (&ia, &ib);
     if !is_closing {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        for leg in [&inst.leg_a, &inst.leg_b] {
+            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）",
+                        crate::core::util::exchange_label(&leg.exchange_id)
+                    ),
+                );
+            }
+        }
         if let Some(rem_ms) = guard.symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now) {
             let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
             return skip(
@@ -724,27 +765,18 @@ pub(crate) async fn execute(
             .unwrap_or(0.0)
     };
     let (rescue_amt_a, rescue_amt_b) = if is_closing {
-        if fill_a <= 0.0 && fill_b <= 0.0 {
-            (0.0, 0.0)
-        } else {
-            let unfill_a = (to_decimal(ia.quantity) - to_decimal(fill_a))
-                .max(rust_decimal::Decimal::ZERO);
-            let unfill_b = (to_decimal(ib.quantity) - to_decimal(fill_b))
-                .max(rust_decimal::Decimal::ZERO);
-            let for_a = (unfill_a - unfill_b)
-                .max(rust_decimal::Decimal::ZERO)
-                .to_f64()
-                .unwrap_or(0.0);
-            let for_b = (unfill_b - unfill_a)
-                .max(rust_decimal::Decimal::ZERO)
-                .to_f64()
-                .unwrap_or(0.0);
-            (for_a, for_b)
-        }
+        let (for_a, for_b) = close_rescue_amounts(
+            to_decimal(ia.quantity),
+            to_decimal(ib.quantity),
+            to_decimal(fill_a),
+            to_decimal(fill_b),
+        );
+        (for_a.to_f64().unwrap_or(0.0), for_b.to_f64().unwrap_or(0.0))
     } else {
         (diff_dec(fill_a), diff_dec(fill_b))
     };
     let mut triggered_rescue = false;
+    let mut rescue_failed = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
@@ -871,9 +903,36 @@ pub(crate) async fn execute(
                 }
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
-                return;
+                rescue_failed = true;
+                break;
             }
         }
+    }
+    if rescue_failed {
+        if is_closing && matched > 0.0 {
+            let px_a = ra
+                .as_ref()
+                .ok()
+                .and_then(|i| i.average_fill_price.or(i.price))
+                .unwrap_or(ia.price);
+            let px_b = rb
+                .as_ref()
+                .ok()
+                .and_then(|i| i.average_fill_price.or(i.price))
+                .unwrap_or(ib.price);
+            record_round_close(
+                deps,
+                inst,
+                Some(matched),
+                px_a,
+                px_b,
+                "signal_close",
+                now,
+                Some(&live_a),
+                Some(&live_b),
+            );
+        }
+        return;
     }
     if coin_bad {
         disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");

@@ -274,19 +274,18 @@ impl HyperliquidAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
+        let ws_healthy = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy();
         let error = self
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let status = live_status(ok, error.is_some()).to_string();
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
@@ -538,10 +537,12 @@ impl HyperliquidAdapter {
                 // D10 §5: stamp snapshot receipt with request start time so fills
                 // executed while the REST poll was in flight are never dropped.
                 self.orders.note_snapshot(&self.account_id, started);
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
                 self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 self.set_rest(false, None);
             }
         }

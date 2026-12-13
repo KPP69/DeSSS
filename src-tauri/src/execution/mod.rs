@@ -229,7 +229,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     // buy (short stop) 3% above it. Decimal math, so 89000 x 0.97
     // is exactly 86330; the tick alignment below still applies.
     // Take-profit keeps `p` = trigger price.
-    let price_dec = if intent.trigger_px.is_some() && intent.tpsl.as_deref() == Some("sl") {
+    let trigger_is_market = intent.trigger_is_market.or(intent.is_market).unwrap_or(true);
+    let price_dec = if intent.trigger_px.is_some()
+        && intent.tpsl.as_deref() == Some("sl")
+        && trigger_is_market
+    {
         let bps = if intent.side == "sell" {
             10_000 - SL_SLIPPAGE_BPS
         } else {
@@ -715,8 +719,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     if other == OrderStatus::Submitted {
                         let is_resting = matches!(
                             intent.order_type.as_str(),
-                            "post_only" | "limit"
-                        );
+                            "post_only" | "limit" | "trigger"
+                        ) || intent.trigger_px.is_some();
                         return Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await);
                     }
                     Ok(info)
@@ -743,8 +747,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             );
             let is_resting = matches!(
                 intent.order_type.as_str(),
-                "post_only" | "limit"
-            );
+                "post_only" | "limit" | "trigger"
+            ) || intent.trigger_px.is_some();
             Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await)
         }
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {

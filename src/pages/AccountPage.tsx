@@ -347,7 +347,6 @@ export default function AccountPage() {
           onCancel={() => setPendingDelete(null)}
           onConfirm={async () => {
             if (!pendingDelete) return;
-            await disconnect(pendingDelete.id);
             const ok = await remove(pendingDelete.id);
             if (ok) setPendingDelete(null);
           }}

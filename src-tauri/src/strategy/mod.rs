@@ -153,6 +153,11 @@ pub struct SpreadParams {
     /// (0.0 = disabled; Auto mode uses raw p90 bands directly without extra floor).
     #[serde(skip)]
     pub min_open_net_bps: f64,
+
+    /// Runtime-only flag set when 24h calibration is drifting or unqualified while
+    /// holding an existing position: blocks adding slices while keeping closes active.
+    #[serde(skip)]
+    pub close_only: bool,
 }
 
 impl SpreadParams {

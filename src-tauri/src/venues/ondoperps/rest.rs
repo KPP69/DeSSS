@@ -226,7 +226,12 @@ impl OndoPerpsAdapter {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let status = resp.status();
-        let resp_body = resp.text().await.unwrap_or_default();
+        let resp_body = resp.text().await.map_err(|e| {
+            format!(
+                "Ondo Perps {path_and_query} 读取响应体失败：{}",
+                crate::net::http_error(&e)
+            )
+        })?;
         if !super::sign::sync_clock_from_error_msg(&resp_body) {
             if let Some(d) = date_hdr {
                 super::sign::sync_clock_from_http_date(&d);
