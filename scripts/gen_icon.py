@@ -1,4 +1,4 @@
-﻿"""Generate DeSSS geometric 'De' + 3-bar app icons (binaries, not committed).
+"""Generate DeSSS geometric 'De' + 3-bar app icons (binaries, not committed).
 
 Writes src-tauri/icons/icon.png (512x512) and src-tauri/icons/icon.ico
 (256x256 PNG embedded in an ICO container, required by tauri-build on
@@ -290,4 +290,3 @@ entry = struct.pack(
 ico_path = icons_dir / "icon.ico"
 ico_path.write_bytes(header + entry + ico_png)
 print(f"wrote {ico_path}")
-

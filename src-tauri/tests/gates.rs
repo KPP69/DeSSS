@@ -265,4 +265,15 @@ fn static_architecture_gates_hold() {
         !cargo_toml.contains("native-tls"),
         "native-tls forbidden in Cargo.toml (use ring)"
     );
+
+    // 5) No UTF-8 BOM in Rust sources or build scripts.
+    let gen_icon = manifest_dir.parent().unwrap().join("scripts/gen_icon.py");
+    for p in files.iter().chain(std::iter::once(&gen_icon)) {
+        let bytes = fs::read(p).expect("read file bytes for BOM check");
+        assert!(
+            !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "UTF-8 BOM forbidden in {}",
+            p.display()
+        );
+    }
 }

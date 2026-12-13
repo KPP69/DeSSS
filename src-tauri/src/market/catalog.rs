@@ -287,9 +287,7 @@ impl MarketCatalog {
     /// Log a refresh failure as a console warning, but only when the
     /// message changed since the last failure for this `key` — a
     /// persistently failing exchange must not spam the console on every
-    /// search. `key` is usually the exchange id; the AsterDEX
-    /// fundingInfo fetch has its own key so its failure doesn't spam or
-    /// get cleared by the main AsterDEX refresh.
+    /// search. `key` is usually the exchange id (or a sub-endpoint key).
     fn log_refresh_error(&self, key: &str, message: String) {
         let mut last = self.last_errors.lock().unwrap_or_else(|e| e.into_inner());
         let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
@@ -766,14 +764,11 @@ impl MarketCatalog {
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
     /// exactly the rows a search returned (never for the whole market):
     /// true BBO for Hyperliquid/Entropy (`l2Book`), Lighter/RH
-    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). AsterDEX has
-    /// no per-symbol fill: its BBO already comes from the bulk
-    /// `bookTicker` call, and V3 has no openInterest endpoint, so its
-    /// open interest stays `None`. The fills run concurrently but
-    /// simultaneous requests, so a wide search cannot trigger 429s. A
-    /// failed fill leaves the row as it was (bulk values stay; a missing
-    /// BBO stays `None`, never a proxy) and logs one deduped warning per
-    /// exchange.
+    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). The fills run
+    /// concurrently with bounded simultaneous requests, so a wide search
+    /// cannot trigger 429s. A failed fill leaves the row as it was (bulk
+    /// values stay; a missing BBO stays `None`, never a proxy) and logs
+    /// one deduped warning per exchange.
     pub async fn enrich_rows(&self, rows: Vec<MarketInfo>) -> Vec<MarketInfo> {
         use futures_util::future::join_all;
         let futs: Vec<_> = rows
