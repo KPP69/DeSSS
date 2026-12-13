@@ -136,7 +136,7 @@ impl LighterAdapter {
     /// differ between deployments and over time, so they are never hardcoded.
     async fn fetch_markets(&self) -> Result<(), String> {
         let url = format!("{}/api/v1/orderBooks", self.network.rest_base());
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -181,7 +181,7 @@ impl LighterAdapter {
             self.network.rest_base(),
             self.account_index
         );
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -417,7 +417,7 @@ impl LighterAdapter {
             .map_err(VenueError::rejected)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp =
-            crate::net::send_read(|| self.http.get(&url).header("Authorization", token.clone()))
+            crate::net::send_read(|| self.http().get(&url).header("Authorization", token.clone()))
                 .await
                 .map_err(VenueError::transport)?;
         self.json_body(resp).await
@@ -425,7 +425,7 @@ impl LighterAdapter {
     /// One public GET (nextNonce, orderBookDetails, trades).
     pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
         let url = format!("{}{}", self.network.rest_base(), path);
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(VenueError::transport)?;
         self.json_body(resp).await

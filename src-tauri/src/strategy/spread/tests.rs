@@ -633,6 +633,28 @@ async fn http_429_pause_blocks_open_but_never_blocks_reduce_only_close() {
     assert!(placed(&h.fake_b)[0].reduce_only);
 }
 
+#[tokio::test]
+async fn non_terminal_open_or_partial_order_triggers_immediate_reconcile() {
+    let now = 1_700_000_020_000i64;
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    // Leg A returns Open (fill_fraction = 0.0, ioc_miss_canceled = false), Leg B fills 1.0 ->
+    // engine MUST invoke `reconcile_pair_immediately` (authoritative REST position fetch).
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-a".to_string(), 0.0);
+    run_round(&h.deps, now).await;
+    let calls = h
+        .fake_a
+        .rest_position_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        calls > 0,
+        "OrderStatus::Open must trigger immediate reconciliation instead of being skipped"
+    );
+}
+
 proptest::proptest! {
     /// P0-6 / de38149 invariant: `close_rescue_amounts` always aligns post-rescue
     /// remaining positions exactly across arbitrary asymmetric dust sizes and partial fills.

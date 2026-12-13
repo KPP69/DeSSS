@@ -46,8 +46,6 @@ pub fn pair_key(a: &LegRef, b: &LegRef) -> String {
 struct Minute {
     minute_ts: i64,
     premium_close: f64,
-    #[cfg_attr(not(test), allow(dead_code))]
-    premium_mean: f64,
     sell_edge_max: f64,
     buy_edge_max: f64,
     samples: i64,
@@ -686,7 +684,7 @@ fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minu
     let conn = db.lock();
     let mut stmt = conn
         .prepare(
-            "SELECT minute_ts, premium_close, premium_mean, sell_edge_max_bps,
+            "SELECT minute_ts, premium_close, sell_edge_max_bps,
                buy_edge_max_bps, samples FROM premium_minutes
              WHERE pair_key = ?1 AND minute_ts >= ?2 ORDER BY minute_ts",
         )
@@ -696,10 +694,9 @@ fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minu
             Ok(Minute {
                 minute_ts: r.get(0)?,
                 premium_close: r.get(1)?,
-                premium_mean: r.get(2)?,
-                sell_edge_max: r.get(3)?,
-                buy_edge_max: r.get(4)?,
-                samples: r.get(5)?,
+                sell_edge_max: r.get(2)?,
+                buy_edge_max: r.get(3)?,
+                samples: r.get(4)?,
             })
         })
         .map_err(|e| format!("查询溢价分钟数据失败：{e}"))?;
@@ -728,7 +725,7 @@ fn query_minutes_batch(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT pair_key, minute_ts, premium_close, premium_mean, sell_edge_max_bps,
+            "SELECT pair_key, minute_ts, premium_close, sell_edge_max_bps,
                     buy_edge_max_bps, samples
              FROM premium_minutes
              WHERE minute_ts >= ?1 AND pair_key IN ({placeholders})
@@ -749,10 +746,9 @@ fn query_minutes_batch(
                     Minute {
                         minute_ts: r.get(1)?,
                         premium_close: r.get(2)?,
-                        premium_mean: r.get(3)?,
-                        sell_edge_max: r.get(4)?,
-                        buy_edge_max: r.get(5)?,
-                        samples: r.get(6)?,
+                        sell_edge_max: r.get(3)?,
+                        buy_edge_max: r.get(4)?,
+                        samples: r.get(5)?,
                     },
                 ))
             })
@@ -795,6 +791,7 @@ fn median_in_place(v: &mut [f64]) -> f64 {
 }
 
 /// Median (average of the two middles for even counts).
+#[cfg(test)]
 fn median(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
     median_in_place(&mut v)
@@ -845,60 +842,82 @@ where
     (Some(mid_2h), drift, drift > limit)
 }
 
-/// Analyze one pair's recorded minutes. Minutes with samples < 10
-/// are dropped; fewer than 30 valid minutes still returns a result
-/// but with a warning. `fees_bps` is the combined taker fee.
-pub fn analyze_premium(
-    db: &DataEngine,
-    pair_key: &str,
-    hours: f64,
+/// Unified pair window statistics shared identically by `analyze_premium`,
+/// `rolling_profile_with_thresholds`, and `analyze_auto_pool`.
+struct PairWindowStats {
+    midline: f64,
+    upper: f64,
+    lower: f64,
+    days: f64,
+    sell_min_per_day: f64,
+    buy_min_per_day: f64,
+    min_freq_per_day: f64,
+    midline_2h_bps: Option<f64>,
+    drift_bps: f64,
+    drifting: bool,
+    sell_rooms: Vec<f64>,
+    buy_rooms: Vec<f64>,
+}
+
+/// Compute midline, p90 bands, bidirectional trigger rates, and 2h-vs-24h drift
+/// from `(minute_ts, premium_close, sell_edge_max, buy_edge_max)` points.
+fn compute_pair_stats(
+    points: &[(i64, f64, f64, f64)],
+    now: i64,
     fees_bps: f64,
-) -> Result<PremiumAnalysis, String> {
-    let since = now_ms() - (hours * 3600.0 * 1000.0) as i64;
-    let rows = query_minutes(db, pair_key, since)?;
-    let valid: Vec<&Minute> = rows.iter().filter(|r| r.samples >= MIN_SAMPLES).collect();
-    let mut warnings = Vec::new();
-    if valid.is_empty() {
-        warnings.push("暂无符合条件的分钟数据（samples ≥ 10）".to_string());
-    } else if valid.len() < MIN_MINUTES {
-        warnings.push(format!(
-            "有效分钟仅 {} 分钟，不足 30 分钟，结果仅供参考",
-            valid.len()
-        ));
-    }
-    let closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
-    let midline = round1(median(&closes));
+) -> PairWindowStats {
+    let mut closes: Vec<f64> = points.iter().map(|p| p.1).collect();
+    let midline = round1(median_in_place(&mut closes));
     let buy_midline = super::signal::reciprocal_midline_bps(midline);
-    let sell_rooms: Vec<f64> = valid
-        .iter()
-        .map(|r| r.sell_edge_max - midline - fees_bps)
-        .collect();
-    let buy_rooms: Vec<f64> = valid
-        .iter()
-        .map(|r| r.buy_edge_max - buy_midline - fees_bps)
-        .collect();
+    let sell_rooms: Vec<f64> = points.iter().map(|p| p.2 - midline - fees_bps).collect();
+    let buy_rooms: Vec<f64> = points.iter().map(|p| p.3 - buy_midline - fees_bps).collect();
     let upper = round_half(quantile(&sell_rooms, 0.9));
     let lower = round_half(quantile(&buy_rooms, 0.9));
-    let (_, drift_bps, drifting) = evaluate_midline_drift(
-        valid.iter().map(|r| (r.minute_ts, r.premium_close)),
-        now_ms(),
+    let (midline_2h_bps, drift_bps, drifting) = evaluate_midline_drift(
+        points.iter().map(|&(ts, close, _, _)| (ts, close)),
+        now,
         midline,
         upper,
         lower,
     );
-    if drifting {
-        warnings.push(format!(
-            "中枢漂移 {drift_bps:.1} bps（超阈值），当前暂停开新仓"
-        ));
+    let n = points.len();
+    let days = (n as f64 / 1440.0).max(1.0 / 1440.0);
+    let mut sell_hits = 0usize;
+    let mut buy_hits = 0usize;
+    for i in 0..n {
+        if upper > 0.0 && sell_rooms[i] >= upper {
+            sell_hits += 1;
+        }
+        if lower > 0.0 && buy_rooms[i] >= lower {
+            buy_hits += 1;
+        }
     }
-    let days = (valid.len() as f64 / 1440.0).max(1.0 / 1440.0);
-    let trigger_per_day = BANDWIDTHS
+    let sell_min_per_day = sell_hits as f64 / days;
+    let buy_min_per_day = buy_hits as f64 / days;
+    PairWindowStats {
+        midline,
+        upper,
+        lower,
+        days,
+        sell_min_per_day,
+        buy_min_per_day,
+        min_freq_per_day: sell_min_per_day.min(buy_min_per_day),
+        midline_2h_bps,
+        drift_bps,
+        drifting,
+        sell_rooms,
+        buy_rooms,
+    }
+}
+
+fn compute_trigger_tiers(sell_rooms: &[f64], buy_rooms: &[f64], days: f64) -> Vec<TriggerTier> {
+    BANDWIDTHS
         .iter()
         .map(|&w| {
             let mut sell_cnt = 0usize;
             let mut buy_cnt = 0usize;
             let mut either_cnt = 0usize;
-            for i in 0..valid.len() {
+            for i in 0..sell_rooms.len() {
                 let s_hit = sell_rooms[i] >= w;
                 let b_hit = buy_rooms[i] >= w;
                 if s_hit {
@@ -918,13 +937,49 @@ pub fn analyze_premium(
                 buy_per_day: buy_cnt as f64 / days,
             }
         })
+        .collect()
+}
+
+/// Analyze one pair's recorded minutes. Minutes with samples < 10
+/// are dropped; fewer than 30 valid minutes still returns a result
+/// but with a warning. `fees_bps` is the combined taker fee.
+pub fn analyze_premium(
+    db: &DataEngine,
+    pair_key: &str,
+    hours: f64,
+    fees_bps: f64,
+) -> Result<PremiumAnalysis, String> {
+    let now = now_ms();
+    let since = now - (hours * 3600.0 * 1000.0) as i64;
+    let rows = query_minutes(db, pair_key, since)?;
+    let valid: Vec<&Minute> = rows.iter().filter(|r| r.samples >= MIN_SAMPLES).collect();
+    let mut warnings = Vec::new();
+    if valid.is_empty() {
+        warnings.push("暂无符合条件的分钟数据（samples ≥ 10）".to_string());
+    } else if valid.len() < MIN_MINUTES {
+        warnings.push(format!(
+            "有效分钟仅 {} 分钟，不足 30 分钟，结果仅供参考",
+            valid.len()
+        ));
+    }
+    let pts: Vec<(i64, f64, f64, f64)> = valid
+        .iter()
+        .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
+    let stats = compute_pair_stats(&pts, now, fees_bps);
+    if stats.drifting {
+        warnings.push(format!(
+            "中枢漂移 {:.1} bps（超阈值），当前暂停开新仓",
+            stats.drift_bps
+        ));
+    }
+    let trigger_per_day = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
     Ok(PremiumAnalysis {
         minutes: valid.len() as i64,
         samples: valid.iter().map(|r| r.samples).sum(),
-        midline,
-        upper,
-        lower,
+        midline: stats.midline,
+        upper: stats.upper,
+        lower: stats.lower,
         trigger_per_day,
         warnings,
     })
@@ -947,33 +1002,10 @@ pub fn rolling_midline(
     Some((mid, cnt))
 }
 
-/// Number of valid recorded minutes (`samples >= MIN_SAMPLES`) for
-/// `pair_key` in the last `window_hours` (used to show `录制中 X/30 分钟`).
-/// Zero-allocation fast path off the in-memory ring.
 /// Compute the rolling 24h statistical profile (`midline_bps`, p90 `upper_bps`
 /// and `lower_bps` net of `fees_bps`, and `min_freq_per_day` bidirectional trigger
 /// yield) in O(1) when cached for the current minute bucket. Returns `None`
 /// until at least `min_minutes` qualifying minutes are recorded.
-pub fn rolling_profile(
-    db: &DataEngine,
-    pair_key: &str,
-    window_hours: i64,
-    min_minutes: usize,
-    fees_bps: f64,
-) -> Option<RollingProfile> {
-    rolling_profile_with_thresholds(
-        db,
-        pair_key,
-        window_hours,
-        min_minutes,
-        fees_bps,
-        AUTO_MIN_UPPER_BPS,
-        AUTO_MIN_LOWER_BPS,
-    )
-}
-
-/// Same as [`rolling_profile`], using per-strategy configurable qualification
-/// thresholds `(min_upper_bps, min_lower_bps)`.
 pub fn rolling_profile_with_thresholds(
     db: &DataEngine,
     pair_key: &str,
@@ -1025,64 +1057,30 @@ pub fn rolling_profile_with_thresholds(
 
     if let Ok(mut map) = midline_cache().write() {
         if let Some(ring) = map.get_mut(&key) {
-            let mut closes = Vec::new();
-            let mut sells = Vec::new();
-            let mut buys = Vec::new();
-            for &(ts, close, sell_max, buy_max) in &ring.points {
-                if ts >= cutoff {
-                    closes.push(close);
-                    sells.push(sell_max);
-                    buys.push(buy_max);
-                }
-            }
-            let valid_minutes = closes.len();
+            let pts: Vec<(i64, f64, f64, f64)> = ring
+                .points
+                .iter()
+                .copied()
+                .filter(|&(ts, _, _, _)| ts >= cutoff)
+                .collect();
+            let valid_minutes = pts.len();
             if valid_minutes == 0 {
                 return None;
             }
-            let midline_bps = round1(median_in_place(&mut closes));
-            let buy_midline_bps = super::signal::reciprocal_midline_bps(midline_bps);
-            let sell_rooms: Vec<f64> = sells.iter().map(|&s| s - midline_bps - fees).collect();
-            let buy_rooms: Vec<f64> = buys.iter().map(|&b| b - buy_midline_bps - fees).collect();
-            let upper_bps = round_half(quantile(&sell_rooms, 0.9));
-            let lower_bps = round_half(quantile(&buy_rooms, 0.9));
-            let (midline_2h_bps, drift_bps, drifting) = evaluate_midline_drift(
-                ring.points.iter().map(|&(ts, close, _, _)| (ts, close)),
-                now,
-                midline_bps,
-                upper_bps,
-                lower_bps,
-            );
-            let upper_ok = upper_bps >= min_upper;
-            let lower_ok = lower_bps >= min_lower;
-            let qualified = upper_ok && lower_ok && !drifting;
-
-            let days = (valid_minutes as f64 / 1440.0).max(1.0 / 1440.0);
-            let mut sell_hits = 0usize;
-            let mut buy_hits = 0usize;
-            for i in 0..valid_minutes {
-                if upper_bps > 0.0 && sell_rooms[i] >= upper_bps {
-                    sell_hits += 1;
-                }
-                if lower_bps > 0.0 && buy_rooms[i] >= lower_bps {
-                    buy_hits += 1;
-                }
-            }
-            let sell_min_per_day = sell_hits as f64 / days;
-            let buy_min_per_day = buy_hits as f64 / days;
-            let min_freq_per_day = sell_min_per_day.min(buy_min_per_day);
-
+            let stats = compute_pair_stats(&pts, now, fees);
+            let qualified = stats.upper >= min_upper && stats.lower >= min_lower && !stats.drifting;
             let prof = RollingProfile {
-                midline_bps,
-                upper_bps,
-                lower_bps,
+                midline_bps: stats.midline,
+                upper_bps: stats.upper,
+                lower_bps: stats.lower,
                 qualified,
-                sell_min_per_day,
-                buy_min_per_day,
-                min_freq_per_day,
+                sell_min_per_day: stats.sell_min_per_day,
+                buy_min_per_day: stats.buy_min_per_day,
+                min_freq_per_day: stats.min_freq_per_day,
                 valid_minutes,
-                midline_2h_bps,
-                drift_bps,
-                drifting,
+                midline_2h_bps: stats.midline_2h_bps,
+                drift_bps: stats.drift_bps,
+                drifting: stats.drifting,
             };
             ring.cached_profile = Some((
                 cutoff_min,
@@ -1241,74 +1239,15 @@ pub fn analyze_auto_pool(
             });
             continue;
         }
-        let mut closes: Vec<f64> = valid.iter().map(|r| r.premium_close).collect();
-        let midline = round1(median_in_place(&mut closes));
-        let buy_midline = super::signal::reciprocal_midline_bps(midline);
-        let sell_rooms: Vec<f64> = valid
+        let pts: Vec<(i64, f64, f64, f64)> = valid
             .iter()
-            .map(|r| r.sell_edge_max - midline - fees)
+            .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
             .collect();
-        let buy_rooms: Vec<f64> = valid
-            .iter()
-            .map(|r| r.buy_edge_max - buy_midline - fees)
-            .collect();
-        let upper = round_half(quantile(&sell_rooms, 0.9));
-        let lower = round_half(quantile(&buy_rooms, 0.9));
-        let rt_room = upper + lower;
-        let days = (minutes as f64 / 1440.0).max(1.0 / 1440.0);
-
-        let mut sell_at_upper = 0usize;
-        let mut buy_at_lower = 0usize;
-        for i in 0..minutes {
-            if upper > 0.0 && sell_rooms[i] >= upper {
-                sell_at_upper += 1;
-            }
-            if lower > 0.0 && buy_rooms[i] >= lower {
-                buy_at_lower += 1;
-            }
-        }
-        let sell_min_per_day = sell_at_upper as f64 / days;
-        let buy_min_per_day = buy_at_lower as f64 / days;
-        let min_freq_per_day = sell_min_per_day.min(buy_min_per_day);
-
-        let tiers = BANDWIDTHS
-            .iter()
-            .map(|&w| {
-                let mut s_cnt = 0usize;
-                let mut b_cnt = 0usize;
-                let mut e_cnt = 0usize;
-                for i in 0..minutes {
-                    let s_hit = sell_rooms[i] >= w;
-                    let b_hit = buy_rooms[i] >= w;
-                    if s_hit {
-                        s_cnt += 1;
-                    }
-                    if b_hit {
-                        b_cnt += 1;
-                    }
-                    if s_hit || b_hit {
-                        e_cnt += 1;
-                    }
-                }
-                TriggerTier {
-                    bandwidth: w,
-                    per_day: e_cnt as f64 / days,
-                    sell_per_day: s_cnt as f64 / days,
-                    buy_per_day: b_cnt as f64 / days,
-                }
-            })
-            .collect();
-
-        let (_, drift_bps, drifting) = evaluate_midline_drift(
-            valid.iter().map(|r| (r.minute_ts, r.premium_close)),
-            now,
-            midline,
-            upper,
-            lower,
-        );
-        let upper_ok = upper >= min_upper;
-        let lower_ok = lower >= min_lower;
-        let qualified = upper_ok && lower_ok && !drifting;
+        let stats = compute_pair_stats(&pts, now, fees);
+        let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
+        let upper_ok = stats.upper >= min_upper;
+        let lower_ok = stats.lower >= min_lower;
+        let qualified = upper_ok && lower_ok && !stats.drifting;
 
         ready_entries.push(AutoPoolEntry {
             rank: None,
@@ -1317,20 +1256,20 @@ pub fn analyze_auto_pool(
             minutes,
             samples,
             is_warmup: false,
-            midline_bps: Some(midline),
-            upper_bps: Some(upper),
-            lower_bps: Some(lower),
-            rt_room_bps: Some(rt_room),
-            sell_min_per_day,
-            buy_min_per_day,
-            min_freq_per_day,
+            midline_bps: Some(stats.midline),
+            upper_bps: Some(stats.upper),
+            lower_bps: Some(stats.lower),
+            rt_room_bps: Some(stats.upper + stats.lower),
+            sell_min_per_day: stats.sell_min_per_day,
+            buy_min_per_day: stats.buy_min_per_day,
+            min_freq_per_day: stats.min_freq_per_day,
             space_score: 0.0,
             freq_score: 0.0,
             total_score: 0.0,
             upper_ok,
             lower_ok,
-            drifting,
-            drift_bps,
+            drifting: stats.drifting,
+            drift_bps: stats.drift_bps,
             qualified,
             is_top_hit: false,
             tiers,
@@ -1415,6 +1354,33 @@ pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -
 
 /// Recorder state type for the runner (one per process).
 pub type RecorderState = Arc<Mutex<Recorder>>;
+
+/// Non-blocking 1m premium sampling: updates the in-memory accumulator under
+/// `recorder` and offloads any completed minute flush to `spawn_blocking`
+/// (falling back inline outside a Tokio runtime).
+pub fn sample_nonblocking(
+    recorder: &RecorderState,
+    db: &Arc<DataEngine>,
+    pair_key: &str,
+    book_a: &OrderBook,
+    book_b: &OrderBook,
+    now: i64,
+) {
+    let finished = {
+        let mut rec = recorder.lock().unwrap_or_else(|e| e.into_inner());
+        rec.sample_collect_finished(pair_key, book_a, book_b, now)
+    };
+    if let Some(done) = finished {
+        let db = Arc::clone(db);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = insert_minutes_batch(&db, &[done]);
+            });
+        } else {
+            let _ = insert_minutes_batch(&db, &[done]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1523,7 +1489,6 @@ mod tests {
         assert_eq!(rows[0].samples, 3);
         // Mid premium (100.05/99.95 - 1) * 10000 ≈ 10.005 bps.
         assert!((rows[0].premium_close - 10.005).abs() < 0.01);
-        assert!((rows[0].premium_mean - 10.005).abs() < 0.01);
         // Sell edge (100/100.0 - 1) * 10000 = 0; buy edge ≈ -19.98.
         assert!((rows[0].sell_edge_max - 0.0).abs() < 0.01);
         assert!((rows[0].buy_edge_max + 19.98).abs() < 0.01);
@@ -1659,7 +1624,7 @@ mod tests {
             .unwrap();
         }
         drop(conn);
-        let prof = rolling_profile(&db, pk, 24, 30, 0.0).expect("40 mins >= 30");
+        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 0.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("40 mins >= 30");
         assert!((prof.midline_bps - 1.0).abs() < 1e-6);
         // With fees=0: raw_upper=8.0, raw_lower=8.0 => both >= 4.0 => qualified!
         // Auto-filled bands equal raw p90 directly (no -0.3 offset).
@@ -1671,7 +1636,7 @@ mod tests {
 
         // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => both < 4.0 => disqualified!
         // Bidirectional frequency is still computed for whole-pool 50/50 ranking.
-        let prof_narrow = rolling_profile(&db, pk, 24, 30, 5.0).expect("40 mins >= 30");
+        let prof_narrow = rolling_profile_with_thresholds(&db, pk, 24, 30, 5.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
         assert!(prof_narrow.min_freq_per_day > 0.0);
         let _ = std::fs::remove_dir_all(root);
@@ -1707,8 +1672,8 @@ mod tests {
             .unwrap();
         }
         drop(conn);
-        let p_sym = rolling_profile(&db, pk_sym, 24, 30, 0.0).expect("sym");
-        let p_one = rolling_profile(&db, pk_one, 24, 30, 0.0).expect("one");
+        let p_sym = rolling_profile_with_thresholds(&db, pk_sym, 24, 30, 0.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("sym");
+        let p_one = rolling_profile_with_thresholds(&db, pk_one, 24, 30, 0.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("one");
         assert!(p_sym.qualified);
         assert!(!p_one.qualified);
         assert!(
@@ -1741,7 +1706,7 @@ mod tests {
             .unwrap();
         }
         drop(conn);
-        let prof = rolling_profile(&db, pk, 24, 30, 2.0).expect("35 mins >= 30");
+        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("35 mins >= 30");
         assert!((prof.upper_bps - 16.0).abs() < 1e-6);
         assert!((prof.lower_bps - 2.0).abs() < 1e-6);
         assert!(!prof.qualified, "lower band 2.0 < default min_lower 4.0 must not qualify");

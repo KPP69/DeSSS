@@ -141,7 +141,7 @@ impl OndoPerpsAdapter {
             let pq = path_and_query.to_string();
             let resp = crate::net::send_read(|| {
                 let (ts, sig) = signer.sign_rest(super::sign::adjusted_now_ms(), "GET", &pq, "");
-                self.http
+                self.http()
                     .get(&url)
                     .header("ONDO-KEY-ID", signer.api_key_id())
                     .header("ONDO-TIMESTAMP", ts)
@@ -205,9 +205,9 @@ impl OndoPerpsAdapter {
             body,
         );
         let mut req = match method {
-            reqwest::Method::POST => self.http.post(&url),
-            reqwest::Method::DELETE => self.http.delete(&url),
-            _ => self.http.request(method, &url),
+            reqwest::Method::POST => self.http().post(&url),
+            reqwest::Method::DELETE => self.http().delete(&url),
+            _ => self.http().request(method, &url),
         }
         .header("ONDO-KEY-ID", self.signer.api_key_id())
         .header("ONDO-TIMESTAMP", ts)

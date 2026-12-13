@@ -1,28 +1,8 @@
-//! Ondo Perps public orderbook stream (`depthBooksPerps` on `wss://api.ondoperps.xyz/ws`).
+//! Ondo Perps public orderbook frame parser (`depthBooksPerps`).
 
 use serde_json::Value;
 
-use crate::core::stream_kind::StreamKind;
-use crate::venues::StreamPlan;
-
 pub const ONDOPERPS_WS_URL: &str = "wss://api.ondoperps.xyz/ws";
-
-/// Build the `depthBooksPerps` subscribe plan for one symbol (20 levels).
-pub fn stream_plan(symbol: &str) -> StreamPlan {
-    StreamPlan {
-        kind: StreamKind::OndoPerps,
-        url: ONDOPERPS_WS_URL.to_string(),
-        subscribe: Some(
-            serde_json::json!({
-                "op": "subscribe",
-                "channel": "depthBooksPerps",
-                "markets": [symbol],
-                "limit": 20,
-            })
-            .to_string(),
-        ),
-    }
-}
 
 pub(crate) type L2Sides = (Vec<(f64, f64)>, Vec<(f64, f64)>);
 
@@ -100,17 +80,5 @@ mod tests {
         let single = parse_ondoperps_depth_for(&v, "AAPL-USD.P").unwrap();
         assert_eq!(single.0[0], (227.4, 100.0));
         assert!(parse_ondoperps_depth_for(&v, "BTC-USD.P").is_none());
-    }
-
-    #[test]
-    fn stream_plan_targets_mainnet_depth_channel() {
-        let plan = stream_plan("NVDA-USD.P");
-        assert_eq!(plan.kind, StreamKind::OndoPerps);
-        assert_eq!(plan.url, "wss://api.ondoperps.xyz/ws");
-        let sub: Value = serde_json::from_str(plan.subscribe.as_ref().unwrap()).unwrap();
-        assert_eq!(sub["op"], "subscribe");
-        assert_eq!(sub["channel"], "depthBooksPerps");
-        assert_eq!(sub["markets"][0], "NVDA-USD.P");
-        assert_eq!(sub["limit"], 20);
     }
 }

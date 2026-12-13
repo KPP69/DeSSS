@@ -35,12 +35,10 @@
 //! real-machine number on every (re)connect; see
 //! `on_clearinghouse_frame`.
 
-use crate::venues::common::AccountWsLifecycle;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use serde_json::Value;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::order::{hl_side_to_side, parse_open_orders, parse_order_status_response};
 use super::rest::{merge_perp, merge_spot, parse_clearinghouse_state, SpotBalance};
@@ -48,7 +46,10 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
-use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT, WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
+use crate::net::ws::{WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
+use crate::venues::common::{
+    run_private_ws_loop, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing, WsRpcHub,
+};
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
@@ -228,165 +229,7 @@ impl HyperliquidAdapter {
     /// socket drops, then reconnect with backoff (0.5s → 10s). Exits
     /// when the adapter stops running (disconnect / delete).
     pub(crate) async fn ws_loop(&self) {
-        let mut backoff = WsBackoff::new();
-        let mut attempt = 0u32;
-        while self.running.load(std::sync::atomic::Ordering::SeqCst) {
-            let started = Instant::now();
-            let outcome = self.ws_once(attempt).await;
-            self.ws_rpc.detach("Hyperliquid 私有 WS 已断开");
-            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            backoff.maybe_reset(started.elapsed());
-            let wait = backoff.next_delay();
-            match outcome {
-                Ok(()) => {
-                    // A clean stream end without a stop request: treat
-                    // it as a drop and reconnect.
-                    self.log(
-                        "warn",
-                        format!(
-                            "[私有 WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
-                            self.account_tag(),
-                            crate::net::ws::format_delay(wait)
-                        ),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        "warn",
-                        format!(
-                            "[私有 WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
-                            self.account_tag(),
-                            crate::core::util::sanitize_error(&e),
-                            crate::net::ws::format_delay(wait)
-                        ),
-                    );
-                }
-            }
-            self.mark_ws_disconnected();
-            attempt += 1;
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.stop.notified() => break,
-            }
-        }
-    }
-
-    /// One socket session: dial, REST snapshot, subscribe, read.
-    /// The REST snapshot runs BEFORE resubscribing (Phase 3.3 §4):
-    /// a reconnect never resumes increments on a drifted base, and
-    /// the open-orders snapshot arrives via the WS subscription
-    /// itself. Returns Err on any drop; Ok only on a clean stop.
-    async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws_tagged(WS_URL, WS_CONNECT_TIMEOUT, &self.bus, "账户", "私有 WS")
-            .await
-            .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_connect(Instant::now());
-        }
-        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
-        self.poll_account_force().await;
-        if attempt > 0 {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                Some(self.sync.as_ref()),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
-        for sub in self.subscriptions() {
-            crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
-                .await
-                .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
-        }
-        let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        self.ws_rpc.attach(rpc_tx);
-        if attempt == 0 {
-            self.log(
-                "info",
-                format!("[私有 WS] {} 已连接", self.account_tag()),
-            );
-        } else {
-            self.log(
-                "info",
-                format!("[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单", self.account_tag()),
-            );
-        }
-        let mut health_tick = tokio::time::interval(HEALTH_TICK);
-        health_tick.tick().await;
-        let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-        ping_tick.tick().await;
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => self.on_ws_text(&text),
-                        Some(Ok(Message::Ping(payload))) => {
-                            self.note_ws_frame();
-                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
-                                self.ws_rpc.detach("Hyperliquid 私有 WS Pong 发送超时");
-                                return Err(format!("账户 WS Pong 发送失败：{e}"));
-                            }
-                        }
-                        Some(Ok(Message::Pong(_))) => {
-                            self.note_ws_frame();
-                        }
-                        Some(Ok(Message::Close(_))) => {
-                            return Err("账户 WS 收到关闭帧".to_string());
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
-                        None => return Err("账户 WS 已关闭".to_string()),
-                    }
-                }
-                outbound = rpc_rx.recv() => {
-                    if let Some(frame) = outbound {
-                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
-                            self.ws_rpc.detach("Hyperliquid 私有 WS RPC 发送超时");
-                            return Err(format!("账户 WS RPC 发送失败：{e}"));
-                        }
-                    }
-                }
-                _ = health_tick.tick() => {
-                    self.ws_health_tick();
-                    let zombie = self
-                        .ws_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_zombie_at(Instant::now());
-                    if zombie {
-                        self.ws_rpc.detach("Hyperliquid 私有 WS 僵尸连接重连");
-                        crate::net::ws::ws_close_timeout(&mut ws).await;
-                        return Err("账户 WS 50 秒无帧，主动重连".to_string());
-                    }
-                }
-                _ = ping_tick.tick() => {
-                    if let Err(e) = crate::net::ws::ws_send_timeout(
-                        &mut ws,
-                        Message::Text("{\"method\":\"ping\"}".to_string().into()),
-                    )
-                    .await
-                    {
-                        self.ws_rpc.detach("Hyperliquid 私有 WS 心跳发送超时");
-                        return Err(format!("账户 WS 心跳发送失败：{e}"));
-                    }
-                }
-                _ = self.stop.notified() => {
-                    self.ws_rpc.detach("Hyperliquid 私有 WS 已停止");
-                    crate::net::ws::ws_close_timeout(&mut ws).await;
-                    return Ok(());
-                }
-            }
-            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                self.ws_rpc.detach("Hyperliquid 私有 WS 已停止");
-                crate::net::ws::ws_close_timeout(&mut ws).await;
-                return Ok(());
-            }
-        }
+        run_private_ws_loop(self).await;
     }
 
     /// Dispatch one text frame by channel. Unknown channels are
@@ -639,6 +482,60 @@ impl crate::venues::common::AccountWsLifecycle for HyperliquidAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+}
+
+#[async_trait::async_trait]
+impl PrivateWsHandler for HyperliquidAdapter {
+    fn ws_url(&self) -> &str {
+        WS_URL
+    }
+    fn running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn stop_notify(&self) -> &tokio::sync::Notify {
+        &self.stop
+    }
+    fn ws_bus(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
+    fn ws_venue_label(&self) -> &'static str {
+        "Hyperliquid"
+    }
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        Some(&self.ws_rpc)
+    }
+    fn ping_mode(&self) -> PrivateWsPing {
+        PrivateWsPing::Text("{\"method\":\"ping\"}")
+    }
+    fn ping_interval(&self) -> Duration {
+        PING_INTERVAL
+    }
+    fn health_tick_interval(&self) -> Duration {
+        HEALTH_TICK
+    }
+    async fn baseline_sync(&self, attempt: u32) {
+        self.poll_account_force().await;
+        if attempt > 0 {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                Some(self.sync.as_ref()),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
+        }
+    }
+    async fn build_subscriptions(&self) -> Vec<String> {
+        self.subscriptions().into_iter().collect()
+    }
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        self.on_ws_text(text);
+        Ok(None)
+    }
+    fn on_ws_control_frame(&self) {
+        self.note_ws_frame();
     }
 }
 

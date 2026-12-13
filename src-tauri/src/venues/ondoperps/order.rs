@@ -112,6 +112,7 @@ pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
                 OrderStatus::Open
             }
         }
+        "partiallyfilled" | "partially_filled" => OrderStatus::PartiallyFilled,
         "fullyfilled" | "filled" => OrderStatus::Filled,
         "canceled" | "cancelled" => OrderStatus::Canceled,
         "expired" => OrderStatus::Expired,
@@ -192,7 +193,7 @@ impl OndoPerpsAdapter {
         }
         // Fallback: fetch `/v1/markets` directly.
         let url = format!("{ONDOPERPS_REST_URL}/v1/markets");
-        let v = crate::core::market::get_json(&self.http, &url)
+        let v = crate::core::market::get_json(&self.http(), &url)
             .await
             .map_err(VenueError::transport)?;
         let pairs = v
@@ -452,7 +453,7 @@ impl OndoPerpsAdapter {
                 obj.insert("postOnly".into(), Value::Bool(true));
                 obj.insert("price".into(), Value::String(format_decimal(aligned_px)));
             }
-            _ => {
+            "limit" => {
                 let px = req
                     .price
                     .filter(|p| *p > 0.0 && p.is_finite())
@@ -461,6 +462,9 @@ impl OndoPerpsAdapter {
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("GTC".into()));
                 obj.insert("price".into(), Value::String(format_decimal(aligned_px)));
+            }
+            other => {
+                return Err(VenueError::rejected(format!("不支持的订单类型：{other}")));
             }
         }
         let body_str = Value::Object(obj).to_string();
@@ -522,14 +526,40 @@ impl OndoPerpsAdapter {
 
     pub(crate) async fn open_orders_ondoperps(&self) -> VenueResult<Vec<Order>> {
         self.check_cool()?;
-        let res = self
-            .signed_get_result("/v1/perps/orders?status=open&limit=200")
-            .await?;
-        let arr = res.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        Ok(arr
+        let (open_res, trig_res) = tokio::join!(
+            self.signed_get_result("/v1/perps/orders?status=open&limit=200"),
+            self.signed_get_result("/v1/perps/orders?status=untriggered&limit=200"),
+        );
+        let open_val = open_res?;
+        let mut out: Vec<Order> = open_val
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
             .iter()
             .map(|o| Order::from(&self.parse_order_object(o)))
-            .collect())
+            .collect();
+        match trig_res {
+            Ok(trig_val) => {
+                let mut seen: std::collections::HashSet<String> =
+                    out.iter().map(|o| o.order_id.clone()).collect();
+                for o in trig_val.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+                    let parsed = Order::from(&self.parse_order_object(o));
+                    if parsed.order_id.is_empty() || seen.insert(parsed.order_id.clone()) {
+                        out.push(parsed);
+                    }
+                }
+            }
+            Err(e) => {
+                self.log(
+                    "warn",
+                    format!(
+                        "{} 条件挂单列表查询失败（已保留普通挂单）：{e}",
+                        self.account_tag()
+                    ),
+                );
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn query_order_by_id_ondoperps(&self, id: &str) -> VenueResult<OrderInfo> {
@@ -616,6 +646,14 @@ mod tests {
     fn maps_order_status_and_path_id() {
         assert_eq!(map_order_status("open", 0.0), OrderStatus::Open);
         assert_eq!(map_order_status("open", 1.5), OrderStatus::PartiallyFilled);
+        assert_eq!(
+            map_order_status("partiallyFilled", 0.5),
+            OrderStatus::PartiallyFilled
+        );
+        assert_eq!(
+            map_order_status("partially_filled", 0.5),
+            OrderStatus::PartiallyFilled
+        );
         assert_eq!(map_order_status("fullyfilled", 10.0), OrderStatus::Filled);
         assert_eq!(map_order_status("canceled", 0.0), OrderStatus::Canceled);
         assert_eq!(map_order_status("untriggered", 0.0), OrderStatus::Open);

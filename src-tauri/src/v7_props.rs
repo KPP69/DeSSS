@@ -3,7 +3,7 @@
 //! - B1: Auto-mode edit preserves or clears `(active_symbol, leg_a.symbol, leg_b.symbol)` atomically
 //! - 3.3: Concurrent strategy config writes never suffer Lost Update
 //! - B6: OrderStore `(account_id, order_id)` secondary index isolation
-//! - 5.1: Strategy 2 hedge/reduce-only failure bypasses 5s reconcile grace window for immediate rescue
+//! - 5.1: Holding-period dust rescue transitions status_phase to paused on bump failure
 //! - 5.2: Maker partial-fill non-terminal cancel exhaustive state-machine guard
 //! - Backend boundary validations (`manual` empty symbols, `auto_pool_size <= 200`, `size_base <= max_position_base`)
 
@@ -14,7 +14,7 @@ use proptest::prelude::*;
 
 use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
 use crate::core::util::now_ms;
-use crate::strategy::rescue::{check_holding_orphan, check_holding_orphan_immediate, RescuePolicy};
+use crate::strategy::rescue::{check_holding_orphan_with_delay, RescuePolicy};
 use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{
     load_strategies, reconcile_saved_leg_symbols, save_strategy, set_strategy_enabled, testkit,
@@ -312,89 +312,8 @@ fn p7_02_concurrent_strategy_writes_no_lost_update() {
 
 }
 
-/// p7_04 (5.1): Inside the 5,000ms reconcile grace window after a maker fill,
-/// periodic `check_holding_orphan` defers (`false`) while immediate failure
-/// rescue `check_holding_orphan_immediate` bypasses the grace window and
-/// flattens the naked leg (`true`).
-#[tokio::test]
-async fn p7_04_instant_hedge_fail_bypasses_grace_for_rescue() {
-    let now = now_ms();
-    let env = testkit::pair_env(now, testkit::input());
-    let deps = RunnerDeps::new(env.exec, env.db, Arc::new(Mutex::new(HashMap::new())));
-    env.fake_a
-        .fill_fraction
-        .lock()
-        .unwrap()
-        .insert("acc-a".into(), 1.0);
-
-    // Leg A holds naked +0.05 BTC while Leg B is flat.
-    {
-        let map = deps.exec.sync.live_map();
-        let mut m = map.write().unwrap();
-        m.insert(
-            "acc-a".to_string(),
-            testkit::live_account(
-                "acc-a",
-                "hyperliquid",
-                vec![LivePosition {
-                    symbol: "BTC".into(),
-                    side: "long".into(),
-                    qty: 0.05,
-                    entry_price: 90000.0,
-                    mark_price: 90000.0,
-                    unrealized_pnl: 0.0,
-                }],
-                now,
-            ),
-        );
-        m.insert(
-            "acc-b".to_string(),
-            testkit::live_account("acc-b", "entropy", vec![], now),
-        );
-    }
-
-    // Simulate a fresh maker fill opening the 5,000ms reconcile grace window.
-    deps.exec.sync.reconcile_state().note_fill("acc-a");
-    assert!(deps.exec.sync.reconcile_state().in_grace("acc-a"));
-
-    let policy = RescuePolicy {
-        base_slippage_bps: 20.0,
-        leverage_a: 1.0,
-        leverage_b: 1.0,
-    };
-
-    // Routine periodic check respects grace window (returns false, places 0 orders).
-    let periodic = check_holding_orphan(
-        &deps,
-        &env.instance,
-        &env.instance.leg_a,
-        &env.instance.leg_b,
-        policy,
-    )
-    .await;
-    assert!(!periodic, "routine orphan check must respect grace window");
-    assert!(env.fake_a.placed.lock().unwrap().is_empty());
-
-    // Immediate rescue after Hedge/ReduceOnly failure bypasses grace window and flattens.
-    let immediate = check_holding_orphan_immediate(
-        &deps,
-        &env.instance,
-        &env.instance.leg_a,
-        &env.instance.leg_b,
-        policy,
-    )
-    .await;
-    assert!(
-        immediate,
-        "immediate rescue must bypass 5s grace window and flatten naked leg"
-    );
-    let placed_a = env.fake_a.placed.lock().unwrap().clone();
-    assert_eq!(placed_a.len(), 1);
-    assert_eq!(placed_a[0].side, "sell");
-}
-
-/// p7_06 (3.3): Backend validations reject manual empty symbols,
-/// `auto_pool_size > 200`, and instant `size_base > max_position_base`.
+/// p7_06 (3.3): Backend validations reject manual empty symbols and
+/// `auto_pool_size > 200`.
 #[test]
 fn p7_06_backend_boundary_validations_reject_invalid_configs() {
     let now = now_ms();
@@ -700,11 +619,12 @@ async fn p7_12_naked_dust_bump_failure_sets_paused_and_last_error() {
         leverage_a: 1.0,
         leverage_b: 1.0,
     };
-    let _ = check_holding_orphan_immediate(
+    let _ = check_holding_orphan_with_delay(
         &deps,
         &env.instance,
         &env.instance.leg_a,
         &env.instance.leg_b,
+        0,
         policy,
     )
     .await;
@@ -1116,7 +1036,6 @@ proptest! {
         p.leverage_b = 1.0;
         p.order_slice_frac = 0.5;
         p.inventory_scale_bps = 0.0;
-        p.min_open_net_bps = 0.0;
         p.auto_min_upper_bps = min_gate;
         p.auto_min_lower_bps = min_gate;
 
@@ -1283,11 +1202,12 @@ proptest! {
                 )
                 .await;
             } else {
-                let _ = check_holding_orphan_immediate(
+                let _ = check_holding_orphan_with_delay(
                     &deps,
                     &env.instance,
                     &env.instance.leg_a,
                     &env.instance.leg_b,
+                    0,
                     policy,
                 )
                 .await;

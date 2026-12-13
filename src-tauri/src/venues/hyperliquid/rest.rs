@@ -359,7 +359,7 @@ impl HyperliquidAdapter {
         if let Some(dex) = dex {
             body["dex"] = Value::String(dex.to_string());
         }
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| format!("Hyperliquid 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -376,7 +376,7 @@ impl HyperliquidAdapter {
     /// variant has no spot side). Returns the raw balance rows.
     async fn fetch_spot_state(&self) -> Result<Vec<SpotBalance>, String> {
         let body = serde_json::json!({ "type": "spotClearinghouseState", "user": self.address });
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| format!("Hyperliquid 现货账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -581,7 +581,7 @@ impl HyperliquidAdapter {
         let Some(agent_addr) = self.agent_address.clone() else {
             return;
         };
-        let http = self.http.clone();
+        let http = self.http();
         let bus = self.bus.clone();
         let address = self.address.clone();
         let adapter_name = self.name().to_string();
@@ -606,7 +606,7 @@ impl HyperliquidAdapter {
 
     /// One `/info` read (read-only: retry-once via `send_read`).
     pub(crate) async fn post_info(&self, body: Value) -> Result<Value, VenueError> {
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
         if !resp.status().is_success() {

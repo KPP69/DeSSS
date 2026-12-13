@@ -14,7 +14,7 @@
 //! - **Unified 20s keepalive**: Responds passively to Lighter / Arcus
 //!   `{"type":"ping"}` with `{"type":"pong"}`, handles `{"type":"shutdown"}`
 //!   with instant reconnect, sends a single 20s heartbeat (Hyperliquid JSON
-//!   `{"method":"ping"}`; Lighter / Arcus / AsterDEX protocol `Ping`), and
+//!   `{"method":"ping"}`; Lighter / Arcus protocol `Ping`), and
 //!   detects half-open sockets via a 45s read silence timeout.
 //! - **Single reconnect reconciliation**: On reconnect after a drop, triggers
 //!   `SyncManager::reconcile_exchange(&exchange_id)` once per exchange.
@@ -43,23 +43,6 @@ pub const STREAM_STALE_MS: i64 = 10_000;
 
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);
-
-/// Static dial plan for one key (kept for venue plan validation tests).
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-struct Plan {
-    kind: StreamKind,
-    url: String,
-    subscribe: Option<String>,
-}
-
-/// Why a dial plan could not be built (used by unit tests).
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PlanError {
-    Transient(String),
-    Permanent(String),
-}
 
 /// Control messages sent from `StreamRegistry` mutations to a running
 /// per-exchange multiplexed WebSocket task.
@@ -147,7 +130,7 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
 
 /// Build the per-venue 20s public WS heartbeat frame:
 /// - Hyperliquid/Entropy: JSON `{"method":"ping"}` (official app-level keepalive).
-/// - Lighter/RH Lighter, Arcus, AsterDEX: WS protocol `Message::Ping` (0 rate-limit cost;
+/// - Lighter/RH Lighter, Arcus: WS protocol `Message::Ping` (0 rate-limit cost;
 ///   Lighter server sends `{"type":"ping"}` and client passively replies `{"type":"pong"}`).
 pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
     match kind {
@@ -641,26 +624,6 @@ impl RealtimeEngine {
         .is_ok()
     }
 
-    /// Build a single-symbol dial plan (retained for venue plan unit tests).
-    #[cfg(test)]
-    fn plan(&self, key: &StreamKey) -> Result<Plan, PlanError> {
-        let Some(venue) = crate::venues::all().iter().find(|v| v.id() == key.0.as_str()) else {
-            return Err(PlanError::Permanent(format!("不支持的交易所 {}", key.0)));
-        };
-        let market_id = self
-            .catalog
-            .get_exact(&key.0, &key.1)
-            .and_then(|r| r.market_id);
-        venue
-            .stream(&key.1, market_id)
-            .map(|p| Plan {
-                kind: p.kind,
-                url: p.url,
-                subscribe: p.subscribe,
-            })
-            .map_err(PlanError::Transient)
-    }
-
     /// Main reconnect loop for one exchange's multiplexed WebSocket connection.
     async fn run_exchange_mux(
         self: Arc<Self>,
@@ -870,7 +833,7 @@ impl RealtimeEngine {
 
         // Keepalive & silence guard (unified 20s heartbeat / 45s silence):
         // - Hyperliquid/Entropy: 20s JSON `{"method":"ping"}` (no redundant 5s Ping).
-        // - Lighter/RH Lighter, Arcus, AsterDEX: 20s WS protocol Ping (0 rate-limit cost;
+        // - Lighter/RH Lighter, Arcus: 20s WS protocol Ping (0 rate-limit cost;
         //   Lighter never receives client-initiated JSON ping, only passive `{"type":"pong"}`).
         // - 45s silence guard (2×20s + 5s buffer against transient proxy jitter).
         // - Pending Lighter market_id retry every 2s until catalog loads.
@@ -1497,18 +1460,6 @@ mod tests {
         assert_eq!(keys[1].exchange_id, "entropy");
     }
 
-    #[test]
-    fn plan_keeps_the_catalog_symbol_verbatim() {
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
-        let engine = RealtimeEngine::new(bus, catalog, None);
-        let p = engine
-            .plan(&("entropy".to_string(), "io:NVDA".to_string()))
-            .expect("plan");
-        assert_eq!(p.kind, StreamKind::Hyperliquid);
-        assert!(p.subscribe.as_deref().unwrap().contains("io:NVDA"));
-    }
-
     #[tokio::test]
     async fn wait_for_first_frame_waits_then_returns() {
         let bus = EventBus::new(16);
@@ -1531,59 +1482,6 @@ mod tests {
             );
         });
         assert!(engine.wait_for_first_frame(&key, Duration::from_secs(1)).await);
-    }
-
-    #[test]
-    fn plan_error_is_transient_for_missing_market_id_and_permanent_for_unknown_exchange() {
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
-        let engine = RealtimeEngine::new(bus, catalog, None);
-        assert!(matches!(
-            engine.plan(&("lighter".to_string(), "BTC".to_string())),
-            Err(PlanError::Transient(_))
-        ));
-        assert!(matches!(
-            engine.plan(&("unknown_dex".to_string(), "BTC".to_string())),
-            Err(PlanError::Permanent(_))
-        ));
-    }
-
-    #[test]
-    fn plan_succeeds_once_the_catalog_row_arrives() {
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
-        let engine = RealtimeEngine::new(bus, catalog.clone(), None);
-        let row = crate::core::market::MarketInfo {
-            exchange_id: "lighter".to_string(),
-            symbol: "BTC-USDC".to_string(),
-            base_symbol: "BTC".to_string(),
-            market_id: Some(1),
-            settlement_currency: "USDC".to_string(),
-            max_leverage: None,
-            tick_size: None,
-            step_size: None,
-            min_notional: None,
-            bid_px: None,
-            ask_px: None,
-            mid_px: None,
-            mark_px: None,
-            index_px: None,
-            funding_rate_raw: None,
-            funding_interval_hours: None,
-            funding_1h: None,
-            funding_apr: None,
-            next_funding_time: None,
-            volume_24h_usd: None,
-            open_interest_usd: None,
-            change_24h: None,
-            quote_at: None,
-            updated_at: 0,
-        };
-        catalog.store("lighter", vec![row]);
-        let key: StreamKey = ("lighter".to_string(), "BTC-USDC".to_string());
-        let plan = engine.plan(&key).expect("plan");
-        assert_eq!(plan.kind, StreamKind::Lighter);
-        assert!(plan.subscribe.as_deref().unwrap().contains("order_book/1"));
     }
 
     #[test]

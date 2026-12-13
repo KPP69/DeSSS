@@ -240,10 +240,7 @@ pub(crate) async fn execute(
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
-            let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
-                log(deps, "error", format!("溢价采样失败：{e}"));
-            }
+            premium::sample_nonblocking(&deps.recorder, &deps.db, &pair_key, &book_a, &book_b, now);
             return;
         }
         ReadyResult::Ready(ctx) => *ctx,
@@ -730,28 +727,16 @@ pub(crate) async fn execute(
                 inst.display_tag()
             ),
         );
-        let needs_async_reconcile = [&ra, &rb].into_iter().any(|r| {
-            r.as_ref().is_ok_and(|i| {
-                matches!(
-                    i.status,
-                    crate::core::types::OrderStatus::Submitted
-                        | crate::core::types::OrderStatus::Unresolved
-                        | crate::core::types::OrderStatus::Pending
-                )
-            })
-        });
-        if needs_async_reconcile {
-            rescue::reconcile_pair_immediately(
-                deps,
-                inst,
-                &inst.leg_a,
-                &inst.leg_b,
-                &ra,
-                &rb,
-                policy,
-            )
-            .await;
-        }
+        rescue::reconcile_pair_immediately(
+            deps,
+            inst,
+            &inst.leg_a,
+            &inst.leg_b,
+            &ra,
+            &rb,
+            policy,
+        )
+        .await;
         if coin_bad {
             disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");
         }

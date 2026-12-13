@@ -43,7 +43,7 @@ use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
-    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+    CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
 use self::order::MarketRow;
@@ -67,7 +67,6 @@ pub struct ArcusAdapter {
     account_id: String,
     /// Ed25519 order signer (public key hex = X-API-Key).
     signer: Arc<ArcusSigner>,
-    http: reqwest::Client,
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
@@ -123,7 +122,6 @@ impl ArcusAdapter {
             address: address.to_lowercase(),
             account_id,
             signer,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
@@ -147,6 +145,10 @@ impl ArcusAdapter {
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
     }
 
     pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
@@ -269,10 +271,6 @@ impl Venue for ArcusVenue {
         // as the bulk fetch: map its rows to quote updates.
         let rows = catalog::fetch_arcus(http).await?;
         Ok(rows.iter().map(|r| r.to_quote_update()).collect())
-    }
-
-    fn stream(&self, symbol: &str, _market_id: Option<u64>) -> Result<StreamPlan, String> {
-        Ok(stream::stream_plan(symbol))
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {

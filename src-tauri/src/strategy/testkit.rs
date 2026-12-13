@@ -409,7 +409,6 @@ pub fn params() -> SpreadParams {
         auto_pool_size: 20,
         auto_min_upper_bps: super::spread::premium::AUTO_MIN_UPPER_BPS,
         auto_min_lower_bps: super::spread::premium::AUTO_MIN_LOWER_BPS,
-        min_open_net_bps: 0.0,
         close_only: false,
     }
 }

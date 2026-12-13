@@ -28,7 +28,7 @@ use crate::core::types::{AccountLive, LivePosition};
 use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::{
-    CredentialField, CredentialKind, ExchangeAdapter, StreamPlan, Venue, VenueCapabilities,
+    CredentialField, CredentialKind, ExchangeAdapter, Venue, VenueCapabilities,
     VenueCtx,
 };
 
@@ -57,7 +57,6 @@ pub struct OndoPerpsAdapter {
     pub(crate) id: String,
     pub(crate) account_id: String,
     pub(crate) signer: Arc<OndoPerpsSigner>,
-    pub(crate) http: reqwest::Client,
     pub(crate) bus: EventBus,
     pub(crate) live: Arc<RwLock<HashMap<String, AccountLive>>>,
     pub(crate) running: Arc<AtomicBool>,
@@ -92,7 +91,6 @@ impl OndoPerpsAdapter {
             id: id.to_string(),
             account_id,
             signer,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
@@ -114,6 +112,10 @@ impl OndoPerpsAdapter {
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
     }
 
     pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
@@ -237,10 +239,6 @@ impl Venue for OndoPerpsVenue {
         http: &reqwest::Client,
     ) -> Result<Vec<crate::core::market::QuoteUpdate>, String> {
         catalog::fetch_ondoperps_quotes(http).await
-    }
-
-    fn stream(&self, symbol: &str, _market_id: Option<u64>) -> Result<StreamPlan, String> {
-        Ok(stream::stream_plan(symbol))
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {

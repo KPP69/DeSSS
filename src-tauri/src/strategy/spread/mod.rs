@@ -2,7 +2,7 @@
 //! owning its signal evaluator, 24h premium recorder, auto-mode pool & ranking,
 //! readiness gate, execution loop, and rescue slippage policy.
 //!
-//! Strictly decoupled from Strategy 2 (`instant`).
+//! Self-contained mean-reversion spread strategy (`spread`).
 
 pub mod auto_pool;
 pub mod engine;

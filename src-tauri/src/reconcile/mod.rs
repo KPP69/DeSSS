@@ -162,6 +162,39 @@ pub fn apply_cum_fill_deduped(
     }
 }
 
+/// Persist a deterministic synthetic fill (`local:{order_key}`) when an exchange
+/// confirms a fill synchronously or without returning real trade fills.
+pub(crate) fn record_synthetic_fill_for(
+    orders: &OrderStore,
+    info: &OrderInfo,
+    order_key: &str,
+    side: &str,
+    filled_qty: f64,
+    fill_px: f64,
+    ts: i64,
+) {
+    if filled_qty <= 0.0 {
+        return;
+    }
+    orders.record_synthetic_fill(
+        &info.client_order_id,
+        TradeInfo {
+            trade_id: format!("local:{order_key}"),
+            exchange_id: info.exchange_id.clone(),
+            order_id: info.order_id.clone(),
+            client_order_id: info.client_order_id.clone(),
+            account_id: info.account_id.clone(),
+            symbol: info.symbol.clone(),
+            side: side.to_string(),
+            price: fill_px,
+            quantity: filled_qty,
+            fee: None,
+            fee_currency: None,
+            timestamp: ts,
+        },
+    );
+}
+
 /// Record a newly discovered positive fill delta (`delta > 0.0`) once:
 /// tries authoritative `query_fills`, falls back to a deterministic synthetic
 /// fill (`local:{order_key}`), applies deduped position delta, and wakes
@@ -196,23 +229,16 @@ async fn record_fill_delta_and_wake(
     } else {
         info.client_order_id.as_str()
     };
-    if !recorded_real && merged.filled_quantity > 0.0 {
-        orders.record_synthetic_fill(
-            &info.client_order_id,
-            TradeInfo {
-                trade_id: format!("local:{order_key}"),
-                exchange_id: info.exchange_id.clone(),
-                order_id: merged.order_id.clone(),
-                client_order_id: info.client_order_id.clone(),
-                account_id: info.account_id.clone(),
-                symbol: info.symbol.clone(),
-                side: fill_side.to_string(),
-                price: merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                quantity: merged.filled_quantity,
-                fee: None,
-                fee_currency: None,
-                timestamp: crate::core::util::now_ms(),
-            },
+    let fill_px = merged.average_fill_price.or(merged.price).unwrap_or(0.0);
+    if !recorded_real {
+        record_synthetic_fill_for(
+            orders,
+            merged,
+            order_key,
+            fill_side,
+            merged.filled_quantity,
+            fill_px,
+            crate::core::util::now_ms(),
         );
     }
     apply_cum_fill_deduped(
@@ -224,9 +250,7 @@ async fn record_fill_delta_and_wake(
         &info.symbol,
         fill_side,
         merged.filled_quantity,
-        merged
-            .average_fill_price
-            .unwrap_or(merged.price.unwrap_or(0.0)),
+        fill_px,
         query_at,
     );
     adapter.wake_sync();

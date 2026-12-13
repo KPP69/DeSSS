@@ -558,3 +558,246 @@ pub(crate) fn publish_ws_or_rest_live(
     }
     bus.publish(crate::bus::AppEvent::AccountLive(live));
 }
+
+/// Outbound heartbeat frame format for a private account WebSocket.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PrivateWsPing {
+    Protocol,
+    Text(&'static str),
+}
+
+/// Unified private account WebSocket driver contract implemented by all 4
+/// venue `account_ws` modules (eliminates 4x identical reconnect / select /
+/// heartbeat / zombie / RPC-hub loops).
+#[async_trait::async_trait]
+pub(crate) trait PrivateWsHandler: AccountWsLifecycle + Sync {
+    fn ws_url(&self) -> &str;
+    fn running_flag(&self) -> &AtomicBool;
+    fn stop_notify(&self) -> &tokio::sync::Notify;
+    fn ws_bus(&self) -> &crate::bus::EventBus;
+    fn ws_venue_label(&self) -> &'static str;
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        None
+    }
+    fn rest_takeover_label(&self) -> &'static str {
+        "1s"
+    }
+    fn ping_mode(&self) -> PrivateWsPing {
+        PrivateWsPing::Protocol
+    }
+    fn ping_interval(&self) -> Duration;
+    fn health_tick_interval(&self) -> Duration;
+    fn auth_refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+    /// Optional post-connect handshake (e.g. Ondo Perps signed login).
+    /// Returns `Ok(true)` to continue, `Ok(false)` on clean stop, or `Err((reason, fast))`.
+    async fn on_ws_connected(
+        &self,
+        _ws: &mut crate::net::ws::WsStream,
+    ) -> Result<bool, (String, bool)> {
+        Ok(true)
+    }
+    async fn baseline_sync(&self, attempt: u32);
+    async fn build_subscriptions(&self) -> Vec<String>;
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)>;
+    fn on_ws_control_frame(&self);
+}
+
+/// Shared outer reconnect loop + inner session select loop for private account WS.
+pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
+    let mut backoff = crate::net::ws::WsBackoff::new();
+    let mut attempt = 0u32;
+    let venue = h.ws_venue_label();
+    while h.running_flag().load(Ordering::SeqCst) {
+        let started = Instant::now();
+        let outcome = run_private_ws_once(h, attempt).await;
+        if let Some(rpc) = h.ws_rpc_hub() {
+            rpc.detach(&format!("{venue} 私有 WS 已断开"));
+        }
+        if !h.running_flag().load(Ordering::SeqCst) {
+            break;
+        }
+        backoff.maybe_reset(started.elapsed());
+        let (reason, fast_reconnect) = match outcome {
+            Ok(()) => ("连接结束".to_string(), false),
+            Err((e, fast)) => (e, fast),
+        };
+        let wait = if fast_reconnect {
+            Duration::from_millis(500)
+        } else {
+            backoff.next_delay()
+        };
+        h.ws_log(
+            "warn",
+            format!(
+                "[私有 WS] {} [断线] {}，切换 {} REST 接管，{} 后重连",
+                h.ws_account_tag(),
+                crate::core::util::sanitize_error(&reason),
+                h.rest_takeover_label(),
+                crate::net::ws::format_delay(wait)
+            ),
+        );
+        h.mark_ws_disconnected();
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = h.stop_notify().notified() => break,
+        }
+    }
+}
+
+async fn run_private_ws_once<H: PrivateWsHandler>(
+    h: &H,
+    attempt: u32,
+) -> Result<(), (String, bool)> {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let venue = h.ws_venue_label();
+    let (mut ws, _) = crate::net::ws::connect_ws_tagged(
+        h.ws_url(),
+        crate::net::ws::WS_CONNECT_TIMEOUT,
+        h.ws_bus(),
+        "账户",
+        "私有 WS",
+    )
+    .await
+    .map_err(|e| (format!("账户 WS 连接失败：{e}"), false))?;
+
+    if !h.on_ws_connected(&mut ws).await? {
+        return Ok(());
+    }
+    {
+        let mut st = h.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        st.on_connect(Instant::now());
+    }
+    h.baseline_sync(attempt).await;
+    for sub in h.build_subscriptions().await {
+        crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
+            .await
+            .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
+    }
+    let mut rpc_rx = if let Some(rpc) = h.ws_rpc_hub() {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        rpc.attach(tx);
+        Some(rx)
+    } else {
+        None
+    };
+    if attempt == 0 {
+        h.ws_log("info", format!("[私有 WS] {} 已连接", h.ws_account_tag()));
+    } else {
+        h.ws_log(
+            "info",
+            format!(
+                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单",
+                h.ws_account_tag()
+            ),
+        );
+    }
+
+    let mut health_tick = tokio::time::interval(h.health_tick_interval());
+    health_tick.tick().await;
+    let mut ping_tick = tokio::time::interval(h.ping_interval());
+    ping_tick.tick().await;
+    let mut auth_refresh = h.auth_refresh_interval().map(tokio::time::interval);
+    if let Some(ref mut t) = auth_refresh {
+        t.tick().await;
+    }
+
+    let detach = |reason: &str| {
+        if let Some(rpc) = h.ws_rpc_hub() {
+            rpc.detach(reason);
+        }
+    };
+
+    loop {
+        tokio::select! {
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(reply) = h.on_ws_text_frame(&text)? {
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(reply.into())).await {
+                                detach(&format!("{venue} 私有 WS 心跳回复超时"));
+                                return Err((format!("账户 WS 心跳回复发送失败：{e}"), false));
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        h.on_ws_control_frame();
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                            detach(&format!("{venue} 私有 WS Pong 发送超时"));
+                            return Err((format!("账户 WS Pong 发送失败：{e}"), false));
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        h.on_ws_control_frame();
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        return Err(("账户 WS 收到关闭帧".to_string(), false));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err((format!("账户 WS 读取失败：{e}"), false)),
+                    None => return Err(("账户 WS 已关闭".to_string(), false)),
+                }
+            }
+            outbound = async {
+                match rpc_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(frame) = outbound {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                        detach(&format!("{venue} 私有 WS RPC 发送超时"));
+                        return Err((format!("账户 WS RPC 发送失败：{e}"), false));
+                    }
+                }
+            }
+            _ = ping_tick.tick() => {
+                let frame = match h.ping_mode() {
+                    PrivateWsPing::Protocol => Message::Ping(Vec::new().into()),
+                    PrivateWsPing::Text(txt) => Message::Text(txt.to_string().into()),
+                };
+                if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, frame).await {
+                    detach(&format!("{venue} 私有 WS 心跳发送超时"));
+                    return Err((format!("账户 WS 心跳发送失败：{e}"), false));
+                }
+            }
+            _ = async {
+                match auth_refresh.as_mut() {
+                    Some(t) => { t.tick().await; }
+                    None => std::future::pending().await,
+                }
+            } => {
+                detach(&format!("{venue} 认证令牌满 6 小时轮换"));
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                return Err(("认证令牌满 6 小时，主动无缝重连续签".to_string(), true));
+            }
+            _ = health_tick.tick() => {
+                h.ws_health_tick();
+                let zombie = h
+                    .ws_state_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_zombie_at(Instant::now());
+                if zombie {
+                    detach(&format!("{venue} 私有 WS 僵尸连接重连"));
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
+                    return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
+                }
+            }
+            _ = h.stop_notify().notified() => {
+                detach(&format!("{venue} 私有 WS 已停止"));
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                return Ok(());
+            }
+        }
+        if !h.running_flag().load(Ordering::SeqCst) {
+            detach(&format!("{venue} 私有 WS 已停止"));
+            crate::net::ws::ws_close_timeout(&mut ws).await;
+            return Ok(());
+        }
+    }
+}

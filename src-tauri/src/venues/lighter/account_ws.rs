@@ -2,35 +2,32 @@
 //! (`wss://mainnet.zklighter.elliot.ai/stream` & `wss://api.rh.lighter.xyz/stream`):
 //! - Subscribes to `user_stats/{account_index}`, `account_all_positions/{account_index}`,
 //!   plus authenticated `account_all_orders/{account_index}` and `account_all_trades/{account_index}`
-//!   when the DLL signer can produce an auth token.
+//!   using a pure-Rust signed auth token.
 //! - Also multiplexes outbound `jsonapi/sendtx` RPC frames over the same socket
 //!   via `WsRpcHub`.
 //! - Keepalive: responds to `{"type":"ping"}` with `{"type":"pong"}`, sends WS
 //!   protocol `Message::Ping` every 20s (does NOT count against Lighter's rate
-//!   limit), rotates proactively every 6h to renew the 7h DLL auth token, and
+//!   limit), rotates proactively every 6h to renew the 7h auth token, and
 //!   reconnects immediately on `{"type":"shutdown"}`.
 //! - Unified REST reconciliation runs every 20s while healthy and switches to
 //!   1.05s takeover when degraded/disconnected (30s degraded / 50s disconnect).
 
-use crate::venues::common::AccountWsLifecycle;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::LighterAdapter;
 use crate::core::types::{LivePosition, Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
-use crate::venues::common::{id_str, to_ms};
+use crate::venues::common::{
+    id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, WsRpcHub,
+};
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
 /// WS protocol Ping every 20s (does not consume Lighter app rate limit).
 const PING_INTERVAL: Duration = Duration::from_secs(20);
-/// Proactively reconnect every 6h to renew the 7h DLL auth token seamlessly.
+/// Proactively reconnect every 6h to renew the 7h auth token seamlessly.
 const AUTH_REFRESH_LIFETIME: Duration = Duration::from_secs(6 * 3600);
 pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
@@ -243,160 +240,7 @@ impl LighterAdapter {
     }
 
     pub(crate) async fn ws_loop(&self) {
-        let mut backoff = WsBackoff::new();
-        let mut attempt = 0u32;
-        while self.running.load(Ordering::SeqCst) {
-            let started = Instant::now();
-            let outcome = self.ws_once(attempt).await;
-            self.ws_rpc.detach("Lighter 私有 WS 已断开");
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            backoff.maybe_reset(started.elapsed());
-            let (reason, fast_reconnect) = match outcome {
-                Ok(()) => ("意外结束".to_string(), false),
-                Err((e, fast)) => (e, fast),
-            };
-            let wait = if fast_reconnect {
-                Duration::from_millis(500)
-            } else {
-                backoff.next_delay()
-            };
-            self.log(
-                "warn",
-                format!(
-                    "[私有 WS] {} [断线] {}，切换 1.05s REST 接管，{} 后重连",
-                    self.account_tag(),
-                    crate::core::util::sanitize_error(&reason),
-                    crate::net::ws::format_delay(wait)
-                ),
-            );
-            self.mark_ws_disconnected();
-            attempt += 1;
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.stop.notified() => break,
-            }
-        }
-    }
-
-    async fn ws_once(&self, attempt: u32) -> Result<(), (String, bool)> {
-        let url = self.network.ws_url();
-        let (mut ws, _) =
-            connect_ws_tagged(url, WS_CONNECT_TIMEOUT, &self.bus, "账户", "私有 WS")
-                .await
-                .map_err(|e| (format!("账户 WS 连接失败：{e}"), false))?;
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_connect(Instant::now());
-        }
-        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
-        self.poll_account_force().await;
-        if attempt > 0 && self.check_cool().is_ok() {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                self.sync.as_deref(),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
-        for sub in self.ws_subscriptions().await {
-            crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
-                .await
-                .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
-        }
-        let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<String>();
-        self.ws_rpc.attach(rpc_tx);
-        if attempt == 0 {
-            self.log("info", format!("[私有 WS] {} 已连接", self.account_tag()));
-        } else {
-            self.log(
-                "info",
-                format!("[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单", self.account_tag()),
-            );
-        }
-        let mut health_tick = tokio::time::interval(HEALTH_TICK);
-        health_tick.tick().await;
-        let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-        ping_tick.tick().await;
-        let mut auth_refresh = tokio::time::interval(AUTH_REFRESH_LIFETIME);
-        auth_refresh.tick().await;
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Some(reply) = self.on_ws_text(&text)? {
-                                if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(reply.into())).await {
-                                    self.ws_rpc.detach("Lighter 私有 WS 心跳回复超时");
-                                    return Err((format!("账户 WS 心跳回复发送失败：{e}"), false));
-                                }
-                            }
-                        }
-                        Some(Ok(Message::Ping(payload))) => {
-                            self.note_ws_frame();
-                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
-                                self.ws_rpc.detach("Lighter 私有 WS Pong 发送超时");
-                                return Err((format!("账户 WS Pong 发送失败：{e}"), false));
-                            }
-                        }
-                        Some(Ok(Message::Pong(_))) => {
-                            self.note_ws_frame();
-                        }
-                        Some(Ok(Message::Close(_))) => {
-                            return Err(("服务端关闭连接".to_string(), false));
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err((format!("账户 WS 读取失败：{e}"), false)),
-                        None => return Err(("账户 WS 已关闭".to_string(), false)),
-                    }
-                }
-                outbound = rpc_rx.recv() => {
-                    if let Some(frame) = outbound {
-                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
-                            self.ws_rpc.detach("Lighter 私有 WS RPC 发送超时");
-                            return Err((format!("账户 WS RPC 发送失败：{e}"), false));
-                        }
-                    }
-                }
-                _ = ping_tick.tick() => {
-                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Ping(Vec::new().into())).await {
-                        self.ws_rpc.detach("Lighter 私有 WS 心跳发送超时");
-                        return Err((format!("账户 WS 心跳发送失败：{e}"), false));
-                    }
-                }
-                _ = auth_refresh.tick() => {
-                    self.ws_rpc.detach("Lighter 认证令牌满 6 小时轮换");
-                    crate::net::ws::ws_close_timeout(&mut ws).await;
-                    return Err(("认证令牌满 6 小时，主动无缝重连续签".to_string(), true));
-                }
-                _ = health_tick.tick() => {
-                    self.ws_health_tick();
-                    let zombie = self
-                        .ws_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_zombie_at(Instant::now());
-                    if zombie {
-                        self.ws_rpc.detach("Lighter 私有 WS 僵尸连接重连");
-                        crate::net::ws::ws_close_timeout(&mut ws).await;
-                        return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
-                    }
-                }
-                _ = self.stop.notified() => {
-                    self.ws_rpc.detach("Lighter 私有 WS 已停止");
-                    crate::net::ws::ws_close_timeout(&mut ws).await;
-                    return Ok(());
-                }
-            }
-            if !self.running.load(Ordering::SeqCst) {
-                self.ws_rpc.detach("Lighter 私有 WS 已停止");
-                crate::net::ws::ws_close_timeout(&mut ws).await;
-                return Ok(());
-            }
-        }
+        run_private_ws_loop(self).await;
     }
 
     /// Returns `Ok(Some(reply_json))` when an app-level `{"type":"pong"}` is needed,
@@ -639,6 +483,62 @@ impl crate::venues::common::AccountWsLifecycle for LighterAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+}
+
+#[async_trait::async_trait]
+impl PrivateWsHandler for LighterAdapter {
+    fn ws_url(&self) -> &str {
+        self.network.ws_url()
+    }
+    fn running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn stop_notify(&self) -> &tokio::sync::Notify {
+        &self.stop
+    }
+    fn ws_bus(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
+    fn ws_venue_label(&self) -> &'static str {
+        "Lighter"
+    }
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        Some(&self.ws_rpc)
+    }
+    fn rest_takeover_label(&self) -> &'static str {
+        "1.05s"
+    }
+    fn ping_interval(&self) -> Duration {
+        PING_INTERVAL
+    }
+    fn health_tick_interval(&self) -> Duration {
+        HEALTH_TICK
+    }
+    fn auth_refresh_interval(&self) -> Option<Duration> {
+        Some(AUTH_REFRESH_LIFETIME)
+    }
+    async fn baseline_sync(&self, attempt: u32) {
+        self.poll_account_force().await;
+        if attempt > 0 && self.check_cool().is_ok() {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                self.sync.as_deref(),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
+        }
+    }
+    async fn build_subscriptions(&self) -> Vec<String> {
+        self.ws_subscriptions().await
+    }
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        self.on_ws_text(text)
+    }
+    fn on_ws_control_frame(&self) {
+        self.note_ws_frame();
     }
 }
 

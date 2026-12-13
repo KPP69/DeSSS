@@ -292,7 +292,7 @@ pub fn generate_cloid() -> String {
 }
 
 /// Decode and validate an EVM agent private key (64 hex chars, optional 0x prefix,
-/// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy and AsterDEX.
+/// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy.
 pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
     let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     let bytes =

@@ -170,7 +170,7 @@ async fn rescue_orphan_escalates_4_step_slippage_ladder_on_misses() {
         .write()
         .unwrap()
         .insert("acc-a".to_string(), make_live("acc-a", "hyperliquid", None, now));
-    let err = rescue_orphan_with_base(&deps.exec, &inst.leg_a, "buy", 0.05, 90000.0, "strategy:test", RESCUE_SLIPPAGE_LADDER_BPS[0])
+    let err = rescue_orphan_with_base(&deps.exec, &inst.leg_a, "buy", 0.05, 90000.0, "strategy:test", 10.0)
         .await
         .unwrap_err();
     assert!(err.contains("4 档滑点"), "{err}");
@@ -437,7 +437,7 @@ fn min_notional_rejection_matches_all_venues_and_local() {
 async fn dust_step_1_min_notional_falls_back_to_step_2_lighter_top_up() {
     let now = now_ms();
     let (deps, inst, fake_a, fake_b) = orphan_harness(now);
-    // Leg A has $10 min_notional; Leg B has $5 min_notional (e.g. AsterDEX/Arcus).
+    // Leg A has $10 min_notional; Leg B has $5 min_notional (e.g. Arcus).
     // Excess 0.06 @ $100 = $6 -> rejected on Leg A (< $10), succeeds on Leg B (>= $5).
     *fake_a.min_notional_usd.lock().unwrap() = Some(10.0);
     fake_b.fill_fraction.lock().unwrap().insert("acc-b".into(), 1.0);

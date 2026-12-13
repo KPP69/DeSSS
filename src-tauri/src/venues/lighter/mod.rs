@@ -44,7 +44,7 @@ use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
-    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+    CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,7 +105,6 @@ pub struct LighterAdapter {
     /// Pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signer.
     signer: Arc<LighterSigner>,
     account_id: String,
-    http: reqwest::Client,
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
@@ -175,7 +174,6 @@ impl LighterAdapter {
             api_key_index,
             signer,
             account_id,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
@@ -207,6 +205,10 @@ impl LighterAdapter {
 
     /// Attach the shared global market catalog so `symbol_for` reads it first
     /// without firing a redundant `/api/v1/orderBooks` request on connect.
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
+    }
+
     pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
         self.catalog = Some(catalog);
         self
@@ -444,10 +446,6 @@ impl Venue for LighterVenue {
         // orderBookDetails — not last_trade_price). Map the rows.
         let rows = catalog::fetch_lighter(http, self.network).await?;
         Ok(rows.iter().map(|r| r.to_quote_update()).collect())
-    }
-
-    fn stream(&self, symbol: &str, market_id: Option<u64>) -> Result<StreamPlan, String> {
-        stream::stream_plan(symbol, self.network, market_id)
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {

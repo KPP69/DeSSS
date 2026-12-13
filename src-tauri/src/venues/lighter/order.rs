@@ -47,9 +47,7 @@ pub const TIF_POST_ONLY: u8 = 2;
 /// IOC orders carry expiry 0 (`DEFAULT_IOC_EXPIRY`).
 pub const ORDER_EXPIRY_IOC: i64 = 0;
 /// GTT / post-only orders carry -1 (`DEFAULT_28_DAY_ORDER_EXPIRY`):
-/// the Go wrapper converts it to now + 28d. Verified against the
-/// DLL locally: -1 and explicit future ms values sign fine, while
-/// expiry 0 is rejected for a GTT order ("OrderExpiry is invalid").
+/// expanded to `now + 28d - 60s` by `tx::resolve_order_expiry`.
 pub const ORDER_EXPIRY_GTT: i64 = -1;
 /// 429/5xx cool-down (same as Arcus).
 pub const COOL_DOWN_SECS: u64 = 120;

@@ -149,11 +149,6 @@ pub struct SpreadParams {
     #[serde(default = "default_auto_min_lower_bps")]
     pub auto_min_lower_bps: f64,
 
-    /// Runtime-only minimum one-way net edge (bps) required for opening/adding orders
-    /// (0.0 = disabled; Auto mode uses raw p90 bands directly without extra floor).
-    #[serde(skip)]
-    pub min_open_net_bps: f64,
-
     /// Runtime-only flag set when 24h calibration is drifting or unqualified while
     /// holding an existing position: blocks adding slices while keeping closes active.
     #[serde(skip)]
@@ -796,6 +791,58 @@ pub fn strategy_referencing_account(db: &DataEngine, account_id: &str) -> Option
     })
 }
 
+/// Startup I4 guard: scan enabled strategies in creation order; if two
+/// persisted strategies share an account (e.g. legacy or manually edited DB),
+/// keep the earlier one enabled, disable the conflicting one(s), and log a
+/// warning. Returns the number of conflicting strategies disabled.
+pub fn enforce_startup_account_exclusivity(
+    db: &DataEngine,
+    bus: &crate::bus::EventBus,
+) -> usize {
+    let _cfg_guard = strategy_cfg_lock();
+    let Ok(mut list) = load_strategies_unlocked(db) else {
+        return 0;
+    };
+    let mut order: Vec<usize> = (0..list.len()).filter(|&i| list[i].enabled).collect();
+    order.sort_by(|&a, &b| {
+        list[a]
+            .created_at
+            .cmp(&list[b].created_at)
+            .then_with(|| list[a].id.cmp(&list[b].id))
+    });
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut disabled = 0usize;
+    for idx in order {
+        let a = list[idx].leg_a.account_id.clone();
+        let b = list[idx].leg_b.account_id.clone();
+        let conflict = (!a.is_empty() && claimed.contains(&a))
+            || (!b.is_empty() && claimed.contains(&b));
+        if conflict {
+            list[idx].enabled = false;
+            disabled += 1;
+            bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "启动校验检测到账户冲突，已自动停用策略 {}（每账户仅允许参与一个策略）",
+                    list[idx].display_tag()
+                ),
+            );
+        } else {
+            if !a.is_empty() {
+                claimed.insert(a);
+            }
+            if !b.is_empty() {
+                claimed.insert(b);
+            }
+        }
+    }
+    if disabled > 0 {
+        let _ = store_strategies(db, &list);
+    }
+    disabled
+}
+
 /// Disable all enabled strategy instances in SQLite without releasing streams
 /// yet (so callers can drain in-flight rounds before unsubscribing). Returns
 /// the IDs of all newly disabled strategies.
@@ -813,20 +860,6 @@ pub fn disable_all_strategies_db_only(db: &DataEngine) -> Result<Vec<String>, St
         store_strategies(db, &list)?;
     }
     Ok(ids)
-}
-
-/// Disable all enabled strategy instances in SQLite and release their
-/// pinned streams. Returns the number of instances disabled.
-pub fn disable_all_strategies_in_db(
-    db: &DataEngine,
-    streams: &RealtimeEngine,
-) -> Result<usize, String> {
-    let ids = disable_all_strategies_db_only(db)?;
-    let count = ids.len();
-    for id in ids {
-        streams.release_all_for(&format!("strategy:{id}"));
-    }
-    Ok(count)
 }
 
 /// Flip one instance's enabled flag (what the runner's disable path
@@ -1184,9 +1217,6 @@ mod tests {
                 Arc::new(testkit::FakeStrategyAdapter::new(exchange)),
             );
         }
-        let bus = EventBus::new(16);
-        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
-        let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
         save_strategy(&db, &sync, testkit::input()).unwrap();
         let mut second = testkit::input();
         second.leg_a.account_id = "acc-c".to_string();
@@ -1194,9 +1224,25 @@ mod tests {
         second.leg_a.symbol = "ETH".to_string();
         second.leg_b.symbol = "io:ETH".to_string();
         save_strategy(&db, &sync, second).unwrap();
-        let disabled = disable_all_strategies_in_db(&db, &streams).unwrap();
+        let disabled = disable_all_strategies_db_only(&db).unwrap().len();
         assert_eq!(disabled, 2);
         assert!(load_strategies(&db).unwrap().iter().all(|s| !s.enabled));
+    }
+
+    #[test]
+    fn startup_exclusivity_disables_later_conflicting_strategy() {
+        let (db, _dir) = testkit::temp_db();
+        let bus = EventBus::new(16);
+        let raw = r#"[
+            {"id":"s-early","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":100},
+            {"id":"s-late","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-c","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":200}
+        ]"#;
+        db.set_setting(SETTINGS_KEY, raw).expect("seed");
+        let disabled = enforce_startup_account_exclusivity(&db, &bus);
+        assert_eq!(disabled, 1);
+        let list = load_strategies(&db).expect("load");
+        assert!(list.iter().find(|s| s.id == "s-early").unwrap().enabled);
+        assert!(!list.iter().find(|s| s.id == "s-late").unwrap().enabled);
     }
 
     #[tokio::test]

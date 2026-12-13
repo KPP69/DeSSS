@@ -608,7 +608,7 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 12.5);
     set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 7.5);
 
-    let msg = close_strategy_positions_core(&h.deps.exec, &h.deps.db, &h.inst_id)
+    let msg = close_strategy_positions_with_rounds(&h.deps.exec, &h.deps.db, &h.inst_id, None)
         .await
         .expect("manual close succeeds");
     assert!(msg.contains("2"), "summary mentions 2 legs: {msg}");
@@ -629,6 +629,65 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
     assert_eq!(recs[0].strategy_id, h.inst_id);
     assert_eq!(recs[0].close_reason, "manual_strategy_close");
     assert!(recs[0].notional_usd > 0.0);
+}
+
+#[tokio::test]
+async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
+    let now = now_ms();
+    let h = harness(now).await;
+    fill_both(&h);
+    let inst = cached_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == h.inst_id)
+        .unwrap();
+    record_round_open(&h.deps, &inst, "buy", 0.05, 90000.0, 90100.0, now);
+    set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 50.0);
+    set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 5.0);
+
+    // Leg A closes, Leg B fails -> must return Err, preserve open_rounds, write 0 records.
+    h.fake_b
+        .fail_accounts
+        .lock()
+        .unwrap()
+        .insert("acc-b".to_string());
+
+    let err = close_strategy_positions_with_rounds(
+        &h.deps.exec,
+        &h.deps.db,
+        &h.inst_id,
+        Some(&h.deps.open_rounds),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("B 腿"), "expected leg B error: {err}");
+    assert_eq!(
+        h.deps.db.list_strategy_records(10).unwrap().len(),
+        0,
+        "partial failure must not write a full-round StrategyRecord"
+    );
+    assert!(
+        h.deps.open_rounds.lock().unwrap().contains_key(&h.inst_id),
+        "open_rounds must stay intact for retry"
+    );
+
+    // Retry with only Leg B remaining -> succeeds and writes exactly 1 StrategyRecord.
+    h.fake_b.fail_accounts.lock().unwrap().remove("acc-b");
+    set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.0, 91000.0, 0.0);
+    close_strategy_positions_with_rounds(
+        &h.deps.exec,
+        &h.deps.db,
+        &h.inst_id,
+        Some(&h.deps.open_rounds),
+    )
+    .await
+    .expect("retry succeeds");
+    assert_eq!(
+        h.deps.db.list_strategy_records(10).unwrap().len(),
+        1,
+        "exactly one StrategyRecord after retry completes"
+    );
+    assert!(!h.deps.open_rounds.lock().unwrap().contains_key(&h.inst_id));
 }
 
 #[tokio::test]

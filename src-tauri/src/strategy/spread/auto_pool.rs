@@ -25,6 +25,32 @@ pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
     format!("{inst_id}|{pair_key}")
 }
 
+fn cached_auto_pool_hit(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    extra_owned: &Option<(String, String)>,
+    now: i64,
+) -> Option<Vec<crate::market::catalog::CommonSymbolRank>> {
+    let eff_pool_size = inst.params.effective_auto_pool_size();
+    let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
+    let cache = deps
+        .auto_pool_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(&inst.id).and_then(|e| {
+        if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
+            && &e.extra_pair == extra_owned
+            && e.auto_pool_size == eff_pool_size
+            && e.max_price_diff_bps_bits == eff_max_diff_bits
+            && !e.top5.is_empty()
+        {
+            Some(e.top5.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// Maintain the permanent full-recording auto-mode pool (cached for 15s to keep
 /// hot-path book ticks O(1) — I6), keep all pooled WS streams (plus an optional
 /// locked holding pair) subscribed, and sample 1m premium history for every
@@ -39,24 +65,7 @@ fn sync_auto_spread_pool_and_sample(
     let extra_owned = extra_pair.map(|(a, b)| (a.to_string(), b.to_string()));
     let eff_pool_size = inst.params.effective_auto_pool_size();
     let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
-    let cached_hit = {
-        let cache = deps
-            .auto_pool_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.get(&inst.id).and_then(|e| {
-            if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
-                && e.extra_pair == extra_owned
-                && e.auto_pool_size == eff_pool_size
-                && e.max_price_diff_bps_bits == eff_max_diff_bits
-                && !e.top5.is_empty()
-            {
-                Some(e.top5.clone())
-            } else {
-                None
-            }
-        })
-    };
+    let cached_hit = cached_auto_pool_hit(deps, inst, &extra_owned, now);
     let top5 = if let Some(hit) = cached_hit {
         hit
     } else {
@@ -184,7 +193,10 @@ fn sync_auto_spread_pool_and_sample(
 /// Offload cold-start SQLite ring hydration off Tokio worker threads before
 /// entering synchronous `resolve_auto`. Hot path is 100% RAM-only.
 pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyInstance) {
-    if inst.mode != "auto" {
+    if inst.mode != "auto" || inst.active_symbol.is_some() {
+        return;
+    }
+    if cached_auto_pool_hit(deps, inst, &None, crate::core::util::now_ms()).is_some() {
         return;
     }
     let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
@@ -245,8 +257,7 @@ pub(crate) fn resolve_auto(
                     && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
                 {
                     let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
-                    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+                    premium::sample_nonblocking(&deps.recorder, &deps.db, &pk, &ba, &bb, now);
                 }
             }
         }
@@ -289,13 +300,11 @@ pub(crate) fn resolve_auto(
                     out.params.midline_bps = prof.midline_bps;
                     out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                    out.params.min_open_net_bps = 0.0;
                     out.params.close_only = prof.drifting || !prof.qualified;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
-                    out.params.min_open_net_bps = 0.0;
                     out.params.close_only = true;
                 } else {
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
@@ -358,7 +367,6 @@ pub(crate) fn resolve_auto(
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
-            out.params.min_open_net_bps = 0.0;
             set_status_phase(deps, &inst.id, "monitoring");
             set_status_note(
                 deps,
@@ -438,13 +446,11 @@ pub(crate) fn resolve_auto(
                 locked.params.midline_bps = prof.midline_bps;
                 locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                locked.params.min_open_net_bps = 0.0;
                 locked.params.close_only = prof.drifting || !prof.qualified;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
-                locked.params.min_open_net_bps = 0.0;
                 locked.params.close_only = true;
             } else {
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
@@ -498,18 +504,6 @@ pub(crate) fn resolve_auto(
         invalidate_strategy_cache(&deps.db);
     }
 
-    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
-        &inst.leg_a.exchange_id,
-        &inst.leg_b.exchange_id,
-        &inst.kind,
-        inst.params.effective_max_price_diff_bps(),
-    );
-    if ranked.is_empty() {
-        set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
-        skip(deps, inst, "自动模式：双边交易所暂无共同标的");
-        return None;
-    }
-
     let apply_candidate = |base: &StrategyInstance,
                            cand: &crate::market::catalog::CommonSymbolRank,
                            profile: Option<premium::RollingProfile>| {
@@ -523,7 +517,6 @@ pub(crate) fn resolve_auto(
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps.max(min_upper);
             out.params.lower_bps = prof.lower_bps.max(min_lower);
-            out.params.min_open_net_bps = 0.0;
         } else {
             out.params.upper_bps = out.params.upper_bps.max(min_upper);
             out.params.lower_bps = out.params.lower_bps.max(min_lower);
@@ -535,63 +528,85 @@ pub(crate) fn resolve_auto(
     };
 
     // Guard against async `Unresolved` fills escaping the auto lock.
+    // Only rank the full catalog when either account actually holds a non-zero
+    // position so flat hot-path ticks stay O(1) via the 15s `auto_pool_cache`.
     let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
+    let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
-        if let Some(existing) = ranked.iter().find(|cand| {
-            let step_a = deps
-                .exec
-                .catalog
-                .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
-                .and_then(|i| i.step_size)
-                .unwrap_or(0.0);
-            let step_b = deps
-                .exec
-                .catalog
-                .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
-                .and_then(|i| i.step_size)
-                .unwrap_or(0.0);
-            !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
-                || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
-        }) {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+        let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
+            || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
+        if has_any_pos {
+            let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+                &inst.kind,
+                inst.params.effective_max_price_diff_bps(),
             );
-            let prof = premium::rolling_profile_with_thresholds(
-                &deps.db,
-                &pk,
-                24,
-                30,
-                fees_bps,
-                inst.params.effective_auto_min_upper_bps(),
-                inst.params.effective_auto_min_lower_bps(),
-            );
-            let locked = apply_candidate(inst, existing, prof);
-            let _ = update_active_symbol(
-                &deps.db,
-                &inst.id,
-                locked.active_symbol.clone(),
-                Some(locked.leg_a.symbol.clone()),
-                Some(locked.leg_b.symbol.clone()),
-            );
-            invalidate_strategy_cache(&deps.db);
-            set_status_note(
-                deps,
-                &inst.id,
-                Some(format!("持仓锁定：{}", existing.base_symbol)),
-            );
-            set_status_phase(deps, &inst.id, "holding");
-            return Some(ResolvedSpreadAuto {
-                inst: locked,
-                precomputed: None,
-            });
+            if let Some(existing) = ranked.iter().find(|cand| {
+                let step_a = deps
+                    .exec
+                    .catalog
+                    .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
+                    .and_then(|i| i.step_size)
+                    .unwrap_or(0.0);
+                let step_b = deps
+                    .exec
+                    .catalog
+                    .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
+                    .and_then(|i| i.step_size)
+                    .unwrap_or(0.0);
+                !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
+                    || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
+            }) {
+                let pk = format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+                );
+                let prof = premium::rolling_profile_with_thresholds(
+                    &deps.db,
+                    &pk,
+                    24,
+                    30,
+                    fees_bps,
+                    inst.params.effective_auto_min_upper_bps(),
+                    inst.params.effective_auto_min_lower_bps(),
+                );
+                let locked = apply_candidate(inst, existing, prof);
+                let _ = update_active_symbol(
+                    &deps.db,
+                    &inst.id,
+                    locked.active_symbol.clone(),
+                    Some(locked.leg_a.symbol.clone()),
+                    Some(locked.leg_b.symbol.clone()),
+                );
+                invalidate_strategy_cache(&deps.db);
+                set_status_note(
+                    deps,
+                    &inst.id,
+                    Some(format!("持仓锁定：{}", existing.base_symbol)),
+                );
+                set_status_phase(deps, &inst.id, "holding");
+                return Some(ResolvedSpreadAuto {
+                    inst: locked,
+                    precomputed: None,
+                });
+            }
+            ranked_for_pool = Some(ranked);
         }
     }
 
     let claimed = runtime::claimed_account_symbols(deps, &inst.id);
-    let pool = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
+    let pool = sync_auto_spread_pool_and_sample(
+        deps,
+        inst,
+        ranked_for_pool.as_deref(),
+        None,
+        now,
+    );
     if pool.is_empty() {
+        set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
+        skip(deps, inst, "自动模式：双边交易所暂无共同标的");
         return None;
     }
 

@@ -18,7 +18,7 @@ use crate::market::catalog::MarketCatalog;
 use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 
 use super::spread::premium;
-use super::rescue::{aggressive_rescue_price, RESCUE_SLIPPAGE_LADDER_BPS};
+use super::rescue::aggressive_rescue_price;
 use super::spread::{self, BookSnapshot, MarketSpec, SpreadState};
 use super::testkit;
 
@@ -492,7 +492,7 @@ proptest! {
                 }
                 let rescue_side = if orig_side == "sell" { "buy" } else { "sell" };
                 let mut rem = excess;
-                for &slip_bps in &RESCUE_SLIPPAGE_LADDER_BPS {
+                for &slip_bps in &[10.0, 20.0, 30.0, 80.0] {
                     if is_flat(rem, max_step) {
                         break;
                     }

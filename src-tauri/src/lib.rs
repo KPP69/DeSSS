@@ -188,7 +188,7 @@ pub fn run() {
                 });
             }
             // Strategy runtime supervisor: spawns one event-driven Actor
-            // per enabled strategy instance with isolated spread/instant engines.
+            // per enabled strategy instance with isolated spread execution.
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {

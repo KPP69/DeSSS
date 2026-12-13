@@ -443,7 +443,7 @@ proptest! {
         prop_assert!(!msg1.contains("wss://"));
     }
 
-    /// Bug regression (post-submit confirmation vs Strategy 2 post_only timeout):
+    /// Bug regression (post-submit confirmation vs resting post_only order):
     /// Resting orders (`post_only`/`limit`) must settle immediately on `Open` or
     /// any terminal status; IOC/market orders must settle ONLY on terminal status.
     #[test]

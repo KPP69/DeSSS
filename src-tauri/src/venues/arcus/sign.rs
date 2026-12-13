@@ -64,7 +64,7 @@ pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> Strin
 
 /// Decode the API signing key the user pastes: 64 hex chars
 /// (optional `0x` prefix), 32 bytes. Hex only — the same format
-/// as the AsterDEX agent key; base64 is not accepted.
+/// as a 64-hex private key; base64 is not accepted.
 pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
     let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
     let bytes =

@@ -355,8 +355,8 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
 
 /// Exact conversion price → integer price
 /// (`price × 10^price_decimals`). Rejects a price that is not an
-/// exact multiple of the tick, and values outside i32.
-pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
+/// exact multiple of the tick, and values outside u32.
+pub fn to_price_int(price: f64, price_decimals: u32) -> Result<u32, String> {
     use rust_decimal::prelude::ToPrimitive;
     if !price.is_finite() || price <= 0.0 {
         return Err("价格必须大于 0".to_string());
@@ -368,7 +368,7 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<i32, String> {
             "价格 {price} 不是最小 tick 10^-{price_decimals} 的倍数"
         ));
     }
-    v.to_i32().ok_or_else(|| format!("价格 {price} 超出范围"))
+    v.to_u32().ok_or_else(|| format!("价格 {price} 超出范围"))
 }
 
 /// Convert leverage (e.g. `10.0` for 10x) to Lighter's initial margin fraction
@@ -558,12 +558,12 @@ impl LighterSigner {
         market_index: i64,
         client_order_index: i64,
         base_amount: i64,
-        price: i32,
+        price: u32,
         is_ask: bool,
         order_type: u8,
         time_in_force: u8,
         reduce_only: bool,
-        trigger_price: i32,
+        trigger_price: u32,
         order_expiry: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
@@ -592,19 +592,16 @@ impl LighterSigner {
         market_index: i64,
         client_order_index: i64,
         base_amount: i64,
-        price: i32,
+        price: u32,
         is_ask: bool,
         order_type: u8,
         time_in_force: u8,
         reduce_only: bool,
-        trigger_price: i32,
+        trigger_price: u32,
         resolved_order_expiry: i64,
         nonce: i64,
         expired_at_ms: i64,
     ) -> Result<SignedTx, String> {
-        let price = u32::try_from(price).map_err(|_| format!("Lighter 价格无效：{price}"))?;
-        let trigger_price = u32::try_from(trigger_price)
-            .map_err(|_| format!("Lighter 触发价无效：{trigger_price}"))?;
         let tx = Tx::CreateOrder {
             market_index,
             client_order_index,
@@ -702,12 +699,12 @@ impl LighterSigner {
         market_index: i64,
         client_order_index: i64,
         base_amount: i64,
-        price: i32,
+        price: u32,
         is_ask: bool,
         order_type: u8,
         time_in_force: u8,
         reduce_only: bool,
-        trigger_price: i32,
+        trigger_price: u32,
         order_expiry: i64,
         nonce: i64,
     ) -> Result<SignedTx, String> {
@@ -1224,6 +1221,8 @@ mod tests {
         assert!(to_price_int(-1.0, 1).is_err());
         assert_eq!(to_base_amount(0.5, 4), Ok(5000));
         assert_eq!(to_price_int(3000.25, 2), Ok(300025));
+        assert_eq!(to_price_int(250_000.0, 4), Ok(2_500_000_000u32));
+        assert!(to_price_int(500_000.0, 4).is_err());
         assert_eq!(to_base_amount(0.0, 5), Ok(0));
     }
 

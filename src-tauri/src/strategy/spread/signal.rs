@@ -287,20 +287,15 @@ pub fn evaluate_detailed(
     let is_flat_pos = is_flat(net_qty, spec_a.step_size) || net_qty.abs() < spec_a.step_size;
     let sell_is_closing = !is_flat_pos && net_qty > 0.0;
     let buy_is_closing = !is_flat_pos && net_qty < 0.0;
-    let open_floor = if p.min_open_net_bps.is_finite() {
-        p.min_open_net_bps.max(0.0)
-    } else {
-        0.0
-    };
     let eff_upper = if sell_is_closing {
         p.upper_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
-        p.upper_bps.max(open_floor)
+        p.upper_bps.max(0.0)
     };
     let eff_lower = if buy_is_closing {
         p.lower_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
-        p.lower_bps.max(open_floor)
+        p.lower_bps.max(0.0)
     };
     let skew_sell_a = if sell_is_closing { 0.0 } else { inv_ramp };
     let skew_buy_a = if buy_is_closing { 0.0 } else { inv_ramp };
@@ -1022,43 +1017,15 @@ mod tests {
     }
 
     #[test]
-    fn open_floor_blocks_weak_open_and_add_but_allows_close() {
-        // SellA premium = (100.03 / 100.00 - 1)*10000 = 3.0 bps; fees = 0; min_open_net_bps = 5.0
-        let a = book(&[(100.03, 5.0)], &[(100.05, 5.0)], 1000);
-        let b = book(&[(99.98, 5.0)], &[(100.00, 5.0)], 1000);
-        let mut p = params();
-        p.upper_bps = 1.0;
-        p.lower_bps = 1.0;
-        p.fee_bps_a = 0.0;
-        p.fee_bps_b = 0.0;
-        p.min_open_net_bps = 5.0;
-        p.margin_per_leg_usd = 1000.0;
-        p.leverage_a = 1.0;
-        p.leverage_b = 1.0;
-        p.order_slice_frac = 0.5;
-
-        // Opening from flat: 3.0 < 5.0 -> blocked
-        let mut st_open = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_open, 0.0, 1000).is_none());
-        // Adding short A (-1.0): 3.0 < 5.0 -> blocked
-        let mut st_add = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_add, -1.0, 1000).is_none());
-        // Closing long A (+1.0): closing bypasses min_open_net_bps -> allowed!
-        let mut st_close = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st_close, 1.0, 1000).is_some());
-    }
-
-    #[test]
     fn opening_and_closing_honor_full_configured_slippage_without_truncation() {
         // SellA net edge = 11.5 bps, configured leg_slippage_bps = 8.0 -> must NOT be truncated to 4.0 bps!
         let a = book(&[(100.115, 5.0)], &[(100.125, 5.0)], 1000);
         let b = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
         let mut p = params();
-        p.upper_bps = 1.0;
+        p.upper_bps = 9.0;
         p.fee_bps_a = 0.0;
         p.fee_bps_b = 0.0;
         p.leg_slippage_bps = 8.0;
-        p.min_open_net_bps = 9.0;
         p.margin_per_leg_usd = 500.0;
         p.leverage_a = 1.0;
         p.leverage_b = 1.0;

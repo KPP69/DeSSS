@@ -9,7 +9,7 @@
 /// catalog symbol goes out verbatim (Entropy `io:NVDA` included).
 /// strip the `io:` prefix (Entropy), split off a `/QUOTE` or `-QUOTE`
 /// suffix (Lighter `NVDA/USDG`, Arcus `BTC-USD`), strip a leading `rh`
-/// (Lighter `rhSPY/USDC`), strip a trailing quote suffix (AsterDEX
+/// (Lighter `rhSPY/USDC`), strip a trailing quote suffix (e.g.
 /// `BTCUSDT`). `1000BONK`-style prefixes and FX pairs (`USDCAD`) are kept
 /// as-is — they are distinct listings.
 pub fn normalize_base_symbol(symbol: &str) -> String {

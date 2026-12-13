@@ -5,7 +5,7 @@
 //! top-ups, first-order coin verification, and manual strategy flatten.
 //!
 //! Contains ZERO strategy-specific business rules: dispatches strictly to
-//! `super::spread::run_tick` or `super::instant::run_tick`.
+//! `super::spread::run_tick`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -55,7 +55,7 @@ pub fn notify_strategy_config_changed() {
 }
 
 /// Per-strategy execution exclusion lock: serializes `run_one_instance`,
-/// `close_strategy_positions_core`, and `disable_all_strategies` for the same
+/// `close_strategy_positions_with_rounds`, and `disable_all_strategies` for the same
 /// strategy so emergency stop / manual close never race an in-flight tick.
 pub fn strategy_round_lock(strategy_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = STRATEGY_ROUND_LOCKS
@@ -360,9 +360,13 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
 
 /// Per-strategy event-driven Actor (v4.0): wakes in `<1ms` on either leg's
 /// orderbook update via `EventBus::book_notify`, with a `ROUND_MS` fallback.
+/// Lifecycle is owned strictly by `run()` via `cfg_rx`; exit cleanup runs only
+/// if this actor still holds the latest generation (`my_gen`) for `inst_id`.
 async fn run_strategy_actor(
     deps: Arc<RunnerDeps>,
     inst_id: String,
+    my_gen: u64,
+    actor_gen: Arc<Mutex<HashMap<String, u64>>>,
     mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
 ) {
     let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
@@ -409,14 +413,6 @@ async fn run_strategy_actor(
 
         run_one_instance(&deps, &inst, now_ms()).await;
 
-        let still_enabled = cached_strategies(&deps.db)
-            .ok()
-            .and_then(|list| list.into_iter().find(|s| s.id == inst_id))
-            .is_some_and(|s| s.enabled);
-        if !still_enabled {
-            break;
-        }
-
         let fut_a = async {
             if let Some(f) = armed_a {
                 f.await;
@@ -442,18 +438,30 @@ async fn run_strategy_actor(
             _ = fallback.tick() => {}
         }
     }
-    clear_dust_state(&deps, &inst_id);
-    deps.exec
-        .streams
-        .release_all_for(&format!("strategy:{inst_id}"));
+    let is_latest = actor_gen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst_id)
+        .copied()
+        == Some(my_gen);
+    if is_latest {
+        clear_dust_state(&deps, &inst_id);
+        deps.exec
+            .streams
+            .release_all_for(&format!("strategy:{inst_id}"));
+    }
 }
 
 /// Production Supervisor (v4.0): manages one independent event-driven Actor
 /// per enabled strategy.
 pub async fn run(deps: RunnerDeps) {
     let deps = Arc::new(deps);
+    if super::enforce_startup_account_exclusivity(&deps.db, &deps.exec.bus) > 0 {
+        invalidate_strategy_cache(&deps.db);
+    }
     let mut actors: HashMap<String, tokio::sync::watch::Sender<Option<StrategyInstance>>> =
         HashMap::new();
+    let actor_gen: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let cfg_notify = strategy_cfg_notify().clone();
@@ -497,11 +505,18 @@ pub async fn run(deps: RunnerDeps) {
                 }
             } else {
                 let id = inst.id.clone();
+                let next_gen = {
+                    let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
+                    let g = gm.entry(id.clone()).or_insert(0);
+                    *g = g.saturating_add(1);
+                    *g
+                };
                 let (tx, rx) = tokio::sync::watch::channel(Some(inst));
                 let deps_c = Arc::clone(&deps);
                 let id_c = id.clone();
+                let gen_c = Arc::clone(&actor_gen);
                 tauri::async_runtime::spawn(async move {
-                    run_strategy_actor(deps_c, id_c, rx).await;
+                    run_strategy_actor(deps_c, id_c, next_gen, gen_c, rx).await;
                 });
                 actors.insert(id, tx);
             }
@@ -856,14 +871,6 @@ pub(crate) async fn verify_coin(
 /// Manually flatten both legs of a strategy instance via the escalating
 /// IOC rescue ladder (`reduce_only = true`), clearing any auto-mode lock
 /// and saving a `StrategyRecord` with `close_reason = "manual_strategy_close"`.
-pub async fn close_strategy_positions_core(
-    exec: &ExecDeps,
-    db: &DataEngine,
-    strategy_id: &str,
-) -> Result<String, String> {
-    close_strategy_positions_with_rounds(exec, db, strategy_id, None).await
-}
-
 pub async fn close_strategy_positions_with_rounds(
     exec: &ExecDeps,
     db: &DataEngine,
@@ -1041,21 +1048,30 @@ pub async fn close_strategy_positions_with_rounds(
         invalidate_strategy_cache(db);
     }
 
-    // Consume persisted `open_rounds` only when no leg failed; if one leg
-    // failed, keep `open_rounds` intact so accounting is never lost.
+    if !errors.is_empty() {
+        // Keep persisted `open_rounds` intact and do NOT write a partial-failure
+        // `StrategyRecord` so retrying the remaining leg never double-counts PnL.
+        let msg = errors.join("；");
+        exec.bus.log(
+            "error",
+            "策略",
+            format!(
+                "策略 {} 手动平仓部分/全部失败：{msg}",
+                crate::core::util::short_id(strategy_id)
+            ),
+        );
+        return Err(msg);
+    }
+
     let open_round: Option<OpenRound> = open_rounds.and_then(|map| {
         let mut guard = map.lock().ok()?;
-        if errors.is_empty() {
-            let removed = guard.remove(strategy_id);
-            if removed.is_some() {
-                let snapshot = guard.clone();
-                drop(guard);
-                crate::strategy::round_tracker::persist_open_rounds(db, &snapshot);
-            }
-            removed
-        } else {
-            guard.get(strategy_id).cloned()
+        let removed = guard.remove(strategy_id);
+        if removed.is_some() {
+            let snapshot = guard.clone();
+            drop(guard);
+            crate::strategy::round_tracker::persist_open_rounds(db, &snapshot);
         }
+        removed
     });
 
     if closed_legs > 0 {
@@ -1131,19 +1147,6 @@ pub async fn close_strategy_positions_with_rounds(
             close_reason: "manual_strategy_close".to_string(),
         };
         let _ = db.save_strategy_record(&rec);
-    }
-
-    if !errors.is_empty() {
-        let msg = errors.join("；");
-        exec.bus.log(
-            "error",
-            "策略",
-            format!(
-                "策略 {} 手动平仓部分/全部失败：{msg}",
-                crate::core::util::short_id(strategy_id)
-            ),
-        );
-        return Err(msg);
     }
 
     let summary = format!("已平仓 {closed_legs} 条腿");

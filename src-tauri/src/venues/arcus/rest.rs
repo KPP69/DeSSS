@@ -108,7 +108,7 @@ impl ArcusAdapter {
             "{ARCUS_REST_URL}/v1/account?address={}&accountIndex=0",
             self.address
         );
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Arcus 账户请求失败：{e}"))?;
         if let Some(d) = resp
@@ -211,9 +211,9 @@ impl ArcusAdapter {
         let signature = self.signer.sign_hex(canonical_msg.as_bytes());
         let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
         let req = if method == reqwest::Method::POST {
-            self.http.post(&url)
+            self.http().post(&url)
         } else {
-            self.http.delete(&url)
+            self.http().delete(&url)
         }
         .header("X-API-Key", self.signer.public_key_hex())
         .header("X-Timestamp", ts_ns.to_string())
@@ -440,7 +440,7 @@ impl ArcusAdapter {
     /// only, no signature. Errors map to `VenueError`.
     pub(crate) async fn unsigned_get(&self, path: &str) -> VenueResult<Value> {
         let url = format!("{ARCUS_REST_URL}{path}");
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
@@ -470,7 +470,7 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
-        let http = self.http.clone();
+        let http = self.http();
         let bus = self.bus.clone();
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");

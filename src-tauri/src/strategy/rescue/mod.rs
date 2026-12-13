@@ -8,8 +8,8 @@
 //!    authoritative REST (`wake_sync` + 500ms), executes the 5-step dust closure,
 //!    and NEVER disables the strategy instance.
 //!
-//! Parameter-blind invariant: this module NEVER reads `inst.params` or
-//! `inst.instant_params`; callers pass an explicit [`RescuePolicy`].
+//! Parameter-blind invariant: this module NEVER reads `inst.params`;
+//! callers pass an explicit [`RescuePolicy`].
 
 use std::time::Duration;
 
@@ -26,8 +26,6 @@ use super::guard::{
 use super::runtime::{clear_dust_state, record_round_close, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
-/// 4-step escalating IOC slippage ladder for orphan rescue (bps, capped at 80 bps).
-pub const RESCUE_SLIPPAGE_LADDER_BPS: [f64; 4] = [10.0, 20.0, 30.0, 80.0];
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
 const ORPHAN_CONFIRM_DELAY_MS: u64 = 500;
 
@@ -659,22 +657,8 @@ pub async fn check_holding_orphan(
     .await
 }
 
-/// Immediate holding-period rescue after an explicit hedge / reduce-only failure
-/// or net-exposure breach: bypasses the 5s reconcile grace window and 500ms
-/// debounce delay so a naked single leg is verified via dual-leg REST and
-/// flattened immediately.
-pub async fn check_holding_orphan_immediate(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    leg_a: &LegRef,
-    leg_b: &LegRef,
-    policy: RescuePolicy,
-) -> bool {
-    check_holding_orphan_with_policy(deps, inst, leg_a, leg_b, 0, policy, true).await
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-async fn check_holding_orphan_with_delay(
+#[cfg(test)]
+pub(crate) async fn check_holding_orphan_with_delay(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     leg_a: &LegRef,

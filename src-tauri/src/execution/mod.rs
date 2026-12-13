@@ -483,7 +483,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         fill_px.unwrap_or(0.0),
                         sent_at,
                     );
-                    // C6: schedule post-grace authoritative REST sync (coalesced inside RestPollLoop).
                     adapter.wake_sync();
                     let now_ts = crate::core::util::now_ms();
                     info.filled_quantity = fill_qty;
@@ -491,42 +490,16 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     info.remaining_quantity = 0.0;
                     info.transition(OrderStatus::Filled, now_ts).ok();
                     deps.orders.insert(info.clone());
-                    if info.filled_quantity > 0.0 {
-                        deps.orders.record_synthetic_fill(
-                            &info.client_order_id,
-                            crate::core::types::TradeInfo {
-                                trade_id: format!("local:{order_key}"),
-                                exchange_id: info.exchange_id.clone(),
-                                order_id: info.order_id.clone(),
-                                client_order_id: info.client_order_id.clone(),
-                                account_id: info.account_id.clone(),
-                                symbol: info.symbol.clone(),
-                                side: info.side.clone(),
-                                price: info.average_fill_price.or(info.price).unwrap_or(0.0),
-                                quantity: info.filled_quantity,
-                                fee: None,
-                                fee_currency: None,
-                                timestamp: now_ts,
-                            },
-                        );
-                    }
-                    log(
-                        deps,
-                        "info",
-                        format!(
-                            "{transport} {} {} [已成交] {} {} @ {}（{}）",
-                            deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                            info.symbol,
-                            if info.side == "buy" {
-                                "买入"
-                            } else {
-                                "卖出"
-                            },
-                            crate::core::precision::to_decimal(info.filled_quantity).normalize(),
-                            crate::core::precision::to_decimal(info.average_fill_price.unwrap_or(0.0)).normalize(),
-                            crate::core::util::short_id(&info.order_id)
-                        ),
+                    crate::reconcile::record_synthetic_fill_for(
+                        &deps.orders,
+                        &info,
+                        &order_key,
+                        &info.side,
+                        info.filled_quantity,
+                        info.average_fill_price.or(info.price).unwrap_or(0.0),
+                        now_ts,
                     );
+                    crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
                     Ok(info)
                 }
                 OrderStatus::PartiallyFilled => {
@@ -538,22 +511,22 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     })
                     .min(info.quantity);
                     let fill_px = order.average_fill_price.or(order.price);
+                    let order_key = if !order.order_id.is_empty() {
+                        order.order_id.as_str()
+                    } else {
+                        info.client_order_id.as_str()
+                    };
                     if filled > 0.0 {
                         apply_cum_fill_deduped(
                             deps,
                             &info.account_id,
-                            if !order.order_id.is_empty() {
-                                order.order_id.as_str()
-                            } else {
-                                info.client_order_id.as_str()
-                            },
+                            order_key,
                             &info.symbol,
                             &info.side,
                             filled,
                             fill_px.unwrap_or(0.0),
                             sent_at,
                         );
-                        // C6: schedule post-grace authoritative REST sync.
                         adapter.wake_sync();
                         info.filled_quantity = filled;
                         info.average_fill_price = fill_px;
@@ -562,48 +535,16 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     let now_ts = crate::core::util::now_ms();
                     info.transition(OrderStatus::PartiallyFilled, now_ts).ok();
                     deps.orders.insert(info.clone());
-                    if info.filled_quantity > 0.0 {
-                        let order_key = if !order.order_id.is_empty() {
-                            order.order_id.as_str()
-                        } else {
-                            info.client_order_id.as_str()
-                        };
-                        deps.orders.record_synthetic_fill(
-                            &info.client_order_id,
-                            crate::core::types::TradeInfo {
-                                trade_id: format!("local:{order_key}"),
-                                exchange_id: info.exchange_id.clone(),
-                                order_id: info.order_id.clone(),
-                                client_order_id: info.client_order_id.clone(),
-                                account_id: info.account_id.clone(),
-                                symbol: info.symbol.clone(),
-                                side: info.side.clone(),
-                                price: info.average_fill_price.or(info.price).unwrap_or(0.0),
-                                quantity: info.filled_quantity,
-                                fee: None,
-                                fee_currency: None,
-                                timestamp: now_ts,
-                            },
-                        );
-                    }
-                    log(
-                        deps,
-                        "info",
-                        format!(
-                            "{transport} {} {} [部分成交] {} {}/{} @ {}（{}）",
-                            deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                            info.symbol,
-                            if info.side == "buy" { "买入" } else { "卖出" },
-                            info.filled_quantity,
-                            info.quantity,
-                            info.average_fill_price.or(info.price).unwrap_or(0.0),
-                            crate::core::util::short_id(if !info.order_id.is_empty() {
-                                info.order_id.as_str()
-                            } else {
-                                info.client_order_id.as_str()
-                            })
-                        ),
+                    crate::reconcile::record_synthetic_fill_for(
+                        &deps.orders,
+                        &info,
+                        order_key,
+                        &info.side,
+                        info.filled_quantity,
+                        info.average_fill_price.or(info.price).unwrap_or(0.0),
+                        now_ts,
                     );
+                    crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
                     Ok(info)
                 }
                 other => {
@@ -630,59 +571,23 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             fill_px.unwrap_or(0.0),
                             sent_at,
                         );
-                        // C6: schedule post-grace authoritative REST sync.
                         adapter.wake_sync();
                         info.filled_quantity = filled;
                         info.average_fill_price = fill_px;
                         info.remaining_quantity = 0.0;
-                        deps.orders.record_synthetic_fill(
-                            &info.client_order_id,
-                            crate::core::types::TradeInfo {
-                                trade_id: format!("local:{order_key}"),
-                                exchange_id: info.exchange_id.clone(),
-                                order_id: info.order_id.clone(),
-                                client_order_id: info.client_order_id.clone(),
-                                account_id: info.account_id.clone(),
-                                symbol: info.symbol.clone(),
-                                side: info.side.clone(),
-                                price: fill_px.unwrap_or(0.0),
-                                quantity: filled,
-                                fee: None,
-                                fee_currency: None,
-                                timestamp: now_ts,
-                            },
+                        crate::reconcile::record_synthetic_fill_for(
+                            &deps.orders,
+                            &info,
+                            order_key,
+                            &info.side,
+                            filled,
+                            fill_px.unwrap_or(0.0),
+                            now_ts,
                         );
-                        log(
-                            deps,
-                            "info",
-                            format!(
-                                "{transport} {} {} [部分成交已撤余量] {} {} @ {}（{}）",
-                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                                info.symbol,
-                                if info.side == "buy" { "买入" } else { "卖出" },
-                                info.filled_quantity,
-                                info.average_fill_price.unwrap_or(0.0),
-                                crate::core::util::short_id(order_key)
-                            ),
-                        );
-                    } else if matches!(other, OrderStatus::Canceled | OrderStatus::Expired) {
-                        let order_key = if !order.order_id.is_empty() {
-                            order.order_id.as_str()
-                        } else {
-                            info.client_order_id.as_str()
-                        };
-                        log(
-                            deps,
-                            "info",
-                            format!(
-                                "{transport} {} {} [未成交已撤] {} {}（{}）",
-                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                                info.symbol,
-                                if info.side == "buy" { "买入" } else { "卖出" },
-                                info.quantity,
-                                crate::core::util::short_id(order_key)
-                            ),
-                        );
+                    }
+                    if filled > 0.0 || matches!(other, OrderStatus::Canceled | OrderStatus::Expired) {
+                        info.transition(other, now_ts).ok();
+                        crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
                     } else if other == OrderStatus::Submitted {
                         let order_key = if !order.order_id.is_empty() {
                             order.order_id.as_str()

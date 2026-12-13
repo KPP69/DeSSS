@@ -1,7 +1,7 @@
 //! One venue, one directory: the registry every exchange plugs into
 //! (v3 §1.1). Adding an exchange is one new directory + one line in
 //! [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
-//! PR-1.3 commit 1, AsterDEX / Arcus in commit 2. Dispatch is
+//! Hyperliquid / Entropy, Lighter / RH Lighter, Arcus, and Ondo Perps. Dispatch is
 //! registry-only since PR-1.3 commit 3 (no match arms remain).
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
-use crate::core::stream_kind::StreamKind;
 use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
 use crate::reconcile::ReconcileState;
 
@@ -116,18 +115,6 @@ pub struct VenueCtx {
     pub catalog: Arc<crate::market::catalog::MarketCatalog>,
 }
 
-/// A market stream's dial plan for one symbol: where to connect, what
-/// to subscribe, and which protocol the frames speak (so the engine
-/// knows which parser to run). Same shape as `RealtimeEngine`'s
-/// internal `Plan`; the engine takes this type over in PR-1.2.
-#[derive(Clone, Debug)]
-pub struct StreamPlan {
-    pub kind: StreamKind,
-    pub url: String,
-    /// Subscribe message to send after the handshake, if any.
-    pub subscribe: Option<String>,
-}
-
 /// One exchange, behind one interface (v3 §1.1).
 #[async_trait]
 pub trait Venue: Send + Sync {
@@ -195,13 +182,8 @@ pub trait Venue: Send + Sync {
         let _ = http;
         Err("该所不支持批量报价刷新".to_string())
     }
-    /// The stream plan for this symbol (URL + subscribe + parser).
-    /// Err when the plan cannot be built yet: a missing catalog
-    /// market id is transient — the engine retries it (PR-1.3
-    /// commit 3 turns it into a typed retry/permanent decision).
-    fn stream(&self, symbol: &str, market_id: Option<u64>) -> Result<StreamPlan, String>;
     /// Fill the per-symbol gaps the bulk catalog cannot provide
-    /// (true BBO for HL/Entropy, open interest for AsterDEX).
+    /// (e.g. true BBO for HL/Entropy).
     /// Default: no-op — a venue whose bulk rows are already
     /// complete does nothing.
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {
@@ -323,7 +305,7 @@ pub trait ExchangeAdapter: Send + Sync {
 
 /// The registry: adding a venue is one directory + one line here.
 /// Hyperliquid / Entropy moved in PR-1.2, Lighter in PR-1.3
-/// commit 1, AsterDEX / Arcus in commit 2. All six venues are
+/// Registered venues (Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps). All six venues are
 /// registered; the old match arms are deleted in commit 3.
 pub fn all() -> &'static [&'static dyn Venue] {
     static ALL: [&'static dyn Venue; 6] = [
@@ -499,7 +481,7 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All six venues take orders now (AsterDEX / Arcus / Lighter
+        // All six venues take orders now (Arcus / Lighter / Ondo Perps
         // enabled by user order 2026-11-28; none real-machine
         // verified yet): the Strategy page filters its exchange
         // dropdown on this flag.

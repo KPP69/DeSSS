@@ -324,7 +324,7 @@ impl ArcusAdapter {
             }
         }
         let v = crate::core::market::get_json(
-            &self.http,
+            &self.http(),
             &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
         )
         .await

@@ -92,7 +92,7 @@ impl HyperliquidAdapter {
                 }
             }
         }
-        let req = self.http.post(HL_EXCHANGE_URL).json(&body);
+        let req = self.http().post(HL_EXCHANGE_URL).json(&body);
         let resp = crate::net::send_write(req).await.map_err(|e| {
             VenueError::UnknownOutcome(format!(
                 "下单请求未收到交易所响应：{}",
