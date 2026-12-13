@@ -53,7 +53,7 @@ DeSSS/
 ## 本地构建与测试
 
 ```bash
-npm ci
+npm install
 python scripts/gen_icon.py                                                   # 首次本地构建生成图标
 npm run tauri dev                                                            # 启动桌面端开发模式
 
