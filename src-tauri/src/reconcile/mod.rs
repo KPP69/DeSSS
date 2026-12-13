@@ -900,11 +900,16 @@ mod tests {
         impl ExchangeAdapter for PollOnceFilled {
             fn id(&self) -> &str { "mock" }
             fn name(&self) -> &str { "Mock" }
-            fn account_id(&self) -> &str { "acc-1" }
             async fn connect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
             async fn disconnect(&self) -> crate::venues::VenueResult<()> { Ok(()) }
             async fn get_open_orders(&self, _account_id: &str) -> crate::venues::VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
-            async fn query_order_by_cloid(&self, cloid: &str) -> crate::venues::VenueResult<OrderInfo> {
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> crate::venues::VenueResult<crate::core::types::Order> {
+                Err(crate::venues::VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> crate::venues::VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> crate::venues::VenueResult<OrderInfo> {
                 self.queries.fetch_add(1, Ordering::SeqCst);
                 let mut o = OrderInfo {
                     order_id: "oid-1".into(),
@@ -934,7 +939,7 @@ mod tests {
 
         let orders = Arc::new(OrderStore::new());
         let sync = Arc::new(SyncManager::new());
-        let bus = Arc::new(EventBus::new());
+        let bus = EventBus::new(16);
         let adapter = Arc::new(PollOnceFilled { queries: AtomicUsize::new(0) });
         let initial = OrderInfo {
             order_id: "".into(),

@@ -2322,4 +2322,55 @@ mod tests {
         store.prune_unknown_oid_strikes(600_001);
         assert_eq!(store.unknown_oid_strike("0xold", 600_002), 1);
     }
+
+    /// P0-7 regression: explicit limit stop-loss (`trigger_is_market: Some(false)`)
+    /// preserves the user's exact tick-aligned limit price (NO ±3% SL_SLIPPAGE_BPS shift),
+    /// whereas market stop-loss (`Some(true)`) still applies the ±3% buffer.
+    #[tokio::test]
+    async fn limit_stop_loss_preserves_exact_price_while_market_sl_buffers() {
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let deps = deps_for(Arc::new(OrderStore::new()), &sync, &catalog, &streams, &bus);
+
+        let lim = place_order(
+            &deps,
+            PlaceIntent {
+                account_id: "acc-1".to_string(),
+                symbol: "BTC".to_string(),
+                side: "sell".to_string(),
+                order_type: "trigger".to_string(),
+                quantity: 0.01,
+                price: 59500.0,
+                reduce_only: true,
+                trigger_px: Some(60000.0),
+                tpsl: Some("sl".to_string()),
+                is_market: Some(false),
+                trigger_is_market: Some(false),
+                origin: "manual".to_string(),
+            },
+        )
+        .await
+        .expect("limit SL places");
+        assert_eq!(lim.price, Some(59500.0));
+
+        let mkt = place_order(
+            &deps,
+            PlaceIntent {
+                account_id: "acc-1".to_string(),
+                symbol: "BTC".to_string(),
+                side: "sell".to_string(),
+                order_type: "trigger".to_string(),
+                quantity: 0.01,
+                price: 60000.0,
+                reduce_only: true,
+                trigger_px: Some(60000.0),
+                tpsl: Some("sl".to_string()),
+                is_market: Some(true),
+                trigger_is_market: Some(true),
+                origin: "manual".to_string(),
+            },
+        )
+        .await
+        .expect("market SL places");
+        assert_eq!(mkt.price, Some(58200.0)); // 60000 * 0.97
+    }
 }

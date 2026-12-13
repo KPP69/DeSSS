@@ -35,7 +35,7 @@ export default function ProtectionModal({
   const supportsLimitTrigger =
     target == null
       ? true
-      : (venueSchemas?.find((v) => v.id === target.exchangeId)?.capabilities?.triggerLimitOrders ??
+      : (venueSchemas?.find((v) => v.id === target.adapterId)?.capabilities?.triggerLimitOrders ??
         true);
 
   useEffect(() => {
