@@ -971,7 +971,7 @@ dependencies = [
  "hex",
  "k256",
  "mimalloc",
- "num-bigint",
+ "num-bigint 0.5.1",
  "poseidon-hash",
  "proptest",
  "rand 0.8.8",
@@ -1743,7 +1743,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be126463b83405aa296a0a828ab73c5ffbbdf54534e223bfa7e24bd94815073a"
 dependencies = [
  "hex",
- "num-bigint",
+ "num-bigint 0.4.8",
  "poseidon-hash",
  "rand 0.8.8",
  "subtle",
@@ -2769,6 +2769,16 @@ name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
