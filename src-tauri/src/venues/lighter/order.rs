@@ -1373,13 +1373,15 @@ mod tests {
             Success,
             InvalidNonceReset(i64),
             UnknownTransport,
+            PreSendRejected,
         }
 
         fn arb_op() -> impl Strategy<Value = NonceOp> {
             prop_oneof![
-                6 => Just(NonceOp::Success),
+                5 => Just(NonceOp::Success),
                 2 => (0i64..50i64).prop_map(NonceOp::InvalidNonceReset),
                 2 => Just(NonceOp::UnknownTransport),
+                2 => Just(NonceOp::PreSendRejected),
             ]
         }
 
@@ -1398,7 +1400,7 @@ mod tests {
                     let mut chain_nonce = init_chain_nonce;
                     let fetches = AtomicUsize::new(0);
                     let mut expected_fetches = 0usize;
-                    let mut prev_issued: Option<i64> = None;
+                    let mut prev_consumed: Option<i64> = None;
 
                     for op in ops {
                         let was_cold = cached.is_none();
@@ -1416,23 +1418,29 @@ mod tests {
                         } else {
                             prop_assert_eq!(n, cached.unwrap() + 1);
                         }
-                        if let Some(prev) = prev_issued {
+                        if let Some(prev) = prev_consumed {
                             prop_assert!(n > prev || was_cold, "nonce regressed without reset: prev={prev}, n={n}");
                         }
-                        prev_issued = Some(n);
 
                         match op {
                             NonceOp::Success => {
                                 cached = Some(n);
+                                prev_consumed = Some(n);
                                 chain_nonce = chain_nonce.max(n + 1);
                             }
                             NonceOp::UnknownTransport => {
                                 // Non-pre_send transport failure still records nonce to avoid reuse.
                                 cached = Some(n);
+                                prev_consumed = Some(n);
                                 chain_nonce = chain_nonce.max(n + 1);
+                            }
+                            NonceOp::PreSendRejected => {
+                                // Pre-send rejection never reached the exchange: do NOT advance
+                                // `cached`, so the unconsumed nonce is reused on the next attempt.
                             }
                             NonceOp::InvalidNonceReset(bump) => {
                                 cached = None;
+                                prev_consumed = Some(n);
                                 chain_nonce = chain_nonce.max(n + 1) + bump;
                             }
                         }

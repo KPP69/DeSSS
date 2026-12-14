@@ -749,19 +749,10 @@ pub fn aggressive_flatten_price(
 /// True when an order rejection error is a deterministic minimum-notional
 /// rejection from any supported venue or the local execution check.
 pub fn is_min_notional_rejection(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("minimum value")
-        || lower.contains("min notional")
-        || lower.contains("min_notional")
-        || lower.contains("notional too small")
-        || lower.contains("-4164")
-        || lower.contains("notional must be no smaller than")
-        || lower.contains("min_quote_amount")
-        || lower.contains("min quote amount")
-        || lower.contains("order value")
-        || lower.contains("minordernotional")
-        || lower.contains("below minimum")
-        || err.contains("订单名义价值低于")
+    matches!(
+        crate::core::error::classify_order_error(err),
+        crate::core::error::OrderErrorKind::MinNotional
+    )
 }
 
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC

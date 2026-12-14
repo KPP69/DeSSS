@@ -171,7 +171,7 @@ pub struct MarketCatalog {
     /// Caps concurrent per-market enrichment requests (BBO / OI fills).
     enrich_sem: tokio::sync::Semaphore,
     /// P3/P1: monotonic version bumped on every `self.data` mutation so
-    /// `rank_common_symbols` cache and `verify_coin` stay bit-for-bit fresh.
+    /// `rank_common_symbols` cache stays bit-for-bit fresh.
     version: std::sync::atomic::AtomicU64,
     /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
     rank_cache: Mutex<RankCacheMap>,

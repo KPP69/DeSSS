@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::core::precision::is_flat;
-use crate::core::types::{OrderInfo, ShutdownBarrier};
+use crate::core::types::ShutdownBarrier;
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::{self, ExecDeps};
@@ -25,13 +25,12 @@ use super::rescue;
 use super::spread::premium::RecorderState;
 use super::spread::SpreadState;
 use super::{
-    load_strategies, set_strategy_enabled, update_active_symbol, LegRef, StrategyInstance,
+    load_strategies, set_strategy_enabled, update_active_symbol, StrategyInstance,
     StrategyStatsMap,
 };
 
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
-const WARMUP_IDLE_MS: i64 = 60_000;
 const ROUND_MS: u64 = 200;
 
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
@@ -105,7 +104,6 @@ pub(crate) use super::pool::isolated_margin_top_up_usd;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::record_round_close;
 
-type VerifiedCoinKey = (String, String, usize, u64);
 type AutoLeasePair = [(String, String); 2];
 type AutoLeaseMap = HashMap<String, AutoLeasePair>;
 
@@ -115,8 +113,6 @@ pub struct RunnerDeps {
     pub stats: StrategyStatsMap,
     /// Armed spread state per instance (memory only, restart resets).
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
-    /// Last successful runner request per exchange id (warm-up).
-    pub last_success: Arc<Mutex<HashMap<String, i64>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
@@ -132,10 +128,6 @@ pub struct RunnerDeps {
     /// I4: atomic per-account margin reservation pool preventing concurrent
     /// strategies from double-spending `available_usd`.
     pub margin_res: Arc<MarginReservations>,
-    /// C3/P1: `(account_id, symbol, adapter_ptr, catalog_version)` tuples that have
-    /// already passed first-order coin verification on the current adapter connection
-    /// and catalog version (auto-invalidates on account reconnect OR catalog refresh).
-    pub verified_coins: Arc<Mutex<HashSet<VerifiedCoinKey>>>,
     /// H10: in-memory RAII leases of `strategy_id -> [(acc_a, sym_a), (acc_b, sym_b)]`
     /// preventing two concurrent Auto strategies sharing an account from simultaneously
     /// selecting and entering the same symbol before `active_symbol` persists.
@@ -157,14 +149,12 @@ impl RunnerDeps {
             db,
             stats,
             states: Default::default(),
-            last_success: Default::default(),
             recorder: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
             auto_pools: Default::default(),
             auto_pool_cache: Default::default(),
             margin_res: Default::default(),
-            verified_coins: Default::default(),
             auto_leases: Default::default(),
             dust_exempt: Default::default(),
             dust_bump_tried: Default::default(),
@@ -779,25 +769,6 @@ pub(crate) fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
     }
 }
 
-pub(crate) fn note_success(deps: &RunnerDeps, exchange_id: &str, now: i64) {
-    if let Ok(mut m) = deps.last_success.lock() {
-        m.insert(exchange_id.to_string(), now);
-    }
-}
-
-pub(crate) fn recent_success(deps: &RunnerDeps, exchange_id: &str, now: i64) -> bool {
-    deps.last_success
-        .lock()
-        .ok()
-        .and_then(|m| m.get(exchange_id).copied())
-        .map(|t| now - t <= WARMUP_IDLE_MS)
-        .unwrap_or(false)
-}
-
-pub(crate) fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
-    r.as_ref().map(|info| info.filled_quantity).unwrap_or(0.0)
-}
-
 pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     if let Some(w) = super::residual_position_warn(&deps.exec.sync, &deps.exec.catalog, inst) {
         log(deps, "warn", w);
@@ -821,78 +792,6 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         entry.last_error = Some(reason.to_string());
     }
     log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
-}
-
-pub(crate) async fn verify_coin(
-    deps: &RunnerDeps,
-    leg: &LegRef,
-    info: &OrderInfo,
-) -> Result<(), String> {
-    let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
-        return Err("账户未连接".to_string());
-    };
-    let cache_key = (
-        leg.account_id.clone(),
-        leg.symbol.clone(),
-        Arc::as_ptr(&adapter) as *const () as usize,
-        deps.exec.catalog.catalog_version(),
-    );
-    if info.symbol == leg.symbol
-        && deps
-            .verified_coins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&cache_key)
-    {
-        return Ok(());
-    }
-    if let Ok(orders) = adapter.get_open_orders(&leg.account_id).await {
-        if let Some(o) = orders
-            .iter()
-            .find(|o| o.client_order_id == info.client_order_id)
-        {
-            if o.symbol == leg.symbol {
-                deps.verified_coins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key);
-                return Ok(());
-            }
-            return Err(format!(
-                "订单标的不符：期望 {}，实际 {}",
-                leg.symbol, o.symbol
-            ));
-        }
-    }
-    match adapter
-        .query_order_by_cloid(&leg.account_id, &info.client_order_id)
-        .await
-    {
-        Ok(q) if q.symbol == leg.symbol => {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Ok(q) => Err(format!(
-            "订单标的不符：期望 {}，实际 {}",
-            leg.symbol, q.symbol
-        )),
-        Err(e)
-            if info.status.is_terminal()
-                && info.filled_quantity > 0.0
-                && info.symbol == leg.symbol
-                && e.to_string().contains("unknownOid") =>
-        {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Err(e) => Err(format!("首单校验查询失败：{e}")),
-    }
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating

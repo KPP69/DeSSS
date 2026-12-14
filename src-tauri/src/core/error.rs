@@ -86,6 +86,79 @@ impl VenueError {
 /// consumers match on it, and nothing else may invent the string.
 pub const UNKNOWN_OID: &str = "unknownOid";
 
+/// Single-source-of-truth classification of exchange/execution order errors.
+/// Strategy engines, rate guards, and rescue ladders MUST match on this enum
+/// instead of duplicating substring tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderErrorKind {
+    RateLimited,
+    InsufficientMargin,
+    MinNotional,
+    SymbolRestricted,
+    Hard,
+}
+
+/// Classify an order error string from any supported venue (Hyperliquid,
+/// Entropy, Lighter, RH Lighter, Arcus, Ondo Perps) or local execution checks.
+pub fn classify_order_error(err: &str) -> OrderErrorKind {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("http 418")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || err.contains("请求过于频繁")
+        || err.contains("限流")
+        || err.contains("频率超限")
+    {
+        return OrderErrorKind::RateLimited;
+    }
+    if lower.contains("-2019")
+        || lower.contains("insufficient margin")
+        || lower.contains("insufficient balance")
+        || lower.contains("insufficient available")
+        || lower.contains("not enough margin")
+        || lower.contains("insufficient collateral")
+        || lower.contains("margin is insufficient")
+        || lower.contains("exceeds available margin")
+        || err.contains("保证金不足")
+        || err.contains("余额不足")
+        || err.contains("可用保证金不足")
+    {
+        return OrderErrorKind::InsufficientMargin;
+    }
+    if lower.contains("minimum value")
+        || lower.contains("min notional")
+        || lower.contains("min_notional")
+        || lower.contains("notional too small")
+        || lower.contains("-4164")
+        || lower.contains("notional must be no smaller than")
+        || lower.contains("min_quote_amount")
+        || lower.contains("min quote amount")
+        || lower.contains("order value")
+        || lower.contains("minordernotional")
+        || lower.contains("below minimum")
+        || err.contains("订单名义价值低于")
+    {
+        return OrderErrorKind::MinNotional;
+    }
+    if lower.contains("order price too far from oracle")
+        || lower.contains("open interest")
+        || lower.contains("exceed margin tier limit")
+        || lower.contains("no liquidity available for market order")
+        || lower.contains("21753")
+        || lower.contains("21638")
+        || lower.contains("too far from the index price")
+        || lower.contains("min_base_amount")
+        || lower.contains("fill_will_exceed_trading_bound")
+        || err.contains("盘后交易价格限制")
+    {
+        return OrderErrorKind::SymbolRestricted;
+    }
+    OrderErrorKind::Hard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +179,101 @@ mod tests {
         .pre_send());
         assert!(!VenueError::UnknownOutcome("timeout".to_string()).pre_send());
         assert!(!VenueError::transport("reset").pre_send());
+    }
+
+    #[test]
+    fn classify_order_error_covers_all_6_venues_and_local_checks() {
+        // RateLimited (Hyperliquid/Entropy/Lighter/RH Lighter/Arcus/Ondo)
+        for s in [
+            "HTTP 429 Too Many Requests",
+            "HTTP 418 IP banned",
+            "RATE_LIMIT_EXCEEDED",
+            "Arcus 请求过于频繁",
+            "Lighter 触发限流",
+            "Ondo 下单频率超限",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::RateLimited, "case: {s}");
+        }
+        // InsufficientMargin
+        for s in [
+            "Insufficient margin to place order.",
+            "code -2019: Margin is insufficient",
+            "Lighter: not enough margin",
+            "Arcus: insufficient collateral",
+            "Ondo: exceeds available margin",
+            "账户保证金不足",
+            "可用保证金不足",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::InsufficientMargin, "case: {s}");
+        }
+        // MinNotional
+        for s in [
+            "Order must have minimum value of $10.",
+            "code -4164: Notional must be no smaller than 5.0",
+            "Lighter: min_quote_amount violated",
+            "Ondo: minOrderNotional",
+            "订单名义价值低于交易所最小值",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::MinNotional, "case: {s}");
+        }
+        // SymbolRestricted (including Arcus FILL_WILL_EXCEED_TRADING_BOUND & after-hours bound)
+        for s in [
+            "Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND",
+            "超出 Arcus 盘后交易价格限制",
+            "Order price too far from oracle.",
+            "Open interest cap reached",
+            "Lighter error 21753: price too far from the index price",
+            "Lighter error 21638",
+            "Lighter: min_base_amount",
+            "No liquidity available for market order",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::SymbolRestricted, "case: {s}");
+        }
+        // Hard errors (must NOT be misclassified as transient or symbol-limited)
+        for s in [
+            "Invalid signature",
+            "invalid margin mode",
+            "Unknown API key",
+            "Internal server error",
+            "nonce too low",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::Hard, "case: {s}");
+        }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            #[test]
+            fn prop_classify_order_error_deterministic_and_case_insensitive_ascii(
+                prefix in "[a-zA-Z0-9 _:.-]{0,16}",
+                suffix in "[a-zA-Z0-9 _:.-]{0,16}",
+                kind_idx in 0usize..5,
+            ) {
+                let (token, expected) = match kind_idx {
+                    0 => ("RATE_LIMIT", OrderErrorKind::RateLimited),
+                    1 => ("Insufficient Margin", OrderErrorKind::InsufficientMargin),
+                    2 => ("min_quote_amount", OrderErrorKind::MinNotional),
+                    3 => ("FILL_WILL_EXCEED_TRADING_BOUND", OrderErrorKind::SymbolRestricted),
+                    _ => ("INVALID_SIGNATURE_XYZ", OrderErrorKind::Hard),
+                };
+                // Avoid accidental keyword collisions in random prefix/suffix
+                let clean_pre = prefix.replace("429", "999").replace("418", "888").replace("2019", "1111");
+                let clean_suf = suffix.replace("429", "999").replace("418", "888").replace("2019", "1111");
+                let msg = format!("{clean_pre} {token} {clean_suf}");
+                let got = classify_order_error(&msg);
+                let got_lower = classify_order_error(&msg.to_ascii_lowercase());
+                let got_upper = classify_order_error(&msg.to_ascii_uppercase());
+                prop_assert_eq!(got, got_lower);
+                prop_assert_eq!(got, got_upper);
+                if kind_idx < 4 {
+                    prop_assert_eq!(got, expected);
+                }
+            }
+        }
     }
 }

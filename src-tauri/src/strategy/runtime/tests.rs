@@ -90,39 +90,6 @@ pub(crate) fn placed_accounts(fake: &FakeStrategyAdapter) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn coin_mismatch_cancels_and_disables() {
-    let now = now_ms();
-    let h = harness(now).await;
-    // Leg A's open-orders read reports the wrong coin.
-    h.fake_a
-        .wrong_coin_accounts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert("acc-a".to_string());
-    run_round(&h.deps, now).await;
-    // The mismatched order was canceled by cloid.
-    let cancels = h
-        .fake_a
-        .cancels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    assert_eq!(cancels.len(), 1);
-    assert!(cancels[0].0.starts_with("0x"));
-    assert_eq!(cancels[0].1, "BTC");
-    // The instance is disabled and the error is recorded.
-    let inst = crate::strategy::load_strategies(&h.deps.db)
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert!(!inst.enabled);
-    let stats = h.deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    let st = stats.get(&h.inst_id).unwrap();
-    assert!(st.last_error.as_deref().unwrap().contains("首单校验失败"));
-}
-
-#[tokio::test]
 async fn stale_book_skips_the_round_without_placing() {
     let now = now_ms();
     let h = harness(now).await;
@@ -149,6 +116,9 @@ async fn stale_book_skips_the_round_without_placing() {
 async fn inflight_order_blocks_the_next_fire() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     // Orders rest Open (fraction 0): round 1 fires, round 2 must not.
     run_round(&h.deps, now).await;
     assert_eq!(
@@ -256,6 +226,9 @@ pub(crate) fn instance_enabled(deps: &RunnerDeps, inst_id: &str) -> bool {
 async fn fresh_unresolved_blocks_the_next_fire() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Unresolved);
@@ -293,6 +266,9 @@ async fn fresh_unresolved_blocks_the_next_fire() {
 async fn aged_unresolved_does_not_block() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     // 61s old: past the 60s cap, so the gate must let the round run.
@@ -321,6 +297,9 @@ async fn aged_unresolved_does_not_block() {
 async fn unresolved_reconciled_to_failed_unblocks_immediately() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Unresolved);
@@ -1277,4 +1256,162 @@ async fn auto_flat_wakes_via_exchange_book_notify_under_20ms() {
     let after = deps.recorder.lock().unwrap().samples_for("hyperliquid|BTC|entropy|io:BTC");
     let w = wakeup_ms.unwrap_or_else(|| panic!("auto eval missed: before={before} after={after} stats={st:?}"));
     assert!(w < 20, "expected <20ms event-driven wakeup, got {w}ms");
+}
+
+// ── Stage 2 Step 0: Empirical baseline reproduction tests for I2 / I3 / I4 ──
+
+#[tokio::test]
+async fn stage2_i3a_and_i2_zero_fill_ioc_unknown_oid_no_disable_and_zero_extra_io() {
+    use std::sync::atomic::Ordering;
+
+    let now = now_ms();
+    let h = harness(now).await;
+    // Leg A fills 100%, Leg B is 0-fill IOC (Canceled) and query_order_by_cloid returns unknownOid
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-a".into(), 1.0);
+    h.fake_b
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-b".into(), 0.0);
+    h.fake_b.ioc_miss_canceled.store(true, Ordering::Relaxed);
+    h.fake_b
+        .unknown_oid_on_zero_fill_query
+        .store(true, Ordering::Relaxed);
+
+    run_round(&h.deps, now).await;
+
+    let inst = crate::strategy::load_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let open_calls = h.fake_a.open_order_calls.load(Ordering::Relaxed)
+        + h.fake_b.open_order_calls.load(Ordering::Relaxed);
+    let query_calls = h.fake_a.query_cloid_calls.load(Ordering::Relaxed)
+        + h.fake_b.query_cloid_calls.load(Ordering::Relaxed);
+    let cancel_calls = h.fake_a.cancels.lock().unwrap().len()
+        + h.fake_b.cancels.lock().unwrap().len();
+    eprintln!(
+        "[BASELINE I3-A/I2] enabled_after={}, open_order_calls={}, query_cloid_calls={}, cancel_calls={}",
+        inst.enabled, open_calls, query_calls, cancel_calls
+    );
+    assert!(
+        inst.enabled,
+        "I3-A violated: 0-fill IOC unknownOid disabled strategy"
+    );
+    assert_eq!(
+        open_calls + query_calls + cancel_calls,
+        0,
+        "I2 violated: extra I/O before rescue (open={open_calls}, query={query_calls}, cancel={cancel_calls})"
+    );
+}
+
+#[test]
+fn stage2_i3b_arcus_trading_bound_is_symbol_limit() {
+    let err = "Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND";
+    let matched = crate::strategy::spread::rate_guard::is_symbol_limit_error(err);
+    eprintln!("[BASELINE I3-B] is_symbol_limit_error({err:?}) = {matched}");
+    assert!(
+        matched,
+        "I3-B violated: FILL_WILL_EXCEED_TRADING_BOUND not classified as symbol limit"
+    );
+}
+
+#[tokio::test]
+async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
+    use std::sync::atomic::Ordering;
+    use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
+    use crate::strategy::rescue::{reconcile_pair_immediately, RescuePolicy};
+
+    let now = now_ms();
+    let h = harness(now).await;
+    // Set authoritative REST positions: A has +0.1, B has 0.0.
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
+        symbol: "BTC".into(),
+        side: "long".into(),
+        qty: 0.1,
+        entry_price: 90000.0,
+        mark_price: 90000.0,
+        unrealized_pnl: 0.0,
+    }]));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![]));
+
+    let inst = crate::strategy::load_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let ra: Result<OrderInfo, String> = Ok(OrderInfo {
+        order_id: "oid-a".into(),
+        client_order_id: "cloid-a".into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-a".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "ioc".into(),
+        quantity: 0.1,
+        price: Some(90000.0),
+        status: OrderStatus::Filled,
+        filled_quantity: 0.1,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(90000.0),
+        error: None,
+        origin: "strategy".into(),
+        created_at: now,
+        updated_at: now,
+        trigger_px: None,
+        tpsl: None,
+    });
+    let rb: Result<OrderInfo, String> = Ok(OrderInfo {
+        order_id: "oid-b".into(),
+        client_order_id: "cloid-b".into(),
+        exchange_id: "entropy".into(),
+        account_id: "acc-b".into(),
+        symbol: "io:BTC".into(),
+        side: "sell".into(),
+        order_type: "limit".into(),
+        quantity: 0.1,
+        price: Some(90200.0),
+        status: OrderStatus::Open,
+        filled_quantity: 0.0,
+        remaining_quantity: 0.1,
+        average_fill_price: None,
+        error: None,
+        origin: "strategy".into(),
+        created_at: now,
+        updated_at: now,
+        trigger_px: None,
+        tpsl: None,
+    });
+
+    reconcile_pair_immediately(
+        &h.deps,
+        &inst,
+        &inst.leg_a,
+        &inst.leg_b,
+        &ra,
+        &rb,
+        RescuePolicy { base_slippage_bps: 20.0, leverage_a: 5.0, leverage_b: 5.0 },
+    )
+    .await;
+
+    let cancels_a = h.fake_a.cancels.lock().unwrap().clone();
+    let cancels_b = h.fake_b.cancels.lock().unwrap().clone();
+    let rest_calls = h.fake_a.rest_position_calls.load(Ordering::Relaxed)
+        + h.fake_b.rest_position_calls.load(Ordering::Relaxed);
+    eprintln!(
+        "[BASELINE I4] cancels_a={cancels_a:?}, cancels_b={cancels_b:?}, rest_position_calls={rest_calls}"
+    );
+    assert!(
+        cancels_b.iter().any(|(oid, _)| oid == "oid-b"),
+        "I4 violated: non-terminal leg B (oid-b) was NOT canceled before authoritative reconcile (cancels_b={cancels_b:?})"
+    );
+    assert!(
+        cancels_a.is_empty(),
+        "I4 violated: terminal leg A must NOT be canceled (cancels_a={cancels_a:?})"
+    );
 }

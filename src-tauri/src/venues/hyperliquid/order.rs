@@ -685,20 +685,24 @@ where
         })
     };
     if let Some((hit, stale)) = cached_hit {
-        if stale {
-            spawn_swr_meta_refresh(
-                meta_slot,
-                refreshing,
-                dex.to_string(),
-                dex_is_isolated,
-                post,
-            );
-            if let Some(found) = hit {
-                return Ok(found);
+        if let Some(found) = hit {
+            if stale {
+                spawn_swr_meta_refresh(
+                    meta_slot,
+                    refreshing,
+                    dex.to_string(),
+                    dex_is_isolated,
+                    post,
+                );
             }
-            return Err(VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")));
+            return Ok(found);
         }
-        return hit.ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")));
+        if !stale {
+            return Err(VenueError::rejected(format!(
+                "{symbol} 不在该交易所的标的列表中"
+            )));
+        }
+        // Stale cache miss (e.g. newly listed symbol): fall through to synchronous refresh.
     }
     let fresh = fetch_asset_meta_with(dex, dex_is_isolated, post).await?;
     let found = lookup_asset_in_meta(&fresh, symbol, dex_is_isolated)
@@ -1594,5 +1598,41 @@ mod prop_tests {
             prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
             prop_assert!(!is_ioc_no_match_error("Invalid signature"));
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_asset_info_swr_stale_cache_miss_refreshes_synchronously() {
+        use crate::venues::hyperliquid::{AssetMeta, ASSET_META_TTL};
+        use super::resolve_asset_info_swr;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+        use std::time::Instant;
+        let slot = Arc::new(Mutex::new(Some(AssetMeta {
+            universe: vec!["BTC".to_string()],
+            sz_decimals: vec![5],
+            only_isolated: vec![false],
+            dex_offset: 0,
+            fetched_at: Instant::now() - ASSET_META_TTL - std::time::Duration::from_secs(5),
+        })));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_clone = fetches.clone();
+
+        let res = resolve_asset_info_swr(&slot, &refreshing, "NEWCOIN", "", false, move |_body| {
+            let f = fetches_clone.clone();
+            async move {
+                f.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "universe": [
+                        {"name": "BTC", "szDecimals": 5},
+                        {"name": "NEWCOIN", "szDecimals": 2}
+                    ]
+                }))
+            }
+        })
+        .await
+        .expect("stale cache miss must synchronously refresh newly listed coin");
+
+        assert_eq!(res, (1, 2, false));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 }

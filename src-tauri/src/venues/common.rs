@@ -201,19 +201,22 @@ pub(crate) struct WsRpcWaiter {
     pending: Arc<Mutex<PendingRpcMap>>,
 }
 
+impl Drop for WsRpcWaiter {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 impl WsRpcWaiter {
-    pub(crate) async fn wait(self, timeout: Duration) -> Result<Value, WsRpcErr> {
-        match tokio::time::timeout(timeout, self.resp_rx).await {
+    pub(crate) async fn wait(mut self, timeout: Duration) -> Result<Value, WsRpcErr> {
+        match tokio::time::timeout(timeout, &mut self.resp_rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(reason))) => Err(WsRpcErr::Disconnected(reason)),
             Ok(Err(_)) => Err(WsRpcErr::Disconnected("WS RPC 通道已关闭".to_string())),
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.id);
-                Err(WsRpcErr::Timeout)
-            }
+            Err(_) => Err(WsRpcErr::Timeout),
         }
     }
 }
@@ -826,5 +829,27 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             crate::net::ws::ws_close_timeout(&mut ws).await;
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod ws_rpc_waiter_tests {
+    use super::*;
+
+    #[test]
+    fn ws_rpc_waiter_drop_cleans_pending_map() {
+        let hub = WsRpcHub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        hub.attach(tx);
+        {
+            let _waiter = hub
+                .enqueue("req-drop-1".to_string(), "{}".to_string())
+                .expect("enqueue ok");
+            assert_eq!(hub.pending.lock().unwrap().len(), 1);
+        }
+        assert!(
+            hub.pending.lock().unwrap().is_empty(),
+            "dropping WsRpcWaiter must remove its entry from pending"
+        );
     }
 }
