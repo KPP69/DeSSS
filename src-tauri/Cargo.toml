@@ -1,9 +1,9 @@
 [package]
-name = "desss"
+name = "deun"
 version = "0.1.0"
 edition = "2021"
 [lib]
-name = "desss_lib"
+name = "deun_lib"
 crate-type = ["rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

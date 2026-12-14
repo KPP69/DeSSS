@@ -1325,13 +1325,13 @@ mod tests {
     fn cold_start_loads_instruments_from_sqlite() {
         use crate::data_engine::DataEngine;
         use crate::portable::PortablePaths;
-        let dir = std::env::temp_dir().join(format!("desss-pr03-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deun-pr03-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = PortablePaths {
             root: dir.clone(),
             data_dir: dir.clone(),
-            db_path: dir.join("desss.db"),
+            db_path: dir.join("deun.db"),
             log_dir: dir.join("logs"),
             vault_key_path: dir.join("vault.key"),
             vault_enc_path: dir.join("vault.enc"),

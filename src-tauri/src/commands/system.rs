@@ -14,7 +14,7 @@ pub struct AppInfo {
 #[tauri::command]
 pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
     AppInfo {
-        name: "DeSSS".into(),
+        name: "DeUn".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         data_dir: state.paths.data_dir.display().to_string(),
         db_path: state.paths.db_path.display().to_string(),

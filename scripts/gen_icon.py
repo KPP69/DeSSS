@@ -1,4 +1,4 @@
-"""Generate DeSSS geometric 'De' + 3-bar app icons (binaries, not committed).
+"""Generate DeUn geometric 'De' + 3-bar app icons (binaries, not committed).
 
 Writes src-tauri/icons/icon.png (512x512) and src-tauri/icons/icon.ico
 (256x256 PNG embedded in an ICO container, required by tauri-build on

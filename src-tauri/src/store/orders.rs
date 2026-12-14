@@ -859,11 +859,11 @@ mod tests {
 
     #[test]
     fn runtime_store_persists_terminal_emits_updates_and_caps_ram() {
-        let root = std::env::temp_dir().join(format!("desss-orders-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("deun-orders-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let data_dir = root.join("data");
         let paths = PortablePaths {
-            db_path: data_dir.join("desss.db"),
+            db_path: data_dir.join("deun.db"),
             log_dir: data_dir.join("logs"),
             vault_key_path: data_dir.join("vault.key"),
             vault_enc_path: data_dir.join("vault.enc"),

@@ -655,7 +655,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         }
         // Entropy balances/positions merge `main` + `io`, so open orders must
         // query both legs (deduped by order_id) so website orders on either
-        // dex always appear in DeSSS.
+        // dex always appear in DeUn.
         let body_io = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,

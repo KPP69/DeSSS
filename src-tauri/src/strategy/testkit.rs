@@ -353,12 +353,12 @@ impl Drop for TempDirGuard {
 /// A temp SQLite db for the strategy store tests; its temp directory is
 /// automatically cleaned up when the returned [`TempDirGuard`] drops.
 pub fn temp_db() -> (Arc<DataEngine>, TempDirGuard) {
-    let root = std::env::temp_dir().join(format!("desss-strategy-test-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("deun-strategy-test-{}", uuid::Uuid::new_v4()));
     let data = root.join("data");
     let paths = crate::portable::PortablePaths {
         root: root.clone(),
         data_dir: data.clone(),
-        db_path: data.join("desss.db"),
+        db_path: data.join("deun.db"),
         log_dir: data.join("logs"),
         vault_key_path: data.join("vault.key"),
         vault_enc_path: data.join("vault.enc"),

@@ -9,9 +9,9 @@ proptest! {
     /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
     #[test]
     fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
-        let venues = desss_lib::venues::all();
+        let venues = deun_lib::venues::all();
         let ex_id = venues[ex_idx % venues.len()].id();
-        let label = desss_lib::core::util::exchange_label(ex_id);
+        let label = deun_lib::core::util::exchange_label(ex_id);
         prop_assert!(!label.is_empty());
         prop_assert_ne!(label, ex_id, "exchange_label must not return raw lowercase id: {}", ex_id);
 

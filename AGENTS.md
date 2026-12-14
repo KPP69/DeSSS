@@ -1,4 +1,4 @@
-# DeSSS Agent Guide (`AGENTS.md`)
+# DeUn Agent Guide (`AGENTS.md`)
 
 面向 AI Agent 与开发者的**精简工程入口**（首次接手先看 `docs/ARCHITECTURE.md` 掌握模块地图与数据流；可静态检查的约束已全部下沉至 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 的 CI 门禁）。
 

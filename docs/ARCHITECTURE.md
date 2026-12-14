@@ -1,4 +1,4 @@
-# DeSSS 系统架构与代码地图
+# DeUn 系统架构与代码地图
 
 面向新接手的开发者与 AI Agent：1 分钟掌握目录边界、三大核心数据流、存储约定与扩展入口。
 
@@ -65,7 +65,7 @@ reconcile/ (健康 20s / 断线 1s) ----+       |
 
 ## 三、持久化与状态边界
 
-- **SQLite WAL（`./data/desss.db`，7 张表）**：
+- **SQLite WAL（`./data/deun.db`，7 张表）**：
   - 长期保存：`settings`（策略配置与未平仓回合 `open_rounds`）、`accounts`、`instruments`。
   - 自动滚动保留 90 天：`order_history`（独立后台线程非阻塞落盘，退出时 `flush_order_history`）、`trade_fills`、`strategy_records`、`premium_minutes`（热路径走 24h 内存环）。
 - **加密凭证**：`./data/vault.key` + `vault.enc`（AES-256-GCM），损毁时绝不覆写原文件。

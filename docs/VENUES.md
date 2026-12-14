@@ -1,4 +1,4 @@
-# DeSSS 永续合约 DEX 交易所文档
+# DeUn 永续合约 DEX 交易所文档
 
 > 对应源码：`src-tauri/src/venues/`。  
 > 全仓以 `Venue` trait 与 `VenueCapabilities` / `VenueSchema` 驱动能力判断，**严禁在业务代码中硬编码 `exchange_id`**。

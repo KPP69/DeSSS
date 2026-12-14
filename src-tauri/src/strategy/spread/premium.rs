@@ -1389,12 +1389,12 @@ mod tests {
 
     fn temp_db() -> (Arc<DataEngine>, std::path::PathBuf) {
         let root =
-            std::env::temp_dir().join(format!("desss-premium-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("deun-premium-test-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let paths = crate::portable::PortablePaths {
             root: root.clone(),
             data_dir: data.clone(),
-            db_path: data.join("desss.db"),
+            db_path: data.join("deun.db"),
             log_dir: data.join("logs"),
             vault_key_path: data.join("vault.key"),
             vault_enc_path: data.join("vault.enc"),

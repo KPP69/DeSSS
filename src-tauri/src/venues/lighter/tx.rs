@@ -32,7 +32,7 @@ pub struct TxContext {
     pub api_key_index: u8,
 }
 
-/// Lighter L2 transactions signed by DeSSS.
+/// Lighter L2 transactions signed by DeUn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tx {
     CreateOrder {

@@ -822,7 +822,7 @@ mod prop_tests {
         PortablePaths {
             root,
             log_dir: data_dir.join("logs"),
-            db_path: data_dir.join("desss.db"),
+            db_path: data_dir.join("deun.db"),
             vault_key_path: data_dir.join("vault.key"),
             vault_enc_path: data_dir.join("vault.enc"),
             data_dir,
@@ -931,7 +931,7 @@ mod prop_tests {
             qty in 0.01f64..50.0,
             long_a in any::<bool>(),
         ) {
-            let dir = std::env::temp_dir().join(format!("desss_p_i1_{}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("deun_p_i1_{}", uuid::Uuid::new_v4()));
             let (db, deps) = mk_deps(dir.clone());
             let inst = mk_inst("s-i1", "ETH", "io:ETH");
 
@@ -971,7 +971,7 @@ mod prop_tests {
             qty1 in 0.1f64..10.0,
             qty2 in 0.1f64..10.0,
         ) {
-            let dir = std::env::temp_dir().join(format!("desss_p_i2_{}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("deun_p_i2_{}", uuid::Uuid::new_v4()));
             let (db, deps) = mk_deps(dir.clone());
             let inst = mk_inst("s-i2", "BTC", "io:BTC");
 

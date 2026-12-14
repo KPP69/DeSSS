@@ -102,7 +102,7 @@ pub(crate) fn map_write_error(status: reqwest::StatusCode, body: &str) -> VenueE
     }
 }
 
-/// Map Ondo Perps order status string to DeSSS `OrderStatus`.
+/// Map Ondo Perps order status string to DeUn `OrderStatus`.
 pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
     match raw.to_ascii_lowercase().as_str() {
         "open" | "untriggered" | "pending" => {

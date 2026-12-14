@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="./docs/assets/logo.svg" alt="DeSSS" width="84" height="84" />
+  <img src="./docs/assets/logo.svg" alt="DeUn" width="84" height="84" />
 </p>
 
-<h1 align="center">DeSSS</h1>
+<h1 align="center">DeUn</h1>
 
 <p align="center">便携式桌面策略交易终端</p>
 
@@ -44,10 +44,10 @@
 - **便携单目录持久化**：所有数据仅读写可执行文件同级 `./data`，不写入 `%APPDATA%` 或 `~/.config`：
 
 ```text
-DeSSS/
-  desss.exe
+DeUn/
+  deun.exe
   data/
-    desss.db     # SQLite WAL（7 张业务表）
+    deun.db     # SQLite WAL（7 张业务表）
     vault.key    # AES-256-GCM 主密钥（迁移需与 vault.enc 同拷）
     vault.enc    # 加密后的交易所凭证
     proxy.json   # 自定义本地代理配置（可选）
@@ -55,7 +55,7 @@ DeSSS/
     webview/     # WebView2 本地缓存
 ```
 
-`desss.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
+`deun.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
 
 ## 快速开始
 

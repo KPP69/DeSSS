@@ -49,7 +49,7 @@ fn spawn_order_history_writer(
 ) -> std::sync::mpsc::Sender<OrderWriteCmd> {
     let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
     let _ = std::thread::Builder::new()
-        .name("desss-order-history".into())
+        .name("deun-order-history".into())
         .spawn(move || {
             let Ok(conn) = Connection::open(&db_path) else {
                 return;
@@ -501,13 +501,13 @@ mod prop_tests {
         #[test]
         fn p3_p4_sqlite_wal_pragmas_and_logging_dir(tag in "[a-z0-9]{4,10}") {
             let root = std::env::temp_dir().join(format!(
-                "desss-db-prop-{}-p4-{tag}",
+                "deun-db-prop-{}-p4-{tag}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&root);
             let data_dir = root.join("data");
             let paths = PortablePaths {
-                db_path: data_dir.join("desss.db"),
+                db_path: data_dir.join("deun.db"),
                 log_dir: data_dir.join("logs"),
                 vault_key_path: data_dir.join("vault.key"),
                 vault_enc_path: data_dir.join("vault.enc"),

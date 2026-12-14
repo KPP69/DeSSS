@@ -32,11 +32,11 @@ use super::tx::{
 };
 
 /// Separates hedged Schnorr nonces from any other hash of the key.
-const NONCE_DOMAIN: &[u8] = b"desss/lighter/schnorr-nonce/v1";
+const NONCE_DOMAIN: &[u8] = b"deun/lighter/schnorr-nonce/v1";
 /// Separates per-signer startup seed derivation.
-const SEED_DOMAIN: &[u8] = b"desss/lighter/signer-seed/v1";
+const SEED_DOMAIN: &[u8] = b"deun/lighter/signer-seed/v1";
 /// Separates nonce fingerprints stored for repeat detection.
-const FINGERPRINT_DOMAIN: &[u8] = b"desss/lighter/nonce-fingerprint/v1";
+const FINGERPRINT_DOMAIN: &[u8] = b"deun/lighter/nonce-fingerprint/v1";
 /// ECgFp5 group order `n`, big-endian hex.
 const ORDER_HEX: &str =
     "7ffffffd800000077ffffff1000000167fffffe6cfb80639e8885c39d724a09ce80fd996948bffe1";

@@ -1,4 +1,4 @@
-# DeSSS 量化策略引擎文档
+# DeUn 量化策略引擎文档
 
 > 对应源码：`src-tauri/src/strategy/`（核心引擎在 `src-tauri/src/strategy/spread/`，救援闭环在 `src-tauri/src/strategy/rescue/`）。  
 > **红线**：每个账户仅可参加一个策略（跨模式与启停状态强互斥）；手动平仓与异常补平均**绝不自动停用策略**；断连或降级期间绝不解锁换标。

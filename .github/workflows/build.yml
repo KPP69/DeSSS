@@ -24,14 +24,14 @@ jobs:
       - name: Stage portable folder
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path portable/DeSSS
-          Copy-Item src-tauri/target/release/desss.exe portable/DeSSS/
-          New-Item -ItemType Directory -Force -Path portable/DeSSS/data
-          New-Item -ItemType File -Force -Path portable/DeSSS/data/.keep
+          New-Item -ItemType Directory -Force -Path portable/DeUn
+          Copy-Item src-tauri/target/release/deun.exe portable/DeUn/
+          New-Item -ItemType Directory -Force -Path portable/DeUn/data
+          New-Item -ItemType File -Force -Path portable/DeUn/data/.keep
       - uses: actions/upload-artifact@v4
         with:
-          name: DeSSS-windows-portable
-          path: portable/DeSSS
+          name: DeUn-windows-portable
+          path: portable/DeUn
           if-no-files-found: error
   check-linux:
     runs-on: ubuntu-22.04
