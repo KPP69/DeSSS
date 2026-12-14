@@ -1,7 +1,30 @@
-use tauri::{State, AppHandle, Emitter}; use std::sync::Arc; use crate::AppState;
-#[derive(serde::Serialize)] #[serde(rename_all="camelCase")] pub struct AppInfo{ pub name:String, pub version:String, pub data_dir:String, pub db_path:String, pub portable:bool }
-#[tauri::command] pub fn get_app_info(state: State<'_, Arc<AppState>>)->AppInfo{ AppInfo{name:"DeSSS".into(),version:env!("CARGO_PKG_VERSION").into(),data_dir:state.paths.data_dir.display().to_string(),db_path:state.paths.db_path.display().to_string(),portable:true} }
-#[tauri::command] pub async fn start_mock(state: State<'_, Arc<AppState>>)->Result<(),String>{ state.mock.clone().start_loops(); Ok(()) }
-#[tauri::command] pub fn stop_mock(state: State<'_, Arc<AppState>>)->Result<(),String>{ state.mock.stop(); Ok(()) }
-#[tauri::command] pub async fn get_snapshot(state: State<'_, Arc<AppState>>)->Result<serde_json::Value,String>{ use crate::adapters::ExchangeAdapter; let b=state.mock.get_balances("mock-account").await.map_err(|e|e.to_string())?; Ok(serde_json::json!({"ticks":[],"balances":b})) }
-pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) { tauri::async_runtime::spawn(async move { let mut rx=state.bus.subscribe(); while let Ok(ev)=rx.recv().await { match ev { crate::bus::AppEvent::Tick(t)=>{ let _=handle.emit("market://tick", t); }, crate::bus::AppEvent::Balance(b)=>{ let _=handle.emit("account://balance", b); }, _=>{} } } }); }
+// Frontend/backend field alignment — two rules, both load-bearing
+// (incident 2026-11-26: Trading 下单 failed with
+// "missing field `account_id`" because `PlaceOrderInput` lacked rule 2):
+//  1. Top-level command parameters: Tauri's `#[command]` macro looks
+//     arguments up by camelCase name by default, so a Rust parameter
+//     `account_id` matches the frontend's `accountId` — no rename
+//     needed, and no new parameter may use a name whose camelCase form
+//     collides with another parameter's.
+//  2. Struct fields sent over IPC: serde matches field names literally,
+//     so EVERY struct that crosses the boundary needs
+//     `#[serde(rename_all = "camelCase")]` — otherwise the frontend's
+//     camelCase payload fails with "missing field ...". Wire DTOs live
+//     in the module that owns them (`core::types`, `risk`,
+//     `data_engine::realtime`), NOT here, so their alignment tests run
+//     in the scratch crate (this file is not included there).
+pub mod accounts;
+pub mod market;
+pub mod orders;
+pub mod strategy;
+pub mod system;
+
+// `lib.rs` calls the commands by their defining-module path
+// (`commands::accounts::list_accounts`, ...), because `#[tauri::command]`
+// generates its `__tauri_command_name_*` / `__cmd__*` helpers in the
+// module where the function is defined — a plain `pub use` of the
+// function would not carry them, and `generate_handler!` would fail
+// with E0433 (PR-1.4 CI double-red, fixed here). Only the bus forwarder
+// is re-exported: it is a plain function, and `lib.rs` calls it as
+// `commands::spawn_bus_forwarder`.
+pub use system::spawn_bus_forwarder;

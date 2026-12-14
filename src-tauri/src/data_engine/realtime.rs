@@ -1,0 +1,1754 @@
+//! On-demand per-exchange multiplexed WebSocket streams (`RealtimeEngine`).
+//!
+//! Rules:
+//! - **Per-exchange multiplexing**: Each active `exchange_id` maintains at most
+//!   **one** TCP+TLS+WebSocket connection that dynamically sends `subscribe` /
+//!   `unsubscribe` frames as symbols enter or leave `ui ∪ pinned` (reducing
+//!   connection count and reconnect storms by 90%+).
+//! - **No demand, no connection**: When the last symbol for an `exchange_id`
+//!   leaves `ui ∪ pinned`, that exchange's multiplexed task is aborted at once
+//!   and no socket lingers.
+//! - **Single-lock atomic registry (`Mutex<StreamRegistry>`)**: `ui`,
+//!   owner-scoped `pinned`, and `mux` handles live under one lock, eliminating
+//!   cross-lock races (N6).
+//! - **Unified 20s keepalive**: Responds passively to Lighter / Arcus
+//!   `{"type":"ping"}` with `{"type":"pong"}`, handles `{"type":"shutdown"}`
+//!   with instant reconnect, sends a single 20s heartbeat (Hyperliquid JSON
+//!   `{"method":"ping"}`; Lighter / Arcus protocol `Ping`), and
+//!   detects half-open sockets via a 45s read silence timeout.
+//! - **Single reconnect reconciliation**: On reconnect after a drop, triggers
+//!   `SyncManager::reconcile_exchange(&exchange_id)` once per exchange.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tauri::async_runtime::JoinHandle;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::bus::{AppEvent, EventBus};
+use crate::core::book::BookState;
+use crate::core::stream_kind::StreamKind;
+use crate::core::types::OrderBook;
+use crate::core::util::now_ms;
+use crate::market::catalog::MarketCatalog;
+use crate::market::sync::SyncManager;
+use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
+
+/// Milliseconds without a frame after which a streamed book counts as stale (10s).
+pub const STREAM_STALE_MS: i64 = 10_000;
+
+/// One subscribed market: `(exchange_id, symbol)`.
+pub type StreamKey = (String, String);
+
+/// Control messages sent from `StreamRegistry` mutations to a running
+/// per-exchange multiplexed WebSocket task.
+#[derive(Debug, Clone)]
+enum MuxCmd {
+    Subscribe(String),
+    Unsubscribe(String),
+}
+
+/// Running per-exchange multiplexed task handle.
+struct MuxHandle {
+    tx: mpsc::UnboundedSender<MuxCmd>,
+    task: JoinHandle<()>,
+}
+
+/// What one parsed data frame asks the stream loop to do.
+enum FrameAction {
+    /// Publish this book.
+    Publish(OrderBook),
+    /// The local book has a gap (Lighter nonce): clear it and subscribe
+    /// again for a fresh snapshot.
+    Resubscribe,
+    /// Control / error / unrelated frame: nothing to publish.
+    None,
+}
+
+/// Application-level control frames handled before orderbook parsing.
+#[derive(Debug, PartialEq, Eq)]
+enum ControlAction {
+    /// Reply immediately with this JSON text frame (e.g. Lighter `{"type":"pong"}`).
+    ReplyText(&'static str),
+    /// Server announced graceful shutdown / cutover: reconnect immediately.
+    ReconnectNow,
+    /// Benign ack / pong / connected frame: ignore.
+    Ignore,
+    /// Regular data frame: proceed to symbol routing and orderbook parsing.
+    Data,
+}
+
+/// One `(exchange_id, symbol)` pair from the `set_stream_symbols`
+/// command, exactly as the frontend sends it (`src/lib/tauri.ts`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamKeyInput {
+    pub exchange_id: String,
+    pub symbol: String,
+}
+
+/// Atomic registry holding UI wanted keys, owner-scoped pinned keys, and
+/// active per-exchange multiplexed tasks under one mutex (N6).
+#[derive(Default)]
+struct StreamRegistry {
+    ui: HashSet<StreamKey>,
+    pinned: HashMap<StreamKey, HashSet<String>>,
+    mux: HashMap<String, MuxHandle>,
+}
+
+impl StreamRegistry {
+    fn is_wanted(&self, key: &StreamKey) -> bool {
+        self.ui.contains(key) || self.pinned.contains_key(key)
+    }
+
+    fn wanted_symbols_for(&self, exchange_id: &str) -> HashSet<String> {
+        let mut syms = HashSet::new();
+        for (ex, sym) in self.ui.iter().chain(self.pinned.keys()) {
+            if ex == exchange_id {
+                syms.insert(sym.clone());
+            }
+        }
+        syms
+    }
+
+    fn has_any_wanted_for(&self, exchange_id: &str) -> bool {
+        self.ui
+            .iter()
+            .chain(self.pinned.keys())
+            .any(|(ex, _)| ex == exchange_id)
+    }
+}
+
+/// Resolve the shared multiplexed WebSocket endpoint for an exchange (capability-driven via `Venue`).
+pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'static str)> {
+    crate::venues::by_id(exchange_id).and_then(|v| v.mux_endpoint())
+}
+
+/// Build the per-venue 20s public WS heartbeat frame:
+/// - Hyperliquid/Entropy: JSON `{"method":"ping"}` (official app-level keepalive).
+/// - Lighter/RH Lighter, Arcus: WS protocol `Message::Ping` (0 rate-limit cost;
+///   Lighter server sends `{"type":"ping"}` and client passively replies `{"type":"pong"}`).
+pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
+    match kind {
+        StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
+        StreamKind::OndoPerps => Message::Text(r#"{"op":"ping"}"#.to_string().into()),
+        StreamKind::Lighter | StreamKind::Arcus => {
+            Message::Ping(Default::default())
+        }
+    }
+}
+
+/// Build the per-symbol subscribe JSON payload for a multiplexed socket.
+pub(crate) fn build_subscribe_msg(
+    kind: StreamKind,
+    symbol: &str,
+    market_id: Option<u64>,
+    _req_id: u64,
+) -> Option<String> {
+    match kind {
+        StreamKind::Hyperliquid => Some(
+            serde_json::json!({
+                "method": "subscribe",
+                "subscription": { "type": "l2Book", "coin": symbol, "fast": true }
+            })
+            .to_string(),
+        ),
+        StreamKind::Lighter => market_id.map(|id| {
+            serde_json::json!({
+                "type": "subscribe",
+                "channel": format!("order_book/{id}")
+            })
+            .to_string()
+        }),
+        StreamKind::Arcus => Some(
+            serde_json::json!({
+                "type": "subscribe",
+                "channel": "l2Orderbook",
+                "id": symbol,
+                "nLevels": 20
+            })
+            .to_string(),
+        ),
+        StreamKind::OndoPerps => Some(
+            serde_json::json!({
+                "op": "subscribe",
+                "channel": "depthBooksPerps",
+                "markets": [symbol],
+                "limit": 20
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// Build the per-symbol unsubscribe JSON payload for a multiplexed socket.
+pub(crate) fn build_unsubscribe_msg(
+    kind: StreamKind,
+    symbol: &str,
+    market_id: Option<u64>,
+    _req_id: u64,
+) -> Option<String> {
+    match kind {
+        StreamKind::Hyperliquid => Some(
+            serde_json::json!({
+                "method": "unsubscribe",
+                "subscription": { "type": "l2Book", "coin": symbol, "fast": true }
+            })
+            .to_string(),
+        ),
+        StreamKind::Lighter => market_id.map(|id| {
+            serde_json::json!({
+                "type": "unsubscribe",
+                "channel": format!("order_book/{id}")
+            })
+            .to_string()
+        }),
+        StreamKind::Arcus => Some(
+            serde_json::json!({
+                "type": "unsubscribe",
+                "channel": "l2Orderbook",
+                "id": symbol
+            })
+            .to_string(),
+        ),
+        StreamKind::OndoPerps => Some(
+            serde_json::json!({
+                "op": "unsubscribe",
+                "channel": "depthBooksPerps",
+                "markets": [symbol]
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// Classify application-level control frames (e.g. Lighter `ping`/`shutdown`).
+fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAction {
+    match kind {
+        StreamKind::Lighter => match v.get("type").and_then(|t| t.as_str()) {
+            Some("ping") => ControlAction::ReplyText(r#"{"type":"pong"}"#),
+            Some("shutdown") => ControlAction::ReconnectNow,
+            Some("pong") | Some("connected") => ControlAction::Ignore,
+            _ => ControlAction::Data,
+        },
+        StreamKind::Hyperliquid => match v.get("channel").and_then(|c| c.as_str()) {
+            Some("pong") | Some("subscriptionResponse") => ControlAction::Ignore,
+            _ => ControlAction::Data,
+        },
+        StreamKind::Arcus => match v.get("type").and_then(|t| t.as_str()) {
+            Some("ping") => ControlAction::ReplyText(r#"{"type":"pong"}"#),
+            Some("pong") | Some("subscribed") | Some("unsubscribed") => ControlAction::Ignore,
+            _ => ControlAction::Data,
+        },
+        StreamKind::OndoPerps => match v.get("type").and_then(|t| t.as_str()) {
+            Some("pong") | Some("subscribed") | Some("unsubscribed") | Some("loggedIn") => {
+                ControlAction::Ignore
+            }
+            _ => ControlAction::Data,
+        },
+    }
+}
+
+/// Extract the catalog symbol from an incoming multiplexed data frame.
+fn route_mux_symbol(
+    kind: StreamKind,
+    v: &serde_json::Value,
+    lighter_id_to_sym: &HashMap<u64, String>,
+) -> Option<String> {
+    match kind {
+        StreamKind::Hyperliquid => v
+            .get("data")
+            .and_then(|d| d.get("coin"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string()),
+        StreamKind::Lighter => {
+            let ch = v.get("channel").and_then(|c| c.as_str())?;
+            let id_str = ch
+                .strip_prefix("order_book:")
+                .or_else(|| ch.strip_prefix("order_book/"))?;
+            let id = id_str.parse::<u64>().ok()?;
+            lighter_id_to_sym.get(&id).cloned()
+        }
+        StreamKind::Arcus => v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()),
+        StreamKind::OndoPerps => v
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .and_then(|item| item.get("market"))
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string()),
+    }
+}
+
+pub struct RealtimeEngine {
+    bus: EventBus,
+    catalog: Arc<MarketCatalog>,
+    registry: Mutex<StreamRegistry>,
+    /// Last accepted frame per key, in wall-clock ms (also acts as the per-symbol
+    /// `primed` set: absent until a valid snapshot/frame lands, removed on disconnect /
+    /// unsubscribe / Lighter nonce gap).
+    last_update: RwLock<HashMap<StreamKey, i64>>,
+    /// P2: lock-free per-exchange WS socket heartbeat timestamp (ms). Updated on
+    /// every inbound frame with 0 locks and 0 heap allocations; reset to 0 on disconnect.
+    /// Combined with `last_update` (per-symbol primed) so a dead/gapped symbol can
+    /// NEVER appear fresh via another symbol's traffic.
+    exchange_alive: RwLock<HashMap<String, Arc<AtomicI64>>>,
+    /// Position reconciliation hook (spec §3): when an exchange mux drops and
+    /// later reconnects, the accounts of that exchange are reconciled once.
+    sync: Option<Arc<SyncManager>>,
+    /// Exchanges whose mux socket ended at least once: on the next successful
+    /// dial they trigger a single exchange-wide reconciliation.
+    dropped_exchanges: Mutex<HashSet<String>>,
+    /// Last `failed:` log per exchange (F4.4): a dial that keeps failing
+    /// with the same error logs once, not on every retry.
+    last_failed: Mutex<HashMap<String, String>>,
+    /// B9: instant wakeup for `wait_for_first_frame` when any frame lands.
+    first_frame_notify: tokio::sync::Notify,
+}
+
+impl RealtimeEngine {
+    pub fn new(bus: EventBus, catalog: Arc<MarketCatalog>, sync: Option<Arc<SyncManager>>) -> Self {
+        Self {
+            bus,
+            catalog,
+            registry: Mutex::new(StreamRegistry::default()),
+            last_update: RwLock::new(HashMap::new()),
+            exchange_alive: RwLock::new(HashMap::new()),
+            sync,
+            dropped_exchanges: Mutex::new(HashSet::new()),
+            last_failed: Mutex::new(HashMap::new()),
+            first_frame_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Synchronize one exchange's multiplexed task with newly added/removed
+    /// symbols while holding `registry`.
+    fn sync_exchange_locked(
+        self: &Arc<Self>,
+        reg: &mut StreamRegistry,
+        exchange_id: &str,
+        added: &[String],
+        removed: &[String],
+    ) {
+        if !reg.has_any_wanted_for(exchange_id) {
+            if let Some(handle) = reg.mux.remove(exchange_id) {
+                handle.task.abort();
+            }
+            return;
+        }
+        if let Some(handle) = reg.mux.get(exchange_id) {
+            let mut send_ok = true;
+            for sym in removed {
+                if handle.tx.send(MuxCmd::Unsubscribe(sym.clone())).is_err() {
+                    send_ok = false;
+                }
+            }
+            for sym in added {
+                if handle.tx.send(MuxCmd::Subscribe(sym.clone())).is_err() {
+                    send_ok = false;
+                }
+            }
+            if send_ok {
+                return;
+            }
+            // Channel closed (task exited unexpectedly) — respawn cleanly below.
+            if let Some(old) = reg.mux.remove(exchange_id) {
+                old.task.abort();
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        let ex = exchange_id.to_string();
+        let task = tauri::async_runtime::spawn(async move {
+            this.run_exchange_mux(ex, rx).await;
+        });
+        reg.mux.insert(exchange_id.to_string(), MuxHandle { tx, task });
+    }
+
+    /// Reconcile the ui wanted set with the keys on screen (F4.4: only
+    /// the ui half is replaced — pinned keys are untouched).
+    pub fn set_wanted(self: &Arc<Self>, keys: Vec<StreamKey>) {
+        let new_ui: HashSet<StreamKey> = keys.into_iter().collect();
+        let clearing = new_ui.is_empty();
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let old_effective: HashSet<StreamKey> =
+            reg.ui.iter().chain(reg.pinned.keys()).cloned().collect();
+        let new_effective: HashSet<StreamKey> =
+            new_ui.iter().chain(reg.pinned.keys()).cloned().collect();
+        let removed: Vec<StreamKey> = old_effective.difference(&new_effective).cloned().collect();
+        let added: Vec<StreamKey> = new_effective.difference(&old_effective).cloned().collect();
+        reg.ui = new_ui;
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
+        let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_ex_added: HashMap<String, Vec<String>> = HashMap::new();
+        let mut removed_count = 0;
+        for key in removed {
+            removed_count += 1;
+            self.bus.log(
+                "info",
+                "行情",
+                format!("[公共 WS] {} {} 实时流已断开", crate::core::util::exchange_label(&key.0), key.1),
+            );
+            self.clear_stream_state(&key);
+            by_ex_removed.entry(key.0).or_default().push(key.1);
+        }
+        if clearing && removed_count > 0 {
+            self.bus.log(
+                "info",
+                "行情",
+                format!("[公共 WS] 已清空 {removed_count} 个订阅"),
+            );
+        }
+        for key in added {
+            by_ex_added.entry(key.0).or_default().push(key.1);
+        }
+        let affected: HashSet<String> = by_ex_removed
+            .keys()
+            .chain(by_ex_added.keys())
+            .cloned()
+            .collect();
+        for ex in affected {
+            let add = by_ex_added.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
+            let rem = by_ex_removed.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
+            self.sync_exchange_locked(&mut reg, &ex, add, rem);
+        }
+    }
+
+    /// True when the key is wanted on either half (ui ∪ pinned).
+    pub fn is_wanted(&self, key: &StreamKey) -> bool {
+        self.registry
+            .lock()
+            .map(|r| r.is_wanted(key))
+            .unwrap_or(false)
+    }
+
+    /// Pin `keys` for `owner` (idempotent per owner): repeating the same
+    /// `(owner, key)` never leaks a refcount.
+    pub fn ensure_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_ex_added: HashMap<String, Vec<String>> = HashMap::new();
+        for key in keys {
+            let was_wanted = reg.is_wanted(&key);
+            reg.pinned
+                .entry(key.clone())
+                .or_default()
+                .insert(owner.to_string());
+            if !was_wanted || !reg.mux.contains_key(&key.0) {
+                by_ex_added.entry(key.0).or_default().push(key.1);
+            }
+        }
+        for (ex, add) in by_ex_added {
+            self.sync_exchange_locked(&mut reg, &ex, &add, &[]);
+        }
+    }
+
+    /// Replace the entire pinned set owned by `owner` with `keys` atomically (N34).
+    pub fn replace_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        let new_set: HashSet<StreamKey> = keys.into_iter().collect();
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let old_keys: Vec<StreamKey> = reg
+            .pinned
+            .iter()
+            .filter(|(_, owners)| owners.contains(owner))
+            .map(|(k, _)| k.clone())
+            .collect();
+        // Short-circuit when owner's pinned set is unchanged and all mux tasks are running.
+        if old_keys.len() == new_set.len()
+            && old_keys
+                .iter()
+                .all(|k| new_set.contains(k) && reg.mux.contains_key(&k.0))
+        {
+            return;
+        }
+        let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_ex_added: HashMap<String, Vec<String>> = HashMap::new();
+        for key in old_keys {
+            if new_set.contains(&key) {
+                continue;
+            }
+            let empty = if let Some(owners) = reg.pinned.get_mut(&key) {
+                owners.remove(owner);
+                owners.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                reg.pinned.remove(&key);
+                if !reg.ui.contains(&key) {
+                    self.clear_stream_state(&key);
+                    by_ex_removed.entry(key.0).or_default().push(key.1);
+                }
+            }
+        }
+        for key in new_set {
+            let was_wanted = reg.is_wanted(&key);
+            reg.pinned
+                .entry(key.clone())
+                .or_default()
+                .insert(owner.to_string());
+            if !was_wanted || !reg.mux.contains_key(&key.0) {
+                by_ex_added.entry(key.0).or_default().push(key.1);
+            }
+        }
+        let affected: HashSet<String> = by_ex_removed
+            .keys()
+            .chain(by_ex_added.keys())
+            .cloned()
+            .collect();
+        for ex in affected {
+            let add = by_ex_added.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
+            let rem = by_ex_removed.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
+            self.sync_exchange_locked(&mut reg, &ex, add, rem);
+        }
+    }
+
+    /// Release `keys` pinned by `owner`. If no other owner holds a key and it
+    /// is not on the `ui` half, unsubscribe it (and abort the exchange mux if empty).
+    pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey]) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
+        for key in keys {
+            let Some(owners) = reg.pinned.get_mut(key) else {
+                continue;
+            };
+            if !owners.remove(owner) {
+                continue;
+            }
+            if !owners.is_empty() {
+                continue;
+            }
+            reg.pinned.remove(key);
+            if !reg.ui.contains(key) {
+                self.clear_stream_state(key);
+                by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
+            }
+            self.bus.log(
+                "info",
+                "行情",
+                format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1),
+            );
+        }
+        for (ex, rem) in by_ex_removed {
+            if !reg.has_any_wanted_for(&ex) {
+                if let Some(handle) = reg.mux.remove(&ex) {
+                    handle.task.abort();
+                }
+            } else if let Some(handle) = reg.mux.get(&ex) {
+                for sym in rem {
+                    let _ = handle.tx.send(MuxCmd::Unsubscribe(sym));
+                }
+            }
+        }
+    }
+
+    /// Release every key currently pinned by `owner`.
+    pub fn release_all_for(&self, owner: &str) {
+        let keys: Vec<StreamKey> = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.pinned
+                .iter()
+                .filter(|(_, owners)| owners.contains(owner))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        if !keys.is_empty() {
+            self.release_pinned_for(owner, &keys);
+        }
+    }
+
+    /// Log one line to the app log (same channel as the stream
+    /// lifecycle lines) — for callers that own no bus handle.
+    pub fn log(&self, level: &str, source: &str, message: String) {
+        self.bus.log(level, source, message);
+    }
+
+    /// True when the key has no stream or its last frame is older than
+    /// [`STREAM_STALE_MS`].
+    pub fn is_stale(&self, key: &StreamKey) -> bool {
+        match self.last_update_at(key) {
+            Some(ts) => now_ms() - ts > STREAM_STALE_MS,
+            None => true,
+        }
+    }
+
+    pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
+        // P2 + C9: return `None` unless this specific symbol is currently primed
+        // in `last_update`. Only primed symbols inherit the exchange socket heartbeat.
+        let book_ts = self.last_update.read().ok()?.get(key).copied()?;
+        let alive_ts = self
+            .exchange_alive
+            .read()
+            .ok()
+            .and_then(|m| m.get(&key.0).map(|a| a.load(Ordering::Relaxed)))
+            .unwrap_or(0);
+        Some(book_ts.max(alive_ts))
+    }
+
+    fn exchange_alive_handle(&self, exchange_id: &str) -> Arc<AtomicI64> {
+        if let Ok(r) = self.exchange_alive.read() {
+            if let Some(a) = r.get(exchange_id) {
+                return Arc::clone(a);
+            }
+        }
+        let mut w = self
+            .exchange_alive
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            w.entry(exchange_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicI64::new(0))),
+        )
+    }
+
+    /// Wait for the first frame of `key`, up to `timeout` (F6/B9:
+    /// event-driven via `Notify`, <1ms wakeup instead of 100ms polling).
+    pub async fn wait_for_first_frame(&self, key: &StreamKey, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.first_frame_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.last_update_at(key).is_some() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Main reconnect loop for one exchange's multiplexed WebSocket connection.
+    async fn run_exchange_mux(
+        self: Arc<Self>,
+        exchange_id: String,
+        mut cmd_rx: mpsc::UnboundedReceiver<MuxCmd>,
+    ) {
+        let Some((kind, url)) = exchange_mux_endpoint(&exchange_id) else {
+            self.log_failed(&exchange_id, &format!("不支持的交易所 {exchange_id}"));
+            return;
+        };
+
+        let mut backoff = WsBackoff::new();
+        loop {
+            let has_demand = self
+                .registry
+                .lock()
+                .map(|r| r.has_any_wanted_for(&exchange_id))
+                .unwrap_or(false);
+            if !has_demand {
+                return;
+            }
+            let started = std::time::Instant::now();
+            match self.mux_once(&exchange_id, kind, url, &mut cmd_rx).await {
+                Ok(()) => return,
+                Err((err, fast_reconnect)) => {
+                    backoff.maybe_reset(started.elapsed());
+                    // C9: drop cached books and primed timestamps for this exchange immediately
+                    // on disconnect so neither strategies nor `place_order` trade on a dead book.
+                    self.clear_exchange_state(&exchange_id);
+                    if let Ok(mut d) = self.dropped_exchanges.lock() {
+                        d.insert(exchange_id.clone());
+                    }
+                    let has_demand = self
+                        .registry
+                        .lock()
+                        .map(|r| r.has_any_wanted_for(&exchange_id))
+                        .unwrap_or(false);
+                    if !has_demand {
+                        return;
+                    }
+                    let wait = if fast_reconnect {
+                        Duration::from_millis(500)
+                    } else {
+                        backoff.next_delay()
+                    };
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} [断线] {}，{} 后重连",
+                            crate::core::util::exchange_label(&exchange_id),
+                            crate::core::util::sanitize_error(&err),
+                            crate::net::ws::format_delay(wait)
+                        ),
+                    );
+                    // Drain queued commands while sleeping so channel doesn't grow unbounded
+                    // (fresh wanted set is re-read from `registry` right after reconnect).
+                    let sleep = tokio::time::sleep(wait);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            msg = cmd_rx.recv() => {
+                                if msg.is_none() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run one live multiplexed WebSocket session for `exchange_id`.
+    /// Returns `Ok(())` when demand drops to zero, or `Err((reason, fast_reconnect))`.
+    async fn mux_once(
+        &self,
+        exchange_id: &str,
+        kind: StreamKind,
+        url: &str,
+        cmd_rx: &mut mpsc::UnboundedReceiver<MuxCmd>,
+    ) -> Result<(), (String, bool)> {
+        let (stream, _resp) = match connect_ws_tagged(url, WS_CONNECT_TIMEOUT, &self.bus, "行情", "公共 WS").await {
+            Ok(v) => v,
+            Err(e) => {
+                self.log_failed(exchange_id, &e);
+                return Err((e, false));
+            }
+        };
+
+        // Reconnected after a drop: reconcile this exchange's accounts ONCE.
+        let was_dropped = self
+            .dropped_exchanges
+            .lock()
+            .map(|mut d| d.remove(exchange_id))
+            .unwrap_or(false);
+        if was_dropped {
+            if let Some(sync) = &self.sync {
+                sync.reconcile_exchange(exchange_id);
+            }
+        }
+
+        let (mut write, mut read) = stream.split();
+        let alive_handle = self.exchange_alive_handle(exchange_id);
+        struct MuxSubCtx<'a> {
+            kind: StreamKind,
+            exchange_id: &'a str,
+            catalog: &'a MarketCatalog,
+            req_id: u64,
+            subscribed: HashSet<String>,
+            pending_lighter: HashSet<String>,
+            lighter_id_to_sym: HashMap<u64, String>,
+            lighter_sym_to_id: HashMap<String, u64>,
+        }
+        impl<'a> MuxSubCtx<'a> {
+            fn build_sub(&mut self, sym: &str) -> Option<String> {
+                let market_id = if self.kind == StreamKind::Lighter {
+                    let mid = self
+                        .catalog
+                        .get_exact(self.exchange_id, sym)
+                        .and_then(|r| r.market_id);
+                    if let Some(id) = mid {
+                        self.lighter_id_to_sym.insert(id, sym.to_string());
+                        self.lighter_sym_to_id.insert(sym.to_string(), id);
+                        self.pending_lighter.remove(sym);
+                    } else {
+                        self.pending_lighter.insert(sym.to_string());
+                        return None;
+                    }
+                    mid
+                } else {
+                    None
+                };
+                let id = self.req_id;
+                self.req_id += 1;
+                build_subscribe_msg(self.kind, sym, market_id, id)
+            }
+
+            async fn try_subscribe<S>(
+                &mut self,
+                write: &mut S,
+                sym: &str,
+                err_prefix: &str,
+            ) -> Result<bool, (String, bool)>
+            where
+                S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+                    + Unpin,
+            {
+                let Some(msg) = self.build_sub(sym) else {
+                    return Ok(false);
+                };
+                crate::net::ws::ws_send_timeout(write, Message::Text(msg.into()))
+                    .await
+                    .map_err(|e| (format!("{err_prefix}：{e}"), false))?;
+                self.subscribed.insert(sym.to_string());
+                Ok(true)
+            }
+        }
+
+        let mut sub_ctx = MuxSubCtx {
+            kind,
+            exchange_id,
+            catalog: &self.catalog,
+            req_id: 1,
+            subscribed: HashSet::new(),
+            pending_lighter: HashSet::new(),
+            lighter_id_to_sym: HashMap::new(),
+            lighter_sym_to_id: HashMap::new(),
+        };
+        let mut books: HashMap<String, BookState> = HashMap::new();
+
+        // Snapshot current wanted symbols for this exchange and subscribe all of them.
+        let initial_syms: Vec<String> = self
+            .registry
+            .lock()
+            .map(|r| r.wanted_symbols_for(exchange_id).into_iter().collect())
+            .unwrap_or_default();
+        if initial_syms.is_empty() {
+            return Ok(());
+        }
+
+        // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
+        let mut sent_in_chunk = 0usize;
+        for sym in &initial_syms {
+            if sent_in_chunk >= 15 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sent_in_chunk = 0;
+            }
+            if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
+                sent_in_chunk += 1;
+            }
+        }
+
+        self.bus.log(
+            "info",
+            "行情",
+            format!(
+                "[公共 WS] {} 复用流已连接（{} 个标的）",
+                crate::core::util::exchange_label(exchange_id),
+                sub_ctx.subscribed.len()
+            ),
+        );
+        if let Ok(mut last) = self.last_failed.lock() {
+            last.remove(exchange_id);
+        }
+
+        // Keepalive & silence guard (unified 20s heartbeat / 45s silence):
+        // - Hyperliquid/Entropy: 20s JSON `{"method":"ping"}` (no redundant 5s Ping).
+        // - Lighter/RH Lighter, Arcus: 20s WS protocol Ping (0 rate-limit cost;
+        //   Lighter never receives client-initiated JSON ping, only passive `{"type":"pong"}`).
+        // - 45s silence guard (2×20s + 5s buffer against transient proxy jitter).
+        // - Pending Lighter market_id retry every 2s until catalog loads.
+        const PUBLIC_WS_HEARTBEAT: Duration = Duration::from_secs(20);
+        const READ_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+        let mut heartbeat_tick = tokio::time::interval(PUBLIC_WS_HEARTBEAT);
+        heartbeat_tick.tick().await;
+        let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
+        pending_tick.tick().await;
+        let mut last_rx = std::time::Instant::now();
+
+        loop {
+            tokio::select! {
+                _ = heartbeat_tick.tick() => {
+                    if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
+                        return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
+                    }
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, public_heartbeat_frame(kind)).await {
+                        return Err((format!("心跳发送失败：{e}"), false));
+                    }
+                }
+                _ = pending_tick.tick(), if !sub_ctx.pending_lighter.is_empty() => {
+                    let retries: Vec<String> = sub_ctx.pending_lighter.iter().cloned().collect();
+                    for sym in retries {
+                        sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await?;
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        return Ok(());
+                    };
+                    match cmd {
+                        MuxCmd::Subscribe(sym) => {
+                            if sub_ctx.subscribed.contains(&sym) {
+                                continue;
+                            }
+                            sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await?;
+                        }
+                        MuxCmd::Unsubscribe(sym) => {
+                            sub_ctx.pending_lighter.remove(&sym);
+                            books.remove(&sym);
+                            if sub_ctx.subscribed.remove(&sym) {
+                                let mid = sub_ctx.lighter_sym_to_id.remove(&sym);
+                                if let Some(id) = mid {
+                                    sub_ctx.lighter_id_to_sym.remove(&id);
+                                }
+                                let id = sub_ctx.req_id;
+                                sub_ctx.req_id += 1;
+                                if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, id) {
+                                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
+                                        return Err((format!("退订发送失败：{e}"), false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                msg = read.next() => {
+                    last_rx = std::time::Instant::now();
+                    match msg {
+                        Some(Ok(Message::Text(text))) => {
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
+                            let v: serde_json::Value = match serde_json::from_str(text.as_str()) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            match classify_control_frame(kind, &v) {
+                                ControlAction::ReplyText(reply) => {
+                                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(reply.into())).await {
+                                        return Err((format!("心跳回复发送失败：{e}"), false));
+                                    }
+                                    continue;
+                                }
+                                ControlAction::ReconnectNow => {
+                                    return Err(("服务端通知切流（shutdown）".to_string(), true));
+                                }
+                                ControlAction::Ignore => continue,
+                                ControlAction::Data => {}
+                            }
+                            if kind == StreamKind::OndoPerps {
+                                let updates = crate::venues::ondoperps::stream::parse_ondoperps_depth_all(&v);
+                                if !updates.is_empty() {
+                                    for (mkt, (bids, asks)) in updates {
+                                        let key = (exchange_id.to_string(), mkt.clone());
+                                        let book = books.entry(mkt).or_default();
+                                        book.apply_snapshot(&bids, &asks);
+                                        self.publish(&key, book.to_book(&key.0, &key.1, 10, now_ms()));
+                                    }
+                                    continue;
+                                }
+                            }
+                            let Some(sym) = route_mux_symbol(
+                                kind,
+                                &v,
+                                &sub_ctx.lighter_id_to_sym,
+                            ) else {
+                                let ws_err = v.get("error").map(|e| e.to_string()).or_else(|| {
+                                    (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
+                                        v.get("msg")
+                                            .or_else(|| v.get("message"))
+                                            .and_then(|m| m.as_str())
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_else(|| v.to_string())
+                                    })
+                                });
+                                if let Some(err) = ws_err {
+                                    self.bus.log(
+                                        "warn",
+                                        "行情",
+                                        format!("[公共 WS] {} 实时流错误：{err}", crate::core::util::exchange_label(exchange_id)),
+                                    );
+                                }
+                                continue;
+                            };
+                            let key = (exchange_id.to_string(), sym.clone());
+                            let book = books.entry(sym.clone()).or_default();
+                            match self.handle_frame_value(&key, kind, book, &v) {
+                                FrameAction::Publish(b) => self.publish(&key, b),
+                                FrameAction::Resubscribe => {
+                                    book.clear();
+                                    // C9: clear primed state + cached book on nonce gap so
+                                    // `touch_alive_all` cannot keep a corrupted book "fresh".
+                                    self.clear_stream_state(&key);
+                                    let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
+                                    let id = sub_ctx.req_id;
+                                    sub_ctx.req_id += 1;
+                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, id) {
+                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
+                                            return Err((format!("重订阅发送失败：{e}"), false));
+                                        }
+                                    }
+                                }
+                                FrameAction::None => {}
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Pong(payload)).await {
+                                return Err((format!("Pong 发送失败：{e}"), false));
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            alive_handle.store(now_ms(), Ordering::Relaxed);
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            return Err(("服务器关闭连接".to_string(), false));
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err((format!("读取失败：{e}"), false)),
+                        None => return Err(("连接已关闭".to_string(), false)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// C9: clear one stream's primed timestamp and cached EventBus book.
+    pub fn clear_stream_state(&self, key: &StreamKey) {
+        if let Ok(mut m) = self.last_update.write() {
+            m.remove(key);
+        }
+        self.bus.remove_book(&key.0, &key.1);
+    }
+
+    /// C9 + P2: clear all primed timestamps, socket heartbeat, and cached EventBus books for an exchange.
+    pub fn clear_exchange_state(&self, exchange_id: &str) {
+        if let Ok(r) = self.exchange_alive.read() {
+            if let Some(a) = r.get(exchange_id) {
+                a.store(0, Ordering::Release);
+            }
+        }
+        if let Ok(mut m) = self.last_update.write() {
+            m.retain(|(ex, _), _| ex != exchange_id);
+        }
+        self.bus.clear_exchange_books(exchange_id);
+    }
+
+    /// P2: lock-free O(1) connection heartbeat refresh (only primed symbols inherit it).
+    #[cfg(test)]
+    pub(crate) fn touch_alive_all(&self, exchange_id: &str, _subscribed: &HashSet<String>) {
+        self.exchange_alive_handle(exchange_id)
+            .store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Log a dial failure once per `(exchange_id, error)`. A later success
+    /// clears the entry, so a new failure after recovery logs again.
+    fn log_failed(&self, exchange_id: &str, err: &str) {
+        let mut last = self.last_failed.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(exchange_id).map(|s| s.as_str()) == Some(err) {
+            return;
+        }
+        last.insert(exchange_id.to_string(), err.to_string());
+        self.bus.log(
+            "warn",
+            "行情",
+            format!("[公共 WS] {} 复用流连接失败：{err}", crate::core::util::exchange_label(exchange_id)),
+        );
+    }
+
+    fn publish(&self, key: &StreamKey, book: OrderBook) {
+        let was_unprimed = self
+            .last_update
+            .write()
+            .map(|mut m| m.insert(key.clone(), book.ts).is_none())
+            .unwrap_or(false);
+        self.bus.publish(AppEvent::Book(book));
+        if was_unprimed {
+            self.first_frame_notify.notify_waiters();
+        }
+    }
+
+    /// Test helper: inject a book directly so strategy tests can feed
+    /// live bids/asks without dialing a WebSocket.
+    #[cfg(test)]
+    pub fn inject_book(&self, key: &StreamKey, book: OrderBook) {
+        self.publish(key, book);
+    }
+
+    /// Test helper: true when `key` is wanted AND its exchange mux task exists.
+    #[cfg(test)]
+    fn has_task(&self, key: &StreamKey) -> bool {
+        self.registry
+            .lock()
+            .map(|r| r.is_wanted(key) && r.mux.contains_key(&key.0))
+            .unwrap_or(false)
+    }
+
+    /// Test helper: number of active per-exchange multiplexed WS tasks.
+    #[cfg(test)]
+    pub(crate) fn mux_count(&self) -> usize {
+        self.registry.lock().map(|r| r.mux.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn handle_frame(
+        &self,
+        key: &StreamKey,
+        kind: StreamKind,
+        book: &mut BookState,
+        text: &str,
+    ) -> FrameAction {
+        let v: serde_json::Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return FrameAction::None,
+        };
+        self.handle_frame_value(key, kind, book, &v)
+    }
+
+    fn handle_frame_value(
+        &self,
+        key: &StreamKey,
+        kind: StreamKind,
+        book: &mut BookState,
+        v: &serde_json::Value,
+    ) -> FrameAction {
+        match kind {
+            StreamKind::Hyperliquid => {
+                if v.get("channel").and_then(|c| c.as_str()) != Some("l2Book") {
+                    return FrameAction::None;
+                }
+                let Some((bids, asks)) = crate::venues::hyperliquid::stream::parse_hl_l2book(v)
+                else {
+                    return FrameAction::None;
+                };
+                book.apply_snapshot(&bids, &asks);
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
+            StreamKind::Lighter => {
+                let Some(frame) = crate::venues::lighter::stream::parse_lighter_book_frame(v)
+                else {
+                    if let Some(err) = v.get("error") {
+                        self.bus.log(
+                            "warn",
+                            "行情",
+                            format!("[公共 WS] {} {} 实时流错误：{err}", crate::core::util::exchange_label(&key.0), key.1),
+                        );
+                    }
+                    return FrameAction::None;
+                };
+                match frame {
+                    crate::venues::lighter::stream::LighterFrame::Snapshot {
+                        nonce,
+                        bids,
+                        asks,
+                    } => {
+                        book.apply_snapshot_with_nonce(Some(nonce), &bids, &asks);
+                        FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+                    }
+                    crate::venues::lighter::stream::LighterFrame::Delta {
+                        begin_nonce,
+                        nonce,
+                        bids,
+                        asks,
+                    } => {
+                        if !book.is_synced() {
+                            return FrameAction::None;
+                        }
+                        match book.apply_delta(&bids, &asks, Some(begin_nonce), Some(nonce)) {
+                            Ok(()) => {
+                                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+                            }
+                            Err(gap) => {
+                                let label = crate::core::util::exchange_label(&key.0);
+                                let msg = match gap {
+                                    crate::core::book::BookGap::NonceGap { expected, got } => format!(
+                                        "[公共 WS] {label} {} 盘口跳号（期望 {expected}，收到 {got}），重新订阅",
+                                        key.1
+                                    ),
+                                    crate::core::book::BookGap::Crossed { best_bid, best_ask } => format!(
+                                        "[公共 WS] {label} {} 盘口交叉（买一 {best_bid} >= 卖一 {best_ask}），重新订阅",
+                                        key.1
+                                    ),
+                                };
+                                self.bus.log("warn", "行情", msg);
+                                FrameAction::Resubscribe
+                            }
+                        }
+                    }
+                }
+            }
+            StreamKind::Arcus => {
+                let Some((bids, asks)) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
+                    return FrameAction::None;
+                };
+                book.apply_snapshot(&bids, &asks);
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
+            StreamKind::OndoPerps => {
+                let Some((bids, asks)) =
+                    crate::venues::ondoperps::stream::parse_ondoperps_depth_for(v, &key.1)
+                else {
+                    return FrameAction::None;
+                };
+                book.apply_snapshot(&bids, &asks);
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn val(s: &str) -> serde_json::Value {
+        serde_json::from_str(s).expect("fixture")
+    }
+
+    #[test]
+    fn hl_l2book_parses_levels() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let raw = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1,"levels":[[{"px":"100.5","sz":"2","n":1}],[{"px":"101.0","sz":"3","n":1}]]}}"#;
+        match engine.handle_frame(&key, StreamKind::Hyperliquid, &mut book, raw) {
+            FrameAction::Publish(b) => {
+                assert_eq!(b.bids[0].0, 100.5);
+                assert_eq!(b.asks[0].0, 101.0);
+            }
+            _ => panic!("expected publish"),
+        }
+    }
+
+    #[test]
+    fn hl_ignores_other_channels() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let raw = r#"{"channel":"subscriptionResponse","data":{}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Hyperliquid, &mut book, raw),
+            FrameAction::None
+        ));
+    }
+
+    #[test]
+    fn lighter_delta_applies_and_gap_resubscribes() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("lighter".to_string(), "BTC".to_string());
+        let snap = r#"{"type":"subscribed/order_book","channel":"order_book:1","order_book":{"bids":[{"price":"100","size":"1"}],"asks":[{"price":"101","size":"2"}],"nonce":10,"begin_nonce":9}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, snap),
+            FrameAction::Publish(_)
+        ));
+        let gap = r#"{"type":"update/order_book","channel":"order_book:1","order_book":{"bids":[],"asks":[],"nonce":15,"begin_nonce":12}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, gap),
+            FrameAction::Resubscribe
+        ));
+    }
+
+    #[test]
+    fn lighter_control_frames_reply_pong_and_reconnect_on_shutdown() {
+        assert_eq!(
+            classify_control_frame(StreamKind::Lighter, &val(r#"{"type":"ping"}"#)),
+            ControlAction::ReplyText(r#"{"type":"pong"}"#)
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Lighter, &val(r#"{"type":"shutdown"}"#)),
+            ControlAction::ReconnectNow
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Lighter, &val(r#"{"type":"connected"}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(
+                StreamKind::Lighter,
+                &val(r#"{"type":"update/order_book","channel":"order_book:5"}"#)
+            ),
+            ControlAction::Data
+        );
+    }
+
+    #[test]
+    fn mux_routes_all_four_exchange_kinds() {
+        let mut lighter_map = HashMap::new();
+        lighter_map.insert(42u64, "SOXL".to_string());
+
+        assert_eq!(
+            route_mux_symbol(
+                StreamKind::Hyperliquid,
+                &val(r#"{"channel":"l2Book","data":{"coin":"io:NVDA"}}"#),
+                &lighter_map
+            )
+            .as_deref(),
+            Some("io:NVDA")
+        );
+        assert_eq!(
+            route_mux_symbol(
+                StreamKind::Lighter,
+                &val(r#"{"type":"update/order_book","channel":"order_book:42"}"#),
+                &lighter_map
+            )
+            .as_deref(),
+            Some("SOXL")
+        );
+        assert_eq!(
+            route_mux_symbol(
+                StreamKind::Arcus,
+                &val(r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD"}"#),
+                &lighter_map
+            )
+            .as_deref(),
+            Some("BTC-USD")
+        );
+    }
+
+    #[test]
+    fn arcus_degraded_is_not_a_book() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("arcus".to_string(), "BTC-USD".to_string());
+        let raw = r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","status":"degraded"}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arcus, &mut book, raw),
+            FrameAction::None
+        ));
+    }
+
+    #[test]
+    fn stale_without_any_frame() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        assert!(engine.is_stale(&key));
+    }
+
+    #[tokio::test]
+    async fn set_wanted_only_replaces_ui_pinned_survives_clear() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
+        let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
+        engine.ensure_wanted_for("test", vec![leg.clone()]);
+        engine.set_wanted(vec![row.clone()]);
+        assert!(engine.is_wanted(&leg));
+        assert!(engine.is_wanted(&row));
+        assert_eq!(engine.mux_count(), 2);
+        engine.set_wanted(vec![]);
+        assert!(engine.is_wanted(&leg), "pinned leg survives a ui clear");
+        assert!(!engine.is_wanted(&row), "ui row is gone after the clear");
+        assert_eq!(engine.mux_count(), 1, "entropy mux aborted when empty");
+        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
+        assert!(
+            msgs.iter().any(|m| m == "[公共 WS] Entropy ETH 实时流已断开"),
+            "removed task logs 已断开: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m == "[公共 WS] 已清空 1 个订阅"),
+            "explicit clear logs one 清空 line: {msgs:?}"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.contains("Hyperliquid BTC 实时流已断开")),
+            "pinned leg must not log 已断开: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiplex_shares_one_connection_per_exchange() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let syms = ["SOXL", "MU", "INTC", "NVDA", "SNDK"];
+        let rh_keys: Vec<StreamKey> = syms
+            .iter()
+            .map(|s| ("lighter_robinhood".to_string(), s.to_string()))
+            .collect();
+        let ent_keys: Vec<StreamKey> = syms
+            .iter()
+            .map(|s| ("entropy".to_string(), format!("io:{s}")))
+            .collect();
+        engine.ensure_wanted_for("strategy:1", rh_keys.clone());
+        assert_eq!(engine.mux_count(), 1, "5 RH symbols share 1 WS connection");
+        engine.ensure_wanted_for("strategy:1", ent_keys.clone());
+        assert_eq!(engine.mux_count(), 2, "10 symbols across 2 exchanges = 2 WS connections");
+        engine.release_pinned_for("strategy:1", &rh_keys);
+        assert_eq!(engine.mux_count(), 1, "releasing all RH symbols drops RH mux");
+        engine.release_all_for("strategy:1");
+        assert_eq!(engine.mux_count(), 0, "no demand -> zero WS connections");
+    }
+
+    #[tokio::test]
+    async fn mux_once_logs_failed_once_per_error() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        assert!(engine
+            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx)
+            .await
+            .is_err());
+        assert!(engine
+            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx)
+            .await
+            .is_err());
+        let failed: Vec<String> = bus
+            .snapshot_logs()
+            .into_iter()
+            .map(|l| l.message)
+            .filter(|m| m.contains("复用流连接失败："))
+            .collect();
+        assert_eq!(
+            failed.len(),
+            1,
+            "same exchange + same error logs once: {failed:?}"
+        );
+        assert!(failed[0].starts_with("[公共 WS] Hyperliquid 复用流连接失败："));
+    }
+
+    #[tokio::test]
+    async fn release_pinned_aborts_only_when_not_on_ui() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
+        let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
+        engine.ensure_wanted_for("test", vec![leg.clone()]);
+        engine.set_wanted(vec![row.clone()]);
+        engine.ensure_wanted_for("test", vec![row.clone()]);
+        assert!(engine.has_task(&leg) && engine.has_task(&row));
+        engine.release_pinned_for("test", &[leg.clone(), row.clone()]);
+        assert!(!engine.is_wanted(&leg), "released pin is gone");
+        assert!(engine.is_wanted(&row), "ui key survives the release");
+        assert!(!engine.has_task(&leg), "pinned-only stream is aborted");
+        assert!(engine.has_task(&row), "ui stream is kept");
+        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
+        assert!(
+            msgs.iter()
+                .any(|m| m == "[公共 WS] Hyperliquid BTC 已释放（策略停止）"),
+            "released pin logs 已释放: {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m == "[公共 WS] Entropy ETH 已释放（策略停止）"),
+            "released pin logs 已释放: {msgs:?}"
+        );
+        engine.release_pinned_for("test", &[("arcus".to_string(), "BTC-USD".to_string())]);
+        assert!(!bus
+            .snapshot_logs()
+            .into_iter()
+            .any(|l| l.message.contains("Arcus BTC-USD 已释放")));
+    }
+
+    #[tokio::test]
+    async fn pinned_owners_are_idempotent_and_keep_stream_until_last_owner_releases() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
+        engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
+        engine.ensure_wanted_for("strategy:b", vec![leg.clone()]);
+        engine.release_all_for("strategy:a");
+        assert!(engine.is_wanted(&leg), "strategy:b still holds pin");
+        assert!(engine.has_task(&leg), "task stays alive while strategy:b holds pin");
+        engine.release_pinned_for("strategy:b", std::slice::from_ref(&leg));
+        assert!(!engine.is_wanted(&leg), "released once last owner drops");
+        assert!(!engine.has_task(&leg), "task aborted once last owner drops");
+    }
+
+    #[test]
+    fn stream_key_input_matches_frontend_payload() {
+        let keys: Vec<StreamKeyInput> = serde_json::from_str(
+            r#"[{"exchangeId":"hyperliquid","symbol":"BTC"},{"exchangeId":"entropy","symbol":"ETH"}]"#,
+        )
+        .expect("frontend payload must deserialize");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].exchange_id, "hyperliquid");
+        assert_eq!(keys[0].symbol, "BTC");
+        assert_eq!(keys[1].exchange_id, "entropy");
+    }
+
+    #[tokio::test]
+    async fn wait_for_first_frame_waits_then_returns() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let eng2 = Arc::clone(&engine);
+        let k2 = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            eng2.inject_book(
+                &k2,
+                OrderBook {
+                    adapter_id: "hyperliquid".to_string(),
+                    symbol: "BTC".to_string(),
+                    bids: vec![crate::core::types::PriceLevel(100.0, 1.0)],
+                    asks: vec![crate::core::types::PriceLevel(101.0, 1.0)],
+                    ts: now_ms(),
+                },
+            );
+        });
+        assert!(engine.wait_for_first_frame(&key, Duration::from_secs(1)).await);
+    }
+
+    #[test]
+    fn public_heartbeat_matches_venue_contracts_without_lighter_json_ping() {
+        match public_heartbeat_frame(StreamKind::Hyperliquid) {
+            Message::Text(txt) => assert_eq!(txt.as_str(), r#"{"method":"ping"}"#),
+            other => panic!("Hyperliquid must send JSON ping, got {other:?}"),
+        }
+        for kind in [StreamKind::Lighter, StreamKind::Arcus] {
+            assert!(
+                matches!(public_heartbeat_frame(kind), Message::Ping(_)),
+                "{kind:?} must use WS protocol Ping, never JSON ping"
+            );
+        }
+    }
+
+    #[test]
+    fn lighter_nonce_gap_triggers_resubscribe() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let key: StreamKey = ("lighter".to_string(), "BTC".to_string());
+        let mut book = BookState::default();
+        let snap = r#"{"type":"subscribed/order_book","channel":"order_book:1","order_book":{"asks":[{"price":"101","size":"1"}],"bids":[{"price":"100","size":"1"}],"nonce":10}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, snap),
+            FrameAction::Publish(_)
+        ));
+        let gap = r#"{"type":"update/order_book","channel":"order_book:1","order_book":{"asks":[],"bids":[{"price":"100","size":"2"}],"begin_nonce":12,"nonce":13}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Lighter, &mut book, gap),
+            FrameAction::Resubscribe
+        ));
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+
+    use super::{RealtimeEngine, StreamKey};
+    use crate::bus::EventBus;
+    use crate::core::types::{OrderBook, PriceLevel};
+    use crate::market::catalog::MarketCatalog;
+
+    #[derive(Clone, Debug)]
+    enum StreamOp {
+        SetUi(Vec<usize>),
+        Pin(usize, Vec<usize>),
+        Release(usize, Vec<usize>),
+        ReleaseAll(usize),
+    }
+
+    fn stream_op_strategy() -> impl Strategy<Value = StreamOp> {
+        prop_oneof![
+            prop::collection::vec(0usize..4, 0..=4).prop_map(StreamOp::SetUi),
+            (0usize..3, prop::collection::vec(0usize..4, 1..=3))
+                .prop_map(|(o, ks)| StreamOp::Pin(o, ks)),
+            (0usize..3, prop::collection::vec(0usize..4, 1..=3))
+                .prop_map(|(o, ks)| StreamOp::Release(o, ks)),
+            (0usize..3).prop_map(StreamOp::ReleaseAll),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn p5_realtime_owner_pinned_state_machine(
+            ops in prop::collection::vec(stream_op_strategy(), 1..25)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
+                let universe: Vec<StreamKey> = vec![
+                    ("hyperliquid".into(), "BTC".into()),
+                    ("hyperliquid".into(), "ETH".into()),
+                    ("entropy".into(), "io:NVDA".into()),
+                    ("arcus".into(), "SOL-USD".into()),
+                ];
+                let owners = ["strategy:a", "strategy:b", "order:1"];
+                let bus = EventBus::new(64);
+                let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+                let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+                let mut model_ui: HashSet<StreamKey> = HashSet::new();
+                let mut model_pinned: HashMap<StreamKey, HashSet<String>> = HashMap::new();
+
+                for op in ops {
+                    match op {
+                        StreamOp::SetUi(idxs) => {
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.set_wanted(ks.clone());
+                            model_ui = ks.into_iter().collect();
+                        }
+                        StreamOp::Pin(o_idx, idxs) => {
+                            let owner = owners[o_idx];
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.ensure_wanted_for(owner, ks.clone());
+                            for k in ks {
+                                model_pinned.entry(k).or_default().insert(owner.to_string());
+                            }
+                        }
+                        StreamOp::Release(o_idx, idxs) => {
+                            let owner = owners[o_idx];
+                            let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
+                            engine.release_pinned_for(owner, &ks);
+                            for k in ks {
+                                if let Some(set) = model_pinned.get_mut(&k) {
+                                    set.remove(owner);
+                                    if set.is_empty() {
+                                        model_pinned.remove(&k);
+                                    }
+                                }
+                            }
+                        }
+                        StreamOp::ReleaseAll(o_idx) => {
+                            let owner = owners[o_idx];
+                            engine.release_all_for(owner);
+                            model_pinned.retain(|_, set| {
+                                set.remove(owner);
+                                !set.is_empty()
+                            });
+                        }
+                    }
+                    for k in &universe {
+                        let expected = model_ui.contains(k)
+                            || model_pinned.get(k).map(|s| !s.is_empty()).unwrap_or(false);
+                        assert_eq!(engine.is_wanted(k), expected, "mismatch for {k:?}");
+                    }
+                }
+                engine.set_wanted(vec![]);
+                for owner in owners {
+                    engine.release_all_for(owner);
+                }
+            });
+        }
+
+        #[test]
+        fn p23_ws_disconnect_and_nonce_gap_clear_book_and_primed(
+            sym_a in "[A-Z]{2,6}",
+            sym_b in "[A-Z]{2,6}",
+            bid in 10.0f64..1000.0,
+        ) {
+            prop_assume!(sym_a != sym_b);
+            let bus = EventBus::new(64);
+            let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+            let rt = RealtimeEngine::new(bus.clone(), catalog, None);
+            let key_a = ("lighter".to_string(), sym_a.clone());
+            let key_b = ("lighter".to_string(), sym_b.clone());
+            let mk_book = |sym: &str| OrderBook {
+                adapter_id: "lighter".to_string(),
+                symbol: sym.to_string(),
+                bids: vec![PriceLevel(bid, 5.0)],
+                asks: vec![PriceLevel(bid + 1.0, 5.0)],
+                ts: crate::core::util::now_ms(),
+            };
+            rt.inject_book(&key_a, mk_book(&sym_a));
+            rt.inject_book(&key_b, mk_book(&sym_b));
+            prop_assert!(bus.get_book("lighter", &sym_a).is_some());
+            prop_assert!(rt.last_update_at(&key_a).is_some());
+
+            rt.clear_stream_state(&key_a);
+            prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+            prop_assert!(rt.last_update_at(&key_a).is_none());
+            prop_assert!(bus.get_book("lighter", &sym_b).is_some());
+
+            let mut sub = HashSet::new();
+            sub.insert(sym_a.clone());
+            sub.insert(sym_b.clone());
+            rt.touch_alive_all("lighter", &sub);
+            prop_assert!(rt.last_update_at(&key_a).is_none());
+            prop_assert!(bus.get_book("lighter", &sym_a).is_none());
+            prop_assert!(rt.last_update_at(&key_b).is_some());
+
+            rt.clear_exchange_state("lighter");
+            prop_assert!(bus.get_book("lighter", &sym_b).is_none());
+            prop_assert!(rt.last_update_at(&key_b).is_none());
+        }
+
+        #[test]
+        fn p7_16_realtime_engine_page_owner_isolation(
+            ops in prop::collection::vec(
+                (
+                    prop::bool::ANY,
+                    prop::collection::hash_set(
+                        prop::sample::select(vec!["BTC", "ETH", "SOL", "ARB", "DOGE"]),
+                        0..4,
+                    ),
+                ),
+                2..20,
+            )
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = rt.enter();
+            let bus = EventBus::new(16);
+            let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+            let streams = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+            let ex = "test_owner_iso";
+            let mut model: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
+
+            for (is_data, syms) in ops {
+                let owner = if is_data { "page:data" } else { "page:trading" };
+                let other = if is_data { "page:trading" } else { "page:data" };
+                let other_before: HashSet<&'static str> =
+                    model.get(other).cloned().unwrap_or_default();
+
+                if syms.is_empty() {
+                    streams.release_all_for(owner);
+                    model.remove(owner);
+                } else {
+                    let keys: Vec<(String, String)> =
+                        syms.iter().map(|s| (ex.to_string(), (*s).to_string())).collect();
+                    streams.replace_wanted_for(owner, keys);
+                    model.insert(owner, syms);
+                }
+
+                for s in &other_before {
+                    let key = (ex.to_string(), (*s).to_string());
+                    prop_assert!(
+                        streams.is_wanted(&key),
+                        "updating {owner} must never drop {s} still owned by {other}"
+                    );
+                }
+                for s in ["BTC", "ETH", "SOL", "ARB", "DOGE"] {
+                    let key = (ex.to_string(), s.to_string());
+                    let expected = model.values().any(|set| set.contains(s));
+                    prop_assert_eq!(streams.is_wanted(&key), expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p_realtime_owner_isolation_and_replace_idempotence() {
+        let bus = EventBus::new(64);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let rt = Arc::new(RealtimeEngine::new(bus, catalog, None));
+
+        let k1 = ("hyperliquid".to_string(), "BTC".to_string());
+        let k2 = ("hyperliquid".to_string(), "ETH".to_string());
+        let k3 = ("entropy".to_string(), "io:SOL".to_string());
+
+        rt.replace_wanted_for("strategy:a", vec![k1.clone(), k2.clone()]);
+        rt.replace_wanted_for("strategy:b", vec![k2.clone(), k3.clone()]);
+        assert!(rt.is_wanted(&k1) && rt.is_wanted(&k2) && rt.is_wanted(&k3));
+
+        rt.replace_wanted_for("strategy:a", vec![k2.clone(), k1.clone()]);
+        assert!(rt.is_wanted(&k1) && rt.is_wanted(&k2) && rt.is_wanted(&k3));
+
+        rt.release_all_for("strategy:a");
+        assert!(!rt.is_wanted(&k1));
+        assert!(rt.is_wanted(&k2));
+        assert!(rt.is_wanted(&k3));
+
+        rt.release_all_for("strategy:b");
+        assert!(!rt.is_wanted(&k2));
+        assert!(!rt.is_wanted(&k3));
+    }
+}

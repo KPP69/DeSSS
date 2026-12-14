@@ -1,67 +1,83 @@
-# DeSSS
+<p align="center">
+  <img src="./docs/assets/logo.svg" alt="DeSSS" width="84" height="84" />
+</p>
 
-便携式桌面量化交易工具 — Tauri v2 (Rust + React + TypeScript + Tailwind + SQLite)
+<h1 align="center">DeSSS</h1>
 
-> 当前阶段：项目骨架 + 核心接口契约。**不接任何真实交易所 API**，只有 MockAdapter。
+<p align="center">便携式桌面策略交易终端</p>
 
-## 工作流（分支）
+## 界面功能
 
-1. 功能在分支上开发（如 `feat/scaffold-v1`），不直接推 `main`
-2. 推分支后到 GitHub Actions 下载 Windows 便携包实机测试：
-   仓库 → Actions → **Build (portable test)** → 最新 run → Artifacts → `DeSSS-windows-portable`
-   也可以在 Actions 页面点 **Run workflow** 手动触发（workflow_dispatch）
-3. 实机验证通过后，再决定是否合并到 `main`；合并后再开新分支做下一阶段
+深色低眩光默认主题（支持暖纸浅色切换），固定 5 个页面，切页自动保留草稿与视图状态：
 
-## 便携式目录
+- **账户**：多所凭证本地 AES-256-GCM 加密（Vault）、单行独立连接/断开与同主钱包去重权益统计。
+- **策略**：策略类型选择页、双腿跨所价差均值回归编辑、24 小时标定分析面板与一键「全部停止」。
+- **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
+- **数据**：本地标的目录手动搜索、六所实时盘口（33ms 合并）与资金费率对比、锁定排序防跳行。
+- **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
 
-所有持久化文件只读写 **可执行文件同级** 的 `./data`：
+## 交易所
 
-```
+6 家永续 DEX 均支持实盘下单、原生止盈止损触发单、账户 WS 实时推送与杠杆调整，核心差异如下（协议与防坑细节见 [`docs/VENUES.md`](./docs/VENUES.md)）：
+
+| 交易所 | ID | 交易写路径 | 费率周期 / 限频 |
+| --- | --- | --- | --- |
+| Hyperliquid | `hyperliquid` | 私有 WS | 1h · 120/分 |
+| Entropy (`io`) | `entropy` | 私有 WS（仅逐仓） | 1h · 120/分 |
+| Lighter | `lighter` | 私有 WS | 8h→1h · 30/分 |
+| RH Lighter | `lighter_robinhood` | 私有 WS | 8h→1h · 30/分 |
+| Arcus | `arcus` | 私有 WS | 1h · 60/分 |
+| Ondo Perps | `ondoperps` | REST 写 | 1h · 60/分 |
+
+## 策略
+
+内置双腿跨所**价差均值回归（`spread`）**引擎（完整算法与参数见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)）：
+
+- **24h 标定与自动选标**：支持手动标的与自动标的池（上限 200），按 24h 中位数中线、扣费 `p90` 净上下轨与 2h vs 24h 防中枢漂移闸门筛选，50/50 综合排序命中锁标直至平清解锁。
+- **深度执行与 50% 对侧轨平仓**：L1 快筛 → 持续确认 → 多档深度乘法扣费 → 实际吃单边际价设 IOC 保护价；开/加仓按 100% 轨道，平仓固定瞄准 50% 对侧轨。
+- **兜底闭环与安全底线**：跨步长尘仓全平、5 步粉尘兜底闭环、60s 滑动下单预算与 429/保证金冷却；手动平仓与异常补平均绝不自动停用策略。
+
+## 技术架构
+
+- **核心技术栈**：Tauri v2（Rust 后端 + React 18 / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）；TLS 统一使用纯 Rust `ring`，无 OpenSSL/外部 DLL 依赖。
+- **安全与一致性**：前端零直连外网（CSP 仅允许 `'self'`、`ipc:` 与 `http://ipc.localhost`）；全部写操作经 `execution/` 单一写路径与 `net::send_write`（绝不重试），超时交 `reconcile/` 统一对账；全景链路见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+- **便携单目录持久化**：所有数据仅读写可执行文件同级 `./data`，不写入 `%APPDATA%` 或 `~/.config`：
+
+```text
 DeSSS/
   desss.exe
   data/
-    desss.db
-    logs/
+    desss.db     # SQLite WAL（7 张业务表）
+    vault.key    # AES-256-GCM 主密钥（迁移需与 vault.enc 同拷）
+    vault.enc    # 加密后的交易所凭证
+    proxy.json   # 自定义本地代理配置（可选）
+    logs/        # app.log（5 MB 滚动）与 crash.log
+    webview/     # WebView2 本地缓存
 ```
 
-不使用 `%APPDATA%` / `~/.config` 等系统全局配置目录。实现：`src-tauri/src/portable.rs` 用 `std::env::current_exe()` 解析。
+`desss.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
 
-## 本地启动验证
-
-前置：Node 20+、Rust stable、（Linux 还需 webkit2gtk-4.1 等 Tauri 系统依赖）
+## 快速开始
 
 ```bash
 npm install
-npm run tauri dev    # 开发运行，自动启动 Mock 行情
-# 或仅前端
-npm run build        # tsc + vite build 验证前端编译
-cargo check --manifest-path src-tauri/Cargo.toml
+python scripts/gen_icon.py    # 首次本地构建生成图标
+npm run tauri dev             # 启动桌面端开发模式
+
+npm run build                 # 前端类型检查与生产构建
+npm test                      # 前端 Vitest + fast-check 测试
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml \
+  --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-打开后默认进「交易」页：应看到 BTCUSDT / ETHUSDT 每 500ms 跳动；切到「账户」页看 Mock 余额每 2s 推送。
+推送非 `main` 分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
 
-## 目录规划
+## 文档索引
 
-```
-src/                        # React + TS
-  components/Sidebar.tsx    # 左侧固定导航
-  pages/                    # 账户 / 策略 / 交易 / 数据 / 风控 / 系统（6 空壳）
-  store/                    # Zustand: useAppStore, useMarketStore
-  lib/                      # Tauri invoke/listen 封装 + 类型
-src-tauri/src/
-  portable.rs               # ./data 解析
-  adapters/                 # ExchangeAdapter trait + types + MockAdapter
-  bus/                      # EventBus (tokio broadcast) + AppEvent
-  data_engine/              # SQLite (rusqlite bundled) 初始化
-  strategy_engine/          # LegBinding / StrategyDefinition / Strategy trait
-  risk/                     # RiskConfig + check_order
-  vault/                    # Vault trait（占位，后续加密存 ./data）
-  commands/                 # Tauri commands + Bus→前端事件转发
-.github/workflows/build.yml # 分支构建 + Windows 便携包 Artifact
-```
-
-## 核心契约
-
-- `ExchangeAdapter`（async trait）：`connect/disconnect`、`subscribe_ticks/unsubscribe_ticks`、`get_balances/get_positions/get_open_orders`、`place_order/cancel_order`
-- 策略腿：`Vec<LegBinding>`，`LegBinding { leg_id, adapter_id, account_id, symbol, ratio, side, enabled }` — 1 条=单腿，N 条=多腿，不写死 A/B
-- `MockAdapter`：随机游走 BTC/ETH 行情 500ms、余额 2s → `EventBus` → Tauri 事件 `market://tick` / `account://balance` → Zustand → 页面
+| 文档 | 说明 |
+| --- | --- |
+| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 系统全景地图、三大核心链路、存储边界与扩展入口 |
+| [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 能力、签名协议、统一对账与接入清单 |
+| [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 策略标定、防漂移、信号、深度核算、兜底闭环与参数表 |
+| [`AGENTS.md`](./AGENTS.md) | 开发者与 AI Agent 工程入口（CI 门禁、文档同步与 5 条核心红线） |

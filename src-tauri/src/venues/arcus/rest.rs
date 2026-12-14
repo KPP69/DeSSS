@@ -1,0 +1,663 @@
+//! Arcus account REST sync, balance/position parsing, and fallback polling
+//! (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::order::map_order_error;
+use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
+use crate::core::error::{VenueError, VenueResult};
+use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
+use crate::core::util::{f64_from, now_ms};
+use crate::venues::ExchangeAdapter;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Side of one position: the `side` literal when it parses
+/// (case-insensitive `LONG` / `SHORT`), else the sign of `size`.
+fn parse_side(side: &Value, size: f64) -> &'static str {
+    match side.as_str().map(|s| s.to_ascii_lowercase()) {
+        Some(s) if s == "long" => "long",
+        Some(s) if s == "short" => "short",
+        _ => {
+            if size >= 0.0 {
+                "long"
+            } else {
+                "short"
+            }
+        }
+    }
+}
+
+/// Parse one `Position` object (shared by `/v1/account`,
+/// `/v1/positions` and the WS `positions` snapshot).
+pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
+    let size = f64_from(&p["size"]);
+    if size == 0.0 {
+        return None;
+    }
+    Some(LivePosition {
+        symbol: p["marketDisplayName"].as_str().unwrap_or("").to_string(),
+        side: parse_side(&p["side"], size).to_string(),
+        qty: size.abs(),
+        entry_price: f64_from(&p["averageEntryPrice"]),
+        mark_price: f64_from(&p["markPx"]),
+        unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+    })
+}
+
+/// Parse a `/v1/account` payload into
+/// (equity, available, pnl, positions). PnL is derived: there is no
+/// total-PnL field on the endpoint.
+fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String> {
+    if v.get("equity").is_none() {
+        return Err("账户数据格式异常（缺少 equity）".to_string());
+    }
+    let equity = f64_from(&v["equity"]);
+    let available = f64_from(&v["freeCollateral"]);
+    let pnl = equity - f64_from(&v["netDeposits"]);
+    let mut positions = Vec::new();
+    if let Some(map) = v["positions"].as_object() {
+        for p in map.values() {
+            if let Some(pos) = parse_position(p) {
+                positions.push(pos);
+            }
+        }
+    }
+    Ok((equity, available, pnl, positions))
+}
+
+impl ArcusAdapter {
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
+    pub(crate) fn log(&self, level: &str, message: String) {
+        self.bus.log(level, "账户", message);
+    }
+
+    pub(crate) fn publish_live(&self, _source: &str) {
+        let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::venues::common::publish_ws_or_rest_live(
+            &self.live,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            &self.id,
+            snap.equity_usd,
+            Some(snap.available_usd),
+            Some(snap.pnl_usd),
+            "USDG".to_string(),
+            snap.positions,
+        );
+    }
+
+    fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
+        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        self.publish_live("rest");
+    }
+    /// One REST read of the account (no auth — address only).
+    async fn fetch_account_state(&self) -> Result<Snapshot, String> {
+        let url = format!(
+            "{ARCUS_REST_URL}/v1/account?address={}&accountIndex=0",
+            self.address
+        );
+        let resp = crate::net::send_read(|| self.http().get(&url))
+            .await
+            .map_err(|e| format!("Arcus 账户请求失败：{e}"))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(200).collect();
+            return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("账户响应解析失败：{e}"))?;
+        let (equity, available, pnl, positions) = parse_account(&v)?;
+        Ok(Snapshot {
+            equity_usd: equity,
+            available_usd: available,
+            pnl_usd: pnl,
+            positions,
+        })
+    }
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+    async fn poll_account_inner(&self, force: bool) {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return;
+        }
+        if self.check_cool().is_err() {
+            return;
+        }
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let started = Instant::now();
+        match self.fetch_account_state().await {
+            Ok(snap) => {
+                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.orders.note_snapshot(&self.account_id, started);
+                self.set_rest(true, Some(started.elapsed()));
+            }
+            Err(e) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
+                self.set_rest(false, None);
+            }
+        }
+    }
+    /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s full reconcile,
+    /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
+    async fn rest_loop(&self) {
+        crate::reconcile::run_account_reconcile_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            |force| self.poll_account_inner(force),
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
+        )
+        .await;
+    }
+}
+
+impl ArcusAdapter {
+    /// One signed Arcus request (place/cancel are POST): the
+    /// canonical JSON is signed, the HTTP body is a separate JSON.
+    /// `ts_ns` is the ONE timestamp — it must equal the `ct` in the
+    /// canonical message and the `X-Timestamp` header. A 429 or 5xx
+    /// records the 2-minute cool-down but is still returned, so the
+    /// caller maps it. Transport failures are `Err(String)`.
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        canonical_msg: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+        let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
+        let req = if method == reqwest::Method::POST {
+            self.http().post(&url)
+        } else {
+            self.http().delete(&url)
+        }
+        .header("X-API-Key", self.signer.public_key_hex())
+        .header("X-Timestamp", ts_ns.to_string())
+        .header("X-Signature", signature)
+        .header("Content-Type", "application/json")
+        .body(http_body.to_string());
+        let resp = crate::net::send_write(req)
+            .await
+            .map_err(|e| format!("Arcus {path} 请求失败：{}", crate::net::http_error(&e)))?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
+        })?;
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.cool_down.note(Some(status.as_u16() as i64), 120);
+            let msg = if status.as_u16() == 429 {
+                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
+            } else {
+                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
+            };
+            self.log("error", msg);
+        }
+        Ok((status, body))
+    }
+
+    /// One signed POST order request: errors map to `VenueError`;
+    /// transport / 5xx / unparseable body → UnknownOutcome.
+    /// Also inspects HTTP 200 JSON responses for REJECTED / ERROR /
+    /// MARGIN_CANCELED statuses.
+    /// Attempt a signed Arcus write over the live private WS (`type: "post"`).
+    /// Returns `Ok(Some(value))` when handled by WS, `Ok(None)` when WS is not
+    /// connected (caller falls back to REST), or `Err(VenueError)` on rejection/timeout.
+    async fn try_ws_post(
+        &self,
+        action_type: &str,
+        payload_json: &str,
+        ts_ns: i64,
+        signature: &str,
+    ) -> VenueResult<Option<Value>> {
+        if !self.ws_rpc.is_connected() {
+            return Ok(None);
+        }
+        let payload: Value = serde_json::from_str(payload_json).map_err(|e| {
+            VenueError::rejected(format!("Arcus WS 请求体构造失败：{e}"))
+        })?;
+        let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = serde_json::json!({
+            "type": "post",
+            "id": req_id,
+            "request": {
+                "type": action_type,
+                "payload": payload,
+                "apiKey": self.signer.public_key_hex(),
+                "timestamp": ts_ns.to_string(),
+                "signature": signature,
+            },
+        })
+        .to_string();
+        match self
+            .ws_rpc
+            .call(req_id.to_string(), frame, Duration::from_secs(3))
+            .await
+        {
+            Ok(v) => {
+                let code = v["status"].as_u64().unwrap_or(200) as u16;
+                if v["type"].as_str() == Some("error") || code >= 400 {
+                    let st = reqwest::StatusCode::from_u16(code)
+                        .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
+                    let raw = v.to_string();
+                    return Err(match map_order_error(st, &raw) {
+                        VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                        other => other,
+                    });
+                }
+                let result = v.get("result").cloned().unwrap_or(v);
+                if matches!(
+                    result["status"].as_str(),
+                    Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+                ) {
+                    return Err(map_order_error(reqwest::StatusCode::OK, &result.to_string()));
+                }
+                Ok(Some(result))
+            }
+            Err(crate::venues::common::WsRpcErr::NotConnected) => Ok(None),
+            Err(crate::venues::common::WsRpcErr::Timeout) => Err(VenueError::UnknownOutcome(
+                format!("Arcus 私有 WS {action_type} 3s 超时，状态未知"),
+            )),
+            Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                Err(VenueError::UnknownOutcome(format!(
+                    "Arcus 私有 WS {action_type} 期间断开（{reason}），状态未知"
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn signed_post(
+        &self,
+        path: &str,
+        canonical_msg: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Value> {
+        let ws_action = match path {
+            "/v1/placeOrder" => Some("placeOrder"),
+            "/v1/cancelOrder" => Some("cancelOrder"),
+            _ => None,
+        };
+        if let Some(action) = ws_action {
+            let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+            if let Some(val) = self.try_ws_post(action, http_body, ts_ns, &signature).await? {
+                return Ok(val);
+            }
+        }
+        let (status, body) = self
+            .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
+            .await
+            .map_err(VenueError::UnknownOutcome)?;
+        if !status.is_success() {
+            return Err(match map_order_error(status, &body) {
+                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                other => other,
+            });
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
+        if matches!(
+            v["status"].as_str(),
+            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+        ) {
+            return Err(map_order_error(status, &body));
+        }
+        Ok(v)
+    }
+
+    /// One Scheme 2 legacy signed POST (e.g. `/v1/setLeverage`): signs
+    /// `"{ts_ns}{action}{body_json}"` and posts with `?address=<lower>`.
+    pub(crate) async fn signed_legacy_post(
+        &self,
+        path: &str,
+        action: &str,
+        body_json: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Value> {
+        let signature = self.signer.sign_legacy_action(ts_ns, action, body_json);
+        if path == "/v1/setLeverage" {
+            if let Some(val) = self
+                .try_ws_post("setLeverage", body_json, ts_ns, &signature)
+                .await?
+            {
+                return Ok(val);
+            }
+        }
+        let url = format!(
+            "{ARCUS_REST_URL}{path}?address={}",
+            self.address.to_lowercase()
+        );
+        let req = self
+            .http()
+            .post(&url)
+            .header("X-API-Key", self.signer.public_key_hex())
+            .header("X-Timestamp", ts_ns.to_string())
+            .header("X-Signature", signature)
+            .header("Content-Type", "application/json")
+            .body(body_json.to_string());
+        let resp = crate::net::send_write(req)
+            .await
+            .map_err(|e| {
+                VenueError::UnknownOutcome(format!(
+                    "Arcus {path} 请求失败：{}",
+                    crate::net::http_error(&e)
+                ))
+            })?;
+        if let Some(d) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            super::sign::sync_clock_from_http_date(d);
+        }
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Arcus {path} 读取响应体失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.cool_down.note(Some(status.as_u16() as i64), 120);
+            let msg = if status.as_u16() == 429 {
+                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
+            } else {
+                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
+            };
+            self.log("error", msg);
+        }
+        if !status.is_success() {
+            return Err(match map_order_error(status, &body) {
+                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                other => other,
+            });
+        }
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
+        if matches!(
+            v["status"].as_str(),
+            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+        ) {
+            return Err(map_order_error(status, &body));
+        }
+        Ok(v)
+    }
+
+    /// One unsigned read (openOrders / order / fills): `?address=`
+    /// only, no signature. Errors map to `VenueError`.
+    pub(crate) async fn unsigned_get(&self, path: &str) -> VenueResult<Value> {
+        let url = format!("{ARCUS_REST_URL}{path}");
+        let resp = crate::net::send_read(|| self.http().get(&url))
+            .await
+            .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_order_error(status, &body));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
+    }
+
+    /// 429/5xx cool-down: the venue is unavailable for 2 minutes;
+    /// order calls fail fast until it lapses.
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        self.cool_down.check("Arcus")
+    }
+}
+
+#[async_trait]
+impl ExchangeAdapter for ArcusAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        "Arcus"
+    }
+
+    async fn connect(&self) -> VenueResult<()> {
+        self.running.store(true, Ordering::SeqCst);
+        let http = self.http();
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            let url = format!("{ARCUS_REST_URL}/v1/time");
+            if let Ok(v) = crate::core::market::get_json(&http, &url).await {
+                let raw_ts = v
+                    .get("serverTime")
+                    .or_else(|| v.get("timestamp"))
+                    .or_else(|| v.get("time"))
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(0);
+                if raw_ts > 0 {
+                    let server_ms = crate::venues::common::to_ms(raw_ts);
+                    let skew_ms = (server_ms - now_ms()).abs();
+                    if skew_ms > 30_000 {
+                        bus.log(
+                            "warn",
+                            "账户",
+                            format!(
+                                "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> VenueResult<()> {
+        self.running.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        self.stop.notify_waiters();
+        Ok(())
+    }
+
+    async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+        self.open_orders_arcus().await
+    }
+
+    async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.place_order_arcus(req).await
+    }
+
+    async fn cancel_order(
+        &self,
+        _account_id: &str,
+        order_id: &str,
+        symbol: &str,
+    ) -> VenueResult<()> {
+        self.cancel_order_arcus(order_id, symbol).await
+    }
+
+    async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+        self.query_order_by_cloid_arcus(cloid).await
+    }
+
+    async fn query_order_by_oid(&self, _account_id: &str, oid: u64) -> VenueResult<OrderInfo> {
+        self.query_order_by_oid_arcus(oid).await
+    }
+
+    async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.query_fills_arcus(cloid).await
+    }
+
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.set_leverage_arcus(symbol, leverage).await
+    }
+
+    async fn run(&self) {
+        tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn supports_ws_trading(&self) -> bool {
+        true
+    }
+
+    fn ws_healthy(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy()
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded
+    }
+
+    fn wake_sync(&self) {
+        self.wake.notify_one();
+    }
+
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        self.fetch_account_state().await.map(|s| Some(s.positions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_parse_derives_pnl_and_positions() {
+        let v = serde_json::json!({
+            "accountIndex": 0,
+            "address": "0x0000000000000000000000000000000000000001",
+            "equity": "101000",
+            "freeCollateral": "90000",
+            "netDeposits": "100000",
+            "positions": {
+                "1": {"marketDisplayName": "BTC-USD", "side": "LONG", "size": "0.5",
+                      "averageEntryPrice": "60000", "markPx": "61000",
+                      "unrealizedPnl": "500"},
+                "2": {"marketDisplayName": "ETH-USD", "side": "short", "size": "-2",
+                      "averageEntryPrice": "3000", "markPx": "2900",
+                      "unrealizedPnl": "200"}
+            }
+        });
+        let (equity, available, pnl, positions) = parse_account(&v).expect("parse");
+        assert!((equity - 101000.0).abs() < 1e-9);
+        assert!((available - 90000.0).abs() < 1e-9);
+        assert!((pnl - 1000.0).abs() < 1e-9);
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].side, "long");
+        assert_eq!(positions[1].side, "short");
+        assert!((positions[1].qty - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn account_parse_rejects_unexpected_shape() {
+        let v = serde_json::json!({"code": 403, "msg": "forbidden"});
+        assert!(parse_account(&v).is_err());
+    }
+
+    #[test]
+    fn side_falls_back_to_size_sign() {
+        assert_eq!(parse_side(&Value::Null, 1.5), "long");
+        assert_eq!(parse_side(&Value::Null, -1.5), "short");
+        assert_eq!(parse_side(&serde_json::json!("weird"), -1.0), "short");
+    }
+
+    use crate::bus::EventBus;
+    use crate::reconcile::ReconcileState;
+    use crate::store::orders::OrderStore;
+    use crate::venues::arcus::sign::ArcusSigner;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn cool_down_gate_blocks_then_lapses() {
+        let a = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-1".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        assert!(a.check_cool().is_ok());
+        a.cool_down
+            .set_for_test(Some(Instant::now() + Duration::from_secs(120)), Some(429));
+        let e = a.check_cool().unwrap_err();
+        assert!(matches!(
+            e,
+            VenueError::RateLimited {
+                code: Some(429),
+                ..
+            }
+        ));
+        assert!(e.to_string().contains("冷却"));
+        a.cool_down
+            .set_for_test(Some(Instant::now() + Duration::from_secs(120)), Some(503));
+        let e5 = a.check_cool().unwrap_err();
+        assert!(matches!(
+            e5,
+            VenueError::Rejected {
+                code: Some(503),
+                ..
+            }
+        ));
+        assert!(e5.to_string().contains("服务异常"));
+        a.cool_down
+            .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
+        assert!(a.check_cool().is_ok());
+    }
+}

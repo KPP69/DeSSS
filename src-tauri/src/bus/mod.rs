@@ -1,9 +1,252 @@
-use tokio::sync::broadcast; use crate::adapters::types::*;
-use serde::{Serialize,Deserialize};
+use crate::core::types::{AccountLive, OrderBook, OrderInfo};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::{broadcast, Notify};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag="kind", rename_all="camelCase")]
-pub enum AppEvent { Tick(Tick), Balance(Balance), Position(Position), OrderUpdate(Order), Log{level:String,message:String}, System{message:String} }
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AppEvent {
+    Book(OrderBook),
+    AccountLive(AccountLive),
+    OrderUpdate(OrderInfo),
+    Log(LogEntry),
+    /// The market catalog stored new rows (background refresh or
+    /// staleness fallback): the Data page re-searches once.
+    CatalogUpdated,
+}
+
+/// One runtime log line (console drawer). Kept in the bus so a refresh
+/// can restore the recent console via the runtime snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub level: String,
+    pub source: String,
+    pub message: String,
+    pub ts: i64,
+}
+
+type BookMap = HashMap<String, HashMap<String, Arc<OrderBook>>>;
+type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
+
+/// Dual-channel EventBus (v4.0):
+/// - Control events (`OrderUpdate`, `AccountLive`, `Log`, `CatalogUpdated`) flow
+///   on `control_tx` so high-frequency orderbook traffic can never lag or drop
+///   critical order/account updates.
+/// - OrderBook snapshots are stored in a two-level `HashMap` for zero-allocation
+///   `get_book(exchange, symbol)` reads, broadcast on `book_tx` for UI forwarding,
+///   and wake per-key `Notify` handles in `<1ms` for event-driven strategy actors.
 #[derive(Clone)]
-pub struct EventBus { tx: broadcast::Sender<AppEvent> }
-impl EventBus { pub fn new(capacity:usize)->Self{ let (tx,_)=broadcast::channel(capacity); Self{tx} } pub fn publish(&self, e:AppEvent){ let _=self.tx.send(e); } pub fn subscribe(&self)->broadcast::Receiver<AppEvent>{ self.tx.subscribe() } }
-impl Default for EventBus { fn default()->Self{ Self::new(1024) } }
+pub struct EventBus {
+    control_tx: broadcast::Sender<AppEvent>,
+    book_tx: broadcast::Sender<Arc<OrderBook>>,
+    latest_books: Arc<RwLock<BookMap>>,
+    book_notifiers: Arc<RwLock<NotifyMap>>,
+    recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
+    account_labels: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl EventBus {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(16);
+        let (control_tx, _) = broadcast::channel(cap);
+        let (book_tx, _) = broadcast::channel(cap);
+        Self {
+            control_tx,
+            book_tx,
+            latest_books: Default::default(),
+            book_notifiers: Default::default(),
+            recent_logs: Default::default(),
+            account_labels: Default::default(),
+        }
+    }
+
+    pub fn publish(&self, e: AppEvent) {
+        if let AppEvent::Book(b) = e {
+            // P8: wrap once in Arc and avoid String allocations on cache hits.
+            let arc_book = Arc::new(b);
+            if let Ok(mut m) = self.latest_books.write() {
+                if let Some(by_sym) = m.get_mut(&arc_book.adapter_id) {
+                    if let Some(slot) = by_sym.get_mut(&arc_book.symbol) {
+                        *slot = Arc::clone(&arc_book);
+                    } else {
+                        by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    }
+                } else {
+                    let mut by_sym = HashMap::new();
+                    by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    m.insert(arc_book.adapter_id.clone(), by_sym);
+                }
+            }
+            if let Ok(n) = self.book_notifiers.read() {
+                if let Some(notify) = n
+                    .get(&arc_book.adapter_id)
+                    .and_then(|s| s.get(&arc_book.symbol))
+                {
+                    notify.notify_waiters();
+                }
+            }
+            let _ = self.book_tx.send(arc_book);
+            return;
+        }
+        let _ = self.control_tx.send(e);
+    }
+
+    /// Subscribe to control events (`AccountLive`, `OrderUpdate`, `Log`, `CatalogUpdated`).
+    pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+        self.control_tx.subscribe()
+    }
+
+    /// Subscribe to orderbook frames (separate channel so book floods never lag control events).
+    pub fn subscribe_books(&self) -> broadcast::Receiver<Arc<OrderBook>> {
+        self.book_tx.subscribe()
+    }
+
+    /// Per-`(adapter_id, symbol)` wakeup notifier for event-driven strategy actors (`<1ms`).
+    pub fn book_notify(&self, adapter_id: &str, symbol: &str) -> Arc<Notify> {
+        if let Ok(r) = self.book_notifiers.read() {
+            if let Some(n) = r.get(adapter_id).and_then(|s| s.get(symbol)) {
+                return Arc::clone(n);
+            }
+        }
+        let mut w = self
+            .book_notifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            w.entry(adapter_id.to_string())
+                .or_default()
+                .entry(symbol.to_string())
+                .or_insert_with(|| Arc::new(Notify::new())),
+        )
+    }
+
+    /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
+    pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
+        let m = self.latest_books.read().ok()?;
+        m.get(adapter_id)?.get(symbol).cloned()
+    }
+
+    /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
+    /// resubscribe so stale/corrupted books are never served to execution).
+    pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            if let Some(by_sym) = m.get_mut(adapter_id) {
+                by_sym.remove(symbol);
+            }
+        }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                if by_sym
+                    .get(symbol)
+                    .is_some_and(|n| Arc::strong_count(n) == 1)
+                {
+                    by_sym.remove(symbol);
+                }
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
+    }
+
+    /// C9: Clear every cached orderbook for an exchange (used on public WS
+    /// disconnect so strategies and `place_order` cannot trade on a dead book).
+    pub fn clear_exchange_books(&self, adapter_id: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            m.remove(adapter_id);
+        }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                by_sym.retain(|_, n| Arc::strong_count(n) > 1);
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
+    }
+
+    /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
+    pub fn register_account_label(&self, account_id: &str, label: String) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.insert(account_id.to_string(), label);
+        }
+    }
+
+    pub fn remove_account_label(&self, account_id: &str) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.remove(account_id);
+        }
+    }
+
+    /// Resolve a console-friendly account tag (registered `名称 · 交易所`, or `#前8位`).
+    pub fn account_tag(&self, account_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        crate::core::util::short_id(account_id)
+    }
+
+    /// Resolve a console-friendly account tag with an exchange fallback when not registered.
+    pub fn account_tag_with_exchange(&self, account_id: &str, exchange_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        format!(
+            "{} · {}",
+            crate::core::util::short_id(account_id),
+            crate::core::util::exchange_label(exchange_id)
+        )
+    }
+
+    /// One runtime log line for the in-app console drawer (level:
+    /// "info" | "warn" | "error"). Retained (newest 300) so a refresh
+    /// restores the console, and published so the drawer sees it live.
+    pub fn log(&self, level: &str, source: &str, message: String) {
+        let message = crate::core::util::sanitize_console_message(&crate::net::redact_url_query(&message));
+        let line = LogEntry {
+            level: level.to_string(),
+            source: source.to_string(),
+            message,
+            ts: chrono::Utc::now().timestamp_millis(),
+        };
+        if let Ok(mut logs) = self.recent_logs.lock() {
+            logs.push_back(line.clone());
+            while logs.len() > 300 {
+                logs.pop_front();
+            }
+        }
+        self.publish(AppEvent::Log(line));
+    }
+
+    /// Latest book per market, for the runtime snapshot after a refresh.
+    pub fn snapshot_books(&self) -> Vec<OrderBook> {
+        self.latest_books
+            .read()
+            .map(|m| {
+                m.values()
+                    .flat_map(|by_sym| by_sym.values().map(|b| (**b).clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Recent log lines, newest first, for the runtime snapshot.
+    pub fn snapshot_logs(&self) -> Vec<LogEntry> {
+        self.recent_logs
+            .lock()
+            .map(|logs| logs.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new(4096)
+    }
+}
