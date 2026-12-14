@@ -995,7 +995,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webpki-roots 0.26.11",
+ "webpki-roots 1.0.12",
  "winreg 0.52.0",
  "zeroize",
 ]
