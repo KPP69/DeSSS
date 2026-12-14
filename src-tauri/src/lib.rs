@@ -8,17 +8,11 @@ pub mod logging;
 pub mod market;
 pub mod net;
 pub mod portable;
+pub mod reconcile;
 pub mod store;
 pub mod strategy;
 pub mod vault;
 pub mod venues;
-
-#[cfg(test)]
-mod core_props;
-#[cfg(test)]
-mod v4_props;
-#[cfg(test)]
-mod v5_props;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +42,14 @@ pub struct AppState {
     /// Shared active trade rounds so manual `close_strategy_positions` clears
     /// the strategy's open-round state atomically (I2).
     pub open_rounds:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runner::OpenRound>>>,
+        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runtime::OpenRound>>>,
+    /// Shared holding-period dust imbalance exemptions cleared on manual close.
+    pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
+    /// Shared single-shot naked-dust bump guard cleared on manual close.
+    pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
+    /// so `analyze_auto_pool` inspects the exact live recording pool.
+    pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -87,7 +88,12 @@ pub fn run() {
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let runner_shutdown = crate::core::types::ShutdownBarrier::new();
-    let open_rounds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let open_rounds = Arc::new(std::sync::Mutex::new(
+        crate::strategy::round_tracker::load_open_rounds(&db),
+    ));
+    let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -100,9 +106,11 @@ pub fn run() {
         strategy_stats,
         runner_shutdown,
         open_rounds,
+        dust_exempt,
+        dust_bump_tried,
+        auto_pools,
     });
     let s2 = state.clone();
-    let sync_state = state.clone();
     let catalog_state = state.clone();
     let strategy_state = state.clone();
     tauri::Builder::default()
@@ -115,58 +123,16 @@ pub fn run() {
                 let prune_db = s2.db.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::strategy::premium::prune_old(&prune_db);
+                        let _ = crate::strategy::spread::premium::prune_old(&prune_db);
                         prune_db.prune_order_history(90);
                         let _ = prune_db.prune_strategy_records(90);
                     })
                     .await;
                 });
             }
-            // Open-orders sync: reconcile each connected trading venue's
-            // open orders with the exchange (see `execution::sync_open_orders`).
-            // Cadence: degraded → every 10s (REST fallback); healthy → every 60s.
-            {
-                let state = sync_state.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(10));
-                    let mut last_sync: std::collections::HashMap<String, std::time::Instant> =
-                        std::collections::HashMap::new();
-                    loop {
-                        tick.tick().await;
-                        let deps = crate::execution::ExecDeps {
-                            orders: state.orders.clone(),
-                            sync: state.sync.clone(),
-                            streams: state.streams.clone(),
-                            catalog: state.catalog.clone(),
-                            bus: state.bus.clone(),
-                        };
-                        for (account_id, exchange_id) in state.sync.connected_accounts() {
-                            let trading = crate::venues::all()
-                                .iter()
-                                .find(|v| v.id() == exchange_id.as_str())
-                                .map(|v| v.capabilities().trading)
-                                .unwrap_or(false);
-                            if !trading {
-                                continue;
-                            }
-                            let degraded = state
-                                .sync
-                                .adapter(&account_id)
-                                .map(|a| a.ws_degraded())
-                                .unwrap_or(false);
-                            let due = last_sync
-                                .get(&account_id)
-                                .map(|t| t.elapsed() >= Duration::from_secs(60))
-                                .unwrap_or(true);
-                            if !degraded && !due {
-                                continue;
-                            }
-                            let _ = crate::execution::sync_open_orders(&deps, &account_id).await;
-                            last_sync.insert(account_id, std::time::Instant::now());
-                        }
-                    }
-                });
-            }
+            // Note: per-account balance/positions/open-orders/unresolved reconciliation
+            // now runs inside the unified `reconcile::run_account_reconcile_loop` per
+            // connected account (20s healthy / 1s or 1.05s degraded + orders every 5 ticks).
             // Portable WebView2 cache: the main window is created here (not
             // from the static `windows` array in tauri.conf.json) so its
             // user-data directory can be forced to exe-adjacent
@@ -183,11 +149,11 @@ pub fn run() {
             .build()?;
             let handle = app.handle().clone();
             commands::spawn_bus_forwarder(handle, s2.clone());
-            // Market catalog background refresh (PR-0.3): one async
-            // refresh at startup, then every 12h. Search never waits
-            // for it — the catalog is SQLite-backed, and the page
-            // re-searches once per `CatalogUpdated` event. Same spawn
-            // rule as the sampler above.
+            // Market catalog & metadata refresh: one async REST pull at
+            // startup (10s timeout + 1 automatic retry for any failed venue),
+            // then every 6h (catalog / funding / 24h volume).
+            // Live orderbook & prices flow strictly through on-demand
+            // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
                 let state = catalog_state.clone();
                 tauri::async_runtime::spawn(async move {
@@ -196,31 +162,26 @@ pub fn run() {
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
-                    // Keep batch quotes warm in memory every 10s so Data-page
-                    // search returns full prices/funding/volumes in <8ms.
-                    let quote_catalog = state.catalog.clone();
-                    let quote_ids = ids.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_secs(10));
-                        tick.tick().await;
-                        loop {
-                            tick.tick().await;
-                            quote_catalog.refresh_quotes(&quote_ids, false).await;
-                        }
-                    });
+                    let failed: Vec<String> = ids
+                        .iter()
+                        .filter(|id| state.catalog.last_refresh_error(id).is_some())
+                        .cloned()
+                        .collect();
+                    if !failed.is_empty() {
+                        state.catalog.refresh_exchanges(&failed, true).await;
+                    }
                     loop {
-                        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
                         state.catalog.refresh_exchanges(&ids, false).await;
                     }
                 });
             }
-            // Strategy runner (Phase 3.1): one task, 200ms rounds
-            // over the enabled spread instances. Same spawn rule as
-            // the sampler above.
+            // Strategy runtime supervisor: spawns one event-driven Actor
+            // per enabled strategy instance with isolated spread execution.
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut deps = crate::strategy::runner::RunnerDeps::new(
+                    let mut deps = crate::strategy::runtime::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
                             sync: state.sync.clone(),
@@ -233,7 +194,10 @@ pub fn run() {
                     );
                     deps.shutdown = state.runner_shutdown.clone();
                     deps.open_rounds = state.open_rounds.clone();
-                    crate::strategy::runner::run(deps).await;
+                    deps.dust_exempt = state.dust_exempt.clone();
+                    deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    deps.auto_pools = state.auto_pools.clone();
+                    crate::strategy::runtime::run(deps).await;
                 });
             }
             Ok(())
@@ -268,6 +232,7 @@ pub fn run() {
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
+            commands::strategy::analyze_auto_pool,
             commands::strategy::disable_all_strategies,
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions
@@ -297,6 +262,9 @@ pub fn run() {
                         }
                         state.sync.remove_live(&account_id);
                     }
+                    // H3: flush queued terminal orders & trade fills to SQLite
+                    // before process exit so drained final-round orders are never lost.
+                    state.db.flush_order_history();
                 }
             }
         });

@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { ConfirmDialog, Input } from "../ui";
+import { ConfirmDialog, Input, UnstyledButton } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
 import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
 import { toast } from "../../store/useToastStore";
+
+/** Compute clamped fractional close quantity so 100% never rounds above `qty`. */
+export function computeCloseFractionQty(qty: number, pct: number): number {
+  if (pct >= 1) return qty;
+  return Math.min(qty, Number((qty * pct).toPrecision(8)));
+}
 
 /** Close / partial-reduce confirmation (20 bps IOC reduce-only). */
 export default function CloseConfirm({
@@ -96,6 +102,22 @@ export default function CloseConfirm({
                 error={qtyError}
                 onChange={(e) => setQtyInput(e.target.value)}
               />
+              <div className="mt-2 grid grid-cols-4 gap-1.5">
+                {[0.25, 0.5, 0.75, 1].map((pct) => (
+                  <UnstyledButton
+                    key={pct}
+                    disabled={closing}
+                    onClick={() => {
+                      const v = computeCloseFractionQty(target.qty, pct);
+                      setQtyInput(String(v));
+                      setQtyError(undefined);
+                    }}
+                    className="h-6 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs num text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring disabled:opacity-50"
+                  >
+                    {pct * 100}%
+                  </UnstyledButton>
+                ))}
+              </div>
             </div>
           </div>
         )

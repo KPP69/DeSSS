@@ -355,8 +355,9 @@ impl DataEngine {
             .collect()
     }
 
-    /// Wait until all queued `save_order_history` writes have landed in SQLite.
-    fn flush_order_history(&self) {
+    /// Wait until all queued `save_order_history` / `save_trade_fills` writes
+    /// have landed in SQLite (H3: also invoked on graceful `RunEvent::Exit`).
+    pub fn flush_order_history(&self) {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let sent = self
             .order_writer
@@ -483,5 +484,57 @@ impl DataEngine {
             params![cutoff],
         )
         .map_err(|e| format!("清理策略盈亏记录失败：{e}"))
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::DataEngine;
+    use crate::portable::PortablePaths;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn p3_p4_sqlite_wal_pragmas_and_logging_dir(tag in "[a-z0-9]{4,10}") {
+            let root = std::env::temp_dir().join(format!(
+                "desss-db-prop-{}-p4-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let data_dir = root.join("data");
+            let paths = PortablePaths {
+                db_path: data_dir.join("desss.db"),
+                log_dir: data_dir.join("logs"),
+                vault_key_path: data_dir.join("vault.key"),
+                vault_enc_path: data_dir.join("vault.enc"),
+                root,
+                data_dir,
+            };
+            paths.ensure_dirs().expect("ensure_dirs");
+            crate::logging::init(&paths.log_dir);
+
+            let db = DataEngine::open(paths.clone()).expect("open db");
+            {
+                let conn = db.lock();
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .expect("journal_mode");
+                let busy: i64 = conn
+                    .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                    .expect("busy_timeout");
+                let fk: i64 = conn
+                    .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                    .expect("foreign_keys");
+                prop_assert_eq!(mode.to_ascii_lowercase(), "wal");
+                prop_assert!(busy >= 5000);
+                prop_assert_eq!(fk, 1);
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&paths.root);
+        }
     }
 }

@@ -7,7 +7,7 @@
 //! the first search after a restart reads local data only; live fields
 //! ([`Quote`]) stay in memory and come from bulk refreshes, WS frames,
 //! or the one-time 5s-staleness REST fallback for the top rows. The
-//! catalog refreshes in the background (startup, every 12h, manual,
+//! catalog refreshes in the background (startup, every 6h, manual,
 //! or a search/order miss) — never on the search path. A search
 //! therefore makes zero requests; a failed exchange backs off 60s and
 //! its last good rows stay in place.
@@ -20,39 +20,21 @@
 //!   true BBO comes only from the per-hit `POST l2Book` fill (coin =
 //!   native symbol, `io:NVDA` works for Entropy); a failed fill leaves
 //!   bid/ask `None`, never a proxy number.
-//! - Lighter / Lighter RH: `GET orderBookDetails` (all markets) +
+//! - Lighter / RH Lighter: `GET orderBookDetails` (all markets) +
 //!   `GET funding-rates` (filter `exchange == "lighter"`). The funding rate
 //!   is an **8h-equivalent quote** (settlement itself is hourly); divide by
 //!   8 for the hourly rate. No bid/ask in bulk REST — the BBO is filled
 //!   per search hit via `GET orderBookOrders?market_id=..&limit=2`.
-//! - AsterDEX: `exchangeInfo` (specs, refreshed at most once an hour —
-//!   890 KB) + `premiumIndex` + `bookTicker` + `fundingInfo` +
-//!   `ticker/24hr` (all symbols, one call) every cycle. Funding intervals
-//!   are **per-symbol** (`fundingInfo` live data: 360 symbols at 4h, 333
-//!   at 8h, 105 at 1h, 3 at 2h — never assume 8h). When `fundingInfo`
-//!   fails or a symbol is missing from it, the interval is **unknown**:
-//!   `funding_interval_hours`, `funding_1h` and `funding_apr` all stay
-//!   `None` (the frontend shows "—") — no 8h default, no invented APR.
-//!   24h volume comes from `ticker/24hr` (`quoteVolume`). Open interest
-//!   is always `None`: the V3 spec has **no openInterest endpoint** (the
-//!   string does not appear in it at all), so nothing is fetched and
-//!   nothing is faked — the frontend shows "—". `max_leverage` has **no
-//!   public source** (exchangeInfo carries no leverage field; `maintMarginPercent` 2.5% /
-//!   `requiredMarginPercent` 5% are margin ratios, not max leverage —
-//!   Binance lists identical values for BTCUSDT whose max is 125x), so
-//!   it stays null. The catalog holds no account credentials at all:
-//!   public market data never depends on any account's lifecycle.
 //! - Arcus: `GET /v1/markets` alone covers specs, prices and funding.
 //!   Funding is already the **hourly** rate. No bid/ask in bulk REST —
 //!   the BBO is filled per search hit via `GET /v1/bbo/{market}`
 //!   (e.g. `BTC-USD`).
-//!   (docs.arcus.xyz/api-reference/openapi.yml is 404, as is /v1/mid-prices;
-//!   the per-market funding-rates endpoint is not bulk-usable.)
+//! - Ondo Perps: `GET /v1/markets` + `GET /v1/perps/contracts` for specs,
+//!   funding, and open interest; BBO from `depthBooksPerps` WS or REST fallback.
 //! - Liquidity: Hyperliquid `dayNtlVlm` + `openInterest * markPx`,
 //!   Lighter `daily_quote_token_volume` + `open_interest_usd` (direct),
 //!   Arcus `volume24hNotional` + `openInterest * markPrice`,
-//!   AsterDEX `ticker/24hr quoteVolume` + open interest always `None`
-//!   (no V3 openInterest endpoint exists).
+//!   Ondo Perps `volume24h` + `openInterest`.
 //! - Search matches `base_symbol` exactly or by prefix, or the native
 //!   `symbol` by substring (case insensitive) — e.g. "BT" finds BTC but a
 //!   mid-string fragment of a base name alone does not.
@@ -91,10 +73,9 @@ use crate::net::shared_http_client;
 /// cache with no request; older rows are refetched on demand.
 pub const CACHE_TTL: Duration = Duration::from_secs(30);
 /// One exchange's bulk fetch may take at most this long: a slow venue
-/// fails into backoff instead of holding a search hostage. The shared
-/// HTTP client's 20s timeout is untouched (a global bound, not a
-/// per-venue one).
-pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+/// fails into backoff instead of holding a search hostage. Startup bulk
+/// pull uses 10s timeout + 1 automatic retry for failed venues.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// After a failed refresh, automatic refreshes skip the exchange for
 /// this long (manual refresh bypasses it). One failure never retries
 /// on every keystroke.
@@ -151,8 +132,10 @@ pub struct CommonSymbolRank {
     pub volume_24h_usd: f64,
 }
 
+type RankCacheKey = (String, String, u64);
+type RankCacheMap = HashMap<RankCacheKey, (u64, Arc<Vec<CommonSymbolRank>>)>;
+
 pub struct MarketCatalog {
-    http: reqwest::Client,
     bus: EventBus,
     /// SQLite handle for the `instruments` table. `None` in tests and
     /// in any catalog built without a database (memory-only, no
@@ -187,12 +170,16 @@ pub struct MarketCatalog {
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Caps concurrent per-market enrichment requests (BBO / OI fills).
     enrich_sem: tokio::sync::Semaphore,
+    /// P3/P1: monotonic version bumped on every `self.data` mutation so
+    /// `rank_common_symbols` cache and `verify_coin` stay bit-for-bit fresh.
+    version: std::sync::atomic::AtomicU64,
+    /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
+    rank_cache: Mutex<RankCacheMap>,
 }
 
 impl MarketCatalog {
     pub fn new(bus: EventBus) -> Self {
         Self {
-            http: shared_http_client(),
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
@@ -205,7 +192,14 @@ impl MarketCatalog {
             last_success_at: Mutex::new(None),
             refresh_locks: Mutex::new(HashMap::new()),
             enrich_sem: tokio::sync::Semaphore::new(ENRICH_CONCURRENCY),
+            version: std::sync::atomic::AtomicU64::new(1),
+            rank_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic catalog version (bumps on every catalog / quote / BBO update).
+    pub fn catalog_version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The app's catalog: like [`MarketCatalog::new`] but with the
@@ -258,7 +252,7 @@ impl MarketCatalog {
     /// True when the exchange has cached catalog rows. The order path
     /// uses this to detect a cold start: a user who never visited the
     /// Data page has an empty catalog, and ordering must not fail with
-    /// "不在品种目录中" before even trying to load it.
+    /// "不在标的目录中" before even trying to load it.
     pub fn has_rows_for(&self, exchange_id: &str) -> bool {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         data.values().any(|row| row.exchange_id == exchange_id)
@@ -293,15 +287,13 @@ impl MarketCatalog {
     /// Log a refresh failure as a console warning, but only when the
     /// message changed since the last failure for this `key` — a
     /// persistently failing exchange must not spam the console on every
-    /// search. `key` is usually the exchange id; the AsterDEX
-    /// fundingInfo fetch has its own key so its failure doesn't spam or
-    /// get cleared by the main AsterDEX refresh.
+    /// search. `key` is usually the exchange id (or a sub-endpoint key).
     fn log_refresh_error(&self, key: &str, message: String) {
         let mut last = self.last_errors.lock().unwrap_or_else(|e| e.into_inner());
         let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(key.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -341,6 +333,8 @@ impl MarketCatalog {
                 data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
             }
         }
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if !added.is_empty() || !removed.is_empty() {
             tracing::info!(
                 "catalog venue={exchange_id} added=[{}] removed=[{}]",
@@ -404,7 +398,7 @@ impl MarketCatalog {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(exchange_id.to_string(), Instant::now());
-                self.log_refresh_error(exchange_id, format!("{exchange_id} 全量行情刷新失败：{e}"));
+                self.log_refresh_error(exchange_id, format!("[REST] {} 全量行情刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
                 false
             }
         }
@@ -456,11 +450,15 @@ impl MarketCatalog {
             let Some(v) = crate::venues::all().iter().find(|v| v.id() == exchange_id) else {
                 return false;
             };
-            self.apply(exchange_id, v.catalog(&self.http).await)
+            let http = shared_http_client();
+            self.apply(exchange_id, v.catalog(&http).await)
         };
         let ok = match tokio::time::timeout(REFRESH_TIMEOUT, fetched).await {
             Ok(ok) => ok,
-            Err(_) => self.apply(exchange_id, Err("刷新超时（5s）".to_string())),
+            Err(_) => self.apply(
+                exchange_id,
+                Err(format!("刷新超时（{}s）", REFRESH_TIMEOUT.as_secs())),
+            ),
         };
         let rows = if ok {
             self.venue_status(exchange_id).0
@@ -543,6 +541,8 @@ impl MarketCatalog {
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = 0;
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         for u in updates {
             let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
                 continue;
@@ -617,7 +617,7 @@ impl MarketCatalog {
         let changed = last.get(exchange_id).map(|m| m.as_str()) != Some(message.as_str());
         if changed {
             last.insert(exchange_id.to_string(), message.clone());
-            self.bus.log("warn", "市场数据", message);
+            self.bus.log("warn", "行情", message);
         }
     }
 
@@ -640,7 +640,7 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(exchange_id.to_string(), Instant::now());
-        self.log_quote_error(exchange_id, format!("{exchange_id} 报价刷新失败：{e}"));
+        self.log_quote_error(exchange_id, format!("[REST] {} 报价刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
             ok: false,
@@ -674,7 +674,8 @@ impl MarketCatalog {
             };
         };
         let now = crate::core::util::now_ms();
-        match tokio::time::timeout(REFRESH_TIMEOUT, v.fetch_quotes(&self.http)).await {
+        let http = shared_http_client();
+        match tokio::time::timeout(REFRESH_TIMEOUT, v.fetch_quotes(&http)).await {
             Ok(Ok(updates)) => {
                 self.log_quote_ok(exchange_id);
                 let rows = self.apply_quotes(exchange_id, updates, now);
@@ -686,7 +687,10 @@ impl MarketCatalog {
                 }
             }
             Ok(Err(e)) => self.record_quote_failure(exchange_id, e),
-            Err(_) => self.record_quote_failure(exchange_id, "报价刷新超时（5s）".to_string()),
+            Err(_) => self.record_quote_failure(
+                exchange_id,
+                format!("报价刷新超时（{}s）", REFRESH_TIMEOUT.as_secs()),
+            ),
         }
     }
 
@@ -760,14 +764,11 @@ impl MarketCatalog {
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
     /// exactly the rows a search returned (never for the whole market):
     /// true BBO for Hyperliquid/Entropy (`l2Book`), Lighter/RH
-    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). AsterDEX has
-    /// no per-symbol fill: its BBO already comes from the bulk
-    /// `bookTicker` call, and V3 has no openInterest endpoint, so its
-    /// open interest stays `None`. The fills run concurrently but
-    /// simultaneous requests, so a wide search cannot trigger 429s. A
-    /// failed fill leaves the row as it was (bulk values stay; a missing
-    /// BBO stays `None`, never a proxy) and logs one deduped warning per
-    /// exchange.
+    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). The fills run
+    /// concurrently with bounded simultaneous requests, so a wide search
+    /// cannot trigger 429s. A failed fill leaves the row as it was (bulk
+    /// values stay; a missing BBO stays `None`, never a proxy) and logs
+    /// one deduped warning per exchange.
     pub async fn enrich_rows(&self, rows: Vec<MarketInfo>) -> Vec<MarketInfo> {
         use futures_util::future::join_all;
         let futs: Vec<_> = rows
@@ -785,7 +786,8 @@ impl MarketCatalog {
                     .iter()
                     .find(|v| v.id() == row.exchange_id.as_str())
                 {
-                    if let Err(e) = v.enrich(&self.http, &mut row).await {
+                    let http = shared_http_client();
+                    if let Err(e) = v.enrich(&http, &mut row).await {
                         self.log_refresh_error(
                             &format!("bbo-{}", row.exchange_id),
                             format!("{} 真实盘口补拉失败：{e}", row.exchange_id),
@@ -835,6 +837,10 @@ impl MarketCatalog {
                 }
             }
         }
+        if changed {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         changed
     }
 
@@ -878,16 +884,77 @@ impl MarketCatalog {
             .map(|row| row.split().0)
     }
 
+    /// C9: O(1) latest catalog quote reference price (`mark_px -> mid_px -> index_px`).
+    pub fn get_quote_px(&self, exchange_id: &str, symbol: &str) -> Option<f64> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.get(&(exchange_id.to_string(), symbol.to_string()))
+            .and_then(|row| row.mark_px.or(row.mid_px).or(row.index_px))
+            .filter(|px| px.is_finite() && *px > 0.0)
+    }
+
+    /// Resolve a numeric `market_id` back to its canonical symbol for `exchange_id`
+    /// (used by Lighter account adapters to avoid redundant `/api/v1/orderBooks` calls).
+    pub fn symbol_for_market_id(&self, exchange_id: &str, market_id: u64) -> Option<String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.values()
+            .find(|row| row.exchange_id == exchange_id && row.market_id == Some(market_id))
+            .map(|row| row.symbol.clone())
+    }
+
     /// Match active instruments available on both `exchange_a` and `exchange_b`
     /// by normalized base symbol, compute cross-venue spread in bps, effective
     /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted
     /// descending by `|spread_bps|` then `volume_24h_usd`.
+    /// Default maximum allowed cross-venue price deviation in bps (500 bps = 5%).
+    pub const DEFAULT_MAX_PRICE_DIFF_BPS: f64 = 500.0;
+
+    /// Absolute cross-venue price deviation in bps: `|pa - pb| / mid * 10_000`.
+    pub fn price_deviation_bps(pa: f64, pb: f64) -> Option<f64> {
+        if !pa.is_finite() || !pb.is_finite() || pa <= 0.0 || pb <= 0.0 {
+            return None;
+        }
+        let mid = 0.5 * (pa + pb);
+        if mid <= 0.0 {
+            return None;
+        }
+        Some(((pa - pb).abs() / mid) * 10_000.0)
+    }
+
     pub fn rank_common_symbols(
         &self,
         exchange_a: &str,
         exchange_b: &str,
-        _kind: &str,
+        kind: &str,
     ) -> Vec<CommonSymbolRank> {
+        self.rank_common_symbols_with_max_diff(
+            exchange_a,
+            exchange_b,
+            kind,
+            Self::DEFAULT_MAX_PRICE_DIFF_BPS,
+        )
+    }
+
+    pub fn rank_common_symbols_with_max_diff(
+        &self,
+        exchange_a: &str,
+        exchange_b: &str,
+        _kind: &str,
+        max_price_diff_bps: f64,
+    ) -> Vec<CommonSymbolRank> {
+        // P3: version-keyed O(1) cache (invalidated on every catalog/quote write).
+        let ver = self.catalog_version();
+        let cache_key = (
+            exchange_a.to_string(),
+            exchange_b.to_string(),
+            max_price_diff_bps.to_bits(),
+        );
+        if let Ok(c) = self.rank_cache.lock() {
+            if let Some((cached_ver, rows)) = c.get(&cache_key) {
+                if *cached_ver == ver {
+                    return (**rows).clone();
+                }
+            }
+        }
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
         let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
@@ -939,6 +1006,11 @@ impl MarketCatalog {
             let price_b = best_price(row_b);
             let spread_bps = match (price_a, price_b) {
                 (Some(pa), Some(pb)) => {
+                    if let Some(dev) = Self::price_deviation_bps(pa, pb) {
+                        if max_price_diff_bps > 0.0 && dev > max_price_diff_bps {
+                            continue;
+                        }
+                    }
                     let mid = (pa + pb) * 0.5;
                     if mid > 0.0 {
                         ((pa - pb) / mid) * 10_000.0
@@ -985,6 +1057,9 @@ impl MarketCatalog {
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
+        if let Ok(mut c) = self.rank_cache.lock() {
+            c.insert(cache_key, (ver, Arc::new(out.clone())));
+        }
         out
     }
 }
@@ -1124,7 +1199,7 @@ mod tests {
     }
 
     /// Cold-start detection (incident 2026-11-26: ordering without
-    /// visiting the Data page failed with "不在品种目录中" because the
+    /// visiting the Data page failed with "不在标的目录中" because the
     /// catalog was empty): `has_rows_for` reports a cold exchange, and
     /// `ensure_exchange_loaded` short-circuits without any fetch once
     /// rows are present. This test uses injected rows, so it never
@@ -1472,24 +1547,24 @@ mod tests {
         hl_eth.volume_24h_usd = Some(2_000_000.0);
         catalog.store("hyperliquid", vec![hl_btc, hl_eth]);
 
-        let mut as_btc = quote_row("BTCUSDT", 100_000.0, 1);
-        as_btc.exchange_id = "asterdex".into();
+        let mut as_btc = quote_row("BTC-USD", 100_000.0, 1);
+        as_btc.exchange_id = "arcus".into();
         as_btc.base_symbol = "BTC".into();
         as_btc.max_leverage = Some(20.0);
         as_btc.volume_24h_usd = Some(3_000_000.0);
-        let mut as_eth = quote_row("ETHUSDT", 2_985.0, 1);
-        as_eth.exchange_id = "asterdex".into();
+        let mut as_eth = quote_row("ETH-USD", 2_985.0, 1);
+        as_eth.exchange_id = "arcus".into();
         as_eth.base_symbol = "ETH".into();
         as_eth.max_leverage = None;
         as_eth.volume_24h_usd = Some(1_000_000.0);
-        catalog.store("asterdex", vec![as_btc, as_eth]);
+        catalog.store("arcus", vec![as_btc, as_eth]);
 
-        let ranked = catalog.rank_common_symbols("hyperliquid", "asterdex", "spread");
+        let ranked = catalog.rank_common_symbols("hyperliquid", "arcus", "spread");
         assert_eq!(ranked.len(), 2);
         // ETH has ~50 bps spread vs BTC ~10 bps -> ETH ranks first.
         assert_eq!(ranked[0].base_symbol, "ETH");
         assert_eq!(ranked[0].symbol_a, "ETH");
-        assert_eq!(ranked[0].symbol_b, "ETHUSDT");
+        assert_eq!(ranked[0].symbol_b, "ETH-USD");
         assert_eq!(ranked[0].max_leverage, Some(25));
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));

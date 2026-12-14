@@ -133,6 +133,18 @@ fn parse_l2book(v: &serde_json::Value) -> (Option<f64>, Option<f64>) {
     (first_px(levels.first()), first_px(levels.get(1)))
 }
 
+/// Hyperliquid tick size: prices must satisfy <= 5 significant figures AND
+/// <= (6 - szDecimals) decimals, so the effective tick is the larger of the
+/// two constraints. Verified live: BTC ~$58k -> $1.00, ETH ~$1641 -> $0.10.
+pub(crate) fn hyperliquid_tick_size(mark_px: f64, sz_decimals: i64) -> f64 {
+    let decimals_tick = 10f64.powi(-(6 - sz_decimals) as i32);
+    if mark_px <= 0.0 {
+        return decimals_tick;
+    }
+    let sig_tick = 10f64.powi(mark_px.log10().floor() as i32 - 4);
+    sig_tick.max(decimals_tick)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,16 +239,4 @@ mod tests {
         assert!((rows[0].change_24h.unwrap() - (58033.0 / 57000.0 - 1.0)).abs() < 1e-12);
         assert_eq!(rows[0].quote_at, Some(1_795_622_400_000));
     }
-}
-
-/// Hyperliquid tick size: prices must satisfy <= 5 significant figures AND
-/// <= (6 - szDecimals) decimals, so the effective tick is the larger of the
-/// two constraints. Verified live: BTC ~$58k -> $1.00, ETH ~$1641 -> $0.10.
-pub(crate) fn hyperliquid_tick_size(mark_px: f64, sz_decimals: i64) -> f64 {
-    let decimals_tick = 10f64.powi(-(6 - sz_decimals) as i32);
-    if mark_px <= 0.0 {
-        return decimals_tick;
-    }
-    let sig_tick = 10f64.powi(mark_px.log10().floor() as i32 - 4);
-    sig_tick.max(decimals_tick)
 }

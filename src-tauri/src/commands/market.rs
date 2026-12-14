@@ -112,8 +112,7 @@ pub async fn refresh_market_catalog(
 /// endpoint per venue, merged memory-only (SQLite instruments and the
 /// "目录更新于" timestamp are untouched). Returns per-venue ok/rows/
 /// error. `force` (the refresh button) bypasses the 30s failure
-/// backoff; the Data page's 5s loop passes false. Unlike the catalog
-/// refresh this awaits the fetches (each capped at 5s, venues
+/// backoff. Unlike the catalog refresh this awaits the fetches (each capped at 10s, venues
 /// concurrent), so the caller knows the outcome; the page re-searches
 /// when `CatalogUpdated` arrives.
 #[tauri::command]
@@ -178,12 +177,22 @@ pub fn get_catalog_status(state: State<'_, Arc<AppState>>) -> CatalogStatus {
 pub fn set_stream_symbols(
     state: State<'_, Arc<AppState>>,
     keys: Vec<crate::data_engine::realtime::StreamKeyInput>,
+    owner: Option<String>,
 ) {
     let keys: Vec<(String, String)> = keys
         .into_iter()
         .map(|k| (k.exchange_id, k.symbol))
         .collect();
-    state.streams.set_wanted(keys);
+    let owner = owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("page:ui");
+    if keys.is_empty() {
+        state.streams.release_all_for(owner);
+    } else {
+        state.streams.replace_wanted_for(owner, keys);
+    }
 }
 
 /// Rank symbols traded on both `exchange_a` and `exchange_b` by cross-venue

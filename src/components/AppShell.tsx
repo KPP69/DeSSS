@@ -8,10 +8,10 @@ import { useConsoleStore } from "../store/useConsoleStore";
 import { useShellActions } from "../store/useShellActions";
 
 /**
- * Fixed three-zone shell shared by all 5 pages:
- * - Title bar (48px): page title left, Console button right
- * - Toolbar (44px): page-registered left/right controls (always aligned)
- * - Main: independently scrolling content area
+ * Compact institutional desktop shell shared by all 5 pages:
+ * - Single-row 52px top bar: [Title] | [page.left] ... [page.right] | [Console]
+ * - Collapsible left Sidebar (160px / 56px)
+ * - Independently scrolling main area + right-column docked resizable ConsoleDrawer
  */
 export default function AppShell({
   title,
@@ -28,19 +28,35 @@ export default function AppShell({
 
   const left = shell?.left ?? null;
   const right = shell?.right ?? null;
-  const hasToolbar = left != null || right != null;
 
   return (
     <div className="flex h-screen bg-ds-bg overflow-hidden">
       <Sidebar />
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="shrink-0 h-12 flex items-center justify-between px-5 border-b border-ds-line bg-ds-panel">
-          <h1 className="text-base font-semibold tracking-[-0.015em] text-ds-text-1">{title}</h1>
-          <div className="flex items-center gap-2">
+        <header className="shrink-0 min-h-[52px] flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-ds-line bg-ds-panel">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ds-text-1 shrink-0">
+              {title}
+            </h1>
+            {left != null && (
+              <>
+                <span className="h-4 w-px bg-ds-line shrink-0" aria-hidden="true" />
+                <div className="flex flex-wrap items-center gap-2 min-w-0">{left}</div>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
+            {right != null && (
+              <>
+                <div className="flex items-center gap-2 shrink-0">{right}</div>
+                <span className="h-4 w-px bg-ds-line shrink-0" aria-hidden="true" />
+              </>
+            )}
             <Button
               variant="secondary"
-              size="md"
+              size="sm"
               onClick={() => setConsoleOpen(!consoleOpen)}
+              title="切换控制台 (Ctrl/Cmd + `)"
               className="relative"
             >
               <span className="inline-flex items-center gap-1.5">
@@ -55,15 +71,9 @@ export default function AppShell({
             </Button>
           </div>
         </header>
-        {hasToolbar && (
-          <div className="shrink-0 h-11 flex items-center justify-between gap-3 px-5 border-b border-ds-line bg-ds-bg">
-            <div className="flex items-center gap-2 min-w-0">{left}</div>
-            <div className="flex items-center gap-2 shrink-0">{right}</div>
-          </div>
-        )}
         <main className="flex-1 min-w-0 overflow-y-auto px-5 py-4">{children}</main>
+        <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />
       </div>
-      <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />
       <Toast />
     </div>
   );

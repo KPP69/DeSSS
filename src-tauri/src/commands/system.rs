@@ -30,7 +30,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         // (A log published before subscribe would be lost.)
         state.bus.log(
             "info",
-            "DeSSS",
+            "系统",
             format!(
                 "控制台已连接 · 代理：{}",
                 crate::net::proxy::resolve_proxy().unwrap_or_else(|| "直连".to_string())
@@ -41,7 +41,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         // AccountLive / OrderUpdate / Log / CatalogUpdated immediate.
         let mut dirty_books: std::collections::HashMap<
             (String, String),
-            crate::core::types::OrderBook,
+            Arc<crate::core::types::OrderBook>,
         > = std::collections::HashMap::new();
         let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(33));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -49,7 +49,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
             tokio::select! {
                 _ = flush_tick.tick(), if !dirty_books.is_empty() => {
                     for (_, book) in dirty_books.drain() {
-                        let _ = handle.emit("market://book", book);
+                        let _ = handle.emit("market://book", &*book);
                     }
                 }
                 book = book_rx.recv() => {
@@ -58,13 +58,13 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                             dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 recv = rx.recv() => match recv {
                     Ok(ev) => match ev {
                         crate::bus::AppEvent::Book(b) => {
-                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), Arc::new(b));
                         }
                         crate::bus::AppEvent::AccountLive(a) => {
                             let _ = handle.emit("account://live", a);
@@ -131,8 +131,8 @@ pub fn get_proxy() -> ProxyState {
 }
 
 /// Set (or clear with an empty string) the custom local proxy, e.g.
-/// `http://127.0.0.1:7897` for Clash Verge. Applies when an account is
-/// (re)connected.
+/// `http://127.0.0.1:7897` for Clash Verge. Resets the shared HTTP client so
+/// all connected adapters pick up the new proxy immediately.
 #[tauri::command]
 pub fn set_proxy(url: String) -> Result<ProxyState, String> {
     let trimmed = url.trim();

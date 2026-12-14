@@ -271,16 +271,40 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
 }
 
 /// The canonical order type from an order object's `type` +
-/// `timeInForce`. FOK has no canonical kind — it reads as ioc.
+/// `timeInForce` + trigger fields. FOK has no canonical kind — it reads as ioc.
 fn order_type_of(v: &Value) -> String {
-    match (
-        v["type"].as_str().unwrap_or(""),
-        v["timeInForce"].as_str().unwrap_or(""),
-    ) {
+    let raw_type = v["type"].as_str().unwrap_or("");
+    let trigger_px = f64_from(&v["triggerPrice"]);
+    let has_trigger = trigger_px > 0.0
+        || v["triggerType"].as_str().is_some_and(|s| !s.is_empty())
+        || matches!(
+            raw_type,
+            "STOP" | "STOP_MARKET" | "TAKE_PROFIT" | "TAKE_PROFIT_MARKET" | "TPSL" | "TRIGGER"
+        );
+    if has_trigger {
+        return "trigger".to_string();
+    }
+    match (raw_type, v["timeInForce"].as_str().unwrap_or("")) {
         ("LIMIT", "IOC") | ("LIMIT", "FOK") => "ioc".to_string(),
         ("LIMIT", "ALO") => "post_only".to_string(),
         ("MARKET", _) => "market".to_string(),
         _ => "limit".to_string(),
+    }
+}
+
+fn parse_arcus_tpsl(v: &Value) -> Option<String> {
+    let tt = v["triggerType"]
+        .as_str()
+        .or_else(|| v["tpsl"].as_str())
+        .or_else(|| v["type"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if tt == "tp" || tt.contains("take_profit") || tt.contains("takeprofit") {
+        Some("tp".to_string())
+    } else if tt == "sl" || tt.contains("stop") {
+        Some("sl".to_string())
+    } else {
+        None
     }
 }
 
@@ -300,13 +324,13 @@ impl ArcusAdapter {
             }
         }
         let v = crate::core::market::get_json(
-            &self.http,
+            &self.http(),
             &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
         )
         .await
         .map_err(VenueError::transport)?;
         let row = parse_market_row(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：品种 {symbol} 未在 Arcus 上线"))
+            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
         })?;
         let row = Arc::new(row);
         self.markets
@@ -425,9 +449,9 @@ impl ArcusAdapter {
             };
             let market = self.market_row(&req.symbol).await?;
             let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
             let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
             let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
             let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
             let rounded = rounded_dec.to_f64().unwrap_or(0.0);
@@ -512,7 +536,7 @@ impl ArcusAdapter {
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
-            .ok_or_else(|| VenueError::rejected("无法下单：该品种无可用 tick 档位".to_string()))?;
+            .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
         let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
         let rounded = rounded_dec.to_f64().unwrap_or(0.0);
@@ -590,6 +614,14 @@ impl ArcusAdapter {
         } else {
             map_order_status(status_raw, filled)
         };
+        let avg_px = {
+            let a = f64_from(&v["averageFillPrice"]);
+            if a > 0.0 {
+                a
+            } else {
+                f64_from(&v["avgPrice"])
+            }
+        };
         OrderInfo {
             order_id: id_str(&v["orderId"]),
             client_order_id: req.client_order_id.clone().unwrap_or_default(),
@@ -603,7 +635,11 @@ impl ArcusAdapter {
             quantity: req.quantity,
             filled_quantity: filled,
             remaining_quantity: (req.quantity - filled).max(0.0),
-            average_fill_price: None,
+            average_fill_price: if filled > 0.0 && avg_px > 0.0 {
+                Some(avg_px)
+            } else {
+                None
+            },
             trigger_px: None,
             tpsl: None,
             error: None,
@@ -618,11 +654,35 @@ impl ArcusAdapter {
     pub(crate) async fn cancel_order_arcus(&self, order_id: &str, symbol: &str) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少品种".to_string()));
+            return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }
-        let (signed_key, kind) = match cancel_id(order_id)? {
-            CancelId::Client => ("c", "clientId"),
-            CancelId::Order => ("id", "orderId"),
+        // Website orders on Arcus carry a UUID clientId alongside a 16-char hex
+        // server orderId. When the store already knows the server orderId for a
+        // non-0x clientId, prefer canceling by server orderId (`kind = "orderId"`).
+        let (signed_key, kind, target_id) = if !order_id.starts_with("0x")
+            && !order_id.starts_with("0X")
+            && !is_arcus_order_id(order_id)
+        {
+            if let Some(stored) = self.orders.get(order_id) {
+                if is_arcus_order_id(&stored.order_id) {
+                    ("id", "orderId", stored.order_id)
+                } else {
+                    match cancel_id(order_id)? {
+                        CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                        CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                    }
+                }
+            } else {
+                match cancel_id(order_id)? {
+                    CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                    CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+                }
+            }
+        } else {
+            match cancel_id(order_id)? {
+                CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
+            }
         };
         let market = self.market_row(symbol).await?;
         {
@@ -631,7 +691,7 @@ impl ArcusAdapter {
             let msg = sign::canonical_json(&[
                 ("ad", json!(self.address.to_lowercase())),
                 ("ai", json!(0)),
-                (signed_key, json!(order_id)),
+                (signed_key, json!(target_id)),
                 ("ct", json!(ts)),
                 ("m", json!(market.market_id)),
                 ("op", json!(2)),
@@ -645,12 +705,14 @@ impl ArcusAdapter {
                 "timestamp": ts,
             });
             // The id field is named by `kind` ("clientId" / "orderId").
-            body[kind] = json!(order_id);
+            body[kind] = json!(target_id);
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
             self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
                 .await?;
         }
+        // Arcus cancel may return 202 (async); brief settle so immediate reconcile sees Canceled.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         Ok(())
     }
 
@@ -659,7 +721,7 @@ impl ArcusAdapter {
     pub(crate) async fn set_leverage_arcus(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少品种".to_string()));
+            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
@@ -683,11 +745,24 @@ impl ArcusAdapter {
 
     /// One order object → the canonical record (openOrders, order,
     /// and 200 place responses share the shape).
-    fn parse_order_object(&self, v: &Value) -> OrderInfo {
+    pub(crate) fn parse_order_object(&self, v: &Value) -> OrderInfo {
         let v = v.get("order").unwrap_or(v);
         let filled = f64_from(&v["filledSize"]);
         let qty = f64_from(&v["originalSize"]);
         let price = f64_from(&v["price"]);
+        let avg_px = {
+            let a = f64_from(&v["averageFillPrice"]);
+            if a > 0.0 {
+                a
+            } else {
+                f64_from(&v["avgPrice"])
+            }
+        };
+        let trigger_px = {
+            let tp = f64_from(&v["triggerPrice"]);
+            if tp > 0.0 { Some(tp) } else { None }
+        };
+        let tpsl = parse_arcus_tpsl(v);
         OrderInfo {
             order_id: id_str(&v["orderId"]),
             client_order_id: v["clientId"].as_str().unwrap_or("").to_string(),
@@ -701,13 +776,13 @@ impl ArcusAdapter {
             quantity: qty,
             filled_quantity: filled,
             remaining_quantity: f64_from(&v["remainingSize"]).max(0.0),
-            average_fill_price: if filled > 0.0 && price > 0.0 {
-                Some(price)
+            average_fill_price: if filled > 0.0 && avg_px > 0.0 {
+                Some(avg_px)
             } else {
                 None
             },
-            trigger_px: None,
-            tpsl: None,
+            trigger_px,
+            tpsl,
             error: None,
             origin: String::new(),
             created_at: to_ms(v["createdAt"].as_i64().unwrap_or(0)),
@@ -731,45 +806,176 @@ impl ArcusAdapter {
             .collect())
     }
 
-    /// GET /v1/order/{oid} (address only). A 404 maps to UNKNOWN_OID
-    /// in `map_order_error`, so reconcile counts strikes.
-    pub(crate) async fn query_order_by_id_arcus(&self, oid: u64) -> VenueResult<OrderInfo> {
+    /// GET /v1/order/{oid} (address only). Accepts both numeric and hex
+    /// Arcus `orderId` strings (e.g. `e394ef1516284e61`). A 404 maps to
+    /// UNKNOWN_OID in `map_order_error`, so reconcile counts strikes.
+    pub(crate) async fn query_order_by_id_arcus(&self, oid: &str) -> VenueResult<OrderInfo> {
         self.check_cool()?;
+        let oid = oid.trim();
+        if oid.is_empty() {
+            return Err(VenueError::rejected(UNKNOWN_OID.to_string()));
+        }
         let v = self
             .unsigned_get(&format!(
                 "/v1/order/{oid}?address={}&accountIndex=0",
                 self.address
             ))
             .await?;
-        Ok(self.parse_order_object(&v))
+        let mut parsed = self.parse_order_object(&v);
+        if parsed.filled_quantity > 0.0 && parsed.average_fill_price.is_none() {
+            let cached_vwap = (!parsed.client_order_id.is_empty())
+                .then(|| self.orders.real_fill_vwap(&parsed.client_order_id))
+                .flatten()
+                .or_else(|| {
+                    self.orders
+                        .get_by_account_oid(&self.account_id, &parsed.order_id)
+                        .and_then(|o| self.orders.real_fill_vwap(&o.client_order_id))
+                });
+            if let Some(px) = cached_vwap {
+                parsed.average_fill_price = Some(px);
+            } else if !parsed.order_id.trim().is_empty() {
+                if let Ok(Some(px)) = self
+                    .fetch_fill_vwap_for_order(&parsed.order_id, &parsed.symbol)
+                    .await
+                {
+                    parsed.average_fill_price = Some(px);
+                }
+            }
+        }
+        Ok(parsed)
     }
 
-    /// Query by cloid: the oid comes from the order store.
+    async fn fetch_fill_vwap_for_order(
+        &self,
+        order_id: &str,
+        symbol: &str,
+    ) -> VenueResult<Option<f64>> {
+        let mut url = format!(
+            "/v1/fills?address={}&accountIndex=0&limit=100",
+            self.address
+        );
+        if !symbol.is_empty() {
+            url.push_str(&format!("&market={symbol}"));
+        }
+        let v = self.unsigned_get(&url).await?;
+        let arr = v["fills"].as_array().cloned().unwrap_or_default();
+        let mut notional = 0.0;
+        let mut qty = 0.0;
+        for f in &arr {
+            if !id_str(&f["orderId"]).eq_ignore_ascii_case(order_id) {
+                continue;
+            }
+            let px = f64_from(&f["price"]);
+            let sz = f64_from(&f["size"]);
+            if px > 0.0 && sz > 0.0 {
+                notional += px * sz;
+                qty += sz;
+            }
+        }
+        Ok(if qty > 0.0 { Some(notional / qty) } else { None })
+    }
+
+    /// Query by cloid (or hex server orderId imported from website openOrders):
+    /// resolves the exchange orderId from the store when present, or queries
+    /// directly when `cloid` itself is a non-0x Arcus server orderId.
     pub(crate) async fn query_order_by_cloid_arcus(&self, cloid: &str) -> VenueResult<OrderInfo> {
-        let oid = self
-            .orders
-            .get(cloid)
-            .and_then(|o| o.order_id.parse::<u64>().ok())
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        self.query_order_by_id_arcus(oid).await
+        let stored = self.orders.get(cloid);
+        let known_oid = stored
+            .as_ref()
+            .map(|o| o.order_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if is_arcus_order_id(cloid) {
+                    Some(cloid.to_string())
+                } else {
+                    None
+                }
+            });
+        if let Some(oid) = known_oid {
+            let mut parsed = self.query_order_by_id_arcus(&oid).await?;
+            if parsed.client_order_id.is_empty() {
+                parsed.client_order_id = cloid.to_string();
+            }
+            return Ok(parsed);
+        }
+
+        // UnknownOutcome recovery: order_id is not yet cached locally, so probe
+        // Arcus over the network before ever reporting UNKNOWN_OID.
+        self.check_cool()?;
+        let open_v = self
+            .unsigned_get(&format!(
+                "/v1/openOrders?address={}&accountIndex=0",
+                self.address
+            ))
+            .await?;
+        if let Some(arr) = open_v["orders"].as_array() {
+            if let Some(row) = arr.iter().find(|o| {
+                o["clientId"]
+                    .as_str()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+            }) {
+                let mut parsed = self.parse_order_object(row);
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                return Ok(parsed);
+            }
+        }
+
+        let mut fills_url = format!(
+            "/v1/fills?address={}&accountIndex=0&limit=50",
+            self.address
+        );
+        if let Some(sym) = stored.as_ref().map(|o| o.symbol.as_str()).filter(|s| !s.is_empty()) {
+            fills_url.push_str(&format!("&market={sym}"));
+        }
+        let fills_v = self.unsigned_get(&fills_url).await?;
+        if let Some(arr) = fills_v["fills"].as_array() {
+            if let Some(found_oid) = arr
+                .iter()
+                .find(|f| {
+                    f["clientId"]
+                        .as_str()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+                })
+                .map(|f| id_str(&f["orderId"]))
+                .filter(|s| !s.is_empty())
+            {
+                let mut parsed = self.query_order_by_id_arcus(&found_oid).await?;
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                return Ok(parsed);
+            }
+        }
+
+        match self.query_order_by_id_arcus(&cloid.to_ascii_lowercase()).await {
+            Ok(mut parsed) => {
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                Ok(parsed)
+            }
+            Err(VenueError::Rejected { .. }) => Err(VenueError::rejected(UNKNOWN_OID.to_string())),
+            Err(e) => Err(e),
+        }
     }
 
     /// Query by numeric oid.
     pub(crate) async fn query_order_by_oid_arcus(&self, oid: u64) -> VenueResult<OrderInfo> {
-        self.query_order_by_id_arcus(oid).await
+        self.query_order_by_id_arcus(&oid.to_string()).await
     }
 
     /// GET /v1/fills (address only, this market): filter to the
-    /// order by oid. Fee is a decimal string; currency is USDG.
+    /// order by oid (numeric or hex string). Fee is a decimal string; currency is USDG.
     pub(crate) async fn query_fills_arcus(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         let info = self
             .orders
             .get(cloid)
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        let oid = info
-            .order_id
-            .parse::<u64>()
-            .map_err(|_| VenueError::rejected("订单号无法解析，无法查询成交"))?;
+        if info.order_id.trim().is_empty() {
+            return Err(VenueError::rejected("订单号为空，无法查询成交"));
+        }
         let mut url = format!(
             "/v1/fills?address={}&accountIndex=0&limit=100",
             self.address
@@ -781,7 +987,7 @@ impl ArcusAdapter {
         let arr = v["fills"].as_array().cloned().unwrap_or_default();
         Ok(arr
             .iter()
-            .filter(|f| id_str(&f["orderId"]) == oid.to_string())
+            .filter(|f| id_str(&f["orderId"]).eq_ignore_ascii_case(&info.order_id))
             .map(|f| parse_fill(f, &info))
             .collect())
     }
@@ -812,10 +1018,37 @@ enum CancelId {
     Order,
 }
 
+/// Arcus server `orderId` is either a non-empty decimal integer
+/// (e.g. `12345`) or an 8..=64-char hex string without `0x`
+/// (e.g. `e394ef1516284e61`). Short non-numeric strings like `"abc"` are rejected.
+fn is_arcus_order_id(order_id: &str) -> bool {
+    let s = order_id.trim();
+    if s.is_empty() || s.starts_with("0x") || s.starts_with("0X") || s.len() > 64 {
+        return false;
+    }
+    s.chars().all(|c| c.is_ascii_digit())
+        || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Standard 36-char UUID (`8-4-4-4-12` hex with hyphens), used by Arcus
+/// website as `clientId` (e.g. `732e6442-abaf-458b-b48e-3e7fcfcab00b`).
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn cancel_id(order_id: &str) -> Result<CancelId, VenueError> {
-    if order_id.starts_with("0x") {
+    let s = order_id.trim();
+    if s.starts_with("0x") || s.starts_with("0X") || is_uuid(s) {
         Ok(CancelId::Client)
-    } else if order_id.parse::<u64>().is_ok() {
+    } else if is_arcus_order_id(s) {
         Ok(CancelId::Order)
     } else {
         Err(VenueError::rejected(format!(
@@ -839,6 +1072,15 @@ mod tests {
             {"tick": "5"}
         ]});
         parse_tick_tiers(&v)
+    }
+
+    #[test]
+    fn cancel_id_accepts_hex_and_decimal_order_ids() {
+        assert!(matches!(cancel_id("0xabcdef123456"), Ok(CancelId::Client)));
+        assert!(matches!(cancel_id("e394ef1516284e61"), Ok(CancelId::Order)));
+        assert!(matches!(cancel_id("123456789"), Ok(CancelId::Order)));
+        assert!(cancel_id("").is_err());
+        assert!(cancel_id("not-hex!").is_err());
     }
 
     #[test]
@@ -988,7 +1230,7 @@ mod tests {
     }
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
     use std::collections::HashMap;
     use std::sync::RwLock;
@@ -1011,6 +1253,10 @@ mod tests {
     fn cancel_id_selects_client_or_order() {
         assert!(matches!(cancel_id("0xabc").unwrap(), CancelId::Client));
         assert!(matches!(cancel_id("12345").unwrap(), CancelId::Order));
+        assert!(matches!(
+            cancel_id("732e6442-abaf-458b-b48e-3e7fcfcab00b").unwrap(),
+            CancelId::Client
+        ));
         assert!(cancel_id("abc").is_err());
         assert!(cancel_id("").is_err());
     }
@@ -1103,7 +1349,11 @@ mod tests {
         let pi = a.parse_order_object(&p);
         assert_eq!(pi.status, OrderStatus::PartiallyFilled);
         assert!((pi.filled_quantity - 0.1).abs() < 1e-9);
-        assert_eq!(pi.average_fill_price, Some(60000.1));
+        // Never fabricate average_fill_price from the limit price.
+        assert_eq!(pi.average_fill_price, None);
+        p["averageFillPrice"] = serde_json::json!("59990.5");
+        let pi_avg = a.parse_order_object(&p);
+        assert_eq!(pi_avg.average_fill_price, Some(59990.5));
     }
 
     #[test]

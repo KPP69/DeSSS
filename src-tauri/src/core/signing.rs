@@ -292,7 +292,7 @@ pub fn generate_cloid() -> String {
 }
 
 /// Decode and validate an EVM agent private key (64 hex chars, optional 0x prefix,
-/// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy and AsterDEX.
+/// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy.
 pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
     let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     let bytes =
@@ -550,5 +550,26 @@ mod tests {
         assert_eq!(c.len(), 34);
         assert!(c[2..].chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(generate_cloid(), generate_cloid());
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{decode_agent_secret, try_address_from_secret};
+
+    proptest! {
+        #[test]
+        fn p_n7_evm_secret_decode_never_panics(bytes in prop::array::uniform32(any::<u8>())) {
+            let hex_str = format!("0x{}", hex::encode(bytes));
+            let dec = decode_agent_secret(&hex_str);
+            let addr = try_address_from_secret(&bytes);
+            prop_assert_eq!(dec.is_ok(), addr.is_ok());
+            if let Ok(a) = addr {
+                prop_assert!(a.starts_with("0x") && a.len() == 42);
+            }
+        }
     }
 }

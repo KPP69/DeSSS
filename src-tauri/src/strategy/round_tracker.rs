@@ -1,15 +1,22 @@
 //! Active trade round tracking & `strategy_records` PnL accounting.
 
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::core::types::AccountLive;
-use crate::data_engine::StrategyRecord;
+use crate::data_engine::{DataEngine, StrategyRecord};
 
 use super::guard::live_of;
-use super::runner::RunnerDeps;
+use super::runtime::RunnerDeps;
 use super::StrategyInstance;
+
+const OPEN_ROUNDS_KEY: &str = "open_rounds";
 
 /// Open trade round tracked per strategy instance for Phase 4
 /// `strategy_records` PnL accounting.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenRound {
     pub opened_at: i64,
     pub symbol: String,
@@ -23,18 +30,21 @@ pub struct OpenRound {
     pub entry_fee_usd: f64,
 }
 
-/// Format a floating-point price or quantity cleanly for logs without IEEE-754
-/// tail noise like `91.36089999999999`.
-pub(crate) fn fmt_num(v: f64) -> String {
-    if !v.is_finite() {
-        return v.to_string();
-    }
-    let s = format!("{v:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" || trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
+pub(crate) use crate::core::util::fmt_num;
+
+/// Load persisted open rounds from SQLite `settings(key="open_rounds")` on startup.
+pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
+    db.get_setting(OPEN_ROUNDS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the current `open_rounds` map into SQLite `settings(key="open_rounds")`.
+pub fn persist_open_rounds(db: &DataEngine, rounds: &HashMap<String, OpenRound>) {
+    if let Ok(raw) = serde_json::to_string(rounds) {
+        let _ = db.set_setting(OPEN_ROUNDS_KEY, &raw);
     }
 }
 
@@ -67,6 +77,9 @@ pub(crate) fn record_round_open(
             existing.qty = new_qty;
             existing.notional_usd += notional_usd;
             existing.entry_fee_usd += entry_fee_usd;
+            let snapshot = rounds.clone();
+            drop(rounds);
+            persist_open_rounds(&deps.db, &snapshot);
             return;
         }
     }
@@ -85,6 +98,9 @@ pub(crate) fn record_round_open(
             entry_fee_usd,
         },
     );
+    let snapshot = rounds.clone();
+    drop(rounds);
+    persist_open_rounds(&deps.db, &snapshot);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,6 +149,9 @@ pub(crate) fn record_round_close(
             } else {
                 rounds.remove(&inst.id);
             }
+            let snapshot = rounds.clone();
+            drop(rounds);
+            persist_open_rounds(&deps.db, &snapshot);
             Some(slice)
         } else {
             None
@@ -260,5 +279,85 @@ mod tests {
         assert_eq!(fmt_num(91.36089999999999), "91.3609");
         assert_eq!(fmt_num(0.7259), "0.7259");
         assert_eq!(fmt_num(91.0), "91");
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
+    use super::{fmt_num, load_open_rounds, persist_open_rounds, OpenRound};
+    use crate::core::util::now_ms;
+    use crate::strategy::testkit;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn p_fmt_num_clean_and_accurate(v in -1e8f64..1e8f64) {
+            let s = fmt_num(v);
+            prop_assert_ne!(s.as_str(), "-0");
+            prop_assert!(!s.ends_with('.'));
+            if s.contains('.') {
+                prop_assert!(!s.ends_with('0'), "trailing zero in {s}");
+            }
+            let parsed: f64 = s.parse().unwrap();
+            prop_assert!((parsed - v).abs() <= 1e-6 + 1e-9);
+        }
+
+        #[test]
+        fn p7_09_open_rounds_persist_and_reload_roundtrip(
+            entries in prop::collection::vec(
+                (
+                    "[a-z0-9]{4,10}",
+                    1_600_000_000_000i64..1_900_000_000_000i64,
+                    prop::sample::select(vec!["BTC", "ETH", "SOL"]),
+                    100.0f64..100_000.0f64,
+                    100.0f64..100_000.0f64,
+                    0.001f64..10.0f64,
+                    prop::bool::ANY,
+                ),
+                0..6,
+            )
+        ) {
+            let env = testkit::pair_env(now_ms(), testkit::input());
+            let mut map = HashMap::new();
+            for (id, opened_at, sym, px_a, px_b, qty, is_buy) in entries {
+                map.insert(
+                    id,
+                    OpenRound {
+                        opened_at,
+                        symbol: sym.into(),
+                        exchange_a: "hyperliquid".into(),
+                        exchange_b: "entropy".into(),
+                        entry_px_a: px_a,
+                        entry_px_b: px_b,
+                        qty,
+                        side_a: if is_buy { "buy" } else { "sell" }.into(),
+                        notional_usd: qty * (px_a + px_b) * 0.5,
+                        entry_fee_usd: qty * 0.1,
+                    },
+                );
+            }
+            persist_open_rounds(&env.db, &map);
+            let reloaded = load_open_rounds(&env.db);
+            prop_assert_eq!(reloaded.len(), map.len());
+            for (k, orig) in &map {
+                let got = reloaded.get(k).expect("missing persisted round key");
+                prop_assert_eq!(got.opened_at, orig.opened_at);
+                prop_assert_eq!(&got.symbol, &orig.symbol);
+                prop_assert_eq!(&got.exchange_a, &orig.exchange_a);
+                prop_assert_eq!(&got.exchange_b, &orig.exchange_b);
+                prop_assert_eq!(&got.side_a, &orig.side_a);
+                prop_assert!((got.entry_px_a - orig.entry_px_a).abs() < 1e-9);
+                prop_assert!((got.entry_px_b - orig.entry_px_b).abs() < 1e-9);
+                prop_assert!((got.qty - orig.qty).abs() < 1e-9);
+                prop_assert!((got.notional_usd - orig.notional_usd).abs() < 1e-7);
+                prop_assert!((got.entry_fee_usd - orig.entry_fee_usd).abs() < 1e-9);
+            }
+        }
     }
 }

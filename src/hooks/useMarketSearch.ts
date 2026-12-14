@@ -2,16 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, onCatalogUpdated } from "../lib/tauri";
 import type { CatalogStatus, MarketInfo } from "../lib/types";
 import { useDataUiStore } from "../store/useDataUiStore";
+import { toast } from "../store/useToastStore";
 import { useInvoke } from "./useInvoke";
-
-const QUOTE_INTERVAL_MS: Record<string, number> = {
-  hyperliquid: 5_000,
-  entropy: 5_000,
-  lighter: 15_000,
-  lighter_robinhood: 15_000,
-  asterdex: 5_000,
-  arcus: 5_000,
-};
 
 /** Canonical order-invariant signature for deduplicating `setStreamSymbols` IPC calls. */
 export function streamSignature(keys: { exchangeId: string; symbol: string }[]): string {
@@ -22,8 +14,8 @@ export function streamSignature(keys: { exchangeId: string; symbol: string }[]):
  * Data page manual search state:
  * - Typing edits `query` only; `searchNow()` submits explicitly.
  * - `clearSearch()` resets query, submittedQuery, results, and WS streams.
- * - `setStreamSymbols` is deduplicated via `lastStreamSigRef` so 2s polls
- *   never spam unchanged subscriptions.
+ * - `setStreamSymbols` is deduplicated via `lastStreamSigRef` so catalog
+ *   updates never spam unchanged subscriptions.
  * - `searchGen` bumps only on fresh searches / filter changes so DataPage
  *   can lock row sort order and update live prices in-place without jumping.
  */
@@ -136,29 +128,6 @@ export function useMarketSearch() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runSearch]);
 
-  // Per-venue batch quote refresh (5s / 15s); re-reads local SQLite catalog once quotes land.
-  const lastQuoteAt = useRef<Map<string, number>>(new Map());
-  useEffect(() => {
-    if (!submittedQuery.trim()) return;
-    const t = setInterval(() => {
-      const now = Date.now();
-      const due = checked.filter((id) => {
-        const last = lastQuoteAt.current.get(id) ?? 0;
-        return now - last >= (QUOTE_INTERVAL_MS[id] ?? 5_000);
-      });
-      if (due.length === 0) return;
-      for (const id of due) lastQuoteAt.current.set(id, now);
-      void api
-        .refreshQuotes(due, false)
-        .then(() => {
-          const s = useDataUiStore.getState();
-          if (s.submittedQuery.trim()) void runSearch(s.submittedQuery, s.checked, "tick");
-        })
-        .catch(() => {});
-    }, 5000);
-    return () => clearInterval(t);
-  }, [submittedQuery, checked, runSearch]);
-
   // Reconcile WS streams ONLY when the serialized sorted key set actually changes.
   useEffect(() => {
     const keys =
@@ -168,22 +137,26 @@ export function useMarketSearch() {
     const sig = streamSignature(keys);
     if (sig === lastStreamSigRef.current) return;
     lastStreamSigRef.current = sig;
-    void api.setStreamSymbols(keys).catch(() => {});
+    void api.setStreamSymbols(keys, "page:data").catch(() => {});
   }, [submittedQuery, results]);
 
   // Unsubscribe on unmount.
   useEffect(() => () => {
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, []);
 
-  const searchNow = useCallback(() => {
-    const q = query.trim();
-    setSubmittedQuery(q);
-    void runSearch(q, checked, "fresh");
-  }, [query, checked, runSearch, setSubmittedQuery]);
+  const searchNow = useCallback(
+    (overrideQuery?: string) => {
+      const q = (overrideQuery ?? query).trim();
+      if (overrideQuery !== undefined) setQuery(overrideQuery);
+      setSubmittedQuery(q);
+      void runSearch(q, checked, "fresh");
+    },
+    [query, checked, runSearch, setQuery, setSubmittedQuery],
+  );
 
   const clearSearch = useCallback(() => {
     setQuery("");
@@ -191,7 +164,7 @@ export function useMarketSearch() {
     void runSearch("", checked, "fresh");
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, [checked, runSearch, setQuery, setSubmittedQuery]);
 
@@ -207,6 +180,8 @@ export function useMarketSearch() {
       if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
       status.refresh();
       if (submittedQuery.trim()) await runSearch(submittedQuery, checked, "fresh");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setRefreshing(false);
     }

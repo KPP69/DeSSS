@@ -110,8 +110,6 @@ export default function TradingPage() {
           positions={data.positions}
           openOrders={data.openOrders}
           tradable={data.tradable}
-          degraded={data.degraded}
-          labelOf={data.labelOf}
           venueName={data.venueName}
           strategyFor={data.strategyFor}
           expandedKey={expandedKey}
@@ -136,7 +134,6 @@ export default function TradingPage() {
           venueName={data.venueName}
           cancelingId={data.cancelingId}
           onCancel={data.cancel}
-          cancelResult={data.cancelResult}
         />
       )}
 

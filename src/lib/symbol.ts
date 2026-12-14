@@ -2,8 +2,8 @@
  * Display-only symbol formatting.
  *
  * Raw wire symbols stay untouched for requests, lookups, and store keys
- * (e.g. `io:SNDK`, `NVDA-USD`, `NVDAUSDT`, `NVDAUSD1`). These helpers
- * parse them into a clean base symbol + settlement/quote tag for display.
+ * (e.g. `io:SNDK`, `NVDA-USD`, `NVDA-USD.P`, `NVDAUSDT`, `NVDAUSD1`). These
+ * helpers parse them into a clean base symbol + settlement/quote tag for display.
  */
 
 const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
@@ -12,23 +12,56 @@ const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
   lighter: "USDC",
   lighter_robinhood: "USDG",
   arcus: "USDG",
-  asterdex: "USDT",
+  ondoperps: "USD",
 };
 
-const KNOWN_SUFFIXES = ["-USDT", "-USDC", "-USDG", "-USD1", "-USD", "USDT", "USDC", "USDG", "USD1"];
+const KNOWN_SUFFIXES = [
+  "-USD.P",
+  "-USDT",
+  "-USDC",
+  "-USDG",
+  "-USD1",
+  "-USD",
+  "USDT",
+  "USDC",
+  "USDG",
+  "USD1",
+];
+
+import { useVenueStore } from "../store/useVenueStore";
+
+/** Strip any venue namespace prefix (e.g. `io:`, `xyz:`) using loaded venue
+ * schemas first, falling back to generic `<lowercase_alnum>:` stripping. */
+function stripVenuePrefix(symbol: string): string {
+  const schemas = useVenueStore.getState().schemas ?? [];
+  for (const s of schemas) {
+    if (s.symbolPrefix && symbol.startsWith(s.symbolPrefix)) {
+      return symbol.slice(s.symbolPrefix.length);
+    }
+  }
+  const colonIdx = symbol.indexOf(":");
+  if (colonIdx > 0 && /^[a-z0-9_]+$/.test(symbol.slice(0, colonIdx))) {
+    return symbol.slice(colonIdx + 1);
+  }
+  return symbol;
+}
 
 export function splitSymbol(
   symbol: string,
   opts?: { exchangeId?: string; settlementCurrency?: string | null },
 ): { base: string; quote: string | null } {
-  const raw = symbol.startsWith("io:") ? symbol.slice(3) : symbol;
+  const raw = stripVenuePrefix(symbol);
   let base = raw;
   let inferredQuote: string | null = null;
 
   for (const suffix of KNOWN_SUFFIXES) {
     if (raw.length > suffix.length && raw.endsWith(suffix)) {
       base = raw.slice(0, raw.length - suffix.length);
-      inferredQuote = suffix.startsWith("-") ? suffix.slice(1) : suffix;
+      if (suffix === "-USD.P") {
+        inferredQuote = "USD";
+      } else {
+        inferredQuote = suffix.startsWith("-") ? suffix.slice(1) : suffix;
+      }
       break;
     }
   }

@@ -11,8 +11,6 @@ import {
   TableSkeleton,
   Tooltip,
   tdClsCompact,
-  tdClsCompactLeft,
-  tdClsCompactRight,
   trCls,
 } from "../components/ui";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
@@ -40,8 +38,7 @@ const STATUS_TONE: Record<string, "up" | "info" | "down" | "neutral"> = {
 };
 
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS = ["16%", "17%", "17%", "14%", "14%", "22%"];
-const COL_ALIGNS = ["left", "left", "left", "right", "right", "right"] as const;
+const COL_WIDTHS = ["16%", "18%", "18%", "14%", "14%", "20%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -69,6 +66,9 @@ export function summarizeAccounts(
         pnl: lv.pnlUsd,
       });
     } else {
+      if (prev.equity === 0 && lv.equityUsd > 0) {
+        prev.equity = lv.equityUsd;
+      }
       if (prev.available == null && lv.availableUsd != null) {
         prev.available = lv.availableUsd;
       }
@@ -216,7 +216,6 @@ export default function AccountPage() {
           headers={HEADERS}
           minWidth={720}
           colWidths={COL_WIDTHS}
-          colAligns={[...COL_ALIGNS]}
         >
           {accounts.map((a) => {
             const lv = live[a.id];
@@ -236,7 +235,7 @@ export default function AccountPage() {
                   }
                 }}
               >
-                <td className={tdClsCompactLeft}>
+                <td className={tdClsCompact}>
                   <Tooltip content={a.label}>
                     <span className="block truncate">{a.label}</span>
                   </Tooltip>
@@ -244,9 +243,9 @@ export default function AccountPage() {
                     <span className="block text-xs text-ds-warn">未配置凭证</span>
                   )}
                 </td>
-                <td className={`${tdClsCompactLeft} leading-tight`}>
+                <td className={`${tdClsCompact} leading-tight`}>
                   <span className="block">{venueName(a.exchangeId)}</span>
-                  <span className="block text-[11px] text-ds-text-3 num mt-0.5">
+                  <span className="block text-xs text-ds-text-3 num mt-0.5">
                     M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%
                   </span>
                 </td>
@@ -260,30 +259,37 @@ export default function AccountPage() {
                       <Badge tone="neutral">{isSyncable ? "未连接" : "暂不支持"}</Badge>
                     )}
                     {lv && lv.status === "connected" && lv.latencyMs !== null && (
-                      <span className="text-xs text-ds-text-3 num">{lv.latencyMs}ms</span>
-                    )}
-                    {lv && lv.degraded && lv.status === "connected" && (
-                      <Badge tone="warn">降级</Badge>
+                      <span
+                        className={`text-xs num ${
+                          lv.latencyMs > 400
+                            ? "text-ds-down"
+                            : lv.latencyMs >= 150
+                              ? "text-ds-warn"
+                              : "text-ds-text-3"
+                        }`}
+                      >
+                        {lv.latencyMs}ms
+                      </span>
                     )}
                   </div>
                 </td>
-                <td className={tdClsCompactRight}>
+                <td className={`${tdClsCompact} num`}>
                   {lv ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}
                 </td>
-                <td className={tdClsCompactRight}>
+                <td className={`${tdClsCompact} num`}>
                   {lv && lv.availableUsd != null ? (
                     fmtUsd(lv.availableUsd)
                   ) : (
                     <span className="text-ds-text-3">—</span>
                   )}
                 </td>
-                <td className="text-right px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
-                  <div className="flex items-center justify-end gap-1">
+                <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
+                  <div className="flex items-center justify-start gap-1">
                     {connecting ? (
                       <Button variant="secondary" size="sm" loading disabled>
                         连接中
                       </Button>
-                    ) : lv && lv.status === "connected" ? (
+                    ) : lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting") ? (
                       <Button
                         variant="ghost"
                         size="sm"
@@ -312,8 +318,9 @@ export default function AccountPage() {
                       编辑
                     </Button>
                     <Button
-                      variant="danger"
+                      variant="ghost-danger"
                       size="sm"
+                      className="!text-ds-text-3 hover:!text-ds-down"
                       disabled={Boolean(rowBusy)}
                       onClick={() => setPendingDelete(a)}
                     >
@@ -340,7 +347,6 @@ export default function AccountPage() {
           onCancel={() => setPendingDelete(null)}
           onConfirm={async () => {
             if (!pendingDelete) return;
-            await disconnect(pendingDelete.id);
             const ok = await remove(pendingDelete.id);
             if (ok) setPendingDelete(null);
           }}

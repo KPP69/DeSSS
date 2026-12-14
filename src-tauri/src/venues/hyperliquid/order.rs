@@ -239,6 +239,8 @@ pub(crate) fn parse_open_orders(
                 } else {
                     None
                 },
+                filled_quantity: 0.0,
+                average_fill_price: None,
             })
         })
         .collect())
@@ -391,6 +393,14 @@ pub(crate) fn build_order_action<'a>(
 /// (recorded verbatim, no wrapper), anything else is an unknown
 /// outcome — never guessed. Returns (oid, status, filled_qty,
 /// avg_px); the filled pair is (0, 0) unless the status is Filled.
+/// Hyperliquid / Entropy official `IocCancel` response: an IOC order that
+/// could not immediately match any resting orders is a normal zero-fill cancel,
+/// NOT a hard exchange rejection.
+pub(crate) fn is_ioc_no_match_error(err: &str) -> bool {
+    err.to_ascii_lowercase()
+        .contains("order could not immediately match")
+}
+
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
     if let Some(resting) = first.get("resting") {
         Ok((
@@ -407,7 +417,11 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
             f64_from(&filled["avgPx"]),
         ))
     } else if let Some(err) = first.get("error").and_then(|e| e.as_str()) {
-        Err(VenueError::rejected(err.to_string()))
+        if is_ioc_no_match_error(err) {
+            Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
+        } else {
+            Err(VenueError::rejected(err.to_string()))
+        }
     } else {
         Err(VenueError::UnknownOutcome(
             "下单响应状态无法识别，订单状态未知".to_string(),
@@ -419,10 +433,17 @@ impl HyperliquidAdapter {
     /// Resolve a catalog symbol to `(asset_index, sz_decimals, only_isolated)`,
     /// using the cached meta universe (5 min TTL) (N36).
     async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
-        let dex = self.dex_name();
+        let primary_dex = self.dex_name();
+        let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
+        let dex = if use_main_fallback { "" } else { primary_dex };
         let dex_is_isolated = !dex.is_empty();
+        let meta_slot = if use_main_fallback {
+            &self.main_asset_meta
+        } else {
+            &self.asset_meta
+        };
         {
-            let cache = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = cache.as_ref() {
                 if m.fetched_at.elapsed() < ASSET_META_TTL {
                     return m
@@ -438,7 +459,7 @@ impl HyperliquidAdapter {
                             )
                         })
                         .ok_or_else(|| {
-                            VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中"))
+                            VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中"))
                         });
                 }
             }
@@ -474,7 +495,7 @@ impl HyperliquidAdapter {
             .unwrap_or_default();
         if universe.is_empty() {
             return Err(VenueError::rejected(
-                "Hyperliquid 品种列表为空，无法解析交易对".to_string(),
+                "Hyperliquid 标的列表为空，无法解析标的".to_string(),
             ));
         }
         let mut dex_offset = 0u32;
@@ -494,7 +515,7 @@ impl HyperliquidAdapter {
                 })
                 .unwrap_or_default();
             dex_offset = dex_offset_for(&names, dex).ok_or_else(|| {
-                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析交易对"))
+                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
             })?;
         }
         let (asset, sz_dec, iso) = universe
@@ -507,8 +528,8 @@ impl HyperliquidAdapter {
                     only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
                 )
             })
-            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的交易品种中")))?;
-        *self.asset_meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
+            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
+        *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
             sz_decimals,
@@ -623,16 +644,51 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
-        let mut body = serde_json::json!({
+        let dex = self.dex_name();
+        if dex.is_empty() {
+            let body = serde_json::json!({
+                "type": "frontendOpenOrders",
+                "user": self.address,
+            });
+            let v = self.post_info(body).await?;
+            return parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport);
+        }
+        // Entropy balances/positions merge `main` + `io`, so open orders must
+        // query both legs (deduped by order_id) so website orders on either
+        // dex always appear in DeSSS.
+        let body_io = serde_json::json!({
+            "type": "frontendOpenOrders",
+            "user": self.address,
+            "dex": dex,
+        });
+        let body_main = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
         });
-        let dex = self.dex_name();
-        if !dex.is_empty() {
-            body["dex"] = Value::String(dex.to_string());
+        let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+        for res in [res_io, res_main] {
+            match res {
+                Ok(v) => {
+                    any_ok = true;
+                    if let Ok(orders) = parse_open_orders(&v, &self.id, &self.account_id) {
+                        for o in orders {
+                            if seen.insert(o.order_id.clone()) {
+                                merged.push(o);
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
-        let v = self.post_info(body).await?;
-        parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport)
+        if !any_ok {
+            return Err(last_err.unwrap_or_else(|| VenueError::transport("拉取挂单失败".to_string())));
+        }
+        Ok(merged)
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
@@ -741,6 +797,18 @@ impl ExchangeAdapter for HyperliquidAdapter {
             ts: now_ms(),
             trigger_px: req.trigger_px,
             tpsl: req.tpsl,
+            filled_quantity: if status == OrderStatus::Filled
+                || status == OrderStatus::PartiallyFilled
+            {
+                fill_qty
+            } else {
+                0.0
+            },
+            average_fill_price: if fill_qty > 0.0 && fill_px > 0.0 {
+                Some(fill_px)
+            } else {
+                None
+            },
         })
     }
 
@@ -904,8 +972,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         !self.ws_degraded()
     }
 
-    /// Phase 3.3 §8: degraded is the stored WS flag (socket down or
-    /// 10s without a frame).
+    /// Degraded is the stored WS flag (socket down or 30s without a frame).
     fn ws_degraded(&self) -> bool {
         self.ws_state
             .lock()
@@ -913,8 +980,18 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .degraded
     }
 
+    fn supports_ws_trading(&self) -> bool {
+        true
+    }
+
     fn wake_sync(&self) {
         self.wake.notify_one();
+    }
+
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        self.fetch_account_state_with_force(true)
+            .await
+            .map(|s| Some(s.positions))
     }
 }
 
@@ -1291,6 +1368,39 @@ mod tests {
                 );
                 prop_assert_eq!(adapter.address, raw.to_lowercase());
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{align_hl_price, is_ioc_no_match_error};
+
+    proptest! {
+        #[test]
+        fn prop_taker_price_alignment_direction(
+            price in 0.5f64..100_000.0,
+            sz_dec in 0u8..5,
+        ) {
+            let buy_s = align_hl_price(price, sz_dec, true, true).unwrap();
+            let sell_s = align_hl_price(price, sz_dec, false, true).unwrap();
+            let buy_p: f64 = buy_s.parse().unwrap();
+            let sell_p: f64 = sell_s.parse().unwrap();
+            prop_assert!(buy_p + 1e-12 >= price, "buy {buy_p} < {price}");
+            prop_assert!(sell_p <= price + 1e-12, "sell {sell_p} > {price}");
+        }
+
+        #[test]
+        fn prop_hl_ioc_no_match_classified_as_cancel(asset_id in 0u32..500_000) {
+            let msg = format!(
+                "Order could not immediately match against any resting orders. asset={asset_id}"
+            );
+            prop_assert!(is_ioc_no_match_error(&msg));
+            prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
+            prop_assert!(!is_ioc_no_match_error("Invalid signature"));
         }
     }
 }

@@ -20,7 +20,7 @@ export default class ErrorBoundary extends React.Component<Props, State> {
     if (this.state.error) {
       return (
         <div className="flex h-screen items-center justify-center bg-ds-bg p-6">
-          <div className="max-w-md rounded-[10px] border border-ds-line bg-ds-panel p-5 shadow-card">
+          <div className="max-w-md rounded-ds-md border border-ds-line bg-ds-panel p-5 shadow-ds-card">
             <div className="text-base font-semibold text-ds-text-1">界面渲染异常</div>
             <div className="mt-2 break-words text-[13px] text-ds-down">
               {this.state.error.message || "未知错误"}

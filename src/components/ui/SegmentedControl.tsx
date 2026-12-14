@@ -70,7 +70,7 @@ export default function SegmentedControl({
             <span>{o.label}</span>
             {o.count != null && (
               <span
-                className={`num text-[11px] ${
+                className={`num text-xs ${
                   selected ? "text-ds-accent" : "text-ds-text-3"
                 }`}
               >

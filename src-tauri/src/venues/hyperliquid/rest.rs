@@ -2,10 +2,46 @@
 //! unified-account aggregation (mainnet perp + Entropy + spot).
 //! Moved verbatim from `adapters/hyperliquid.rs` (PR-1.2).
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+/// Shared 3s wallet-level account snapshot cache across Hyperliquid & Entropy
+/// adapters sharing the same master wallet address (eliminates duplicate
+/// 3-call `/info` bursts during routine polls). Always bypassed when `force == true`
+/// (WS reconnect baseline and post-trade `fetch_positions_rest`).
+const WALLET_SNAP_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+struct CachedWalletState {
+    fetched_at: Instant,
+    main: Snapshot,
+    io: Option<Snapshot>,
+    spot: Option<Vec<SpotBalance>>,
+    merged: Snapshot,
+}
+
+static WALLET_SNAP_CACHE: OnceLock<Mutex<HashMap<String, CachedWalletState>>> = OnceLock::new();
+static WALLET_FETCH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn wallet_snap_cache() -> &'static Mutex<HashMap<String, CachedWalletState>> {
+    WALLET_SNAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wallet_fetch_lock(addr_lower: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = WALLET_FETCH_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(addr_lower.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
@@ -132,13 +168,17 @@ pub(crate) fn check_extra_agents_expiry(
 }
 
 /// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
-/// snapshots before clearing a previously non-zero position list.
+/// snapshots before clearing a previously non-zero position list — UNLESS
+/// `live_is_empty` is already true (C5: local `apply_fill` or private WS
+/// already cleared positions on an intentional close, so REST `[]` confirms
+/// flat immediately instead of resurrecting the closed position).
 pub(crate) fn apply_flash0_stickiness(
     prev_positions: &[LivePosition],
+    live_is_empty: bool,
     new_snap: &mut Snapshot,
     empty_streak: &mut u8,
 ) {
-    if !new_snap.positions.is_empty() {
+    if !new_snap.positions.is_empty() || live_is_empty {
         *empty_streak = 0;
     } else if !prev_positions.is_empty() {
         *empty_streak = empty_streak.saturating_add(1);
@@ -200,15 +240,16 @@ impl HyperliquidAdapter {
     /// time. Frame staleness and wall-clock subtraction are never used —
     /// a stale frame timestamp is what made latency run away to 1.5M ms.
     fn latency_ms(&self) -> Option<u64> {
-        self.last_rest_rtt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|r| r.as_millis() as u64)
+        crate::venues::common::latency_ms_from(&self.last_rest_rtt)
     }
 
     /// One console log line for the in-app drawer.
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
     pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+        self.bus.log(level, "账户", message);
     }
 
     /// D10 §6: one quantity step for a symbol, from the cached `meta`
@@ -216,10 +257,15 @@ impl HyperliquidAdapter {
     /// an asset — no local fill can exist yet then, so nothing to
     /// compare.
     fn step_for(&self, symbol: &str) -> Option<f64> {
-        let m = self.asset_meta.lock().unwrap_or_else(|e| e.into_inner());
-        let m = m.as_ref()?;
-        let i = m.universe.iter().position(|n| n == symbol)?;
-        Some(10f64.powi(-(m.sz_decimals.get(i).copied().unwrap_or(0) as i32)))
+        for slot in [&self.asset_meta, &self.main_asset_meta] {
+            let m = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = m.as_ref() {
+                if let Some(i) = m.universe.iter().position(|n| n == symbol) {
+                    return Some(10f64.powi(-(m.sz_decimals.get(i).copied().unwrap_or(0) as i32)));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn publish_live(&self, source: &'static str) {
@@ -228,19 +274,18 @@ impl HyperliquidAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let status = live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
+        let ws_healthy = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy();
         let error = self
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let status = live_status(ok, error.is_some()).to_string();
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
@@ -265,7 +310,7 @@ impl HyperliquidAdapter {
                     if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
                         self.log(
                             "warn",
-                            format!("reconcile mismatch: {s} 本地 {o:+} → 快照 {n:+}"),
+                            format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
                         );
                     }
                 }
@@ -300,10 +345,7 @@ impl HyperliquidAdapter {
 
     /// REST state changed: record it and republish.
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        self.rest_ok.store(ok, Ordering::SeqCst);
-        if let Some(r) = rtt {
-            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }
+        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
         self.publish_live("rest");
     }
 
@@ -317,7 +359,7 @@ impl HyperliquidAdapter {
         if let Some(dex) = dex {
             body["dex"] = Value::String(dex.to_string());
         }
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| format!("Hyperliquid 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -334,7 +376,7 @@ impl HyperliquidAdapter {
     /// variant has no spot side). Returns the raw balance rows.
     async fn fetch_spot_state(&self) -> Result<Vec<SpotBalance>, String> {
         let body = serde_json::json!({ "type": "spotClearinghouseState", "user": self.address });
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| format!("Hyperliquid 现货账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -357,24 +399,71 @@ impl HyperliquidAdapter {
     /// main account). Because both the Hyperliquid and the Entropy
     /// adapters run this same aggregation, the two sides always show the
     /// same available balance and positions.
-    pub(crate) async fn fetch_account_state(&self) -> Result<Snapshot, String> {
+    pub(crate) async fn fetch_account_state_with_force(
+        &self,
+        force: bool,
+    ) -> Result<Snapshot, String> {
+        let addr_key = self.address.to_lowercase();
+        if !force {
+            if let Some(hit) = wallet_snap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&addr_key)
+                .filter(|c| c.fetched_at.elapsed() < WALLET_SNAP_CACHE_TTL)
+                .cloned()
+            {
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.main = Some(hit.main);
+                if let Some(io_snap) = hit.io {
+                    legs.io = Some(io_snap);
+                }
+                if let Some(rows) = hit.spot {
+                    legs.spot = Some(rows);
+                }
+                return Ok(hit.merged);
+            }
+        }
+        let lock = wallet_fetch_lock(&addr_key);
+        let _guard = lock.lock().await;
+        if !force {
+            if let Some(hit) = wallet_snap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&addr_key)
+                .filter(|c| c.fetched_at.elapsed() < WALLET_SNAP_CACHE_TTL)
+                .cloned()
+            {
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.main = Some(hit.main);
+                if let Some(io_snap) = hit.io {
+                    legs.io = Some(io_snap);
+                }
+                if let Some(rows) = hit.spot {
+                    legs.spot = Some(rows);
+                }
+                return Ok(hit.merged);
+            }
+        }
         let (main, io, spot) = tokio::join!(
             self.fetch_clearinghouse(None),
             self.fetch_clearinghouse(Some("io")),
             self.fetch_spot_state(),
         );
-        let mut snap = main?;
+        let main_snap = main?;
+        let mut snap = main_snap.clone();
         // Phase 3.3: keep the per-leg snapshots for the WS merge —
         // a WS frame replaces one dex leg, the other legs stay as the
         // last REST poll left them. A failed leg keeps its old value,
         // never a zeroed one.
+        let io_ok = io.as_ref().ok().cloned();
+        let spot_ok = spot.as_ref().ok().cloned();
         {
             let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-            legs.main = Some(snap.clone());
-            if let Ok(io_snap) = &io {
+            legs.main = Some(main_snap.clone());
+            if let Some(io_snap) = &io_ok {
                 legs.io = Some(io_snap.clone());
             }
-            if let Ok(rows) = &spot {
+            if let Some(rows) = &spot_ok {
                 legs.spot = Some(rows.clone());
             }
         }
@@ -385,7 +474,7 @@ impl HyperliquidAdapter {
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
                 legs.io.get_or_insert_with(Snapshot::default);
                 drop(legs);
-                self.log("warn", format!("Entropy 账户读取失败，只用主站：{e}"));
+                self.log("warn", format!("[REST] {} Entropy 账户读取失败，暂用主盘：{e}", self.account_tag()));
             }
         }
         match spot {
@@ -396,81 +485,95 @@ impl HyperliquidAdapter {
                 snap = merge_spot(snap, &spot, &|_| None);
             }
             Err(e) => {
-                self.log("warn", format!("现货账户读取失败，只用永续仓位：{e}"));
+                self.log("warn", format!("[REST] {} 现货账户读取失败，暂用永续仓位：{e}", self.account_tag()));
             }
         }
+        wallet_snap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                addr_key,
+                CachedWalletState {
+                    fetched_at: Instant::now(),
+                    main: main_snap,
+                    io: io_ok,
+                    spot: spot_ok,
+                    merged: snap.clone(),
+                },
+            );
         Ok(snap)
     }
 
-    pub(crate) async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
-        if self.reconcile.in_grace(&self.account_id) {
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+
+    async fn poll_account_inner(&self, force: bool) {
+        // Post-fill grace (spec §3): a regular poll landing inside the window
+        // would return a pre-fill snapshot and overwrite the fresh local
+        // estimate — skip unless `force == true` (WS reconnect baseline, C6).
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
-        // Phase 3.3: the 60s healthy cadence counts from the last
-        // fetch that actually ran, not from a grace skip.
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account_state().await {
+        match self.fetch_account_state_with_force(force).await {
             Ok(mut snap) => {
+                let live_is_empty = self
+                    .live
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                    .unwrap_or(false);
                 let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut streak = self
                     .empty_pos_streak
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                apply_flash0_stickiness(&guard.positions, &mut snap, &mut streak);
+                apply_flash0_stickiness(&guard.positions, live_is_empty, &mut snap, &mut streak);
                 *guard = snap;
                 drop(streak);
                 drop(guard);
-                // D10 §5: this REST snapshot is a base too — forget
-                // fills applied since the last one.
-                self.orders.note_snapshot(&self.account_id, Instant::now());
+                // D10 §5: stamp snapshot receipt with request start time so fills
+                // executed while the REST poll was in flight are never dropped.
+                self.orders.note_snapshot(&self.account_id, started);
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                self.log("error", format!("账户轮询失败：{e}"));
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 self.set_rest(false, None);
             }
         }
     }
 
-    /// REST poll loop (Phase 3.3 cadence): degraded → every 10s
-    /// (the REST fallback carries the account); healthy → every 60s
-    /// (pure reconciliation — the WS frames carry the live state).
-    /// A wake (post-fill reconcile, WS reconnect snapshot) always
-    /// polls at once. The first poll also fills the snapshot that
-    /// dex symbol resolution needs (current holdings' coins).
+    /// Unified REST reconciliation loop (`reconcile/`):
+    /// - Healthy WS → every 20s reconcile balances + positions + open orders + unresolved orders.
+    /// - Degraded WS → 1s takeover for balances/positions + open orders every 5 ticks (~5s).
     pub(crate) async fn rest_loop(&self) {
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            let woken = tokio::select! {
-                _ = tick.tick() => false,
-                _ = self.wake.notified() => true,
-            };
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if woken || self.ws_degraded() || self.rest_poll_due() {
-                self.poll_account().await;
-            }
-        }
-    }
-
-    /// True when the last REST fetch is 60s or older (healthy
-    /// cadence). The WS reconnect snapshot and post-fill wakes
-    /// bypass this — they poll at once.
-    fn rest_poll_due(&self) -> bool {
-        self.last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= Duration::from_secs(60))
-            .unwrap_or(true)
+        crate::reconcile::run_account_reconcile_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            |force| self.poll_account_inner(force),
+            || async {
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    Some(self.sync.as_ref()),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
+        )
+        .await;
     }
 
     /// Non-blocking `extraAgents` expiry preflight on `connect()`.
@@ -478,7 +581,7 @@ impl HyperliquidAdapter {
         let Some(agent_addr) = self.agent_address.clone() else {
             return;
         };
-        let http = self.http.clone();
+        let http = self.http();
         let bus = self.bus.clone();
         let address = self.address.clone();
         let adapter_name = self.name().to_string();
@@ -493,7 +596,7 @@ impl HyperliquidAdapter {
                         if let Some(warn_msg) =
                             check_extra_agents_expiry(&v, &agent_addr, now_ms())
                         {
-                            bus.log("warn", &adapter_name, warn_msg);
+                            bus.log("warn", "账户", format!("[REST] {adapter_name} {warn_msg}"));
                         }
                     }
                 }
@@ -503,7 +606,7 @@ impl HyperliquidAdapter {
 
     /// One `/info` read (read-only: retry-once via `send_read`).
     pub(crate) async fn post_info(&self, body: Value) -> Result<Value, VenueError> {
-        let resp = crate::net::send_read(|| self.http.post(HL_INFO_URL).json(&body))
+        let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
         if !resp.status().is_success() {
@@ -522,7 +625,7 @@ impl HyperliquidAdapter {
 mod tests {
     use super::*;
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
@@ -694,14 +797,22 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
-        apply_flash0_stickiness(&prev, &mut snap1, &mut streak);
+        apply_flash0_stickiness(&prev, false, &mut snap1, &mut streak);
         assert_eq!(streak, 1);
         assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
 
         let mut snap2 = Snapshot::default();
-        apply_flash0_stickiness(&snap1.positions, &mut snap2, &mut streak);
+        apply_flash0_stickiness(&snap1.positions, false, &mut snap2, &mut streak);
         assert_eq!(streak, 2);
         assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
+
+        // C5: when local `AccountLive` is already flat (intentional close),
+        // single empty REST snapshot confirms flat immediately without resurrecting.
+        let mut streak3 = 0u8;
+        let mut snap3 = Snapshot::default();
+        apply_flash0_stickiness(&prev, true, &mut snap3, &mut streak3);
+        assert_eq!(streak3, 0);
+        assert!(snap3.positions.is_empty(), "intentional close must not be resurrected by flash-0");
     }
 
     #[test]
@@ -717,5 +828,91 @@ mod tests {
         let soon = check_extra_agents_expiry(&agents, "0xbbb", now).unwrap();
         assert!(soon.contains("过期"));
         assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{apply_flash0_stickiness, merge_perp, merge_spot, SpotBalance};
+    use crate::core::types::LivePosition;
+    use crate::venues::hyperliquid::Snapshot;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p_i3_hl_unified_equity_conservation(
+            margin_1 in 0.0f64..5_000.0,
+            margin_2 in 0.0f64..5_000.0,
+            upnl_1 in -4_000.0f64..4_000.0,
+            upnl_2 in -4_000.0f64..4_000.0,
+            free_spot in 0.0f64..20_000.0,
+        ) {
+            let total_margin = margin_1 + margin_2;
+            let spot_total = total_margin + free_spot;
+
+            let p1 = Snapshot {
+                equity_usd: margin_1 + upnl_1,
+                available_usd: 0.0,
+                margin_used_usd: margin_1,
+                pnl_usd: upnl_1,
+                positions: vec![],
+            };
+            let p2 = Snapshot {
+                equity_usd: margin_2 + upnl_2,
+                available_usd: 0.0,
+                margin_used_usd: margin_2,
+                pnl_usd: upnl_2,
+                positions: vec![],
+            };
+            let spot = vec![SpotBalance {
+                coin: "USDC".to_string(),
+                total: spot_total,
+                hold: total_margin,
+                entry_ntl: 0.0,
+            }];
+            let merged = merge_spot(merge_perp(p1, p2), &spot, &|_| None);
+
+            let expected_eq = spot_total + upnl_1 + upnl_2;
+            prop_assert!(
+                (merged.equity_usd - expected_eq).abs() < 1e-6,
+                "got {}, expected {}",
+                merged.equity_usd,
+                expected_eq
+            );
+            prop_assert!((merged.available_usd - free_spot).abs() < 1e-6);
+
+            let pure_spot = merge_spot(Snapshot::default(), &spot, &|_| None);
+            prop_assert!((pure_spot.equity_usd - spot_total).abs() < 1e-6);
+        }
+
+        #[test]
+        fn prop_flash0_never_resurrects_intentional_close(
+            qty in 0.01f64..100.0,
+            px in 1.0f64..100_000.0,
+            live_is_empty in any::<bool>(),
+        ) {
+            let prev = vec![LivePosition {
+                symbol: "BTC".to_string(),
+                side: "long".to_string(),
+                qty,
+                entry_price: px,
+                mark_price: px,
+                unrealized_pnl: 0.0,
+            }];
+            let mut streak = 0u8;
+            let mut snap = Snapshot::default();
+            apply_flash0_stickiness(&prev, live_is_empty, &mut snap, &mut streak);
+            if live_is_empty {
+                prop_assert!(snap.positions.is_empty(), "C5: intentional close must stay flat");
+                prop_assert_eq!(streak, 0);
+            } else {
+                prop_assert_eq!(snap.positions.len(), 1, "single REST glitch must keep open position");
+                prop_assert_eq!(streak, 1);
+            }
+        }
     }
 }

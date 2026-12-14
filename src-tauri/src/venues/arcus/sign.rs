@@ -64,7 +64,7 @@ pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> Strin
 
 /// Decode the API signing key the user pastes: 64 hex chars
 /// (optional `0x` prefix), 32 bytes. Hex only — the same format
-/// as the AsterDEX agent key; base64 is not accepted.
+/// as a 64-hex private key; base64 is not accepted.
 pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
     let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
     let bytes =
@@ -85,14 +85,49 @@ pub fn canonical_json(pairs: &[(&str, Value)]) -> String {
     serde_json::to_string(&Value::Object(map)).unwrap_or_default()
 }
 
-/// Strictly monotonic wall-clock nanoseconds since the Unix epoch
-/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses
-/// even under concurrent calls or backward clock adjustments.
-pub fn now_ns() -> i64 {
-    let now = std::time::SystemTime::now()
+/// Process-wide Arcus server clock offset in nanoseconds (`server_ns - local_ns`),
+/// calibrated from Arcus HTTP `Date` headers so local PC clock drift (>30s)
+/// never triggers `TimestampExpired`.
+static CLOCK_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+
+/// Pure helper: parse an RFC 2822 HTTP `Date` header and return
+/// `server_ns - local_ns` in nanoseconds.
+pub fn compute_http_date_offset_ns(date_hdr: &str, local_ns: i64) -> Option<i64> {
+    let dt = chrono::DateTime::parse_from_rfc2822(date_hdr.trim()).ok()?;
+    let server_ns = dt.timestamp_nanos_opt()?;
+    Some(server_ns.saturating_sub(local_ns))
+}
+
+/// Calibrate `CLOCK_OFFSET_NS` from an Arcus HTTP `Date` response header.
+/// Updates only when the new offset differs by >500ms to avoid 1-second HTTP
+/// header rounding jitter.
+pub fn sync_clock_from_http_date(date_hdr: &str) {
+    let local_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
+    let Some(new_offset) = compute_http_date_offset_ns(date_hdr, local_ns) else {
+        return;
+    };
+    let cur = CLOCK_OFFSET_NS.load(Ordering::Relaxed);
+    if (new_offset - cur).abs() > 500_000_000 {
+        CLOCK_OFFSET_NS.store(new_offset, Ordering::Relaxed);
+    }
+}
+
+fn adjusted_wall_ns() -> i64 {
+    let local = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    local.saturating_add(CLOCK_OFFSET_NS.load(Ordering::Relaxed))
+}
+
+/// Strictly monotonic server-adjusted wall-clock nanoseconds since Unix epoch
+/// (one source for `ct` and `X-Timestamp`). Never reuses or regresses even
+/// under concurrent calls or backward clock adjustments.
+pub fn now_ns() -> i64 {
+    let now = adjusted_wall_ns();
     let mut prev = LAST_NS.load(Ordering::Relaxed);
     loop {
         let next = now.max(prev + 1);
@@ -103,13 +138,10 @@ pub fn now_ns() -> i64 {
     }
 }
 
-/// goodTilTime, microseconds: now + 40 days (≥ 1 month, the
+/// goodTilTime, microseconds: server-adjusted now + 40 days (≥ 1 month, the
 /// guide's value). The signed `g` is this × 1000 (nanoseconds).
 pub fn good_til_us() -> i64 {
-    let now_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
+    let now_us = adjusted_wall_ns() / 1_000;
     now_us + 40 * 24 * 3600 * 1_000_000
 }
 
@@ -239,5 +271,27 @@ mod tests {
         let sig = signer.sign_legacy_action(ts, "setLeverage", &body);
         assert_eq!(sig, signer.sign_hex(msg.as_bytes()));
         assert_eq!(sig.len(), 128);
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::compute_http_date_offset_ns;
+
+    proptest! {
+        #[test]
+        fn prop_arcus_clock_offset_recovers_arbitrary_drift(
+            server_sec in 1_700_000_000i64..1_900_000_000,
+            drift_sec in -300i64..300,
+        ) {
+            let dt = chrono::DateTime::from_timestamp(server_sec, 0).unwrap();
+            let hdr = dt.to_rfc2822();
+            let local_ns = (server_sec + drift_sec) * 1_000_000_000;
+            let offset = compute_http_date_offset_ns(&hdr, local_ns).expect("valid rfc2822");
+            prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000);
+        }
     }
 }

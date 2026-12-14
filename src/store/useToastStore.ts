@@ -7,7 +7,7 @@ import { create } from "zustand";
  * at once; further pushes queue and are promoted (fresh 3s timer) as
  * visible ones dismiss.
  */
-export type ToastKind = "success" | "error";
+export type ToastKind = "error";
 export type ToastItem = { id: number; kind: ToastKind; message: string };
 
 let nextId = 1;
@@ -54,6 +54,5 @@ export const useToastStore = create<S>((set, get) => ({
 
 /** Call from anywhere (stores included): `toast.error(errText(e))`. */
 export const toast = {
-  success: (message: string) => useToastStore.getState().push("success", message),
   error: (message: string) => useToastStore.getState().push("error", message),
 };

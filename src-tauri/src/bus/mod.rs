@@ -39,10 +39,12 @@ type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
 #[derive(Clone)]
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
-    book_tx: broadcast::Sender<OrderBook>,
+    book_tx: broadcast::Sender<Arc<OrderBook>>,
     latest_books: Arc<RwLock<BookMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
+    account_labels: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl EventBus {
@@ -56,23 +58,36 @@ impl EventBus {
             latest_books: Default::default(),
             book_notifiers: Default::default(),
             recent_logs: Default::default(),
+            account_labels: Default::default(),
         }
     }
 
     pub fn publish(&self, e: AppEvent) {
         if let AppEvent::Book(b) = e {
-            let arc_book = Arc::new(b.clone());
+            // P8: wrap once in Arc and avoid String allocations on cache hits.
+            let arc_book = Arc::new(b);
             if let Ok(mut m) = self.latest_books.write() {
-                m.entry(b.adapter_id.clone())
-                    .or_default()
-                    .insert(b.symbol.clone(), arc_book);
+                if let Some(by_sym) = m.get_mut(&arc_book.adapter_id) {
+                    if let Some(slot) = by_sym.get_mut(&arc_book.symbol) {
+                        *slot = Arc::clone(&arc_book);
+                    } else {
+                        by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    }
+                } else {
+                    let mut by_sym = HashMap::new();
+                    by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
+                    m.insert(arc_book.adapter_id.clone(), by_sym);
+                }
             }
             if let Ok(n) = self.book_notifiers.read() {
-                if let Some(notify) = n.get(&b.adapter_id).and_then(|s| s.get(&b.symbol)) {
+                if let Some(notify) = n
+                    .get(&arc_book.adapter_id)
+                    .and_then(|s| s.get(&arc_book.symbol))
+                {
                     notify.notify_waiters();
                 }
             }
-            let _ = self.book_tx.send(b);
+            let _ = self.book_tx.send(arc_book);
             return;
         }
         let _ = self.control_tx.send(e);
@@ -84,7 +99,7 @@ impl EventBus {
     }
 
     /// Subscribe to orderbook frames (separate channel so book floods never lag control events).
-    pub fn subscribe_books(&self) -> broadcast::Receiver<OrderBook> {
+    pub fn subscribe_books(&self) -> broadcast::Receiver<Arc<OrderBook>> {
         self.book_tx.subscribe()
     }
 
@@ -113,11 +128,87 @@ impl EventBus {
         m.get(adapter_id)?.get(symbol).cloned()
     }
 
+    /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
+    /// resubscribe so stale/corrupted books are never served to execution).
+    pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            if let Some(by_sym) = m.get_mut(adapter_id) {
+                by_sym.remove(symbol);
+            }
+        }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                if by_sym
+                    .get(symbol)
+                    .is_some_and(|n| Arc::strong_count(n) == 1)
+                {
+                    by_sym.remove(symbol);
+                }
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
+    }
+
+    /// C9: Clear every cached orderbook for an exchange (used on public WS
+    /// disconnect so strategies and `place_order` cannot trade on a dead book).
+    pub fn clear_exchange_books(&self, adapter_id: &str) {
+        if let Ok(mut m) = self.latest_books.write() {
+            m.remove(adapter_id);
+        }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                by_sym.retain(|_, n| Arc::strong_count(n) > 1);
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
+    }
+
+    /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
+    pub fn register_account_label(&self, account_id: &str, label: String) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.insert(account_id.to_string(), label);
+        }
+    }
+
+    pub fn remove_account_label(&self, account_id: &str) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.remove(account_id);
+        }
+    }
+
+    /// Resolve a console-friendly account tag (registered `名称 · 交易所`, or `#前8位`).
+    pub fn account_tag(&self, account_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        crate::core::util::short_id(account_id)
+    }
+
+    /// Resolve a console-friendly account tag with an exchange fallback when not registered.
+    pub fn account_tag_with_exchange(&self, account_id: &str, exchange_id: &str) -> String {
+        if let Ok(m) = self.account_labels.read() {
+            if let Some(label) = m.get(account_id) {
+                return label.clone();
+            }
+        }
+        format!(
+            "{} · {}",
+            crate::core::util::short_id(account_id),
+            crate::core::util::exchange_label(exchange_id)
+        )
+    }
+
     /// One runtime log line for the in-app console drawer (level:
     /// "info" | "warn" | "error"). Retained (newest 300) so a refresh
     /// restores the console, and published so the drawer sees it live.
     pub fn log(&self, level: &str, source: &str, message: String) {
-        let message = crate::net::redact_url_query(&message);
+        let message = crate::core::util::sanitize_console_message(&crate::net::redact_url_query(&message));
         let line = LogEntry {
             level: level.to_string(),
             source: source.to_string(),

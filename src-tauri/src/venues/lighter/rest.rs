@@ -1,6 +1,5 @@
-//! Lighter account reads (PR-1.3 commit 1): REST polling only, no
-//! market WS is opened for an account. Moved verbatim from
-//! `adapters/lighter.rs` except for the PnL fix (see `parse_account`).
+//! Lighter / RH Lighter account REST sync, balance/position parsing, and
+//! fallback polling (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -10,15 +9,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{LighterAdapter, LighterNetwork, Snapshot};
-use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
-use crate::core::types::{
-    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
-};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
+use crate::core::util::f64_from;
 use crate::venues::ExchangeAdapter;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(1050);
 
 fn u64_from(v: &Value) -> Option<u64> {
     match v {
@@ -78,68 +74,46 @@ fn body_snippet(text: &str, n: usize) -> &str {
 }
 
 impl LighterAdapter {
-    /// Latency is always one measured round-trip: the last REST request
-    /// time. Frame staleness and wall-clock subtraction are never used —
-    /// a stale frame timestamp is what made latency run away to 1.5M ms.
-    fn latency_ms(&self) -> Option<u64> {
-        self.last_rest_rtt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|r| r.as_millis() as u64)
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
-    /// One console log line for the in-app drawer.
-    fn log(&self, level: &str, message: String) {
-        self.bus.log(level, self.name(), message);
+
+    pub(crate) fn log(&self, level: &str, message: String) {
+        self.bus.log(level, "账户", message);
     }
-    fn publish_live(&self) {
-        let snap = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let status = crate::core::util::live_status(
-            self.rest_ok.load(Ordering::SeqCst),
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-        )
-        .to_string();
-        let error = self
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let live = AccountLive {
-            account_id: self.account_id.clone(),
-            adapter_id: self.id.clone(),
-            wallet_key: None,
-            status,
-            latency_ms: self.latency_ms(),
-            equity_usd: snap.equity,
-            available_usd: Some(snap.available),
-            pnl_usd: snap.pnl,
-            currency: self.network.currency().to_string(),
-            positions: snap.positions,
-            source: "rest".to_string(),
-            degraded: false,
-            error,
-            ts: now_ms(),
-        };
-        if let Ok(mut map) = self.live.write() {
-            map.insert(self.account_id.clone(), live.clone());
-        }
-        self.bus.publish(AppEvent::AccountLive(live));
+
+    pub(crate) fn publish_live(&self, _source: &str) {
+        let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::venues::common::publish_ws_or_rest_live(
+            &self.live,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            &self.id,
+            snap.equity,
+            Some(snap.available),
+            snap.pnl,
+            self.network.currency().to_string(),
+            snap.positions,
+        );
     }
+
     /// REST state changed: record it and republish.
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        self.rest_ok.store(ok, Ordering::SeqCst);
-        if let Some(r) = rtt {
-            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }
-        self.publish_live();
+        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        self.publish_live("rest");
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
+        if let Some(sym) = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.symbol_for_market_id(&self.id, market_id))
+        {
+            return sym;
+        }
         self.symbols
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -147,11 +121,22 @@ impl LighterAdapter {
             .cloned()
             .unwrap_or_else(|| format!("market-{market_id}"))
     }
+
+    fn has_market_mapping(&self) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|c| c.has_rows_for(&self.id))
+            || !self
+                .symbols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
     /// Resolve BTC/ETH market ids from the public market list. Market ids
     /// differ between deployments and over time, so they are never hardcoded.
     async fn fetch_markets(&self) -> Result<(), String> {
         let url = format!("{}/api/v1/orderBooks", self.network.rest_base());
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -196,7 +181,7 @@ impl LighterAdapter {
             self.network.rest_base(),
             self.account_index
         );
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
@@ -281,66 +266,102 @@ impl LighterAdapter {
         (equity, available, pnl_known.then_some(pnl_sum), positions)
     }
 
-    async fn poll_account(&self) {
-        // Post-fill grace (spec §3): a poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh
-        // local estimate — skip the round entirely.
-        if self.reconcile.in_grace(&self.account_id) {
+    pub(crate) async fn poll_account_force(&self) {
+        self.poll_account_inner(true).await;
+    }
+
+    async fn poll_account_inner(&self, force: bool) {
+        if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
         if self.check_cool().is_err() {
             return;
         }
+        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account().await {
-            Ok(snap) => {
-                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            Ok(mut snap) => {
+                // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
+                // cleared positions on intentional close), skip flash-0 stickiness.
+                let live_is_empty = self
+                    .live
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                    .unwrap_or(false);
+                {
+                    let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut streak = self.empty_pos_streak.lock().unwrap_or_else(|e| e.into_inner());
+                    if !snap.positions.is_empty() || live_is_empty {
+                        *streak = 0;
+                    } else if !cur.positions.is_empty() {
+                        *streak = streak.saturating_add(1);
+                        if *streak < 2 {
+                            snap.positions = cur.positions.clone();
+                        }
+                    } else {
+                        *streak = 0;
+                    }
+                    *cur = snap;
+                }
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.orders.note_snapshot(&self.account_id, started);
                 self.set_rest(true, Some(started.elapsed()));
             }
             Err(e) => {
-                self.log("error", format!("账户轮询失败：{e}"));
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
                 self.set_rest(false, None);
             }
         }
     }
-    /// REST poll loop: as long as REST works, equity and positions keep
-    /// showing. The market list is resolved once up front so positions that carry only
-    /// a market id can be named; a failure there only warns.
+
+    /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s reconciliation,
+    /// degraded WS → 1.05s takeover (rate-limit safe), `wake_sync` coalesced across 5s grace.
     async fn rest_loop(&self) {
-        if let Err(e) = self.fetch_markets().await {
-            self.log(
-                "warn",
-                format!("市场列表读取失败，持仓可能显示 market-id：{e}"),
-            );
+        if !self.has_market_mapping() {
+            if let Err(e) = self.fetch_markets().await {
+                self.log(
+                    "warn",
+                    format!("[REST] {} 市场列表读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
+                );
+            }
         }
-        self.poll_account().await;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.tick().await;
-        while self.running.load(Ordering::SeqCst) {
-            // Either the 10s tick or an out-of-cycle wake (position
-            // reconciliation) triggers the next poll.
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.wake.notified() => {}
-            }
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            if self
-                .symbols
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            {
-                if let Err(e) = self.fetch_markets().await {
-                    self.log(
-                        "warn",
-                        format!("市场列表重试读取失败，持仓可能显示 market-id：{e}"),
-                    );
+        crate::reconcile::run_account_reconcile_loop(
+            &self.account_id,
+            POLL_INTERVAL,
+            &self.running,
+            &self.wake,
+            &self.stop,
+            &self.last_poll,
+            &self.reconcile,
+            || self.ws_healthy(),
+            |force| async move {
+                if !self.has_market_mapping() {
+                    if let Err(e) = self.fetch_markets().await {
+                        self.log(
+                            "warn",
+                            format!("[REST] {} 市场列表重试读取失败，持仓可能显示市场编号：{e}", self.account_tag()),
+                        );
+                    }
                 }
-            }
-            self.poll_account().await;
-        }
+                self.poll_account_inner(force).await;
+            },
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
+        )
+        .await;
     }
     /// 429/5xx cool-down: order calls and account polling pause until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
@@ -389,10 +410,14 @@ impl LighterAdapter {
     /// carries a fresh auth token from the DLL. A token failure is
     /// pre-send (the read was never sent).
     pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
-        let token = self.signer.auth_token().map_err(VenueError::rejected)?;
+        let token = self
+            .signer
+            .auth_token_async()
+            .await
+            .map_err(VenueError::rejected)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp =
-            crate::net::send_read(|| self.http.get(&url).header("Authorization", token.clone()))
+            crate::net::send_read(|| self.http().get(&url).header("Authorization", token.clone()))
                 .await
                 .map_err(VenueError::transport)?;
         self.json_body(resp).await
@@ -400,7 +425,7 @@ impl LighterAdapter {
     /// One public GET (nextNonce, orderBookDetails, trades).
     pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
         let url = format!("{}{}", self.network.rest_base(), path);
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(VenueError::transport)?;
         self.json_body(resp).await
@@ -410,9 +435,61 @@ impl LighterAdapter {
     /// A transport failure is `UnknownOutcome` (the tx may have
     /// been accepted). Returns the accepted tx hash.
     pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+        // Primary path: send signed transaction over the live private WS (`jsonapi/sendtx`)
+        // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
+        if self.ws_rpc.is_connected() {
+            let tx_info_val: Value = serde_json::from_str(tx_info)
+                .unwrap_or_else(|_| Value::String(tx_info.to_string()));
+            let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed).to_string();
+            let frame = serde_json::json!({
+                "type": "jsonapi/sendtx",
+                "data": {
+                    "id": req_id,
+                    "tx_type": tx_type,
+                    "tx_info": tx_info_val,
+                },
+            })
+            .to_string();
+            match self
+                .ws_rpc
+                .call(req_id, frame, Duration::from_secs(3))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        let code = err["code"].as_i64();
+                        let msg = err["message"]
+                            .as_str()
+                            .unwrap_or(&err.to_string())
+                            .to_string();
+                        return Err(VenueError::Rejected { code, msg });
+                    }
+                    Self::ensure_code_ok(&v)?;
+                    if let Some(hash) = v.get("tx_hash").and_then(|h| h.as_str()) {
+                        return Ok(hash.to_string());
+                    }
+                    return Err(VenueError::UnknownOutcome(
+                        "Lighter WS sendtx 响应缺少 tx_hash，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::NotConnected) => {
+                    // Socket closed before send; fall through to REST below.
+                }
+                Err(crate::venues::common::WsRpcErr::Timeout) => {
+                    return Err(VenueError::UnknownOutcome(
+                        "Lighter 私有 WS sendtx 3s 超时，订单状态未知".to_string(),
+                    ));
+                }
+                Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                    return Err(VenueError::UnknownOutcome(format!(
+                        "Lighter 私有 WS sendtx 期间断开（{reason}），订单状态未知"
+                    )));
+                }
+            }
+        }
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
-            .http
+            .http()
             .post(&url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .form(&[
@@ -467,7 +544,7 @@ impl ExchangeAdapter for LighterAdapter {
     }
     fn name(&self) -> &str {
         if self.network == LighterNetwork::Robinhood {
-            "Lighter RH"
+            "RH Lighter"
         } else {
             "Lighter"
         }
@@ -475,18 +552,13 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
-        if let Err(msg) = super::sign::resolve_dll_path() {
-            self.log(
-                "warn",
-                format!("账户 {} 预检警告：{msg}（当前仅支持行情与持仓读取，无法调杠杆/下单）", self.account_id),
-            );
-        }
         Ok(())
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
+        self.stop.notify_waiters();
         Ok(())
     }
 
@@ -524,14 +596,36 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     async fn run(&self) {
-        // Account sync is REST polling only: no market WS is opened for
-        // an account (public market data comes from the on-demand
-        // catalog, never from a per-account connection).
-        self.rest_loop().await;
+        tokio::join!(self.rest_loop(), self.ws_loop());
+    }
+
+    fn supports_ws_trading(&self) -> bool {
+        true
+    }
+
+    fn ws_healthy(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_healthy()
+    }
+
+    fn ws_degraded(&self) -> bool {
+        self.ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded
     }
 
     fn wake_sync(&self) {
         self.wake.notify_one();
+    }
+
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        if !self.has_market_mapping() {
+            let _ = self.fetch_markets().await;
+        }
+        self.fetch_account().await.map(|s| Some(s.positions))
     }
 }
 
@@ -541,7 +635,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use crate::bus::EventBus;
-    use crate::market::reconcile::ReconcileState;
+    use crate::reconcile::ReconcileState;
 
     #[test]
     fn network_endpoints_are_distinct() {
@@ -603,12 +697,15 @@ mod tests {
             LighterNetwork::Mainnet,
             0,
             4,
-            Arc::new(crate::venues::lighter::sign::LighterSigner::new(
-                304,
-                4,
-                0,
-                format!("0x{}", "11".repeat(40)),
-            )),
+            Arc::new(
+                crate::venues::lighter::sign::LighterSigner::new(
+                    304,
+                    4,
+                    0,
+                    format!("0x{}", "11".repeat(40)),
+                )
+                .unwrap(),
+            ),
             "acc-1".to_string(),
             EventBus::new(16),
             Arc::new(RwLock::new(HashMap::new())),

@@ -1,4 +1,4 @@
-//! Lighter / Lighter RH catalog (PR-1.3 commit 1): bulk market rows
+//! Lighter / RH Lighter catalog (PR-1.3 commit 1): bulk market rows
 //! from `orderBookDetails` + `funding-rates`, and the per-symbol BBO
 //! fill from `orderBookOrders`. Moved verbatim from
 //! `adapters/market_catalog.rs`.
@@ -12,7 +12,7 @@ use crate::core::market::{
 use crate::core::symbol::normalize_base_symbol;
 use crate::venues::lighter::LighterNetwork;
 
-/// Parse Lighter / Lighter RH `orderBookDetails` + `funding-rates` responses.
+/// Parse Lighter / RH Lighter `orderBookDetails` + `funding-rates` responses.
 /// Funding rows are keyed by market_id and filtered to `exchange == "lighter"`.
 fn parse_lighter(
     details: &serde_json::Value,

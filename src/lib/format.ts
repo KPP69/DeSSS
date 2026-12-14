@@ -97,6 +97,14 @@ export function fmtBps(n: number | null | undefined, decimals = 1, signed = fals
   return `${prefix}${trimZeros(normalized.toFixed(decimals))} bps`;
 }
 
+/** Fixed 1-decimal number without unit (for bps/score table columns); null/NaN -> `—`. */
+export function fmtNum1(n: number | null | undefined, signed = false): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const normalized = Object.is(n, -0) || Math.abs(n) < 0.05 ? 0 : n;
+  const prefix = signed && normalized >= 0 ? "+" : "";
+  return `${prefix}${normalized.toFixed(1)}`;
+}
+
 /** `HH:MM:SS` (24h, direct integer formatting — zero Intl allocation); null -> `—`. */
 export function fmtClock(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";

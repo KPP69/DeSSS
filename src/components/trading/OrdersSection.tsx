@@ -35,7 +35,6 @@ export default function OrdersSection({
   venueName,
   cancelingId,
   onCancel,
-  cancelResult,
 }: {
   openOrders: OrderInfo[];
   tradeAccounts: AccountView[];
@@ -46,7 +45,6 @@ export default function OrdersSection({
   venueName: (id: string) => string;
   cancelingId: string | null;
   onCancel: (o: OrderInfo) => void;
-  cancelResult: OrderInfo | null;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
 
@@ -74,7 +72,6 @@ export default function OrdersSection({
               headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
               minWidth={860}
               colWidths={["12%", "17%", "11%", "7%", "10%", "11%", "10%", "12%", "10%"]}
-              colAligns={["left", "left", "left", "left", "right", "right", "left", "left", "right"]}
               rows={openOrders.map((o) => [
                 <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
                 <AccountCell
@@ -86,17 +83,17 @@ export default function OrdersSection({
                 />,
                 <SymbolLabel key="s" symbol={o.symbol} exchangeId={o.exchangeId} />,
                 <span key="d" className="whitespace-nowrap">
-                  <Badge tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
+                  <Badge variant="tag" tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
                 </span>,
-                <span key="q" className="num whitespace-nowrap">{fmtQty(o.quantity)}</span>,
-                <span key="p" className="num whitespace-nowrap pr-2">{fmtPrice(o.price)}</span>,
+                <span key="q" className="num font-medium whitespace-nowrap">{fmtQty(o.quantity)}</span>,
+                <span key="p" className="num font-medium whitespace-nowrap">{fmtPrice(o.price)}</span>,
                 <span key="st" className="whitespace-nowrap">
                   <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
                 </span>,
                 <span key="o" className="block truncate">{originLabel(o.origin)}</span>,
                 <span key="c" className="whitespace-nowrap">
                   <Button
-                    variant="ghost"
+                    variant="ghost-danger"
                     size="sm"
                     disabled={cancelingId === (o.orderId || o.clientOrderId)}
                     onClick={() => setPendingCancel(o)}
@@ -106,20 +103,6 @@ export default function OrdersSection({
                 </span>,
               ])}
             />
-          )}
-          {cancelResult && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px]">
-              <Badge tone={statusTone(cancelResult.status)}>
-                {STATUS_LABEL[cancelResult.status] ?? cancelResult.status}
-              </Badge>
-              <span className="num text-ds-text-1">
-                {displaySymbol(cancelResult.symbol)} {cancelResult.side === "buy" ? "买入" : "卖出"}{" "}
-                {fmtQty(cancelResult.quantity)}
-                {cancelResult.price != null ? ` @ ${fmtPrice(cancelResult.price)}` : ""}
-              </span>
-              {cancelResult.orderId && <span className="num text-ds-text-2">oid {cancelResult.orderId}</span>}
-              {cancelResult.error && <span className="text-ds-warn">{cancelResult.error}</span>}
-            </div>
           )}
       </>
 

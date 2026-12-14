@@ -1,72 +1,72 @@
 # DeSSS 量化策略引擎文档
 
-> 对应当前源码实现（`src-tauri/src/strategy/` + `src-tauri/src/execution/maker.rs`）。  
-> 内置 **2 个实盘永续合约跨所套利策略**，均支持 **Manual / Auto** 选币模式、统一单腿保证金与统一杠杆、连续失败自动停用、**内置孤腿平仓**以及自动回合收益记账（`strategy_records`）。
+> 对应源码：`src-tauri/src/strategy/`（核心引擎在 `src-tauri/src/strategy/spread/`，救援闭环在 `src-tauri/src/strategy/rescue/`）。  
+> **红线**：每个账户仅可参加一个策略（跨模式与启停状态强互斥）；手动平仓与异常补平均**绝不自动停用策略**；断连或降级期间绝不解锁换标。
 
----
+## 一、运行模式（`kind = "spread"`）
 
-## 一、两大内置策略原理与全量参数
+- **手动模式（`mode = "manual"`）**：用户指定双所共同标的，统一走 24h 标定录制、2h vs 24h 防漂移闸门与上下轨门槛校验。空仓不达门槛或处于中枢漂移时跳过开仓并在状态文案提示（如 `中枢漂移 X.Xbps`）；**持仓态遇漂移或不达标时置 `close_only = true` 阻断趋势加仓，但平仓路径绝不受阻断**。
+- **自动模式（`mode = "auto"`）**：按 `autoPoolSize`（`1..=200`，填 `0` 按上限 `200`）对双所共有标的进行全池并发永久录制（不驱逐已入池标的，仅补录新上线标的）。空仓时按 50/50 综合排序自上而下选取首个通过上下轨门槛且未漂移的标的并回填参数；开仓成交即锁定 `active_symbol`，直至双腿仓位归零后自动解锁换标。编辑策略变更 `mode`、账户或标的时，后端自动释放旧流订阅并清除旧尘仓内存状态。
 
-### 1. 价差均值回归（`kind = "spread"`）
+## 二、录制与 24h 标定计算顺序
 
-- **核心原理**：
-  - 实时计算两所盘口溢价 $\text{premium\_bps} = (E_{\text{mid}} / H_{\text{mid}} - 1) \times 10000$。
-  - **开仓**：当卖 A 买 B（或买 A 卖 B）的净溢价超过 `midline_bps ± upper/lower_bps + fee_a + fee_b + inv_add`，且连续持续满 `persist_sec` 秒时，按 `walk_depth` 吃穿可成交深度，取最深所吃档位边际价 ± `leg_slippage_bps` 并发双腿 IOC 下单（数量经 `Decimal` LCM 对齐双腿步长）。
-  - **平仓**：持仓后当价差反向越过另一侧阈值时自动反向平仓（平仓方向 `inv_add = 0`），往返扣费净收益 $\ge \text{upper\_bps} + \text{lower\_bps}$。
-  - **库存偏斜附加（仅加仓方向生效）**：设仓位利用率 $u = \min(|\text{pos}| \cdot \text{mid} / (\text{margin} \cdot \text{lev} \cdot \text{pairs}), 1)$，当 $u > \text{floor\_frac}$ 时附加 $\text{scale\_bps} \cdot \frac{u - \text{floor\_frac}}{1 - \text{floor\_frac}}$。
+### 1. 录制与内存环（`src-tauri/src/strategy/spread/premium.rs`）
 
-| 参数（`SpreadParams`） | 默认值 | 说明 |
-|---|---|---|
-| `marginPerLegUsd` | 必填 | 单腿单组保证金（USD），单笔名义上限 = `margin × leverage` |
-| `leverageA` / `leverageB` | `1`（手动）/ 自动 | 手动模式统一输入杠杆；Auto 模式自动匹配双所共同允许的最大杠杆 `min(max_lev_a, max_lev_b)` |
-| `pairs` | `1` | 最大同时持仓组数 |
-| `midlineBps` | `0`（24h 自动） | 价差中轴（Auto/记录满 30 分钟自动从 24h 滚动中轴计算） |
-| `upperBps` / `lowerBps` | `4.0` / `4.0` | 上/下触发带宽（bps） |
-| `persistSec` | `0.3` | 信号持续确认秒数 |
-| `takeFraction` | `0.5` | 吃深度比例 `(0, 1]` |
-| `feeABps` / `feeBBps` | `0` / `0` | A/B 腿 Taker 手续费（bps，兼容回退旧字段 `feeBpsA` / `feeBpsB`） |
-| `tpBps` / `slBps` | `0` / `0` | 止盈 / 止损触发单距离（bps，`0` 表示不挂） |
-| `profitTargetPct` / `profitClosePct` | `0` / `100.0` | 软件侧收益率止盈目标（%，`0` 关闭）与触发时平仓比例 `(0, 100]` |
-| `inventoryScaleBps` | `10.0` | 库存偏斜最大附加门槛（bps） |
-| `inventoryFloorFrac` | `0.5` | 库存附加起算仓位比例 `[0, 1]` |
-| `legSlippageBps` | `50.0` | 开平仓 IOC 限价保护滑点（bps） |
-| `hedgeSlippageBps` | `20.0` | 孤腿平仓起始滑点（bps，后续阶梯升级至 150 bps） |
-| `cooldownSec` | `0.0` | 成交后冷却秒数 |
-| `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭；任意单腿失败即累计） |
+- **采样与落盘**：每个 `(pair_key)` 每秒最多采样 1 次，按 UTC 整分钟聚合写入 SQLite `premium_minutes`（单事务批写 `insert_minutes_batch` + `spawn_blocking` 异步落盘，保留 90 天），并同步维护内存环形缓存 `MidlineRing`（冷启动 `prewarm_auto_rings_async` 预热）。
+- **有效分钟与预热**：单分钟样本数 `samples >= 10` 才计入有效分钟；有效分钟累计满 **30 分钟**进入就绪态（未满时前端状态显示 `预热 X/30m`）。
 
-*(注：`StrategyInstance` 另含实例级 `recordOnly` 开关，开启后仅录盘口与溢价、不发任何下单请求。)*
+### 2. 标定与排序流水线（实盘选标与 24h 分析面板共享 `compute_pair_stats`）
 
----
+1. **24h 中线**：取近 24h 有效分钟 `premium_close` 的中位数并按 0.1 bps 取整，记为 `midline_24h`。
+2. **逐分钟扣中线与双边费率**：分别计算卖 A 买 B（扣 `midline_24h`）与买 A 卖 B（扣精确倒数中线 `reciprocal_midline_bps(midline_24h)`，消除非零中线 AM-GM 虚增偏差）的净边际，并扣除账户真实双边 Taker 费率。
+3. **p90 净上下轨**：取双方向净边际的 90 分位数（0.5 bps 精度，不做人为下限截断或偏移），得 `upper_bps` 与 `lower_bps`；任一方向 `<= 0` 时对应触发频次恒为 `0`。
+4. **2h vs 24h 防中枢漂移闸门（`evaluate_midline_drift`）**：
+   - 取最近 `DRIFT_WINDOW_MS = 2h` 内有效分钟的 `premium_close`；不足 `DRIFT_MIN_MINUTES = 15` 分钟时不判漂移；
+   - 否则计算 `mid_2h = round1(median)`、`drift = |mid_2h - midline_24h|`、`limit = min(upper_bps, lower_bps).max(6.0)`（`DRIFT_FLOOR_BPS = 6.0`）；当 `drift > limit` 时置 `drifting = true`；
+   - `qualified = upper_ok && lower_ok && !drifting`，实盘 `rolling_profile_with_thresholds` 与 24h 分析面板 `analyze_auto_pool` 共用同一函数（由 `prop_analyze_and_resolve_auto_ranking_identical` 守门）；分析面板透传 `drifting` / `driftBps` 优先展示漂移标签，并按 50% 平仓口径展示 `单趟保底净赚 ≥ min(upper + 0.5*lower, lower + 0.5*upper) bps（50%平仓）`。
+5. **全池 50/50 综合排序（`rank_pool_scores`）**：对池内全部就绪标的独立计算池内百分位（并列取平均秩），`50%` 权重给全通道宽度 `(upper_bps + lower_bps).max(0)` + `50%` 权重给双向对称日频 `min(sell_min_per_day, buy_min_per_day)`，从高到低匹配首个 `qualified == true` 标的。
 
-### 2. 即时价差套利（`kind = "spread_instant"`）
+## 三、信号评估与深度核算（`src-tauri/src/strategy/spread/signal.rs`）
 
-- **核心原理**：
-  - A 腿为 Maker（`post_only` 挂单），B 腿为 Hedge（IOC 吃单）。
-  - 当双所盘口扣费净价差超过开多/开空阈值（且对冲腿可吃深度 `>= size_base`）时，在 A 腿挂 post-only 单，通过 `OrderStore::notifier_for(cloid)` 监听成交（**<0.1ms** 唤醒，零 200ms 轮询延迟），成交瞬间在 B 腿发 IOC 对冲；若 Maker 被拒或超时撤单未成交则直接放弃，绝不降级为市价单。
+1. **L1 快筛与持续确认**：校验双腿盘口未过期（各自 ≤ 10s，按 `max(盘口时间, alive_ts)`）且跨所价差未触发 `maxPriceDiffBps`（默认 `500 bps`）熔断；非空仓时**强制优先判定平仓方向**，永不被加仓信号遮蔽；信号需连续满足 `persistSec`（默认 `0.3s`）才进入深度核算。
+2. **平仓固定 50% 对侧轨**：
+   - 模块常量 `CLOSE_BAND_RATIO = 0.5`；
+   - 开仓与加仓按 100% `upper_bps` / `lower_bps`（加仓额外叠加库存偏移 `inventoryScaleBps`）；
+   - 平仓方向的 L1 触发线与深度遍历目标同步采用 `0.5 * upper_bps` / `0.5 * lower_bps`，且 `skew = 0.0`、下单强制带 `reduce_only = true`。
+3. **`walk_depth` 乘法扣费与步长对齐**：双指针遍历两所订单簿，按乘法扣双边费率累计满足目标净空间的深度并乘以 `takeFraction`；开仓/加仓受 `总仓上限 = margin × min(lev_a, lev_b)` 与 `单笔上限 = 总仓上限 × orderSliceFrac` 约束，双腿数量经 `align_qty` 对齐至双所步长最小公倍数（`lcm`）；平仓内置防残仓尾差保护（部分平仓确保双边剩余均 ≥ `min_notional`，否则等待深度足够一次全平）与残仓全平放行。
+4. **实际 `qty` 边际价设 IOC 保护价**：经 `marginal_px_for_qty(levels, qty)` 取得实际吃满 `qty` 触及的最深一档价格作为基准，叠加 `legSlippageBps`（默认 `20.0 bps`）生成双腿 IOC 限价，避免按全深度最差价导致滑点过宽。
 
-| 参数（`InstantParams` + 共享字段） | 默认值 | 说明 |
-|---|---|---|
-| `marginPerLegUsd` / `leverage` / `pairs` | 必填 | 统一推导单笔量 `sizeBase` 与最大仓位 `maxPositionBase` |
-| `enterBps` | `10.0` | 默认对称入场/平仓净价差门槛（bps） |
-| `longThresholdBps` / `shortThresholdBps` | 留空用 `enterBps` | 开多 / 开空独立门槛（应对长期单边贴水/升水） |
-| `feeMakerBps` / `feeTakerBps` | `3.0` / `3.0` | Maker / Taker 费率（bps） |
-| `fillTimeoutMs` | `1500` | Maker 挂单等待超时（ms） |
-| `slippageBps` | `50.0` | Maker/开仓保护滑点（bps） |
-| `hedgeSlippageBps` | `20.0` | 对冲腿 IOC 保护滑点（bps） |
-| `cooldownSec` | `0.0` | 每轮完成后冷却秒数 |
-| `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值 |
+## 四、异常兜底、限频与记账
 
----
+- **跨步长尘仓全平（`src-tauri/src/strategy/spread/engine.rs`）**：双腿步长不同（如 `0.01` vs `0.1`）且反向持仓触发全平时，同时检查 `full_close_lcm = align_qty(|net|, step_a, step_b)`，满足即按双腿实仓 `align_down(|net_a|, step_a)` / `align_down(|net_b|, step_b)` 一次清零；单腿补平按每腿未成交缺口 `unfill_a / unfill_b` 计算（附双腿 0 成交保护防误补尘仓差额），双腿剩余均平才记全平。
+- **单腿补平与 5 步粉尘闭环（`src-tauri/src/strategy/rescue/`）**：下单后经 WS + REST 短轮询确认终态并刷新权威持仓；异常敞口先做双边 REST 权威复核（失败/超时按 `NaN` 中止），再按 5 步收敛：
+  1. 重腿 4 档阶梯 `reduce_only` IOC（默认 `20 → 30 → 40 → 80 bps`，遇最小名义硬拒单即停加档）；
+  2. 遇最小名义拒单时，在轻腿尝试 1 次同向补仓（校验 `1.05x` 保证金）；
+  3. 双边均不可执行则记入持有期粉尘豁免（差额扩大重触发、平仓自动清除）；
+  4. 单边裸尾仓直接 `reduce_only` 全平；
+  5. 单边裸尾仓仍被最小名义拒单时，最多触发 1 次 `bump_and_flatten_leg`（同向凑单后按最新总仓全平），失败则置 `status_phase = "paused"` 并写入 `last_error`。
+- **限频与冷却（`src-tauri/src/strategy/spread/rate_guard.rs`，绝不拦截平仓与补平）**：
+  - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus / Ondo Perps `60`）；
+  - HTTP 429/418 按交易所暂停开仓 10s，保证金不足按账户暂停开仓 10s，自动模式单标的硬限制按标的冷却 `cooldownSec`；
+  - 开仓/加仓连续未成交或触发单腿补平各计 1 次 strike，累计 3 次后冷却 `cooldownSec`（默认 10s，自动模式切其他健康标的）；同标的一次发单后刷新 `last_send_book_ts` 等待新盘口帧。
+- **实盘滑点归因与手动平仓**：成交后复用 `signal::vwap_for_qty` 对比预期与实盘净边际，日志输出 `预期净 / 实盘净 bps（滑点 bps）`。手动点击「策略平仓」调用 `close_strategy_positions`：持轮次排他锁并做双边权威查仓，并发阶梯 `reduce_only` IOC 平清双腿、解除自动锁标，并将净收益/手续费/时长写入 `strategy_records`（未平仓回合 `open_rounds` 持久化于 `settings`，重启不丢），**不自动停用策略**；停用策略时 `residual_position_warn` 按双腿独立检查残仓并提醒。
 
-## 二、Auto 选币、24h 滚动中轴与防呆门控
+## 五、参数说明（`SpreadParams` 与前端默认值）
 
-1. **Auto 模式与持仓锁定**：
-   - 空仓时按 `MarketCatalog::rank_common_symbols` 对双所公共标的按 `(|spread_bps| DESC, volume_24h_usd DESC)` 排行，自动录制 Top 5 的 24h 分钟级溢价（`strategy/premium.rs` 内存环形缓存，零热路径 SQLite 扫描；满 30 个有效分钟即可计算 `rolling_midline`）。
-   - 一旦任意腿进入非空仓位（含异步 `Unresolved` 后 WS 成交），立即锁定 `active_symbol` 并保持该币真实 `min(max_lev_a, max_lev_b)`，直至双腿均回到 `is_flat` 才解锁；账户临时断连/不可读视为 `Unknown`（绝不当 `0.0` 解锁）。
-2. **前置门控（`strategy/guard.rs`）**：
-   - 双账户已连接、非降级、盘口未过时（≤5s）、**防旧盘口二次触发（`book.ts > last_trade_ts`）**、无在途普通策略单、无 60s 内未决单（`fresh_unresolved`）、不处于冷却期（`cooldown_sec`）。
-3. **内置孤腿平仓（`strategy/rescue.rs`）**：
-   - **开仓瞬间孤腿**：双腿并发后若仅一腿成交，立即调用 `rescue_orphan_with_base` 按 **4 档滑点阶梯（`base → 2.5× → 5× → 150 bps`）** 重读盘口追平残量。
-   - **持仓期孤腿 / 同向双倍裸仓**：检测到单边裸仓或同向持仓（`net_a * net_b > 0`）时，先排除 5s 成交宽限期、降级与在途单 → `wake_sync()` 唤醒同步并等待 `500ms` → **醒来后全量复检连接/健康/宽限期/在途单/仓位** → 仍异常则阶梯 IOC 平仓；仅在确认平仓成功后记录停用，失败时告警不谎报。
-4. **手动一键「策略平仓」与收益记账**：
-   - 前端点击「策略平仓」调用 `close_strategy_positions`，并发阶梯平掉该策略双腿仓位、解除 Auto 锁定，并将本轮净收益、手续费、持仓时长与结束方式写入 `strategy_records`。
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `marginPerLegUsd` | `10.0` | 每腿保证金（USD），总仓上限 = `margin × min(lev_a, lev_b)` |
+| `leverageA` / `leverageB` | `1` / 自动 | 手动指定杠杆；自动模式取双所共同最大杠杆 |
+| `orderSliceFrac` | `0.5` | 单笔开仓/加仓占总仓上限比例，范围 `(0, 1]` |
+| `inventoryScaleBps` | `5.0` | 满仓时最大加仓门槛偏移（bps），仅加仓方向生效 |
+| `inventoryFloorFrac` | `0` | 触发加仓偏移的仓位利用率起点，范围 `[0, 1]` |
+| `autoPoolSize` | `200` | 自动模式全池录制上限 `1..=200`（`0` 按 `200`） |
+| `autoMinUpperBps` | `4.0` | 上轨（卖 A 买 B）p90 净空间门槛（bps） |
+| `autoMinLowerBps` | `4.0` | 下轨（买 A 卖 B）p90 净空间门槛（bps） |
+| `persistSec` | `0.3` | L1 信号连续满足的持续确认秒数 |
+| `takeFraction` | `0.5` | 按可用合格深度吃单的比例，范围 `(0, 1]` |
+| `legSlippageBps` | `20.0` | 开平仓双腿 IOC 限价保护滑点（bps） |
+| `hedgeSlippageBps` | `20.0` | 异常敞口单腿补平起始保护滑点（bps） |
+| `maxPriceDiffBps` | `500.0` | 跨所异常价差熔断阈值（bps，默认 5%） |
+| `cooldownSec` | `10.0` | 连续未成交或补平冷却秒数（`0` 关闭） |
+| `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭） |

@@ -1,8 +1,8 @@
 //! Hyperliquid / Entropy account WebSocket (Phase 3.3): one socket
 //! per connected account, carrying positions + equity + available +
 //! open orders + order updates + fills in real time. REST polling
-//! drops to a 60s reconciliation while the socket is healthy and
-//! returns to 10s when it degrades.
+//! runs unified 20s reconciliation while the socket is healthy and
+//! switches to 1s takeover when it degrades (30s degraded / 50s disconnect).
 //!
 //! Channel survey (live probes 2026-11-27, frames archived under the
 //! goal workspace `evidence/phase33/`). `webData2` — the channel the
@@ -35,39 +35,35 @@
 //! real-machine number on every (re)connect; see
 //! `on_clearinghouse_frame`.
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::order::{hl_side_to_side, parse_open_orders, parse_order_status_response};
 use super::rest::{merge_perp, merge_spot, parse_clearinghouse_state, SpotBalance};
 use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::connect_ws;
+use crate::core::util::f64_from;
+use crate::net::ws::{WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
+use crate::venues::common::{
+    run_private_ws_loop, PrivateWsHandler, PrivateWsPing, WsRpcHub,
+};
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 
 /// Silence after which an account counts as degraded (Phase 3.3 §8).
 /// Measured with the monotonic clock (`Instant`), never wall-clock.
-pub const DEGRADED_AFTER: Duration = Duration::from_secs(10);
+pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
 
 /// Silence after which a half-open / zombie socket is actively closed and
 /// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
-pub const SILENCE_DISCONNECT: Duration = Duration::from_secs(60);
+pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
-/// Reconnect backoff: 1s, doubling to 30s (Phase 3.3 §4). A session
-/// that lived ≥60s resets the backoff — a stable socket that drops
-/// once should not wait 30s.
-const BACKOFF_START: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
-
-/// Application-level ping, mirroring the official SDK (every 50s).
-const PING_INTERVAL: Duration = Duration::from_secs(50);
+/// Application-level JSON ping every 20s (`{"method":"ping"}`).
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Health tick: degradation check + `live.ts` touch while healthy.
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -81,89 +77,12 @@ pub(crate) struct WsLegs {
     pub(crate) main: Option<Snapshot>,
     pub(crate) io: Option<Snapshot>,
     pub(crate) spot: Option<Vec<SpotBalance>>,
+    pub(crate) open_main: Vec<Order>,
+    pub(crate) open_io: Vec<Order>,
 }
 
-/// Per-connection session timestamps (N1). Replaced wholesale on every
-/// connect/disconnect so a previous dead socket's `last_frame` can never leak
-/// into a freshly dialed session.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SessionState {
-    /// When the current socket was dialed, for first-frame latency and zombie grace.
-    pub(crate) connected_at: Instant,
-    /// Last account data frame received (monotonic clock).
-    pub(crate) last_frame: Option<Instant>,
-    /// Dial → first position frame, logged once per connection.
-    pub(crate) first_frame_ms: Option<u128>,
-}
+pub(crate) type WsState = crate::venues::common::AccountWsState;
 
-/// Account-WS connection state. Starts degraded: before the first WS
-/// frame the account is REST-only, and the strategy must not open on
-/// REST-only data.
-pub(crate) struct WsState {
-    /// Active WS session (`None` while disconnected).
-    pub(crate) session: Option<SessionState>,
-    /// True while the account data is REST fallback.
-    pub(crate) degraded: bool,
-}
-
-impl Default for WsState {
-    fn default() -> Self {
-        Self {
-            session: None,
-            degraded: true,
-        }
-    }
-}
-
-impl WsState {
-    pub(crate) fn on_connect(&mut self, now: Instant) {
-        self.session = Some(SessionState {
-            connected_at: now,
-            last_frame: None,
-            first_frame_ms: None,
-        });
-    }
-
-    pub(crate) fn on_frame(&mut self, now: Instant) {
-        match &mut self.session {
-            Some(s) => s.last_frame = Some(now),
-            None => {
-                self.session = Some(SessionState {
-                    connected_at: now,
-                    last_frame: Some(now),
-                    first_frame_ms: None,
-                });
-            }
-        }
-    }
-
-    pub(crate) fn on_disconnect(&mut self) {
-        self.session = None;
-    }
-
-    /// Degraded at `now`: socket down, or no frame for 10s. Monotonic
-    /// clock only — wall-clock jumps never flip it. Pure, so tests can
-    /// drive it with constructed `Instant`s.
-    pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
-        let Some(s) = self.session else {
-            return true;
-        };
-        match s.last_frame {
-            Some(t) => now.saturating_duration_since(t) >= DEGRADED_AFTER,
-            None => true,
-        }
-    }
-
-    /// True when the socket has been silent for `>= SILENCE_DISCONNECT` (60s),
-    /// indicating a half-open / zombie connection that must be torn down.
-    pub(crate) fn is_zombie_at(&self, now: Instant) -> bool {
-        let Some(s) = self.session else {
-            return false;
-        };
-        let anchor = s.last_frame.unwrap_or(s.connected_at);
-        now.saturating_duration_since(anchor) >= SILENCE_DISCONNECT
-    }
-}
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
 /// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
 pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
@@ -307,131 +226,10 @@ impl HyperliquidAdapter {
     }
 
     /// The account-WS run loop: dial, subscribe, read until the
-    /// socket drops, then reconnect with backoff (1s → 30s). Exits
+    /// socket drops, then reconnect with backoff (0.5s → 10s). Exits
     /// when the adapter stops running (disconnect / delete).
     pub(crate) async fn ws_loop(&self) {
-        let mut backoff = BACKOFF_START;
-        let mut attempt = 0u32;
-        while self.running.load(std::sync::atomic::Ordering::SeqCst) {
-            let started = Instant::now();
-            match self.ws_once(attempt).await {
-                Ok(()) => {
-                    if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
-                    // A clean stream end without a stop request: treat
-                    // it as a drop and reconnect.
-                    self.log(
-                        "warn",
-                        format!(
-                            "账户 {} 私有 WS 意外结束，{}s 后重连",
-                            self.account_id,
-                            backoff.as_secs()
-                        ),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        "warn",
-                        format!(
-                            "账户 {} 私有 WS 断开：{e}，{}s 后重连",
-                            self.account_id,
-                            backoff.as_secs()
-                        ),
-                    );
-                }
-            }
-            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            self.mark_ws_disconnected();
-            attempt += 1;
-            if started.elapsed() >= Duration::from_secs(60) {
-                backoff = BACKOFF_START;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(backoff) => {}
-                _ = self.stop.notified() => break,
-            }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
-        }
-    }
-
-    /// One socket session: dial, REST snapshot, subscribe, read.
-    /// The REST snapshot runs BEFORE resubscribing (Phase 3.3 §4):
-    /// a reconnect never resumes increments on a drifted base, and
-    /// the open-orders snapshot arrives via the WS subscription
-    /// itself. Returns Err on any drop; Ok only on a clean stop.
-    async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws(WS_URL, Duration::from_secs(10), &self.bus)
-            .await
-            .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_connect(Instant::now());
-        }
-        // Reconnect snapshot first, then the increments.
-        self.poll_account().await;
-        for sub in self.subscriptions() {
-            ws.send(Message::Text(sub.into()))
-                .await
-                .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
-        }
-        if attempt == 0 {
-            self.log(
-                "info",
-                format!("账户 {} 私有 WS 已连接（{WS_URL}）", self.account_id),
-            );
-        } else {
-            self.log(
-                "info",
-                format!("账户 {} 私有 WS 已重连（第 {attempt} 次）", self.account_id),
-            );
-        }
-        let mut health_tick = tokio::time::interval(HEALTH_TICK);
-        health_tick.tick().await;
-        let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-        ping_tick.tick().await;
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => self.on_ws_text(&text),
-                        Some(Ok(Message::Ping(payload))) => {
-                            let _ = ws.send(Message::Pong(payload)).await;
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
-                        None => return Err("账户 WS 已关闭".to_string()),
-                    }
-                }
-                _ = health_tick.tick() => {
-                    self.ws_health_tick();
-                    let zombie = self
-                        .ws_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_zombie_at(Instant::now());
-                    if zombie {
-                        let _ = ws.close(None).await;
-                        return Err("账户 WS 60 秒无帧，主动重连".to_string());
-                    }
-                }
-                _ = ping_tick.tick() => {
-                    let _ = ws
-                        .send(Message::Text("{\"method\":\"ping\"}".to_string().into()))
-                        .await;
-                }
-                _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
-                    return Ok(());
-                }
-            }
-            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = ws.close(None).await;
-                return Ok(());
-            }
-        }
+        run_private_ws_loop(self).await;
     }
 
     /// Dispatch one text frame by channel. Unknown channels are
@@ -447,10 +245,20 @@ impl HyperliquidAdapter {
             "openOrders" => self.on_open_orders_frame(&v["data"]),
             "orderUpdates" => self.on_order_updates_frame(&v["data"]),
             "userFills" => self.on_user_fills_frame(&v["data"]),
+            "post" => {
+                let data = &v["data"];
+                let rid = crate::venues::common::id_str(&data["id"]);
+                if !rid.is_empty() {
+                    self.ws_rpc.resolve(&rid, data.clone());
+                }
+            }
+            "pong" => {
+                self.note_ws_frame();
+            }
             "error" => {
                 self.log(
                     "error",
-                    format!("账户 {} 私有 WS 报错：{}", self.account_id, v["data"]),
+                    format!("[私有 WS] {} 报错：{}", self.account_tag(), v["data"]),
                 );
             }
             _ => {}
@@ -510,8 +318,8 @@ impl HyperliquidAdapter {
                 self.log(
                     "info",
                     format!(
-                        "账户 {} 私有 WS 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_id
+                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
+                        self.account_tag()
                     ),
                 );
             }
@@ -520,7 +328,7 @@ impl HyperliquidAdapter {
 
     /// An `openOrders` frame replaces the store's open list for this
     /// account (same merge as the REST sync). Orders missing from the
-    /// frame are NOT reconciled here — the 60s REST sync owns that;
+    /// frame are NOT reconciled here — the 20s REST sync owns that;
     /// reconciling on every 5s frame would spam REST queries.
     fn on_open_orders_frame(&self, data: &Value) {
         let Some((dex, orders)) = parse_open_orders_frame(data, &self.id, &self.account_id) else {
@@ -530,27 +338,57 @@ impl HyperliquidAdapter {
             return;
         }
         self.note_ws_frame();
-        if dex == self.dex_name() {
-            let _ = self.orders.merge_open_orders(&self.account_id, &orders);
-        }
+        let merged = {
+            let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+            if dex.is_empty() {
+                legs.open_main = orders;
+            } else {
+                legs.open_io = orders;
+            }
+            if self.dex_name().is_empty() {
+                legs.open_main.clone()
+            } else {
+                // Entropy merges `io` + `main` open orders (dedup by order_id).
+                let mut combined = legs.open_io.clone();
+                let mut seen: std::collections::HashSet<String> =
+                    combined.iter().map(|o| o.order_id.clone()).collect();
+                for o in &legs.open_main {
+                    if seen.insert(o.order_id.clone()) {
+                        combined.push(o.clone());
+                    }
+                }
+                combined
+            }
+        };
+        let _ = self.orders.merge_open_orders(&self.account_id, &merged);
     }
 
     /// An `orderUpdates` frame applies each order status to the store
     /// — this is the execution layer's main confirmation path (Phase
-    /// 3.3 §5). The Trading page polls the store, so the update shows
-    /// there on its next refresh.
+    /// 3.3 §5). Unknown active website orders are imported so they appear
+    /// immediately without waiting for the 20s REST sync.
     fn on_order_updates_frame(&self, data: &Value) {
         let dex = self.dex_name();
         let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)
             .into_iter()
-            .filter(|info| coin_matches_dex(&info.symbol, dex))
+            .filter(|info| {
+                if dex.is_empty() {
+                    coin_matches_dex(&info.symbol, "")
+                } else {
+                    coin_matches_dex(&info.symbol, dex) || coin_matches_dex(&info.symbol, "")
+                }
+            })
             .collect();
         if updates.is_empty() {
             return;
         }
         self.note_ws_frame();
         for info in &updates {
-            self.orders.apply_query(info);
+            let mut update = info.clone();
+            if update.origin.is_empty() {
+                update.origin = "external".to_string();
+            }
+            self.orders.apply_query(&update);
         }
     }
 
@@ -563,7 +401,9 @@ impl HyperliquidAdapter {
     fn on_user_fills_frame(&self, data: &Value) {
         let dex = self.dex_name();
         let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
-            self.orders.get_by_oid(oid).map(|o| o.client_order_id)
+            self.orders
+                .get_by_account_oid(&self.account_id, oid)
+                .map(|o| o.client_order_id)
         })
         .into_iter()
         .filter(|f| coin_matches_dex(&f.symbol, dex))
@@ -612,70 +452,90 @@ impl HyperliquidAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.publish_live("ws");
             self.log(
                 "info",
-                format!("账户 {} 数据恢复：WS 已恢复", self.account_id),
+                format!("[私有 WS] {} 数据已恢复", self.account_tag()),
             );
         }
     }
 
-    /// Socket down: mark it and degrade at once (Phase 3.3 §8 — a
-    /// dead socket is degraded immediately, not after 10s).
-    fn mark_ws_disconnected(&self) {
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_disconnect();
-        }
-        self.set_ws_degraded("WS 已断开");
-    }
+}
 
-    /// Flip to degraded, logging + republishing exactly once per
-    /// transition. The republish carries source "rest" so the UI
-    /// shows the fallback line at once.
-    fn set_ws_degraded(&self, reason: &str) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.degraded {
-            return;
-        }
-        st.degraded = true;
-        drop(st);
-        self.log(
-            "warn",
-            format!(
-                "账户 {} 数据降级：{reason}，切换 REST 兜底",
-                self.account_id
-            ),
-        );
-        self.publish_live("rest");
-    }
 
-    /// 1s health tick: silence past 10s degrades; while healthy the
-    /// live timestamp is touched so the runner's 3s freshness rule
-    /// reads "the WS pipeline is alive" (the venue pushes every ~5s,
-    /// so a raw last-frame age would flap past 3s).
-    fn ws_health_tick(&self) {
-        let now = Instant::now();
-        let degraded_now = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_degraded_at(now);
-        if degraded_now {
-            self.set_ws_degraded("WS 10 秒无帧");
-        } else {
-            self.touch_live_ts();
+impl crate::venues::common::AccountWsLifecycle for HyperliquidAdapter {
+    fn ws_state_lock(&self) -> &std::sync::Mutex<crate::venues::common::AccountWsState> {
+        &self.ws_state
+    }
+    fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
+        &self.live
+    }
+    fn ws_account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn ws_account_tag(&self) -> String {
+        self.account_tag()
+    }
+    fn ws_log(&self, level: &str, msg: String) {
+        self.log(level, msg);
+    }
+    fn ws_publish_live(&self, source: &'static str) {
+        self.publish_live(source);
+    }
+}
+
+#[async_trait::async_trait]
+impl PrivateWsHandler for HyperliquidAdapter {
+    fn ws_url(&self) -> &str {
+        WS_URL
+    }
+    fn running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn stop_notify(&self) -> &tokio::sync::Notify {
+        &self.stop
+    }
+    fn ws_bus(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
+    fn ws_venue_label(&self) -> &'static str {
+        "Hyperliquid"
+    }
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        Some(&self.ws_rpc)
+    }
+    fn ping_mode(&self) -> PrivateWsPing {
+        PrivateWsPing::Text("{\"method\":\"ping\"}")
+    }
+    fn ping_interval(&self) -> Duration {
+        PING_INTERVAL
+    }
+    fn health_tick_interval(&self) -> Duration {
+        HEALTH_TICK
+    }
+    async fn baseline_sync(&self, attempt: u32) {
+        self.poll_account_force().await;
+        if attempt > 0 {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                Some(self.sync.as_ref()),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
         }
     }
-
-    /// Refresh the backend live timestamp without a bus publish: the
-    /// runner reads it from the backend map, and the frontend never
-    /// uses `ts`.
-    fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live.write() {
-            if let Some(entry) = map.get_mut(&self.account_id) {
-                entry.ts = now_ms();
-            }
-        }
+    async fn build_subscriptions(&self) -> Vec<String> {
+        self.subscriptions().into_iter().collect()
+    }
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        self.on_ws_text(text);
+        Ok(None)
+    }
+    fn on_ws_control_frame(&self) {
+        self.note_ws_frame();
     }
 }
 
@@ -684,6 +544,7 @@ mod tests {
     use super::*;
     use crate::bus::EventBus;
     use crate::core::types::OrderStatus;
+    use crate::core::util::now_ms;
     use crate::store::orders::OrderStore;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
@@ -739,11 +600,13 @@ mod tests {
         .expect("fixture json")
     }
 
-    fn adapter() -> (
+    type TestAdapterBundle = (
         Arc<HyperliquidAdapter>,
         Arc<RwLock<HashMap<String, crate::core::types::AccountLive>>>,
         Arc<OrderStore>,
-    ) {
+    );
+
+    fn adapter() -> TestAdapterBundle {
         // The adapter's sync MUST share this live map (D10): fills it
         // applies go through `sync.apply_fill` on the same map the
         // tests read — a separate SyncManager would swallow them.
@@ -942,7 +805,7 @@ mod tests {
             a.bus
                 .snapshot_logs()
                 .iter()
-                .any(|l| l.message.contains("reconcile mismatch")),
+                .any(|l| l.message.contains("持仓对账偏差")),
             "drift 0.15 -> 0.1 must be logged"
         );
         seed_live(&live, vec![pos("BTC", "long", 0.05)]);
@@ -1000,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn degraded_after_10s_of_silence_and_recovers_on_a_frame() {
+    fn degraded_after_30s_of_silence_and_recovers_on_a_frame() {
         let mut st = WsState::default();
         // Starts degraded: REST-only until the first frame.
         assert!(st.degraded);
@@ -1009,9 +872,9 @@ mod tests {
         st.on_connect(now);
         st.on_frame(now);
         assert!(!st.is_degraded_at(now));
-        assert!(!st.is_degraded_at(now + Duration::from_secs(9)));
-        assert!(st.is_degraded_at(now + Duration::from_secs(10)));
-        assert!(st.is_degraded_at(now + Duration::from_secs(11)));
+        assert!(!st.is_degraded_at(now + Duration::from_secs(29)));
+        assert!(st.is_degraded_at(now + Duration::from_secs(30)));
+        assert!(st.is_degraded_at(now + Duration::from_secs(31)));
         st.on_disconnect();
         assert!(st.is_degraded_at(now));
     }
@@ -1114,10 +977,41 @@ mod tests {
         assert_eq!(hl_orders.list_fills().len(), 1);
         assert_eq!(hl_orders.list_fills()[0].symbol, "BTC");
 
-        // Entropy only kept "io:BTC" order and fill; ignored "BTC".
+        // Entropy merges io + main order updates (website orders can be on either dex),
+        // while fills remain scoped to io.
         assert!(entropy_orders.get("0x2222").is_some());
-        assert!(entropy_orders.get("0x1111").is_none());
+        assert!(entropy_orders.get("0x1111").is_some());
         assert_eq!(entropy_orders.list_fills().len(), 1);
         assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::time::{Duration, Instant};
+
+    use proptest::prelude::*;
+
+    use super::WsState;
+
+    proptest! {
+        #[test]
+        fn p_n1_hl_ws_session_state_machine(
+            old_silence_s in 50u64..600,
+            new_age_s in 0u64..49,
+        ) {
+            let mut st = WsState::default();
+            let t0 = Instant::now();
+            st.on_connect(t0);
+            st.on_frame(t0);
+            let t_zombie = t0 + Duration::from_secs(old_silence_s);
+            prop_assert!(st.is_zombie_at(t_zombie));
+            st.on_disconnect();
+            prop_assert!(!st.is_zombie_at(t_zombie));
+            st.on_connect(t_zombie);
+            prop_assert!(!st.is_zombie_at(t_zombie + Duration::from_secs(new_age_s)));
+            prop_assert!(st.is_zombie_at(t_zombie + Duration::from_secs(50)));
+        }
     }
 }

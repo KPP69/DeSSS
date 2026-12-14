@@ -12,7 +12,10 @@
 //! (a WebSocket Upgrade is HTTP/1.1 — negotiating `h2` breaks the
 //! tungstenite handshake).
 
-use std::time::Duration;
+use futures_util::{Sink, SinkExt};
+use std::fmt::Display;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
@@ -30,15 +33,151 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsIo for T {}
 
 pub type WsStream = WebSocketStream<Box<dyn WsIo>>;
 
+/// Shared WebSocket timing constants across public & private WS loops.
+pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const WS_DEGRADED_AFTER: Duration = Duration::from_secs(30);
+pub const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
+pub const WS_HEALTHY_RESET_SECS: u64 = 60;
+
+/// Compute remaining time before a shared dial `deadline`, failing fast once
+/// exhausted so multi-stage dials (TCP/CONNECT + TLS + WS handshake) never
+/// multiply the timeout by 3x.
+pub fn remaining_budget(deadline: Instant, stage: &str) -> Result<Duration, String> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        Err(format!("{stage}超时"))
+    } else {
+        Ok(rem)
+    }
+}
+
+/// Send one WS frame with a hard timeout so half-open/blackhole sockets
+/// cannot stall a WS event loop indefinitely.
+pub async fn ws_send_with_timeout<S, M, E>(
+    sink: &mut S,
+    msg: M,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    S: Sink<M, Error = E> + Unpin,
+    E: Display,
+{
+    match tokio::time::timeout(timeout, sink.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("WS 发送超时（{}ms）", timeout.as_millis())),
+    }
+}
+
+/// Default 3-second bounded WS send helper.
+pub async fn ws_send_timeout<S, M, E>(sink: &mut S, msg: M) -> Result<(), String>
+where
+    S: Sink<M, Error = E> + Unpin,
+    E: Display,
+{
+    ws_send_with_timeout(sink, msg, WS_SEND_TIMEOUT).await
+}
+
+/// Close a WS sink with a hard timeout; if the peer is a blackhole, drop
+/// after `timeout` instead of hanging shutdown/reconnect.
+pub async fn ws_close_with_timeout<S, M, E>(sink: &mut S, timeout: Duration)
+where
+    S: Sink<M, Error = E> + Unpin,
+{
+    let _ = tokio::time::timeout(timeout, sink.close()).await;
+}
+
+/// Default 500ms bounded WS close helper.
+pub async fn ws_close_timeout(ws: &mut WsStream) {
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
+}
+
+/// Unified reconnect backoff ladder: `0.5s → 1s → 2s → 4s → 10s` with
+/// small positive jitter (`0..=min(10% of base_ms, 500ms)`) to decorrelate
+/// simultaneous reconnects across venues.
+/// Sessions healthy for `>= WS_HEALTHY_RESET_SECS` (60s) reset to step 0.
+#[derive(Debug, Clone)]
+pub struct WsBackoff {
+    step: usize,
+}
+
+const BACKOFF_LADDER_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 10_000];
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Format a reconnect delay cleanly for console logs (`0.5s` for sub-second,
+/// integer seconds like `2s` for `>= 1s`), never printing `"0s"`.
+pub fn format_delay(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1_000 {
+        format!("{:.1}s", (ms as f64) / 1_000.0)
+    } else {
+        format!("{}s", d.as_secs())
+    }
+}
+
+impl Default for WsBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsBackoff {
+    pub fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    /// Reset backoff to `0.5s` when a session stayed healthy for `>= 60s`.
+    pub fn maybe_reset(&mut self, session_elapsed: Duration) {
+        if session_elapsed >= Duration::from_secs(WS_HEALTHY_RESET_SECS) {
+            self.reset();
+        }
+    }
+
+    /// Current base delay in milliseconds (without advancing).
+    pub fn current_base_ms(&self) -> u64 {
+        BACKOFF_LADDER_MS[self.step.min(BACKOFF_LADDER_MS.len() - 1)]
+    }
+
+    /// Return the next reconnect delay (base + small jitter) and advance the ladder.
+    pub fn next_delay(&mut self) -> Duration {
+        let base_ms = self.current_base_ms();
+        if self.step + 1 < BACKOFF_LADDER_MS.len() {
+            self.step += 1;
+        }
+        let max_jitter_ms = (base_ms / 10).min(500);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0)
+            ^ JITTER_SEQ
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+                .rotate_left(13);
+        let jitter_ms = if max_jitter_ms > 0 {
+            seed % (max_jitter_ms + 1)
+        } else {
+            0
+        };
+        Duration::from_millis(base_ms + jitter_ms)
+    }
+}
+
 /// Dial a WebSocket URL through the configured proxy when one exists.
 /// If the proxied attempt fails, try direct once as a fallback and log
-/// both outcomes — a proxy outage must never silently kill every WS.
-/// Every failure is logged to the EventBus as an error at the point it
-/// happens, so the in-app console always shows the cause.
-pub async fn connect_ws(
+/// the proxy fallback with the caller's `source` and `tag`. Direct dial
+/// failures are returned to the caller so they are logged once with full
+/// venue/account context (no duplicate or mislabeled `[公共 WS]` lines).
+pub async fn connect_ws_tagged(
     url: &str,
     timeout: Duration,
     bus: &EventBus,
+    source: &str,
+    tag: &str,
 ) -> Result<(WsStream, Response), String> {
     let proxy = super::proxy::resolve_proxy();
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {
@@ -46,23 +185,31 @@ pub async fn connect_ws(
         Err(e) => {
             if let Some(p) = &proxy {
                 bus.log(
-                    "error",
-                    "net",
-                    format!("代理 {p} 连接行情失败：{e}，改用直连"),
+                    "warn",
+                    source,
+                    format!("[{tag}] 代理 {p} 连接失败：{e}，改用直连"),
                 );
                 match connect_ws_with_proxy(url, None, timeout).await {
                     Ok(v) => {
-                        bus.log("warn", "net", format!("代理失败后已直连行情：{e}"));
+                        bus.log("warn", source, format!("[{tag}] 代理失败后已改用直连：{e}"));
                         Ok(v)
                     }
-                    Err(e2) => Err(format!("行情连接失败：代理（{e}）与直连（{e2}）均失败")),
+                    Err(e2) => Err(format!("WS 连接失败：代理（{e}）与直连（{e2}）均失败")),
                 }
             } else {
-                bus.log("error", "net", format!("行情连接失败：{e}"));
                 Err(e)
             }
         }
     }
+}
+
+/// Convenience wrapper for public WS callers.
+pub async fn connect_ws(
+    url: &str,
+    timeout: Duration,
+    bus: &EventBus,
+) -> Result<(WsStream, Response), String> {
+    connect_ws_tagged(url, timeout, bus, "行情", "公共 WS").await
 }
 
 /// Dial with an explicit proxy (None = direct). Testable without env vars
@@ -73,13 +220,16 @@ pub async fn connect_ws_with_proxy(
     timeout: Duration,
 ) -> Result<(WsStream, Response), String> {
     let (host, port, tls) = parse_ws_url(url)?;
+    let deadline = Instant::now() + timeout;
     let stream: Box<dyn WsIo> = match proxy {
         Some(p) => {
-            let reader = tokio::time::timeout(timeout, connect_via_proxy(p, &host, port))
+            let rem = remaining_budget(deadline, "代理 CONNECT ")?;
+            let reader = tokio::time::timeout(rem, connect_via_proxy(p, &host, port))
                 .await
                 .map_err(|_| format!("代理 CONNECT 超时：{host}:{port}"))??;
             if tls {
-                let tls_stream = tokio::time::timeout(timeout, tls_wrap(reader, &host))
+                let rem = remaining_budget(deadline, "TLS 握手")?;
+                let tls_stream = tokio::time::timeout(rem, tls_wrap(reader, &host))
                     .await
                     .map_err(|_| "TLS 握手超时".to_string())??;
                 Box::new(MaybeTlsStream::Rustls(tls_stream))
@@ -88,13 +238,15 @@ pub async fn connect_ws_with_proxy(
             }
         }
         None => {
-            let tcp = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
+            let rem = remaining_budget(deadline, "TCP 连接")?;
+            let tcp = tokio::time::timeout(rem, TcpStream::connect((host.as_str(), port)))
                 .await
                 .map_err(|_| format!("TCP 连接超时：{host}:{port}"))?
                 .map_err(|e| format!("TCP 连接失败：{e:?}"))?;
             if tls {
+                let rem = remaining_budget(deadline, "TLS 握手")?;
                 let tls_stream =
-                    tokio::time::timeout(timeout, tls_wrap(BufReader::new(tcp), &host))
+                    tokio::time::timeout(rem, tls_wrap(BufReader::new(tcp), &host))
                         .await
                         .map_err(|_| "TLS 握手超时".to_string())??;
                 Box::new(MaybeTlsStream::Rustls(tls_stream))
@@ -103,7 +255,8 @@ pub async fn connect_ws_with_proxy(
             }
         }
     };
-    let (ws, resp) = tokio::time::timeout(timeout, client_async(url, stream))
+    let rem = remaining_budget(deadline, "行情握手")?;
+    let (ws, resp) = tokio::time::timeout(rem, client_async(url, stream))
         .await
         .map_err(|_| "行情握手超时".to_string())?
         .map_err(|e| format!("行情握手失败：{e}"))?;
@@ -449,5 +602,90 @@ mod tests {
         });
 
         (tls_addr, proxy_addr)
+    }
+
+    #[test]
+    fn ws_backoff_follows_ladder_with_jitter_and_resets_after_60s() {
+        let mut b = WsBackoff::new();
+        let expected = [500u64, 1_000, 2_000, 4_000, 10_000, 10_000];
+        for exp in expected {
+            assert_eq!(b.current_base_ms(), exp);
+            let d = b.next_delay();
+            let max_jitter = (exp / 10).min(500);
+            assert!(
+                d >= Duration::from_millis(exp)
+                    && d <= Duration::from_millis(exp + max_jitter),
+                "unexpected delay {d:?} for base {exp}ms"
+            );
+        }
+        // Short session (< 60s) must not reset.
+        b.maybe_reset(Duration::from_secs(59));
+        assert_eq!(b.current_base_ms(), 10_000);
+        // Healthy session (>= 60s) resets back to 0.5s.
+        b.maybe_reset(Duration::from_secs(60));
+        assert_eq!(b.current_base_ms(), 500);
+        // Decimal-second formatting never prints "0s".
+        assert_eq!(format_delay(Duration::from_millis(500)), "0.5s");
+        assert_eq!(format_delay(Duration::from_millis(1200)), "1s");
+        assert_eq!(format_delay(Duration::from_secs(10)), "10s");
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use futures_util::Sink;
+
+    use super::{remaining_budget, ws_close_with_timeout, ws_send_with_timeout};
+
+    #[tokio::test]
+    async fn p7_07_ws_send_and_close_timeout_never_hang() {
+        struct HangingSink;
+        impl Sink<String> for HangingSink {
+            type Error = &'static str;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _item: String) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+        }
+
+        let mut sink = HangingSink;
+        let t0 = Instant::now();
+        let err = ws_send_with_timeout(&mut sink, "ping".to_string(), Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert!(err.contains("超时"), "unexpected error: {err}");
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        let t1 = Instant::now();
+        ws_close_with_timeout::<_, String, _>(&mut sink, Duration::from_millis(30)).await;
+        assert!(t1.elapsed() < Duration::from_millis(300));
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(remaining_budget(expired, "TLS 握手").is_err());
+        let live = Instant::now() + Duration::from_millis(200);
+        let rem = remaining_budget(live, "TLS 握手").unwrap();
+        assert!(rem <= Duration::from_millis(200));
     }
 }

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Badge, Button, ConfirmDialog, DataTable, Switch, SymbolLabel, Tooltip } from "../ui";
+import { Badge, Button, ConfirmDialog, DataTable, Switch, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtClock } from "../../lib/format";
@@ -7,24 +7,30 @@ import type { AccountView, LegRef, StrategyView } from "../../lib/types";
 
 const KIND_NAMES: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 
-function legCell(
+function legRow(
+  tag: "A" | "B",
   leg: LegRef,
-  mode: "manual" | "auto" | undefined,
   names: Record<string, string>,
   accounts: { id: string; label: string }[],
+  dim: boolean,
 ) {
   const account = accounts.find((a) => a.id === leg.accountId);
   return (
-    <div className="min-w-0">
-      <div className="flex items-baseline gap-1.5 truncate">
-        <span className="truncate">{names[leg.exchangeId] ?? leg.exchangeId}</span>
-        {mode !== "auto" && <SymbolLabel symbol={leg.symbol} exchangeId={leg.exchangeId} />}
-      </div>
-      <div className="text-ds-text-2 text-xs truncate">{account?.label ?? leg.accountId}</div>
+    <div className="flex items-center gap-1.5 min-w-0">
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-ds-xs border border-ds-line bg-ds-hover text-[10px] font-semibold num text-ds-text-2">
+        {tag}
+      </span>
+      <span
+        className={`font-medium whitespace-nowrap ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}
+      >
+        {names[leg.exchangeId] ?? leg.exchangeId}
+      </span>
+      <span className={`text-xs truncate ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
+        {account?.label ?? leg.accountId}
+      </span>
     </div>
   );
 }
@@ -43,6 +49,27 @@ type StrategyListProps = {
   names: Record<string, string>;
   accounts: AccountView[];
 };
+
+function phaseMeta(v: StrategyView): {
+  label: string;
+  tone: "neutral" | "info" | "up" | "down";
+  sub: string | null;
+} {
+  if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
+  if (v.statusPhase === "rescuing" || v.statusPhase === "paused" || Boolean(v.lastError)) {
+    return {
+      label: "异常",
+      tone: "down",
+      sub: v.lastError || v.statusNote || null,
+    };
+  }
+  if (v.statusPhase === "holding") {
+    return { label: "持仓中", tone: "up", sub: null };
+  }
+  const warmNote =
+    v.statusPhase === "recording" && v.statusNote?.startsWith("预热 ") ? v.statusNote : null;
+  return { label: "运行中", tone: "info", sub: warmNote };
+}
 
 export default function StrategyList({
   data,
@@ -82,75 +109,147 @@ export default function StrategyList({
   return (
     <>
       <DataTable
-        headers={["启用", "A 腿", "B 腿", "参数摘要", "最近评估", "最近错误", "累计下单", "操作"]}
+        headers={["启用", "状态", "双腿通道", "策略与标的", "执行", "操作"]}
         minWidth={860}
-        colWidths={["6%", "15%", "15%", "22%", "9%", "11%", "7%", "15%"]}
-        colAligns={["left", "left", "left", "left", "right", "left", "right", "right"]}
-        rows={instances.map((v) => [
-          <Switch
-            key="sw"
-            checked={v.enabled}
-            disabled={togglingId === v.id}
-            label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
-            onChange={(next) => {
-              if (next) void onToggle(v, true);
-              else setPendingDisable(v);
-            }}
-          />,
-          legCell(v.legA, v.mode, names, accounts),
-          legCell(v.legB, v.mode, names, accounts),
-          <div key="sum" className="space-y-0.5">
-            <div className="flex items-center justify-start gap-1 flex-wrap">
-              <Badge tone="neutral">{kindName(v.kind)}</Badge>
-              {v.mode === "auto" && (
-                <Badge tone="info">
-                  {v.activeSymbol ? `自动 · ${displaySymbol(v.activeSymbol)}` : "自动选标的"}
-                </Badge>
-              )}
-              {v.recordOnly && <Badge tone="warn">试运行</Badge>}
-            </div>
-            <div className="num text-xs text-ds-text-2 whitespace-nowrap">
-              {(() => {
-                const lev =
-                  v.params.leverageA === v.params.leverageB
-                    ? `${v.params.leverageA}x`
-                    : `${v.params.leverageA}x/${v.params.leverageB}x`;
-                return v.kind === "spread_instant" && v.instantParams
-                  ? `$${v.params.marginPerLegUsd} · ${lev} · 门槛 ${v.instantParams.enterBps} bps`
-                  : `$${v.params.marginPerLegUsd} · ${lev} · 中 ${v.params.midlineBps} / 上 ${v.params.upperBps} / 下 ${v.params.lowerBps}`;
-              })()}
-            </div>
-          </div>,
-          <span key="ev" className="num whitespace-nowrap">{fmtClock(v.lastEvalMs)}</span>,
-          v.lastError ? (
-            <Tooltip key="err" content={v.lastError}>
-              <span className="block truncate text-ds-down text-xs">
-                {v.lastError}
+        colWidths={[56, "19%", "18%", "29%", "10%", "18%"]}
+        rows={instances.map((v) => {
+          const pm = phaseMeta(v);
+          const isAuto = v.mode === "auto";
+          const poolSize = v.params.autoPoolSize || 200;
+          const symbolLabel = isAuto
+            ? v.activeSymbol
+              ? displaySymbol(v.activeSymbol)
+              : `${poolSize} 标的池`
+            : displaySymbol(v.legA.symbol);
+          const isLockedSymbol = !isAuto || Boolean(v.activeSymbol);
+
+          const levText = isAuto
+            ? "自动杠杆"
+            : v.params.leverageA === v.params.leverageB
+              ? `${v.params.leverageA}x`
+              : `${v.params.leverageA}x/${v.params.leverageB}x`;
+          const ruleText =
+            !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
+              ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
+              : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
+          const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
+
+          const dim = !v.enabled;
+          const canAnalyze = isAuto
+            ? Boolean(v.legA.exchangeId && v.legB.exchangeId)
+            : Boolean(v.legA.symbol && v.legB.symbol);
+
+          return [
+            <Switch
+              key="sw"
+              checked={v.enabled}
+              disabled={togglingId === v.id}
+              label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
+              onChange={(next) => {
+                if (next) void onToggle(v, true);
+                else setPendingDisable(v);
+              }}
+            />,
+            <div key="st" className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0">
+                <Badge tone={pm.tone}>{pm.label}</Badge>
               </span>
-            </Tooltip>
-          ) : (
-            <span className="text-ds-text-3">—</span>
-          ),
-          <span key="ord" className="num whitespace-nowrap">{v.ordersPlaced}</span>,
-          <span key="ops" className="flex items-center justify-end gap-1 whitespace-nowrap">
-            {v.kind !== "spread_instant" && (
+              {pm.sub && (
+                <Tooltip content={pm.sub}>
+                  <span
+                    className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-xs ${
+                      pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
+                    }`}
+                  >
+                    {pm.sub}
+                  </span>
+                </Tooltip>
+              )}
+            </div>,
+            <div key="legs" className="space-y-1 min-w-0">
+              {legRow("A", v.legA, names, accounts, dim)}
+              {legRow("B", v.legB, names, accounts, dim)}
+            </div>,
+            <div key="param" className="space-y-1 min-w-0">
+              <div className="flex items-center gap-1.5 whitespace-nowrap min-w-0">
+                <span
+                  className={`text-[13px] font-semibold ${
+                    dim ? "text-ds-text-2" : "text-ds-text-1"
+                  }`}
+                >
+                  {kindName(v.kind)}
+                </span>
+                <Badge variant="tag" tone={isAuto ? "info" : "neutral"}>
+                  {isAuto ? "自动" : "手动"}
+                </Badge>
+                <span
+                  className={
+                    isLockedSymbol
+                      ? `num text-xs font-semibold truncate ${
+                          dim ? "text-ds-text-2" : "text-ds-accent"
+                        }`
+                      : `text-xs font-medium truncate ${dim ? "text-ds-text-3" : "text-ds-text-2"}`
+                  }
+                >
+                  {symbolLabel}
+                </span>
+                {v.recordOnly && (
+                  <Badge variant="tag" tone="warn">
+                    演练
+                  </Badge>
+                )}
+              </div>
+              <Tooltip content={fullParamText}>
+                <div className={`truncate text-xs num ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
+                  <span className={`font-medium ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
+                    ${v.params.marginPerLegUsd}
+                  </span>
+                  <span className="mx-1 text-ds-text-3">·</span>
+                  <span className={isAuto || dim ? "" : "font-medium text-ds-text-1"}>
+                    {levText}
+                  </span>
+                  <span className="mx-1 text-ds-text-3">·</span>
+                  <span>{ruleText}</span>
+                </div>
+              </Tooltip>
+            </div>,
+            <div key="exec" className="space-y-0.5 min-w-0">
+              <div
+                className={`num text-[13px] ${
+                  v.ordersPlaced > 0
+                    ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`
+                    : "text-ds-text-3"
+                }`}
+              >
+                {v.ordersPlaced}
+              </div>
+              <div className="num text-xs text-ds-text-3 whitespace-nowrap">
+                {fmtClock(v.lastEvalMs)}
+              </div>
+            </div>,
+            <span key="ops" className="flex items-center justify-start gap-1 whitespace-nowrap">
               <Button
                 size="sm"
                 variant="ghost"
                 onClick={() => void onAnalyze(v)}
-                disabled={analyzingId === v.id}
+                disabled={analyzingId === v.id || !canAnalyze}
               >
                 分析
               </Button>
-            )}
-            <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
-              编辑
-            </Button>
-            <Button size="sm" variant="danger" onClick={() => setPendingDelete(v)}>
-              删除
-            </Button>
-          </span>,
-        ])}
+              <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
+                编辑
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost-danger"
+                className="!text-ds-text-3 hover:!text-ds-down"
+                onClick={() => setPendingDelete(v)}
+              >
+                删除
+              </Button>
+            </span>,
+          ];
+        })}
       />
 
       <ConfirmDialog

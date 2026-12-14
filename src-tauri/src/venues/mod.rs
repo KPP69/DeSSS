@@ -1,8 +1,8 @@
-/// One venue, one directory: the registry every exchange plugs into
-/// (v3 §1.1). Adding an exchange is one new directory + one line in
-/// [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
-/// PR-1.3 commit 1, AsterDEX / Arcus in commit 2. Dispatch is
-/// registry-only since PR-1.3 commit 3 (no match arms remain).
+//! One venue, one directory: the registry every exchange plugs into
+//! (v3 §1.1). Adding an exchange is one new directory + one line in
+//! [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
+//! Hyperliquid / Entropy, Lighter / RH Lighter, Arcus, and Ondo Perps. Dispatch is
+//! registry-only since PR-1.3 commit 3 (no match arms remain).
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -11,15 +11,14 @@ use async_trait::async_trait;
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
-use crate::core::stream_kind::StreamKind;
 use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::market::reconcile::ReconcileState;
+use crate::reconcile::ReconcileState;
 
 pub mod arcus;
-pub mod asterdex;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
+pub mod ondoperps;
 
 /// Capabilities a venue supports, exposed to both backend routing and
 /// the frontend schema.
@@ -28,8 +27,14 @@ pub mod lighter;
 pub struct VenueCapabilities {
     pub trading: bool,
     pub trigger_orders: bool,
+    /// True when native TP/SL trigger orders support limit execution (`trigger_is_market == false`).
+    pub trigger_limit_orders: bool,
     pub account_ws: bool,
     pub set_leverage: bool,
+    /// True when the venue supports submitting orders/cancels over private WS RPC.
+    pub ws_trading: bool,
+    /// True when the venue only operates in isolated margin mode (e.g. Entropy HIP-3).
+    pub isolated_margin_only: bool,
 }
 
 /// One credential field, shared by the frontend form and the backend
@@ -50,7 +55,7 @@ pub struct CredentialField {
     pub kind: CredentialKind,
     pub min: Option<i64>,
     pub max: Option<i64>,
-    /// Reserved values inside the range (Lighter RH: 157).
+    /// Reserved values inside the range (RH Lighter: 157).
     pub forbidden: &'static [i64],
     /// Short help the form shows under the field, if any.
     pub hint: Option<&'static str>,
@@ -94,15 +99,8 @@ pub fn check_number_bounds(value: i64, field: &CredentialField) -> Option<Number
     None
 }
 
-/// What `Venue::build` needs beyond the credential JSON: the account
-/// being connected and the shared runtime handles. Mirrors the
-/// arguments of `SyncManager::build_adapter` today, so the PR-1.2
-/// move is a re-route, not a redesign.
+/// Shared runtime handles passed to `Venue::build` when constructing an adapter.
 #[derive(Clone)]
-/// What a venue needs to build one adapter: the account id, the bus,
-/// the shared live map, the reconciliation state, and the order store
-/// (Phase 3.3: the Hyperliquid account WS applies orderUpdates /
-/// openOrders / userFills frames to the store; other venues ignore it).
 pub struct VenueCtx {
     pub account_id: String,
     pub bus: EventBus,
@@ -111,28 +109,17 @@ pub struct VenueCtx {
     pub orders: Arc<crate::store::orders::OrderStore>,
     /// D10: the account WS applies fills through the sync manager
     /// (one position writer — the adapter never mutates positions
-    /// itself). Only Hyperliquid uses it today.
+    /// itself).
     pub sync: Arc<crate::market::sync::SyncManager>,
-}
-
-/// A market stream's dial plan for one symbol: where to connect, what
-/// to subscribe, and which protocol the frames speak (so the engine
-/// knows which parser to run). Same shape as `RealtimeEngine`'s
-/// internal `Plan`; the engine takes this type over in PR-1.2.
-#[derive(Clone, Debug)]
-pub struct StreamPlan {
-    pub kind: StreamKind,
-    pub url: String,
-    /// Subscribe message to send after the handshake, if any
-    /// (AsterDEX encodes the stream in the URL itself).
-    pub subscribe: Option<String>,
+    /// Shared market catalog (avoids redundant per-adapter `/orderBooks` fetches).
+    pub catalog: Arc<crate::market::catalog::MarketCatalog>,
 }
 
 /// One exchange, behind one interface (v3 §1.1).
 #[async_trait]
 pub trait Venue: Send + Sync {
     /// Stable id: hyperliquid / entropy / lighter / lighter_robinhood
-    /// / asterdex / arcus.
+    /// / arcus / ondoperps.
     fn id(&self) -> &'static str;
     /// Display name for the account form and the tables; defaults
     /// to the id, a venue overrides it when the two differ.
@@ -141,6 +128,10 @@ pub trait Venue: Send + Sync {
     }
     /// One-line note shown under the exchange selector, if any.
     fn note(&self) -> Option<&'static str> {
+        None
+    }
+    /// Optional wire symbol prefix for native symbol resolution (e.g. `"io:"` for Entropy).
+    fn symbol_prefix(&self) -> Option<&'static str> {
         None
     }
     /// Credential fields (frontend form and backend check share them).
@@ -159,6 +150,14 @@ pub trait Venue: Send + Sync {
     /// account WS, set_leverage). Defaults to all false.
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities::default()
+    }
+    /// Per-exchange sliding 60-second active order budget (opening/adding only).
+    fn order_rate_limit_per_min(&self) -> usize {
+        60
+    }
+    /// Shared multiplexed public order-book WS `(StreamKind, url)` for this venue.
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        None
     }
     /// Validate the credentials and build a connected account's
     /// runtime handle.
@@ -183,13 +182,8 @@ pub trait Venue: Send + Sync {
         let _ = http;
         Err("该所不支持批量报价刷新".to_string())
     }
-    /// The stream plan for this symbol (URL + subscribe + parser).
-    /// Err when the plan cannot be built yet: a missing catalog
-    /// market id is transient — the engine retries it (PR-1.3
-    /// commit 3 turns it into a typed retry/permanent decision).
-    fn stream(&self, symbol: &str, market_id: Option<u64>) -> Result<StreamPlan, String>;
     /// Fill the per-symbol gaps the bulk catalog cannot provide
-    /// (true BBO for HL/Entropy, open interest for AsterDEX).
+    /// (e.g. true BBO for HL/Entropy).
     /// Default: no-op — a venue whose bulk rows are already
     /// complete does nothing.
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {
@@ -273,6 +267,12 @@ pub trait ExchangeAdapter: Send + Sync {
     /// adapters override it. The caller spawns it once after connect().
     async fn run(&self) {}
 
+    /// True when this adapter supports sending order/cancel writes over its
+    /// private WebSocket RPC channel (driven by `VenueCapabilities::ws_trading`).
+    fn supports_ws_trading(&self) -> bool {
+        false
+    }
+
     /// True while this adapter's account WS is live (socket up and
     /// frames flowing): the execution layer must NOT apply local fill
     /// estimates to positions then — the WS full snapshot carries
@@ -294,11 +294,18 @@ pub trait ExchangeAdapter: Send + Sync {
     /// reconciliation). Default is a no-op; adapters with a REST loop
     /// override it to notify their loop.
     fn wake_sync(&self) {}
+
+    /// Query authoritative positions directly from the exchange REST API
+    /// (bypassing local WS cache). Returns `Ok(None)` only for unit-test
+    /// stubs without a REST endpoint; real venue adapters MUST override this.
+    async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
+        Ok(None)
+    }
 }
 
 /// The registry: adding a venue is one directory + one line here.
 /// Hyperliquid / Entropy moved in PR-1.2, Lighter in PR-1.3
-/// commit 1, AsterDEX / Arcus in commit 2. All six venues are
+/// Registered venues (Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps). All six venues are
 /// registered; the old match arms are deleted in commit 3.
 pub fn all() -> &'static [&'static dyn Venue] {
     static ALL: [&'static dyn Venue; 6] = [
@@ -306,10 +313,15 @@ pub fn all() -> &'static [&'static dyn Venue] {
         &hyperliquid::ENTROPY,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
-        &asterdex::ASTERDEX,
         &arcus::ARCUS,
+        &ondoperps::ONDOPERPS,
     ];
     &ALL
+}
+
+/// Lookup a registered venue by its exact `exchange_id`.
+pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
+    all().iter().copied().find(|v| v.id() == id)
 }
 
 /// One credential field as the frontend form sees it (Phase 2, I10):
@@ -344,6 +356,8 @@ pub struct VenueSchema {
     pub name: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_prefix: Option<&'static str>,
     pub supports_trading: bool,
     pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
@@ -360,6 +374,7 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             id: v.id(),
             name: v.display_name(),
             note: v.note(),
+            symbol_prefix: v.symbol_prefix(),
             supports_trading: v.supports_trading(),
             capabilities: v.capabilities(),
             fields: v
@@ -404,8 +419,8 @@ mod tests {
                 "entropy",
                 "lighter",
                 "lighter_robinhood",
-                "asterdex",
-                "arcus"
+                "arcus",
+                "ondoperps"
             ]
         );
         let mut visited = 0;
@@ -440,22 +455,23 @@ mod tests {
         // Spot checks on the values the form depends on.
         let rh = &schemas[3];
         assert_eq!(rh.id, "lighter_robinhood");
-        assert_eq!(rh.name, "Lighter RH");
+        assert_eq!(rh.name, "RH Lighter");
         let idx = rh.fields.iter().find(|f| f.key == "api_key_index").unwrap();
         assert_eq!(idx.kind, "number");
         assert_eq!(idx.min, Some(4));
         assert_eq!(idx.max, Some(254));
         assert_eq!(idx.forbidden, vec![157]);
         assert!(idx.hint.unwrap().contains("157"));
-        let aster = &schemas[4];
-        assert_eq!(aster.note, Some("V3 仅支持 Agent 钱包凭证"));
-        let wallet = aster
+        let ondo = &schemas[5];
+        assert_eq!(ondo.id, "ondoperps");
+        assert_eq!(ondo.name, "Ondo Perps");
+        let key_id = ondo
             .fields
             .iter()
-            .find(|f| f.key == "wallet_address")
+            .find(|f| f.key == "api_key_id")
             .unwrap();
-        assert_eq!(wallet.kind, "text");
-        assert!(wallet.hint.is_some());
+        assert_eq!(key_id.kind, "text");
+        assert!(key_id.hint.is_some());
         let entropy = &schemas[1];
         assert_eq!(entropy.note, Some("复用 Hyperliquid HIP-3 接入模式"));
         // The wire shape is exactly what the frontend types expect.
@@ -465,7 +481,7 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All six venues take orders now (AsterDEX / Arcus / Lighter
+        // All six venues take orders now (Arcus / Lighter / Ondo Perps
         // enabled by user order 2026-11-28; none real-machine
         // verified yet): the Strategy page filters its exchange
         // dropdown on this flag.
@@ -478,10 +494,11 @@ mod tests {
         assert_eq!(v[0]["capabilities"]["setLeverage"], true);
         assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[2]["capabilities"]["triggerOrders"], true);
-        assert_eq!(v[2]["capabilities"]["accountWs"], false);
+        assert_eq!(v[2]["capabilities"]["accountWs"], true);
         assert_eq!(v[2]["capabilities"]["setLeverage"], true);
         assert!(schemas.iter().all(|s| s.capabilities.trading
             && s.capabilities.trigger_orders
+            && s.capabilities.account_ws
             && s.capabilities.set_leverage));
     }
 }

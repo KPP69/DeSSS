@@ -1,12 +1,43 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { displaySymbol } from "../lib/symbol";
+import { fmtPrice, fmtQty } from "../lib/format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
 import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
-import { useLiveStore } from "../store/useLiveStore";
+import { sameOrder, useLiveStore } from "../store/useLiveStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
+
+const isActiveOrderStatus = (st: string) =>
+  st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
+
+/**
+ * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer.
+ * Prevents ghost duplicate records and stuck open orders when an order
+ * transitions from `orderId: ""` (initial submitted) to a venue-assigned `orderId`.
+ */
+export function applyOrderUpdates(
+  prevRecords: OrderInfo[],
+  prevOpenOrders: OrderInfo[],
+  batch: OrderInfo[],
+): { records: OrderInfo[]; openOrders: OrderInfo[] } {
+  let records = prevRecords;
+  let openOrders = prevOpenOrders;
+  for (const o of batch) {
+    const recIdx = records.findIndex((x) => sameOrder(x, o));
+    if (recIdx >= 0) {
+      if (records === prevRecords) records = [...prevRecords];
+      records[recIdx] = o;
+    } else {
+      records = [o, ...records];
+    }
+    const filtered = openOrders.filter((x) => !sameOrder(x, o));
+    openOrders = isActiveOrderStatus(o.status) ? [o, ...filtered] : filtered;
+  }
+  return { records, openOrders };
+}
 
 /**
  * Trading data (F4): everything the trading page's sections share —
@@ -53,7 +84,7 @@ export const STATUS_LABEL: Record<string, string> = {
   open: "挂单中",
   partially_filled: "部分成交",
   filled: "已成交",
-  rejected: "被拒绝",
+  rejected: "已拒绝",
   canceled: "已撤销",
   expired: "已过期",
   failed: "失败",
@@ -64,6 +95,7 @@ export const STATUS_LABEL: Record<string, string> = {
  * say 手动, strategy orders show the first 8 chars of the id. */
 export function originLabel(origin: string): string {
   if (origin === "manual") return "手动";
+  if (origin === "external") return "外部";
   if (origin.startsWith("strategy:")) return `策略 ${origin.slice(9, 17)}`;
   return origin;
 }
@@ -151,10 +183,9 @@ export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook 
   return ask == null ? null : ask * (1 + 0.002);
 }
 
-/** The book counts as fresh for 5s — the same window the risk
- * gateway enforces backend-side. */
+/** The book counts as fresh for 10s — matching backend `BOOK_STALE_MS` (10_000 ms). */
 export function bookFresh(book: OrderBook | undefined): boolean {
-  return book != null && Date.now() - book.ts <= 5000;
+  return book != null && Date.now() - book.ts <= 10_000;
 }
 
 /** Validate the protect inputs against the position's mark price,
@@ -238,37 +269,17 @@ export function useTradingData() {
   // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const batch = useLiveStore.getState().drainOrderUpdates();
-    if (batch.length === 0) return;
-    const keyOf = (x: OrderInfo) => x.orderId || x.clientOrderId;
-    const isActiveStatus = (st: string) =>
-      st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
+    const state = useLiveStore.getState();
+    const batch = state.drainOrderUpdates();
+    const sawFill = state.consumeOrderFillFlag();
+    if (batch.length === 0 && !sawFill) return;
 
-    setRecords((prev) => {
-      let next = prev;
-      for (const o of batch) {
-        const k = keyOf(o);
-        const idx = next.findIndex((x) => keyOf(x) === k);
-        if (idx >= 0) {
-          if (next === prev) next = [...prev];
-          next[idx] = o;
-        } else {
-          next = [o, ...next];
-        }
-      }
-      return next;
-    });
-    setOpenOrders((prev) => {
-      let next = prev;
-      for (const o of batch) {
-        const k = keyOf(o);
-        const filtered = next.filter((x) => keyOf(x) !== k);
-        next = isActiveStatus(o.status) ? [o, ...filtered] : filtered;
-      }
-      return next;
-    });
+    if (batch.length > 0) {
+      setRecords((prev) => applyOrderUpdates(prev, [], batch).records);
+      setOpenOrders((prev) => applyOrderUpdates([], prev, batch).openOrders);
+    }
 
-    if (batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
+    if (sawFill || batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
@@ -316,15 +327,32 @@ export function useTradingData() {
     }
   }, [manualRefreshing, lists.loading]);
 
-  // Strategy instances (F4.1): a position shows the strategy whose leg
-  // it is (matched by account + native symbol), or 手动 when none.
+  // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
+  // strategies and preserving a stable `strategyFor` reference for memoized children.
   const strategies = useInvoke(() => api.listStrategies(), []);
-  const strategyFor = (accountId: string, symbol: string): StrategyView | null =>
-    (strategies.data ?? []).find(
-      (v) =>
-        (v.legA.accountId === accountId && v.legA.symbol === symbol) ||
-        (v.legB.accountId === accountId && v.legB.symbol === symbol),
-    ) ?? null;
+  const strategyByLeg = useMemo(() => {
+    const map = new Map<string, StrategyView>();
+    const list = strategies.data ?? [];
+    // Insert disabled first, enabled second so enabled strategies take precedence.
+    for (const pass of [false, true]) {
+      for (const v of list) {
+        if (Boolean(v.enabled) !== pass) continue;
+        if (v.mode === "auto" && !v.activeSymbol) continue;
+        if (v.legA.accountId && v.legA.symbol) {
+          map.set(`${v.legA.accountId}:${v.legA.symbol}`, v);
+        }
+        if (v.legB.accountId && v.legB.symbol) {
+          map.set(`${v.legB.accountId}:${v.legB.symbol}`, v);
+        }
+      }
+    }
+    return map;
+  }, [strategies.data]);
+  const strategyFor = useCallback(
+    (accountId: string, symbol: string): StrategyView | null =>
+      strategyByLeg.get(`${accountId}:${symbol}`) ?? null,
+    [strategyByLeg],
+  );
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -355,15 +383,14 @@ export function useTradingData() {
     const keys = positions
       .filter((p) => tradable.has(p.adapterId))
       .map((p) => ({ exchangeId: p.adapterId, symbol: p.symbol }));
-    void api.setStreamSymbols(keys).catch(() => {});
+    void api.setStreamSymbols(keys, "page:trading").catch(() => {});
     return () => {
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:trading").catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);
 
   const [cancelingId, setCancelingId] = useState<string | null>(null);
-  const [cancelResult, setCancelResult] = useState<OrderInfo | null>(null);
   const [closingStrategyId, setClosingStrategyId] = useState<string | null>(null);
 
   const closeStrategy = async (strategyId: string) => {
@@ -381,21 +408,26 @@ export function useTradingData() {
 
   const cancel = async (order: OrderInfo) => {
     setCancelingId(order.orderId || order.clientOrderId);
-    setCancelResult(null);
     try {
       const info = await api.cancelOrder(
         order.accountId,
         order.orderId || order.clientOrderId,
         order.symbol,
       );
-      setCancelResult(info);
-      // A failed cancel shows inline (cancelResult.error, unchanged)
-      // AND toasts the backend text verbatim, once per cancel call —
-      // the toast lives here, not in render, so a re-render or the
-      // 10s refresh can never re-toast the same failure.
-      if (info.error) toast.error(info.error);
+      const sym = displaySymbol(info.symbol || order.symbol);
+      const sideLabel = (info.side || order.side) === "buy" ? "买入" : "卖出";
+      const qtyStr = fmtQty(info.quantity || order.quantity);
+      const px = info.price ?? order.price;
+      const pxStr = px != null ? ` @ ${fmtPrice(px)}` : "";
+      const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
+      if (info.error) {
+        toast.error(`${summary}：${info.error}`);
+      } else if (info.status !== "canceled" && info.status !== "filled") {
+        const st = STATUS_LABEL[info.status] ?? info.status;
+        toast.error(`撤单未完成（当前${st}）：${summary}`);
+      }
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setCancelingId(null);
       lists.refresh();
@@ -427,7 +459,6 @@ export function useTradingData() {
     fills,
     strategyRecords,
     tradable,
-    degraded: Object.values(live).some((a) => a.degraded),
     labelOf,
     venueName,
     strategyFor,
@@ -439,7 +470,6 @@ export function useTradingData() {
     refresh: lists.refresh,
     cancel,
     cancelingId,
-    cancelResult,
     askClose,
     closeStrategy,
     closingStrategyId,

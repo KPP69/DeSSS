@@ -208,3 +208,38 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::parse_proxy_url;
+
+    proptest! {
+        #[test]
+        fn p2_proxy_url_never_panics_and_enforces_http(raw in ".*") {
+            let res = parse_proxy_url(&raw);
+            if !raw.starts_with("http://") {
+                prop_assert!(res.is_err());
+            }
+            if let Ok((host, _port)) = res {
+                prop_assert!(!host.is_empty());
+            }
+        }
+
+        #[test]
+        fn p2_valid_http_proxy_url_roundtrips(
+            a in 1u8..=254,
+            b in 0u8..=255,
+            c in 0u8..=255,
+            d in 1u8..=254,
+            port in 1u16..=65535
+        ) {
+            let url = format!("http://{a}.{b}.{c}.{d}:{port}");
+            let (host, parsed_port) = parse_proxy_url(&url).expect("valid http proxy");
+            prop_assert_eq!(host, format!("{a}.{b}.{c}.{d}"));
+            prop_assert_eq!(parsed_port, port);
+        }
+    }
+}

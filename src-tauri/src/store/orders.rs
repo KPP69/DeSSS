@@ -37,16 +37,18 @@ pub struct OrderStore {
     /// C6: trade-id fill dedup per account: (order_id, trade_id).
     /// Cleared on `note_snapshot`.
     applied_fill_ids: std::sync::Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// C6: monotonic cumulative filled qty per (account_id, order_id)
-    /// for non-numeric order IDs and partial fills. Cleared on `note_snapshot`.
+    /// C6 / H2: monotonic cumulative filled qty per (account_id, order_id)
+    /// for non-numeric order IDs and partial fills. Preserved across `note_snapshot`
+    /// so partial fills spanning a snapshot never double-count pre-snapshot volume.
     applied_cum_fills: std::sync::Mutex<HashMap<(String, String), f64>>,
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
     /// B1: per-cloid wakeups for maker-then-hedge / fill waiters.
     order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-    /// B6: secondary index `order_id -> client_order_id` for O(1) `get_by_oid`.
-    oid_to_cloid: RwLock<HashMap<String, String>>,
+    /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
+    /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
+    oid_to_cloid: RwLock<HashMap<(String, String), String>>,
     /// B6: count of terminal orders in `self.orders` so eviction only scans
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
@@ -89,7 +91,10 @@ impl OrderStore {
                 term_count += 1;
             }
             if !o.order_id.is_empty() {
-                oid_idx.insert(o.order_id.clone(), o.client_order_id.clone());
+                oid_idx.insert(
+                    (o.account_id.clone(), o.order_id.clone()),
+                    o.client_order_id.clone(),
+                );
             }
             initial.insert(o.client_order_id.clone(), o);
         }
@@ -124,13 +129,31 @@ impl OrderStore {
     /// B1: return (or create) a `Notify` for `cloid`. Call BEFORE checking
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
-        let mut m = self
-            .order_notifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        m.entry(cloid.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-            .clone()
+        let notify = {
+            let mut m = self
+                .order_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.entry(cloid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                .clone()
+        };
+        // Drop `order_notifiers` before reading `self.orders` (never nest locks).
+        let already_terminal = self
+            .orders
+            .read()
+            .ok()
+            .and_then(|m| m.get(cloid).map(|o| o.status.is_terminal()))
+            .unwrap_or(false);
+        if already_terminal {
+            if let Ok(mut m) = self.order_notifiers.lock() {
+                if let Some(n) = m.remove(cloid) {
+                    n.notify_waiters();
+                }
+            }
+            notify.notify_waiters();
+        }
+        notify
     }
 
     /// Emit `OrderUpdate` on the bus, wake any `notifier_for(cloid)` waiters,
@@ -139,7 +162,10 @@ impl OrderStore {
     fn after_order_change(&self, order: &OrderInfo) {
         if !order.order_id.is_empty() {
             if let Ok(mut idx) = self.oid_to_cloid.write() {
-                idx.insert(order.order_id.clone(), order.client_order_id.clone());
+                idx.insert(
+                    (order.account_id.clone(), order.order_id.clone()),
+                    order.client_order_id.clone(),
+                );
             }
         }
         if let Ok(mut m) = self.order_notifiers.lock() {
@@ -166,7 +192,7 @@ impl OrderStore {
     }
 
     fn evict_old_terminal_orders(&self) {
-        let evicted: Vec<(String, String)> = {
+        let evicted: Vec<(String, String, String)> = {
             let Ok(mut m) = self.orders.write() else {
                 return;
             };
@@ -186,7 +212,7 @@ impl OrderStore {
             let mut dropped = Vec::with_capacity(to_drop);
             for (key, _) in terminal.into_iter().take(to_drop) {
                 if let Some(removed) = m.remove(&key) {
-                    dropped.push((key, removed.order_id));
+                    dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
             self.terminal_count.store(
@@ -197,14 +223,30 @@ impl OrderStore {
         };
         if !evicted.is_empty() {
             if let Ok(mut f) = self.fills.write() {
-                for (cloid, _) in &evicted {
+                for (cloid, oid, _) in &evicted {
                     f.remove(cloid);
+                    if !oid.is_empty() {
+                        f.remove(oid);
+                    }
                 }
             }
             if let Ok(mut idx) = self.oid_to_cloid.write() {
-                for (_, oid) in &evicted {
+                for (_, oid, acc) in &evicted {
                     if !oid.is_empty() {
-                        idx.remove(oid);
+                        idx.remove(&(acc.clone(), oid.clone()));
+                    }
+                }
+            }
+            if let Ok(mut notifiers) = self.order_notifiers.lock() {
+                for (cloid, _, _) in &evicted {
+                    notifiers.remove(cloid);
+                }
+            }
+            if let Ok(mut cum) = self.applied_cum_fills.lock() {
+                for (cloid, oid, acc) in &evicted {
+                    cum.remove(&(acc.clone(), cloid.clone()));
+                    if !oid.is_empty() {
+                        cum.remove(&(acc.clone(), oid.clone()));
                     }
                 }
             }
@@ -251,7 +293,7 @@ impl OrderStore {
 
     /// C6: track monotonic cumulative filled qty per `(account_id, order_id)`
     /// and return the newly filled increment `(cum_qty - prev).max(0.0)`.
-    /// Cleared on `note_snapshot`.
+    /// Preserved across `note_snapshot` (cleaned when terminal orders are evicted).
     pub fn note_applied_cum_fill(&self, account_id: &str, order_id: &str, cum_qty: f64) -> f64 {
         if !cum_qty.is_finite() || cum_qty <= 0.0 {
             return 0.0;
@@ -278,17 +320,16 @@ impl OrderStore {
         m.get(account_id).is_none_or(|&t| now > t)
     }
 
-    /// D10 §5: a snapshot replaces the base — forget applied fills
-    /// and stamp its local receipt time.
+    /// D10 §5: a snapshot replaces the base — forget per-fill dedup IDs and
+    /// stamp its local receipt time, while PRESERVING `applied_cum_fills`
+    /// watermarks (H2: clearing `applied_cum_fills` causes pre-snapshot partial
+    /// fills to be double-counted when a later partial fill reports cumulative qty).
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
         if let Ok(mut m) = self.applied_fills.lock() {
             m.remove(account_id);
         }
         if let Ok(mut m) = self.applied_fill_ids.lock() {
             m.remove(account_id);
-        }
-        if let Ok(mut m) = self.applied_cum_fills.lock() {
-            m.retain(|(acc, _), _| acc != account_id);
         }
         if let Ok(mut m) = self.last_snapshot_at.lock() {
             m.insert(account_id.to_string(), now);
@@ -320,8 +361,9 @@ impl OrderStore {
         self.orders.read().ok().and_then(|m| m.get(cloid).cloned())
     }
 
-    /// O(1) lookup by exchange `order_id` via `oid_to_cloid` index.
-    pub fn get_by_oid(&self, oid: &str) -> Option<OrderInfo> {
+    /// Account-isolated O(1) lookup by `(account_id, order_id)` via
+    /// `oid_to_cloid` index, preventing cross-venue/cross-account oid collisions.
+    pub fn get_by_account_oid(&self, account_id: &str, oid: &str) -> Option<OrderInfo> {
         if oid.is_empty() {
             return None;
         }
@@ -329,17 +371,19 @@ impl OrderStore {
             .oid_to_cloid
             .read()
             .ok()
-            .and_then(|idx| idx.get(oid).cloned())
+            .and_then(|idx| idx.get(&(account_id.to_string(), oid.to_string())).cloned())
         {
             if let Some(order) = self.get(&cloid) {
-                return Some(order);
+                if order.account_id == account_id {
+                    return Some(order);
+                }
             }
         }
         self.orders
             .read()
             .ok()?
             .values()
-            .find(|o| !o.order_id.is_empty() && o.order_id == oid)
+            .find(|o| o.account_id == account_id && !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
     }
 
@@ -394,12 +438,31 @@ impl OrderStore {
     }
 
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
-    /// Unresolved), newest first.
+    /// Unresolved), newest first (P7: filter under read lock before cloning).
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        self.list()
-            .into_iter()
-            .filter(|o| !o.status.is_terminal())
-            .collect()
+        let mut out: Vec<OrderInfo> = self
+            .orders
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|o| !o.status.is_terminal())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|o| -o.created_at);
+        out
+    }
+
+    /// P7: zero-clone O(O) count of stored orders per `origin` for `list_strategy_views`.
+    pub fn counts_by_origin(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        if let Ok(m) = self.orders.read() {
+            for o in m.values() {
+                *counts.entry(o.origin.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// All recorded fills, newest first.
@@ -455,12 +518,20 @@ impl OrderStore {
     /// userFills channel sends a snapshot on subscribe and then
     /// live fills, so the same fill can arrive twice — a second
     /// copy must never duplicate the record (Phase 3.3).
+    /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
+    pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
+        let m = self.fills.read().ok()?;
+        let entry = m.get(cloid)?;
+        vwap_of_real_fills(entry)
+    }
+
     pub fn append_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
         if fills.is_empty() {
             return;
         }
         let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let mut added = Vec::new();
+        let mut real_vwap: Option<f64> = None;
         if let Ok(mut m) = self.fills.write() {
             let entry = m.entry(cloid.to_string()).or_default();
             if has_real {
@@ -472,10 +543,28 @@ impl OrderStore {
                     entry.push(f);
                 }
             }
+            if has_real {
+                real_vwap = vwap_of_real_fills(entry);
+            }
         }
         if !added.is_empty() {
             if let Some(db) = &self.db {
                 db.save_trade_fills(cloid, has_real, &added);
+            }
+        }
+        if let Some(vwap) = real_vwap {
+            let updated = if let Ok(mut orders) = self.orders.write() {
+                orders.get_mut(cloid).map(|o| {
+                    o.average_fill_price = Some(vwap);
+                    o.clone()
+                })
+            } else {
+                None
+            };
+            if let Some(order) = updated {
+                if let Some(db) = &self.db {
+                    db.save_order_history(&order);
+                }
             }
         }
     }
@@ -509,8 +598,20 @@ impl OrderStore {
         for o in exchange {
             live_oids.insert(o.order_id.as_str());
             let mut unchanged = false;
-            let row = if let Some(mut stored) = self.get_by_oid(&o.order_id) {
+            // M2: match by `order_id` OR `client_order_id` so a local `Submitted`/`Unresolved`
+            // strategy order whose `order_id` was not yet assigned never has its
+            // `"strategy:<id>"` origin overwritten by `"manual"`.
+            let existing = self.get_by_account_oid(account_id, &o.order_id).or_else(|| {
+                (!o.client_order_id.is_empty())
+                    .then(|| self.get(&o.client_order_id))
+                    .flatten()
+            });
+            let row = if let Some(mut stored) = existing {
+                if stored.order_id.is_empty() && !o.order_id.is_empty() {
+                    stored.order_id = o.order_id.clone();
+                }
                 if stored.status == OrderStatus::Open
+                    && stored.order_id == o.order_id
                     && stored.price == o.price
                     && (stored.quantity - o.quantity).abs() < 1e-12
                 {
@@ -518,10 +619,13 @@ impl OrderStore {
                     stored
                 } else {
                     // The exchange says it is open; our record may be stale
-                    // (e.g. a cancel that raced). Trust the exchange.
-                    stored
-                        .transition(OrderStatus::Open, crate::core::util::now_ms())
-                        .ok();
+                    // (e.g. a cancel that raced). Trust the exchange without
+                    // regressing a newer `PartiallyFilled` state back to `Open`.
+                    if stored.status != OrderStatus::PartiallyFilled {
+                        stored
+                            .transition(OrderStatus::Open, crate::core::util::now_ms())
+                            .ok();
+                    }
                     stored.updated_at = crate::core::util::now_ms();
                     stored
                 }
@@ -647,6 +751,21 @@ impl OrderStore {
                     if merged.quantity == 0.0 {
                         merged.quantity = stored.quantity;
                     }
+                    // M3: enforce monotonic `filled_quantity` and never allow an
+                    // out-of-order REST `Open(0)` to regress a newer `PartiallyFilled`.
+                    if merged.filled_quantity < stored.filled_quantity {
+                        merged.filled_quantity = stored.filled_quantity;
+                        merged.remaining_quantity =
+                            (merged.quantity - merged.filled_quantity).max(0.0);
+                        if merged.average_fill_price.is_none() {
+                            merged.average_fill_price = stored.average_fill_price;
+                        }
+                    }
+                    if stored.status == OrderStatus::PartiallyFilled
+                        && matches!(merged.status, OrderStatus::Open | OrderStatus::Submitted)
+                    {
+                        merged.status = OrderStatus::PartiallyFilled;
+                    }
                     // Origin is local bookkeeping, never exchange state:
                     // a query result must not overwrite it (a strategy
                     // order stays "strategy:<id>" after reconciliation).
@@ -687,6 +806,25 @@ impl OrderStore {
             self.after_order_change(&result);
         }
         result
+    }
+}
+
+fn vwap_of_real_fills(fills: &[TradeInfo]) -> Option<f64> {
+    let mut notional = 0.0;
+    let mut qty = 0.0;
+    for f in fills {
+        if f.trade_id.starts_with("local:") {
+            continue;
+        }
+        if f.price.is_finite() && f.price > 0.0 && f.quantity.is_finite() && f.quantity > 0.0 {
+            notional += f.price * f.quantity;
+            qty += f.quantity;
+        }
+    }
+    if qty > 0.0 {
+        Some(notional / qty)
+    } else {
+        None
     }
 }
 
@@ -785,12 +923,18 @@ mod tests {
         assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.0) - 0.6).abs() < 1e-12);
         store.note_snapshot("acc-1", Instant::now());
         assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
-        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.2), 0.2);
+        // H2: `applied_cum_fills` watermark (1.0) survives `note_snapshot` so
+        // pre-snapshot volume is never double-counted, while post-snapshot
+        // fills only return their incremental delta.
+        assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.2), 0.0);
+        assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.5) - 0.5).abs() < 1e-12);
 
         // Eviction also removes associated fills.
         let capped = OrderStore::new();
         for i in 0..505 {
             let cloid = format!("e-{i}");
+            let _ = capped.notifier_for(&cloid);
+            capped.note_applied_cum_fill("acc-1", &cloid, 0.1);
             capped.record_fills(
                 &cloid,
                 vec![TradeInfo {
@@ -811,6 +955,14 @@ mod tests {
             capped.insert(sample_order(&cloid, OrderStatus::Filled, 1_000 + i as i64));
         }
         assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
+        assert!(
+            capped.order_notifiers.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            "order_notifiers must be bounded by MAX_TERMINAL_ORDERS"
+        );
+        assert!(
+            capped.applied_cum_fills.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            "applied_cum_fills must be bounded by MAX_TERMINAL_ORDERS"
+        );
     }
 
     #[test]

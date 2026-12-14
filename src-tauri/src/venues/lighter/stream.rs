@@ -1,39 +1,4 @@
-//! Lighter / Lighter RH stream: the `order_book` dial plan and frame
-//! parser. Moved verbatim from `data_engine/realtime.rs` (PR-1.3
-//! commit 1); the plan needs the numeric market id from the catalog,
-//! so a missing id is a transient error, not a plan.
-
-use crate::core::stream_kind::StreamKind;
-use crate::venues::lighter::LighterNetwork;
-use crate::venues::StreamPlan;
-
-/// The `order_book` dial plan for one symbol. The market id comes
-/// from the catalog; `None` means the catalog has not loaded this
-/// symbol yet — a transient failure the engine retries.
-pub fn stream_plan(
-    symbol: &str,
-    network: LighterNetwork,
-    market_id: Option<u64>,
-) -> Result<StreamPlan, String> {
-    let market_id = market_id.ok_or_else(|| format!("目录中没有 {symbol} 的市场编号"))?;
-    let base = match network {
-        LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream",
-        LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream",
-    };
-    Ok(StreamPlan {
-        kind: StreamKind::Lighter,
-        // `?readonly=true` is the documented way to read public data
-        // from a restricted region.
-        url: format!("{base}?readonly=true"),
-        subscribe: Some(
-            serde_json::json!({
-                "type": "subscribe",
-                "channel": format!("order_book/{market_id}")
-            })
-            .to_string(),
-        ),
-    })
-}
+//! Lighter / RH Lighter public orderbook frame parser (`order_book`).
 
 /// One parsed Lighter `order_book` frame.
 pub(crate) enum LighterFrame {
@@ -134,21 +99,5 @@ mod tests {
             }
             _ => panic!("expected delta"),
         }
-    }
-
-    #[test]
-    fn stream_plan_needs_the_catalog_market_id() {
-        let plan = stream_plan("BTC", LighterNetwork::Mainnet, Some(1)).expect("plan");
-        assert_eq!(
-            plan.url,
-            "wss://mainnet.zklighter.elliot.ai/stream?readonly=true"
-        );
-        let sub: serde_json::Value =
-            serde_json::from_str(plan.subscribe.as_ref().expect("subscribe")).expect("json");
-        assert_eq!(sub["channel"].as_str().unwrap(), "order_book/1");
-        let rh = stream_plan("BTC", LighterNetwork::Robinhood, Some(2)).expect("plan");
-        assert_eq!(rh.url, "wss://api.rh.lighter.xyz/stream?readonly=true");
-        let err = stream_plan("BTC", LighterNetwork::Mainnet, None).expect_err("no market id");
-        assert_eq!(err, "目录中没有 BTC 的市场编号");
     }
 }

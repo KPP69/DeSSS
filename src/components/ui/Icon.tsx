@@ -16,7 +16,10 @@ export type IconName =
   | "settings"
   | "alert-circle"
   | "info"
-  | "plus";
+  | "plus"
+  | "chevron-left"
+  | "chevron-right"
+  | "copy";
 
 export type IconSize = 12 | 14 | 16;
 
@@ -37,6 +40,17 @@ export default function Icon({ name, size = 16, className = "" }: IconProps) {
         return <path d="M4 6l4 4 4-4" />;
       case "chevron-up":
         return <path d="M4 10l4-4 4 4" />;
+      case "chevron-left":
+        return <path d="M10 4l-4 4 4 4" />;
+      case "chevron-right":
+        return <path d="M6 4l4 4-4 4" />;
+      case "copy":
+        return (
+          <>
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.2" />
+            <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" />
+          </>
+        );
       case "close":
         return (
           <>

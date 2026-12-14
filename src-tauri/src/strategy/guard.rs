@@ -1,47 +1,95 @@
-//! Shared pre-trade readiness gate for both `spread` and `spread_instant`.
+//! Low-level read-only helpers for strategy modules.
 //!
-//! Ensures streams are subscribed, both books and position snapshots are
-//! fresh, both accounts are connected and non-degraded, catalog specs exist,
-//! and no in-flight or fresh-unresolved strategy order is pending.
+//! Each strategy (`spread`, `instant`) owns its own independent readiness gate,
+//! auto-pool, signal, execution, and exposure policy so editing one strategy
+//! can never affect another.
 
 use std::sync::Arc;
 
+use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, OrderBook};
 use crate::execution::ExecDeps;
 
-use super::spread::MarketSpec;
-use super::{LegRef, StrategyInstance};
+use super::LegRef;
 
-/// A book older than this (when connection has no heartbeat) is stale (spec §2.8: 10s).
-pub const BOOK_STALE_MS: i64 = 10_000;
-/// A WS-backed position snapshot older than this is stale (HL/Entropy WS).
-pub const POSITION_STALE_MS: i64 = 5_000;
-/// A REST-polled position snapshot older than this is stale (Arcus/Lighter/AsterDEX 10s poll).
-pub const REST_POSITION_STALE_MS: i64 = 25_000;
-/// Fresh Unresolved orders younger than this block new strategy fires.
-pub const UNRESOLVED_GATE_MS: i64 = 60_000;
+/// One side of the book the evaluator reads: levels best-first plus
+/// the receipt time of the last frame.
+#[derive(Clone, Debug)]
+pub struct BookSnapshot {
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+    pub last_update_ms: i64,
+}
 
-pub fn position_stale_ms(exchange_id: &str) -> i64 {
-    let has_ws = crate::venues::all()
-        .iter()
-        .find(|v| v.id() == exchange_id)
-        .map(|v| v.capabilities().account_ws)
-        .unwrap_or(false);
-    if has_ws {
-        POSITION_STALE_MS
-    } else {
-        REST_POSITION_STALE_MS
+impl BookSnapshot {
+    pub fn from_order_book(book: &OrderBook) -> Self {
+        Self::from_order_book_with_ts(book, book.ts)
+    }
+
+    pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
+        Self {
+            bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
+            asks: book.asks.iter().map(|l| (l.0, l.1)).collect(),
+            last_update_ms,
+        }
+    }
+
+    pub fn best_bid(&self) -> Option<f64> {
+        self.bids.first().map(|l| l.0)
+    }
+
+    pub fn best_ask(&self) -> Option<f64> {
+        self.asks.first().map(|l| l.0)
+    }
+
+    pub fn mid(&self) -> Option<f64> {
+        match (self.best_bid(), self.best_ask()) {
+            (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some(0.5 * (b + a)),
+            (Some(b), None) if b > 0.0 => Some(b),
+            (None, Some(a)) if a > 0.0 => Some(a),
+            _ => None,
+        }
     }
 }
 
-fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
-    if now - book.ts <= BOOK_STALE_MS {
-        return true;
+/// Static contract facts the evaluator needs, from the catalog row.
+/// `None` when the row has no usable step — without a step the
+/// quantity cannot be aligned, so the runner skips the round.
+#[derive(Clone, Debug)]
+pub struct MarketSpec {
+    pub tick_size: f64,
+    pub step_size: f64,
+    pub min_notional: Option<f64>,
+}
+
+impl MarketSpec {
+    pub fn from_row(row: &MarketInfo) -> Option<Self> {
+        let step = row.step_size.filter(|s| *s > 0.0)?;
+        Some(Self {
+            tick_size: row.tick_size.unwrap_or(0.0),
+            step_size: step,
+            min_notional: row.min_notional,
+        })
     }
+}
+
+/// A book older than this (when connection has no heartbeat) is stale (10s).
+pub const BOOK_STALE_MS: i64 = 10_000;
+/// Fresh Unresolved orders younger than this block new strategy fires.
+pub const UNRESOLVED_GATE_MS: i64 = 60_000;
+
+/// Effective freshness timestamp `max(book.ts, stream.last_update_at)` so
+/// quiet-venue heartbeats stay preserved inside `BookSnapshot`.
+pub fn effective_book_ts(exec: &ExecDeps, leg: &LegRef, book: &OrderBook) -> i64 {
     exec.streams
         .last_update_at(&(leg.exchange_id.clone(), leg.symbol.clone()))
-        .map(|alive| now - alive <= BOOK_STALE_MS)
-        .unwrap_or(false)
+        .map(|alive| book.ts.max(alive))
+        .unwrap_or(book.ts)
+}
+
+/// Freshness check for one leg using `max(book.ts, stream.alive_ts)`.
+pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
+    now - effective_book_ts(exec, leg, book) <= BOOK_STALE_MS
 }
 
 /// Verified inputs for one strategy evaluation round.
@@ -54,7 +102,7 @@ pub struct ReadyContext {
     pub spec_b: MarketSpec,
 }
 
-/// Outcome of the shared readiness check.
+/// Outcome of a strategy's independent readiness check.
 pub enum ReadyResult {
     Ready(Box<ReadyContext>),
     RecordOnly {
@@ -76,9 +124,9 @@ pub fn live_of(exec: &ExecDeps, account_id: &str) -> Option<AccountLive> {
 pub fn net_qty(live: &AccountLive, symbol: &str) -> f64 {
     live.positions
         .iter()
-        .find(|p| p.symbol == symbol)
+        .filter(|p| p.symbol == symbol)
         .map(|p| if p.side == "short" { -p.qty } else { p.qty })
-        .unwrap_or(0.0)
+        .sum()
 }
 
 pub fn spec_for(exec: &ExecDeps, leg: &LegRef) -> Option<MarketSpec> {
@@ -104,155 +152,62 @@ pub fn fresh_unresolved(exec: &ExecDeps, inst_id: &str, now: i64) -> Option<(Str
         .fresh_unresolved_for_origin(&origin, now, UNRESOLVED_GATE_MS)
 }
 
-/// Unified readiness gate used by both `spread` and `spread_instant`.
-/// When `last_trade_ts` is `Some(ts)`, both books must have a strictly
-/// newer timestamp (`book.ts > ts`) to prevent double-firing on the
-/// same pre-trade book frame.
-pub fn check_ready(
-    exec: &ExecDeps,
-    inst: &StrategyInstance,
-    now: i64,
-    last_trade_ts: Option<i64>,
-) -> ReadyResult {
-    let owner = format!("strategy:{}", inst.id);
-    let book_a_opt = find_book(exec, &inst.leg_a);
-    let book_b_opt = find_book(exec, &inst.leg_b);
-    let mut missing = Vec::new();
-    if book_a_opt
-        .as_ref()
-        .map(|b| book_is_fresh(exec, &inst.leg_a, b, now))
-        != Some(true)
-    {
-        missing.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
-    }
-    if book_b_opt
-        .as_ref()
-        .map(|b| book_is_fresh(exec, &inst.leg_b, b, now))
-        != Some(true)
-    {
-        missing.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
-    }
-    if !missing.is_empty() {
-        exec.streams.ensure_wanted_for(&owner, missing);
-    }
-    let Some(book_a) = book_a_opt else {
-        return ReadyResult::Skip("A 腿盘口尚未就绪".to_string());
-    };
-    let Some(book_b) = book_b_opt else {
-        return ReadyResult::Skip("B 腿盘口尚未就绪".to_string());
-    };
-    if !book_is_fresh(exec, &inst.leg_a, &book_a, now) {
-        return ReadyResult::Skip("A 腿盘口陈旧".to_string());
-    }
-    if !book_is_fresh(exec, &inst.leg_b, &book_b, now) {
-        return ReadyResult::Skip("B 腿盘口陈旧".to_string());
-    }
-    if inst.record_only {
-        return ReadyResult::RecordOnly { book_a, book_b };
-    }
-    if let Some(ts) = last_trade_ts {
-        if book_a.ts <= ts || book_b.ts <= ts {
-            return ReadyResult::Skip("等待成交后的新盘口帧".to_string());
-        }
-    }
-
-    let Some(live_a) = live_of(exec, &inst.leg_a.account_id) else {
-        return ReadyResult::Skip("无法获取 A 腿可用保证金，请确认账户已连接".to_string());
-    };
-    let Some(live_b) = live_of(exec, &inst.leg_b.account_id) else {
-        return ReadyResult::Skip("无法获取 B 腿可用保证金，请确认账户已连接".to_string());
-    };
-    if live_a.status != "connected" {
-        return ReadyResult::Skip(format!("A 腿账户状态 {}", live_a.status));
-    }
-    if live_b.status != "connected" {
-        return ReadyResult::Skip(format!("B 腿账户状态 {}", live_b.status));
-    }
-    if live_a.degraded {
-        return ReadyResult::Skip("A 腿账户数据降级，不开新仓".to_string());
-    }
-    if live_b.degraded {
-        return ReadyResult::Skip("B 腿账户数据降级，不开新仓".to_string());
-    }
-    if now - live_a.ts > position_stale_ms(&inst.leg_a.exchange_id) {
-        return ReadyResult::Skip("A 腿持仓快照陈旧".to_string());
-    }
-    if now - live_b.ts > position_stale_ms(&inst.leg_b.exchange_id) {
-        return ReadyResult::Skip("B 腿持仓快照陈旧".to_string());
-    }
-
-    let Some(spec_a) = spec_for(exec, &inst.leg_a) else {
-        return ReadyResult::Skip("A 腿品种不在目录中".to_string());
-    };
-    let Some(spec_b) = spec_for(exec, &inst.leg_b) else {
-        return ReadyResult::Skip("B 腿品种不在目录中".to_string());
-    };
-
-    if has_inflight_order(exec, &inst.id) {
-        return ReadyResult::Skip("有在途策略单，等待成交或撤销".to_string());
-    }
-    if let Some((cloid, age)) = fresh_unresolved(exec, &inst.id, now) {
-        return ReadyResult::Skip(format!("等待未确认订单 {cloid}（已 {age} 秒）"));
-    }
-
-    ReadyResult::Ready(Box::new(ReadyContext {
-        book_a,
-        book_b,
-        live_a,
-        live_b,
-        spec_a,
-        spec_b,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::util::now_ms;
-    use crate::strategy::testkit;
+    use crate::strategy::{spread, testkit, StrategyInstance};
 
     fn setup(now: i64) -> (ExecDeps, StrategyInstance) {
-        let env = testkit::pair_env(now, testkit::instant_input());
+        let env = testkit::pair_env(now, testkit::input());
         (env.exec, env.instance)
     }
 
     #[test]
-    fn check_ready_blocks_degraded_and_stale_position_and_record_only() {
+    fn independent_engines_block_degraded_cold_start_and_allow_connected_live() {
         let now = now_ms();
         let (exec, mut inst) = setup(now);
+
         assert!(matches!(
-            check_ready(&exec, &inst, now, None),
-            ReadyResult::Ready(_)
-        ));
-        // Anti-stale-book-after-trade gate: book.ts == last_trade_ts must skip.
-        assert!(matches!(
-            check_ready(&exec, &inst, now, Some(now)),
-            ReadyResult::Skip(_)
-        ));
-        assert!(matches!(
-            check_ready(&exec, &inst, now, Some(now - 1)),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Ready(_)
         ));
 
-        // Degraded leg skips.
-        exec.sync.live_map().write().unwrap().get_mut("acc-a").unwrap().degraded = true;
+        // Even 8s after last live.ts, connected + !degraded + ts > 0 stays Ready
+        // (no redundant 5s position staleness gate in strategy layer).
         assert!(matches!(
-            check_ready(&exec, &inst, now, None),
-            ReadyResult::Skip(_)
-        ));
-        exec.sync.live_map().write().unwrap().get_mut("acc-a").unwrap().degraded = false;
-
-        // Stale position (>3s) skips.
-        assert!(matches!(
-            check_ready(&exec, &inst, now + POSITION_STALE_MS + 1, None),
-            ReadyResult::Skip(_)
+            spread::engine::check_ready(&exec, &inst, now + 8_000, None),
+            ReadyResult::Ready(_)
         ));
 
-        // Record-only returns RecordOnly even if position is degraded.
         inst.record_only = true;
         assert!(matches!(
-            check_ready(&exec, &inst, now, None),
+            spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::RecordOnly { .. }
+        ));
+        inst.record_only = false;
+
+        // Cold-start (ts == 0, no initial authoritative REST sync yet) must skip.
+        {
+            let map = exec.sync.live_map();
+            map.write().unwrap().get_mut(&inst.leg_a.account_id).unwrap().ts = 0;
+        }
+        assert!(matches!(
+            spread::engine::check_ready(&exec, &inst, now, None),
+            ReadyResult::Skip(_)
+        ));
+
+        // Degraded channel (NaN) must skip.
+        {
+            let map = exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            let l = m.get_mut(&inst.leg_a.account_id).unwrap();
+            l.ts = now;
+            l.degraded = true;
+        }
+        assert!(matches!(
+            spread::engine::check_ready(&exec, &inst, now, None),
+            ReadyResult::Skip(_)
         ));
     }
 }

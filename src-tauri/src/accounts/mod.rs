@@ -132,7 +132,7 @@ fn validate_label(label: &str) -> Result<String, String> {
 
 /// True when the map carries at least one non-empty credential value,
 /// i.e. the user actually typed new credentials in the edit form.
-fn has_new_credentials(creds: &Map<String, Value>) -> bool {
+pub(crate) fn has_new_credentials(creds: &Map<String, Value>) -> bool {
     creds.values().any(|v| match v {
         Value::String(s) => !s.trim().is_empty(),
         Value::Number(n) => n.as_i64().is_some() || n.as_f64().is_some(),
@@ -216,10 +216,7 @@ pub fn update_account(
     // Exchange lock, enforced on the server side: the requested exchange
     // must match what is already stored, no matter what the caller sends.
     if exchange_id != existing.exchange_id {
-        return Err(
-            "the exchange of an existing account cannot be changed; delete the account and create a new one to switch exchanges"
-                .to_string(),
-        );
+        return Err("已有账户不支持修改交易所，请删除后重新添加".to_string());
     }
     let label = validate_label(label)?;
     let maker_fee_pct =
@@ -362,7 +359,7 @@ mod tests {
         let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
         let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
             .expect_err("must reject exchange change");
-        assert!(err.contains("cannot be changed"));
+        assert!(err.contains("不支持修改交易所"));
         // And the stored row is untouched.
         let row = db.get_account(&view.id).unwrap().unwrap();
         assert_eq!(row.exchange_id, "hyperliquid");
@@ -416,30 +413,6 @@ mod tests {
         let vault2 = VaultStore::open(&paths).expect("vault2");
         assert_eq!(list_accounts(&db2).unwrap().len(), 0);
         assert!(!vault2.has(&view.id));
-    }
-
-    #[test]
-    fn asterdex_old_api_blob_fails_with_missing_field_error() {
-        // A stored api-mode blob carries no wallet_address: with the
-        // mode check deleted (D3), it fails on the missing field —
-        // no migration text, no downgrade, no guessing.
-        let creds = serde_json::json!({
-            "mode": "api", "api_key": "key", "api_secret": "secret"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let err = validate_credentials("asterdex", &creds).expect_err("old blob rejected");
-        assert!(err.contains("缺少必填项：主钱包地址"), "{err}");
-        assert!(!err.contains("已停用"), "{err}");
-        let agent = serde_json::json!({
-            "wallet_address": "0x1111111111111111111111111111111111111111",
-            "agent_private_key": "0xkey"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        assert!(validate_credentials("asterdex", &agent).is_ok());
     }
 
     #[test]

@@ -102,14 +102,9 @@ fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create(tmp)
 }
 
-/// Zeroize sensitive bytes in memory using volatile writes + a compiler fence
-/// so the optimizer cannot elide the wipe.
+/// Zeroize sensitive bytes in memory via `zeroize` (volatile wipe + fence, zero `unsafe`).
 fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, exclusively borrowed `&mut u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize::Zeroize::zeroize(buf);
 }
 
 /// Write `bytes` to `path` via a distinct temp file (`<path>.tmp`) + atomic

@@ -1,4 +1,4 @@
-//! Lighter / Lighter RH venue (PR-1.3 commit 1): one implementation,
+//! Lighter / RH Lighter venue (PR-1.3 commit 1): one implementation,
 //! two registry entries — mainnet (chain 304, USDC) and Robinhood
 //! Chain (chain 466324, USDG) differ only by the `LighterNetwork`
 //! parameter, never by a branch on the exchange id.
@@ -12,20 +12,21 @@
 //!   accounts 0-13), so the old account-level read was a constant 0.
 //!   When a position lacks the field the sum cannot be trusted and
 //!   PnL is `None` (the frontend shows —).
-//! - Orders (Lighter trading integration): DLL signing via the
-//!   official lighter-go shared library (sidecar, lazy-loaded,
-//!   SHA256-verified) + REST `sendTx` submit, order reads
+//! - Orders (Lighter trading integration): pure Rust ECgFp5 Schnorr +
+//!   Goldilocks Poseidon2 signing + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
 //!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
 //!   user order 2026-11-28); no real-machine minimal order has
 //!   passed yet.
 
+pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
 pub mod sign;
 pub mod stream;
+pub mod tx;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -39,11 +40,11 @@ use self::sign::LighterSigner;
 use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, LivePosition};
-use crate::market::reconcile::ReconcileState;
+use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
-    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+    CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,6 +58,13 @@ impl LighterNetwork {
         match self {
             LighterNetwork::Mainnet => "https://mainnet.zklighter.elliot.ai",
             LighterNetwork::Robinhood => "https://api.rh.lighter.xyz",
+        }
+    }
+
+    pub fn ws_url(&self) -> &'static str {
+        match self {
+            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream",
         }
     }
 
@@ -94,17 +102,22 @@ pub struct LighterAdapter {
     account_index: u64,
     /// The API key index, for the nonce URL and the signer.
     api_key_index: i32,
-    /// The lazily loaded DLL signer (sidecar, SHA256-verified).
+    /// Pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signer.
     signer: Arc<LighterSigner>,
     account_id: String,
-    http: reqwest::Client,
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
-    /// market_id -> symbol, for naming positions that carry only a
-    /// market id.
+    /// market_id -> symbol fallback cache (used only if global catalog has not loaded yet).
     symbols: Mutex<HashMap<u64, String>>,
+    /// Global market catalog (primary `market_id -> symbol` lookup to avoid redundant `/orderBooks`).
+    catalog: Option<Arc<crate::market::catalog::MarketCatalog>>,
+    /// Shared sync manager for unified open-order/unresolved fill reconciliation.
+    sync: Option<Arc<crate::market::sync::SyncManager>>,
     snapshot: Mutex<Snapshot>,
+    /// Flash-0 position stickiness: require 2 consecutive empty REST snapshots
+    /// before clearing a previously non-zero position list.
+    empty_pos_streak: Mutex<u8>,
     rest_ok: AtomicBool,
     last_error: Mutex<Option<String>>,
     last_rest_rtt: Mutex<Option<Duration>>,
@@ -125,6 +138,19 @@ pub struct LighterAdapter {
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
+    /// `/api/v1/tx` can confirm sequencer execution or rejection.
+    pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
+    /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
+    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
+    /// Outbound WS RPC hub for `jsonapi/sendtx`.
+    pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
+    /// Monotonic RPC request id counter.
+    pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
+    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
+    pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
+    /// Shutdown signal for ws_loop + rest_loop.
+    pub(crate) stop: Arc<tokio::sync::Notify>,
 }
 
 impl LighterAdapter {
@@ -148,12 +174,14 @@ impl LighterAdapter {
             api_key_index,
             signer,
             account_id,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
             symbols: Mutex::new(HashMap::new()),
+            catalog: None,
+            sync: None,
             snapshot: Mutex::new(Snapshot::default()),
+            empty_pos_streak: Mutex::new(0),
             rest_ok: AtomicBool::new(false),
             last_error: Mutex::new(None),
             last_rest_rtt: Mutex::new(None),
@@ -163,7 +191,32 @@ impl LighterAdapter {
             cool_down: crate::venues::common::CoolDown::new(),
             precision: Mutex::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            tx_hashes: Mutex::new(std::collections::VecDeque::new()),
+            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
+                account_ws::LIGHTER_DEGRADED_AFTER,
+                account_ws::LIGHTER_SILENCE_DISCONNECT,
+            )),
+            ws_rpc: crate::venues::common::WsRpcHub::new(),
+            ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
+            last_poll: Mutex::new(None),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Attach the shared global market catalog so `symbol_for` reads it first
+    /// without firing a redundant `/api/v1/orderBooks` request on connect.
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
+    }
+
+    pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
+        self.sync = Some(sync);
+        self
     }
 }
 
@@ -265,7 +318,7 @@ impl Venue for LighterVenue {
     fn display_name(&self) -> &'static str {
         match self.network {
             LighterNetwork::Mainnet => "Lighter",
-            LighterNetwork::Robinhood => "Lighter RH",
+            LighterNetwork::Robinhood => "RH Lighter",
         }
     }
 
@@ -273,9 +326,24 @@ impl Venue for LighterVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
-            account_ws: false,
+            trigger_limit_orders: true,
+            account_ws: true,
             set_leverage: true,
+            ws_trading: true,
+            isolated_margin_only: false,
         }
+    }
+
+    fn order_rate_limit_per_min(&self) -> usize {
+        30
+    }
+
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        let url = match self.network {
+            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream?readonly=true",
+        };
+        Some((crate::core::stream_kind::StreamKind::Lighter, url))
     }
 
     fn credentials(&self) -> &'static [CredentialField] {
@@ -305,13 +373,13 @@ impl Venue for LighterVenue {
             return Err(match v {
                 NumberViolation::BelowMin | NumberViolation::AboveMax => {
                     if self.network == LighterNetwork::Robinhood {
-                        "Lighter RH API Key Index 须为 4–156 或 158–254".to_string()
+                        "RH Lighter API Key Index 须为 4–156 或 158–254".to_string()
                     } else {
                         "Lighter API Key Index 须在 4–254 之间".to_string()
                     }
                 }
                 NumberViolation::Forbidden => {
-                    "Lighter RH 的 API Key Index 157 已保留，不可用".to_string()
+                    "RH Lighter 的 API Key Index 157 已保留，不可用".to_string()
                 }
             });
         }
@@ -339,29 +407,30 @@ impl Venue for LighterVenue {
             .get("api_key_private_key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "保存的凭证缺少 API Key 私钥".to_string())?;
-        // Normalize (80 hex chars, 0x-prefixed lowercase) here so a
-        // bad key fails at build, not at the first order. The signer
-        // itself is only created — the DLL is not touched until the
-        // first order / cancel / authenticated query.
+        // Normalize and validate scalar here so a bad key fails at build time.
         let api_key = sign::normalize_api_key(api_key)?;
         let signer = Arc::new(LighterSigner::new(
             self.network.chain_id() as i32,
             api_key_index,
             index as i64,
             api_key,
-        ));
-        Ok(Arc::new(LighterAdapter::new(
-            self.id,
-            self.network,
-            index,
-            api_key_index,
-            signer,
-            ctx.account_id.clone(),
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.orders.clone(),
-            ctx.reconcile.clone(),
-        )))
+        )?);
+        Ok(Arc::new(
+            LighterAdapter::new(
+                self.id,
+                self.network,
+                index,
+                api_key_index,
+                signer,
+                ctx.account_id.clone(),
+                ctx.bus.clone(),
+                ctx.live.clone(),
+                ctx.orders.clone(),
+                ctx.reconcile.clone(),
+            )
+            .with_catalog(ctx.catalog.clone())
+            .with_sync(ctx.sync.clone()),
+        ))
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {
@@ -377,10 +446,6 @@ impl Venue for LighterVenue {
         // orderBookDetails — not last_trade_price). Map the rows.
         let rows = catalog::fetch_lighter(http, self.network).await?;
         Ok(rows.iter().map(|r| r.to_quote_update()).collect())
-    }
-
-    fn stream(&self, symbol: &str, market_id: Option<u64>) -> Result<StreamPlan, String> {
-        stream::stream_plan(symbol, self.network, market_id)
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {
