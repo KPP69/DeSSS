@@ -2,7 +2,7 @@
 //! POST /v1/cancelOrder, GET /v1/openOrders, /v1/order/{id},
 //! /v1/fills. Reads are address-only (no signature); writes sign
 //! the canonical JSON payload and carry it in the headers.
-//! `supports_trading()` is true (enabled by user order 2026-11-28).
+//! `capabilities().trading` is true (enabled by user order 2026-11-28).
 //!
 //! Tick tiers live on the market row: the adapter fetches
 //! `/v1/markets?market=` per symbol (60s TTL cache) and the

@@ -243,15 +243,6 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
         )?;
-        // Idempotent migrations for existing databases created before account fees existed.
-        let _ = conn.execute(
-            "ALTER TABLE accounts ADD COLUMN maker_fee_pct REAL NOT NULL DEFAULT 0.0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE accounts ADD COLUMN taker_fee_pct REAL NOT NULL DEFAULT 0.0",
-            [],
-        );
         let order_writer = Mutex::new(spawn_order_history_writer(paths.db_path.clone()));
         Ok(Self {
             conn: Mutex::new(conn),

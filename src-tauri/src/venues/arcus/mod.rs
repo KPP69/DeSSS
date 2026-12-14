@@ -14,7 +14,7 @@
 //! - Orders (Ed25519, Scheme 1): POST /v1/placeOrder, POST
 //!   /v1/cancelOrder (signed canonical JSON + X-API-Key /
 //!   X-Timestamp / X-Signature); GET /v1/openOrders, /v1/order/{id},
-//!   /v1/fills (address only, no signature). `supports_trading()`
+//!   /v1/fills (address only, no signature). `capabilities().trading`
 //!   is true (enabled by user order 2026-11-28); no real-machine
 //!   minimal order has passed yet.
 
@@ -158,7 +158,7 @@ impl ArcusAdapter {
 }
 
 /// Arcus venue: one registry entry. Orders are implemented;
-/// `supports_trading()` is true (enabled by user order
+/// `capabilities().trading` is true (enabled by user order
 /// 2026-11-28); no real-machine minimal order has passed yet.
 pub struct ArcusVenue;
 

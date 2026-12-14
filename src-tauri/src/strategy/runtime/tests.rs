@@ -540,7 +540,6 @@ pub(crate) fn set_margin_params(
     margin: f64,
     lev_a: f64,
     lev_b: f64,
-    pairs: f64,
 ) {
     let inst = load_strategies(&deps.db)
         .unwrap()
@@ -560,7 +559,6 @@ pub(crate) fn set_margin_params(
     input.params.margin_per_leg_usd = margin;
     input.params.leverage_a = lev_a;
     input.params.leverage_b = lev_b;
-    input.params.pairs = pairs;
     crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input)
         .unwrap();
 }

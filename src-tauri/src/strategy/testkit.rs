@@ -389,14 +389,12 @@ pub fn params() -> SpreadParams {
         lower_bps: 10.0,
         persist_sec: 0.0,
         take_fraction: 1.0,
-        max_notional_usd: 5000.0,
         fee_bps_a: 0.0,
         fee_bps_b: 0.0,
 
         margin_per_leg_usd: 5000.0,
         leverage_a: 1.0,
         leverage_b: 1.0,
-        pairs: 1.0,
         order_slice_frac: 1.0,
 
         max_consecutive_failures: 3,

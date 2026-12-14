@@ -142,10 +142,6 @@ pub trait Venue: Send + Sync {
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String>;
-    /// Whether this venue can take orders today (derived from `capabilities().trading`).
-    fn supports_trading(&self) -> bool {
-        self.capabilities().trading
-    }
     /// Capabilities this venue exposes (trading, trigger orders,
     /// account WS, set_leverage). Defaults to all false.
     fn capabilities(&self) -> VenueCapabilities {
@@ -358,7 +354,6 @@ pub struct VenueSchema {
     pub note: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_prefix: Option<&'static str>,
-    pub supports_trading: bool,
     pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
 }
@@ -375,7 +370,6 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             name: v.display_name(),
             note: v.note(),
             symbol_prefix: v.symbol_prefix(),
-            supports_trading: v.supports_trading(),
             capabilities: v.capabilities(),
             fields: v
                 .credentials()
@@ -485,9 +479,9 @@ mod tests {
         // enabled by user order 2026-11-28; none real-machine
         // verified yet): the Strategy page filters its exchange
         // dropdown on this flag.
-        assert!(schemas.iter().all(|s| s.supports_trading));
-        assert_eq!(v[1]["supportsTrading"], true);
-        assert_eq!(v[2]["supportsTrading"], true);
+        assert!(schemas.iter().all(|s| s.capabilities.trading));
+        assert_eq!(v[1]["capabilities"]["trading"], true);
+        assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["triggerOrders"], true);
         assert_eq!(v[0]["capabilities"]["accountWs"], true);

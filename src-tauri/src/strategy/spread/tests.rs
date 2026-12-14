@@ -304,7 +304,7 @@ async fn spread_margin_unknown_rejects_as_unavailable() {
 async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
     let now = now_ms();
     let h = harness(now).await;
-    set_margin_params(&h.deps, &h.inst_id, 10000.0, 1.0, 1.0, 1.0);
+    set_margin_params(&h.deps, &h.inst_id, 10000.0, 1.0, 1.0);
     // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
     // The wide books fire SellA, which would add to the short.
     set_position(&h.deps, "acc-a", "BTC", "short", 0.11);
@@ -355,7 +355,6 @@ async fn three_consecutive_misses_trigger_cooldown_until_elapsed() {
     let mut input = testkit::input();
     input.id = Some(h.inst_id.clone());
     input.params.cooldown_sec = 10.0;
-    input.params.pairs = 2.0;
     crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
         .expect("save cooldown");
     invalidate_strategy_cache(&h.deps.db);
@@ -730,7 +729,6 @@ mod prop_tests {
             p.margin_per_leg_usd = margin;
             p.leverage_a = lev;
             p.leverage_b = lev;
-            p.pairs = 2.0;
             p.upper_bps = 10.0;
             p.lower_bps = 10.0;
             p.midline_bps = 0.0;
@@ -790,7 +788,6 @@ mod prop_tests {
             p.margin_per_leg_usd = 5.0;
             p.leverage_a = 1.0;
             p.leverage_b = 1.0;
-            p.pairs = 2.0;
             p.upper_bps = 10.0;
             p.lower_bps = 10.0;
             p.midline_bps = 0.0;

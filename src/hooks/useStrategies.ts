@@ -32,7 +32,7 @@ export function useStrategies() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const tradable = (venueSchemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
+  const tradable = (venueSchemas ?? []).filter((s) => s.capabilities.trading);
   const instances = list.data ?? [];
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);

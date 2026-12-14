@@ -17,7 +17,7 @@
 //! - `SignCancelOrder` takes the client order index **or** the
 //!   exchange order index (lighter-go `L2CancelOrderTxInfo.Index`:
 //!   "Client Order Index or Order Index of the order to cancel").
-//!   `supports_trading()` stays false until a real-machine minimal
+//!   `capabilities().trading` stays false until a real-machine minimal
 //!   order passes.
 
 use std::collections::HashMap;

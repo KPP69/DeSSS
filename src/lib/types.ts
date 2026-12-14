@@ -49,9 +49,7 @@ export type VenueSchema = {
   note?: string;
   /** Optional native wire symbol prefix declared by the backend venue registry. */
   symbolPrefix?: string;
-  /** Whether the venue can take orders (legacy flag; prefer `capabilities.trading`). */
-  supportsTrading: boolean;
-  capabilities?: VenueCapabilities;
+  capabilities: VenueCapabilities;
   fields: VenueSchemaField[];
 };
 
@@ -225,8 +223,6 @@ export type SpreadParams = {
   lowerBps: number;
   persistSec: number;
   takeFraction: number;
-  /** Legacy per-order notional cap (migration source only). */
-  maxNotionalUsd: number;
   feeBpsA: number;
   feeBpsB: number;
 
@@ -234,8 +230,6 @@ export type SpreadParams = {
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** Legacy compatibility field (kept for old DB configs; default 1). */
-  pairs: number;
   /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
   orderSliceFrac?: number;
 
@@ -264,14 +258,12 @@ export const DEFAULT_PARAMS: SpreadParams = {
   lowerBps: 10,
   persistSec: 0.3,
   takeFraction: 0.5,
-  maxNotionalUsd: 5000,
   feeBpsA: 0,
   feeBpsB: 0,
 
   marginPerLegUsd: 10,
   leverageA: 1,
   leverageB: 1,
-  pairs: 1,
   orderSliceFrac: 0.5,
 
   maxConsecutiveFailures: 3,

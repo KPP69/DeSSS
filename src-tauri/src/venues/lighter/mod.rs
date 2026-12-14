@@ -16,7 +16,7 @@
 //!   Goldilocks Poseidon2 signing + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
-//!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
+//!   (`/api/v1/trades`). `capabilities().trading` is true (enabled by
 //!   user order 2026-11-28); no real-machine minimal order has
 //!   passed yet.
 
