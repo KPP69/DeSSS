@@ -1,6 +1,6 @@
 # DeSSS Agent Guide (`AGENTS.md`)
 
-面向 AI Agent 与开发者的**精简工程入口**（可静态检查的约束已全部下沉至 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 的 CI 门禁）。
+面向 AI Agent 与开发者的**精简工程入口**（首次接手先看 `docs/ARCHITECTURE.md` 掌握模块地图与数据流；可静态检查的约束已全部下沉至 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 的 CI 门禁）。
 
 ## 构建与测试（CI 门禁：`.github/workflows/build.yml`）
 
@@ -11,6 +11,7 @@
 
 ## 文档同步规则（由 `src-tauri/tests/gates.rs` 门禁守护）
 
+- 顶层目录、核心数据流、IPC 或 SQLite 表结构变更 → 同步 `docs/ARCHITECTURE.md`
 - 策略逻辑、标定/漂移算法、信号/深度、参数或救援闭环变更 → 同步 `docs/STRATEGIES.md`
 - 增删交易所、修改签名/认证、费率、下单预算、限频或能力声明 → 同步 `docs/VENUES.md` 与 `README.md`
 - 所有仓库文档保持简洁、免横向滚动（表格 ≤ 4 列，代码块每行 ≤ 78 显示列宽，由 CI 门禁守护）

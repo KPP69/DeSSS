@@ -61,8 +61,8 @@ fn docs_referenced_repo_paths_exist() {
     }
     doc_files.sort();
     assert!(
-        doc_files.len() >= 4,
-        "expected README.md, AGENTS.md, and docs/*.md"
+        doc_files.len() >= 5,
+        "expected README.md, AGENTS.md, and docs/{{ARCHITECTURE,STRATEGIES,VENUES}}.md"
     );
 
     const PREFIXES: &[&str] = &["src/", "src-tauri/", ".github/", "scripts/", "docs/"];
@@ -80,17 +80,26 @@ fn docs_referenced_repo_paths_exist() {
         "选币",
     ];
 
-    // No orphan stale SVGs may remain in docs/assets/.
+    // Only `docs/assets/logo.svg` (referenced by README.md) is permitted in docs/assets/.
+    let logo_svg = docs_dir.join("assets").join("logo.svg");
+    assert!(logo_svg.exists(), "README brand asset missing: docs/assets/logo.svg");
+    let readme_text = fs::read_to_string(repo_root.join("README.md")).expect("read README.md");
+    assert!(
+        readme_text.contains("docs/assets/logo.svg"),
+        "README.md must reference docs/assets/logo.svg"
+    );
     let assets_dir = docs_dir.join("assets");
     if let Ok(entries) = fs::read_dir(&assets_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            assert_ne!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("svg"),
-                "unreferenced orphan SVG must not exist in docs/assets/: {}",
-                p.display()
-            );
+            if p.extension().and_then(|e| e.to_str()) == Some("svg") {
+                assert_eq!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("logo.svg"),
+                    "unreferenced orphan SVG must not exist in docs/assets/: {}",
+                    p.display()
+                );
+            }
         }
     }
 
