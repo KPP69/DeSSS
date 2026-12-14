@@ -43,7 +43,7 @@ ring = "0.17"
 # Pinned exact versions matching monad-xyz/monte.
 goldilocks-crypto = "=0.1.2"
 poseidon-hash = "=0.1.4"
-base64 = "0.22"
+base64 = "0.23"
 num-bigint = "0.4"
 subtle = "2.6"
 zeroize = "1"
