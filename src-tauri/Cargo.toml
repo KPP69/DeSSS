@@ -52,7 +52,7 @@ zeroize = "1"
 rust_decimal = "1"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
+winreg = "0.56"
 
 # Test-only: generate a self-signed cert for the local mock CONNECT +
 # TLS WebSocket integration test (net/ws.rs).
