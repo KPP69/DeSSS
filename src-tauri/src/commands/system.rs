@@ -131,8 +131,8 @@ pub fn get_proxy() -> ProxyState {
 }
 
 /// Set (or clear with an empty string) the custom local proxy, e.g.
-/// `http://127.0.0.1:7897` for Clash Verge. Applies when an account is
-/// (re)connected.
+/// `http://127.0.0.1:7897` for Clash Verge. Resets the shared HTTP client so
+/// all connected adapters pick up the new proxy immediately.
 #[tauri::command]
 pub fn set_proxy(url: String) -> Result<ProxyState, String> {
     let trimmed = url.trim();

@@ -4,6 +4,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
 import { useAppStore, type PageKey } from "./store/useAppStore";
+import { useConsoleStore } from "./store/useConsoleStore";
 import AccountPage from "./pages/AccountPage";
 import StrategyPage from "./pages/StrategyPage";
 import TradingPage from "./pages/TradingPage";
@@ -19,6 +20,24 @@ const PAGE_TITLES: Record<PageKey, string> = {
 };
 
 const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system"];
+
+export type GlobalShortcutMatch =
+  | { kind: "page"; index: number }
+  | { kind: "console" }
+  | null;
+
+export function matchGlobalShortcut(
+  e: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">,
+): GlobalShortcutMatch {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return null;
+  if (e.key >= "1" && e.key <= "5") {
+    return { kind: "page", index: Number(e.key) - 1 };
+  }
+  if (e.key === "`" || e.code === "Backquote") {
+    return { kind: "console" };
+  }
+  return null;
+}
 
 export default function App() {
   const page = useAppStore((s) => s.page);
@@ -40,6 +59,23 @@ export default function App() {
   useEffect(() => {
     window.history.replaceState(null, "", `#/${page}`);
   }, [page]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const m = matchGlobalShortcut(e);
+      if (!m) return;
+      if (m.kind === "page" && PAGE_KEYS[m.index]) {
+        e.preventDefault();
+        setPage(PAGE_KEYS[m.index]);
+      } else if (m.kind === "console") {
+        e.preventDefault();
+        const st = useConsoleStore.getState();
+        st.setConsoleOpen(!st.consoleOpen);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setPage]);
 
   return (
     <ErrorBoundary>

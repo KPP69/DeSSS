@@ -1,47 +1,67 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS } from "../types";
+import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
+import { validateSpreadForm } from "../../components/strategy/spread/validate";
+import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
-/** Mirrors StrategyEditor integer-only input sanitizer. */
-function sanitizeIntegerInput(raw: string): string {
-  return raw.replace(/[^0-9]/g, "");
+function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
+  const baseParams: Record<string, string> = {};
+  for (const [k, v] of Object.entries(DEFAULT_PARAMS)) {
+    baseParams[k] = String(v);
+  }
+  return {
+    id: "s-1",
+    kind: "spread",
+    mode: "auto",
+    legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "" },
+    legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "" },
+    params: baseParams as StrategyFormValues["params"],
+    enabled: false,
+    recordOnly: false,
+    ...overrides,
+  };
 }
 
-/** Mirrors backend SpreadParams::effective_auto_pool_size & frontend validation bounds. */
-function effectiveAutoPoolSize(n: number): number {
-  if (!Number.isFinite(n) || n <= 0) return 200;
-  return Math.min(200, Math.max(1, Math.trunc(n)));
-}
-
-function isValidAutoPoolSize(n: number): boolean {
-  return Number.isInteger(n) && n >= 0 && n <= 200;
-}
-
-describe("Stage 1 strategy form property tests (P10)", () => {
-  it("integer-only sanitizer strips decimals, signs, and all non-digits", () => {
+describe("Strategy form real validation property tests", () => {
+  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in BOTH auto and manual modes", () => {
     fc.assert(
-      fc.property(fc.string(), (raw) => {
-        const cleaned = sanitizeIntegerInput(raw);
-        expect(/^[0-9]*$/.test(cleaned)).toBe(true);
-        expect(cleaned.includes(".")).toBe(false);
-        expect(cleaned.includes("-")).toBe(false);
-      }),
-      { numRuns: 300 },
-    );
-  });
-
-  it("valid autoPoolSize values match backend effective_auto_pool_size identically", () => {
-    fc.assert(
-      fc.property(fc.integer({ min: -50, max: 350 }), (n) => {
-        if (isValidAutoPoolSize(n)) {
-          expect(effectiveAutoPoolSize(n)).toBe(n === 0 ? 200 : n);
-        } else {
-          const eff = effectiveAutoPoolSize(n);
-          expect(eff).toBeGreaterThanOrEqual(1);
-          expect(eff).toBeLessThanOrEqual(200);
-        }
-      }),
-      { numRuns: 300 },
+      fc.property(
+        fc.constantFrom<"auto" | "manual">("auto", "manual"),
+        fc.integer({ min: -50, max: 350 }),
+        (mode, poolSize) => {
+          const base = mkForm({
+            mode,
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: mode === "manual" ? "NVDA" : "" },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: mode === "manual" ? "NVDA" : "" },
+          });
+          base.params.autoPoolSize = String(poolSize);
+          const ranked =
+            mode === "manual"
+              ? [
+                  {
+                    baseSymbol: "NVDA",
+                    symbolA: "NVDA-USD",
+                    symbolB: "NVDA-USD.P",
+                    spreadBps: 1,
+                    maxLeverageA: 10,
+                    maxLeverageB: 10,
+                    maxLeverage: 10,
+                    priceA: 130,
+                    priceB: 130,
+                    volume24hUsd: 1_000_000,
+                  },
+                ]
+              : null;
+          const res = validateSpreadForm(base, ranked, null, null);
+          if (poolSize >= 0 && poolSize <= 200) {
+            expect(res.ok).toBe(true);
+          } else {
+            expect(res.ok).toBe(false);
+            if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+          }
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 
@@ -52,10 +72,91 @@ describe("Stage 1 strategy form property tests (P10)", () => {
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
     expect(DEFAULT_PARAMS.legSlippageBps).toBe(20);
     expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
-    expect(DEFAULT_PARAMS.autoMinRoundTripBps).toBe(16);
-    expect(DEFAULT_PARAMS.autoMinSideBps).toBe(3);
+    expect(DEFAULT_PARAMS.autoMinUpperBps).toBe(4);
+    expect(DEFAULT_PARAMS.autoMinLowerBps).toBe(4);
     expect(DEFAULT_PARAMS.orderSliceFrac).toBe(0.5);
     expect(DEFAULT_PARAMS.inventoryFloorFrac).toBe(0);
     expect(DEFAULT_PARAMS.inventoryScaleBps).toBe(5);
+  });
+
+  it("P0-15: validateSpreadForm rejects new manual save while ranked===null and preserves existing suffixed symbols", () => {
+    const baseParams: Record<string, string> = {};
+    for (const [k, v] of Object.entries(DEFAULT_PARAMS)) {
+      baseParams[k] = String(v);
+    }
+    const form: StrategyFormValues = {
+      id: "s-1",
+      kind: "spread",
+      mode: "manual",
+      legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
+      legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
+      params: baseParams as StrategyFormValues["params"],
+      enabled: false,
+      recordOnly: false,
+    };
+    // Without existingInstance and ranked === null, must NOT strip suffixes via fallback.
+    const rejected = validateSpreadForm(form, null, null, null);
+    expect(rejected.ok).toBe(false);
+
+    // With matching existingInstance and ranked === null, preserves exact wire suffixes.
+    const preserved = validateSpreadForm(form, null, null, {
+      legA: { exchangeId: "arcus", symbol: "NVDA-USD" },
+      legB: { exchangeId: "ondoperps", symbol: "NVDA-USD.P" },
+    });
+    expect(preserved.ok).toBe(true);
+    if (preserved.ok) {
+      expect(preserved.input.legA.symbol).toBe("NVDA-USD");
+      expect(preserved.input.legB.symbol).toBe("NVDA-USD.P");
+    }
+  });
+
+  it("validateSpreadForm enforces orderSliceFrac in (0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ min: -10, max: 0, noNaN: true }),
+          fc.double({ min: 1.001, max: 10, noNaN: true }),
+        ),
+        (badSlice) => {
+          const form = mkForm();
+          form.params.orderSliceFrac = String(badSlice);
+          const res = validateSpreadForm(form, null, null);
+          expect(res.ok).toBe(false);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("validateSpreadForm rejects choosing the same accountId for legA and legB", () => {
+    fc.assert(
+      fc.property(fc.string({ minLength: 1, maxLength: 24 }), (sameAcc) => {
+        const res = validateSpreadForm(
+          mkForm({
+            legA: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "" },
+            legB: { exchangeId: "hyperliquid", accountId: sameAcc, symbol: "" },
+          }),
+          null,
+          null,
+        );
+        expect(res.ok).toBe(false);
+      }),
+      { numRuns: 50 },
+    );
+  });
+
+  it("useStrategyUiStore supports pick -> edit -> backToList and persists initialDraftSnap", () => {
+    const store = useStrategyUiStore.getState();
+    store.openPick();
+    expect(useStrategyUiStore.getState().view).toBe("pick");
+    store.openNew("hyperliquid", "entropy");
+    expect(useStrategyUiStore.getState().view).toBe("edit");
+    const snap0 = useStrategyUiStore.getState().initialDraftSnap;
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).toBe(snap0);
+    useStrategyUiStore.getState().patchDraft({ symbol: "BTC" });
+    expect(useStrategyUiStore.getState().initialDraftSnap).toBe(snap0);
+    expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
+    useStrategyUiStore.getState().backToList();
+    expect(useStrategyUiStore.getState().view).toBe("list");
   });
 });

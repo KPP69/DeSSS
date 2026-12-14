@@ -35,6 +35,7 @@ export type VenueSchemaField = {
 export type VenueCapabilities = {
   trading: boolean;
   triggerOrders: boolean;
+  triggerLimitOrders?: boolean;
   accountWs: boolean;
   setLeverage?: boolean;
   wsTrading?: boolean;
@@ -98,11 +99,10 @@ export type AccountLive = {
   ts: number;
 };
 
-/** One standardized market row from the bulk catalog (phase 4). `null`
- * means the exchange has no public source for that field (e.g. AsterDEX
- * max leverage — there is no public endpoint for it — or an AsterDEX
- * funding interval that could not be confirmed, which also leaves the
- * 1h rate and the APR null). Bid/ask come only from a real order book;
+/** One standardized market row from the bulk catalog. `null`
+ * means the exchange has no public source for that field (e.g. max leverage
+ * or funding interval unavailable from public endpoints, which also leaves
+ * the 1h rate and APR null). Bid/ask come only from a real order book;
  * a `null` here only means the per-symbol fill failed for that row. */
 export type MarketInfo = {
   exchangeId: string;
@@ -230,11 +230,11 @@ export type SpreadParams = {
   feeBpsA: number;
   feeBpsB: number;
 
-  /** Margin per leg, USD (one pair). Shared by both kinds. */
+  /** Margin per leg, USD. */
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** How many pairs may be open at once (>= 1; Strategy 2 `spread_instant`). */
+  /** Legacy compatibility field (kept for old DB configs; default 1). */
   pairs: number;
   /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
   orderSliceFrac?: number;
@@ -251,26 +251,10 @@ export type SpreadParams = {
   maxPriceDiffBps?: number;
   /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
   autoPoolSize?: number;
-  /** Auto-mode minimum round-trip net space in bps (default 16; 0 falls back to 16). */
-  autoMinRoundTripBps?: number;
-  /** Auto-mode minimum per-side net space in bps (default 3; 0 falls back to 3). */
-  autoMinSideBps?: number;
-};
-
-/** Instant-spread parameters (kind "spread_instant"); legA is the maker leg. */
-export type InstantParams = {
-  sizeBase: number;
-  maxPositionBase: number;
-  enterBps: number;
-  feeMakerBps: number;
-  feeTakerBps: number;
-  fillTimeoutMs: number;
-  slippageBps: number;
-  /** Advanced instant-spread parameters (optional, backend defaults apply). */
-  longThresholdBps?: number;
-  shortThresholdBps?: number;
-  cooldownSec?: number;
-  hedgeSlippageBps?: number;
+  /** Auto-mode minimum upper p90 net space in bps (default 4; 0 falls back to 4). */
+  autoMinUpperBps?: number;
+  /** Auto-mode minimum lower p90 net space in bps (default 4; 0 falls back to 4). */
+  autoMinLowerBps?: number;
 };
 
 /** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
@@ -298,28 +282,11 @@ export const DEFAULT_PARAMS: SpreadParams = {
   cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
-  autoMinRoundTripBps: 16,
-  autoMinSideBps: 3,
+  autoMinUpperBps: 4,
+  autoMinLowerBps: 4,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
-
-/** Instant-spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
-export const DEFAULT_INSTANT_PARAMS: InstantParams = {
-  sizeBase: 0,
-  maxPositionBase: 0,
-  enterBps: 10,
-  feeMakerBps: 3,
-  feeTakerBps: 3,
-  fillTimeoutMs: 1500,
-  slippageBps: 50,
-  longThresholdBps: 0,
-  shortThresholdBps: 0,
-  cooldownSec: 0,
-  hedgeSlippageBps: 20,
-};
-
-export const INSTANT_PARAM_KEYS = Object.keys(DEFAULT_INSTANT_PARAMS) as (keyof InstantParams)[];
 
 /** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
 export const toNativeSymbol = (
@@ -342,8 +309,6 @@ export type StrategyInstance = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
-  /** Instant-spread parameters (only when kind is "spread_instant"). */
-  instantParams?: InstantParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;
@@ -366,13 +331,56 @@ export type SaveStrategyInput = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
-  /** Required when kind is "spread_instant". */
-  instantParams?: InstantParams | null;
   enabled: boolean;
   recordOnly: boolean;
 };
 
-export type TriggerTier = { bandwidth: number; perDay: number };
+export type TriggerTier = {
+  bandwidth: number;
+  perDay: number;
+  sellPerDay: number;
+  buyPerDay: number;
+};
+
+/** One ranked row in the Auto-pool 24h calibration table. */
+export type AutoPoolEntry = {
+  rank: number | null;
+  symbol: string;
+  pairKey: string;
+  minutes: number;
+  samples: number;
+  isWarmup: boolean;
+  midlineBps: number | null;
+  upperBps: number | null;
+  lowerBps: number | null;
+  rtRoomBps: number | null;
+  sellMinPerDay: number;
+  buyMinPerDay: number;
+  minFreqPerDay: number;
+  spaceScore: number;
+  freqScore: number;
+  totalScore: number;
+  upperOk: boolean;
+  lowerOk: boolean;
+  drifting?: boolean;
+  driftBps?: number;
+  qualified: boolean;
+  isTopHit: boolean;
+  tiers: TriggerTier[];
+};
+
+/** Auto-pool 24h calibration ranking (`analyze_auto_pool`). */
+export type AutoPoolAnalysis = {
+  feesBps: number;
+  minUpperBps: number;
+  minLowerBps: number;
+  windowHours: number;
+  totalPool: number;
+  readyCount: number;
+  warmupCount: number;
+  qualifiedCount: number;
+  entries: AutoPoolEntry[];
+};
 
 /** Completed strategy round record (`list_strategy_records`). */
 export type StrategyRecord = {
@@ -412,7 +420,6 @@ export type StrategyFormValues = {
   legA: LegForm;
   legB: LegForm;
   params: Record<keyof SpreadParams, string>;
-  instantParams: Record<keyof InstantParams, string>;
   enabled: boolean;
   recordOnly: boolean;
 };

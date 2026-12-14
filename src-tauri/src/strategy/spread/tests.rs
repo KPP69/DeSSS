@@ -2,7 +2,6 @@
 
 use crate::core::types::OrderStatus;
 use crate::core::util::now_ms;
-use crate::strategy::guard::BookSnapshot;
 use crate::strategy::runtime::tests::{
     auto_test_row, book, harness, instance_enabled, last_skip, placed, placed_accounts,
     set_available, set_available_none, set_margin_params, set_position, set_strategy_orders_status,
@@ -477,8 +476,8 @@ async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
     auto_inst.params.persist_sec = 0.0;
     auto_inst.params.fee_bps_a = 0.0;
     auto_inst.params.fee_bps_b = 0.0;
-    auto_inst.params.fee_a_bps = Some(0.0);
-    auto_inst.params.fee_b_bps = Some(0.0);
+    auto_inst.params.fee_bps_a = 0.0;
+    auto_inst.params.fee_bps_b = 0.0;
     auto_inst.params.margin_per_leg_usd = 100.0;
 
     let resolved = spread::auto_pool::resolve_auto(&h.deps, &auto_inst, now)
@@ -490,21 +489,439 @@ async fn auto_spread_selects_executable_candidate_over_thin_l1_spike() {
     );
 }
 
-#[test]
-fn live_depth_exec_net_bps_and_notional_depth_gate_work_together() {
-    let deep_a = BookSnapshot {
-        bids: vec![(100.12, 5.0)],
-        asks: vec![(100.14, 5.0)],
-        last_update_ms: 1000,
-    };
-    let deep_b = BookSnapshot {
-        bids: vec![(100.00, 5.0)],
-        asks: vec![(100.02, 5.0)],
-        last_update_ms: 1000,
-    };
-    assert!(spread::has_live_depth_for_notional(&deep_a, &deep_b, 500.0));
-    assert!(!spread::has_live_depth_for_notional(&deep_a, &deep_b, 600.0));
-    let edge = spread::live_depth_exec_net_bps(&deep_a, &deep_b, 1.0, 1.0, 0.0, 200.0);
-    // (100.12*(1-1e-4)/(100.02*(1+1e-4)) - 1)*10000 ≈ 8.0 bps
-    assert!(edge > 7.5 && edge < 8.5, "unexpected live depth edge: {edge}");
+async fn setup_asymmetric_dust_close_harness(now: i64) -> crate::strategy::runtime::tests::Harness {
+    let h = harness(now).await;
+    // Leg A: step 0.01, Leg B: step 0.1 (different step sizes -> lcm = 0.1).
+    let mut row_a = auto_test_row("hyperliquid", "BTC", "BTC", 101.0, 101.1, Some(10.0));
+    row_a.step_size = Some(0.01);
+    let mut row_b = auto_test_row("entropy", "io:BTC", "BTC", 99.9, 100.0, Some(10.0));
+    row_b.step_size = Some(0.1);
+    h.deps.exec.catalog.store("hyperliquid", vec![row_a]);
+    h.deps.exec.catalog.store("entropy", vec![row_b]);
+
+    // A=+2.21 long, B=-2.20 short with Step 3 holding-period dust exemption on the 0.01 diff;
+    // books favor SellA/BuyB (+100 bps) to close.
+    set_position(&h.deps, "acc-a", "BTC", "long", 2.21);
+    set_position(&h.deps, "acc-b", "io:BTC", "short", 2.20);
+    h.deps
+        .dust_exempt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(h.inst_id.clone(), ("BTC".to_string(), 0.01));
+    for b in [
+        book("hyperliquid", "BTC", &[(101.0, 10.0)], &[(101.1, 10.0)], now),
+        book("entropy", "io:BTC", &[(99.9, 10.0)], &[(100.0, 10.0)], now),
+    ] {
+        h.streams
+            .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+    }
+    h
+}
+
+#[tokio::test]
+async fn asymmetric_dust_full_close_fills_both_legs_without_rescue() {
+    let now = now_ms();
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("acc-a".to_string(), 1.0);
+    h.fake_b
+        .fill_fraction
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("acc-b".to_string(), 1.0);
+
+    run_round(&h.deps, now).await;
+
+    let placed_a = placed(&h.fake_a);
+    let placed_b = placed(&h.fake_b);
+    assert_eq!(placed_a.len(), 1, "leg A must place only 1 close order (no rescue)");
+    assert_eq!(placed_b.len(), 1, "leg B must place only 1 close order (no rescue)");
+    assert!((placed_a[0].quantity - 2.21).abs() < 1e-12, "A closes exact 2.21");
+    assert!((placed_b[0].quantity - 2.20).abs() < 1e-12, "B closes exact 2.20");
+    assert_eq!(placed_a[0].side, "sell");
+    assert_eq!(placed_b[0].side, "buy");
+    assert!(placed_a[0].reduce_only);
+    assert!(placed_b[0].reduce_only);
+
+    let last_err = h
+        .deps
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&h.inst_id)
+        .and_then(|s| s.last_error.clone());
+    assert!(last_err.is_none(), "unexpected last_error: {last_err:?}");
+}
+
+#[tokio::test]
+async fn asymmetric_dust_full_close_partial_fill_rescues_exact_unfill_and_zero_fill_skips_rescue() {
+    let now = now_ms();
+    // Case 1: A fills 2.21 (100%), B fills 1.20 out of 2.20 -> rescue exactly 1.00 on B (not 1.01).
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("acc-a".to_string(), 1.0);
+    h.fake_b
+        .fill_fraction
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("acc-b".to_string(), 1.20 / 2.20);
+
+    run_round(&h.deps, now).await;
+
+    let placed_a = placed(&h.fake_a);
+    let placed_b = placed(&h.fake_b);
+    assert_eq!(placed_a.len(), 1, "leg A fully closed, no rescue on A");
+    assert!((placed_a[0].quantity - 2.21).abs() < 1e-12);
+    assert!(placed_b.len() >= 2, "leg B must place close + exact unfill rescue");
+    assert!((placed_b[0].quantity - 2.20).abs() < 1e-12);
+    assert_eq!(placed_b[1].side, "buy");
+    assert!(placed_b[1].reduce_only);
+    assert!(
+        (placed_b[1].quantity - 1.00).abs() < 1e-12,
+        "B rescue qty must be 1.00, got {}",
+        placed_b[1].quantity
+    );
+
+    // Case 2: Both legs 0-fill IOC cancel -> must NOT trigger a 0.01 dust rescue.
+    let h0 = setup_asymmetric_dust_close_harness(now).await;
+    h0.fake_a
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h0.fake_b
+        .ioc_miss_canceled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    run_round(&h0.deps, now).await;
+
+    let p0_a = placed(&h0.fake_a);
+    let p0_b = placed(&h0.fake_b);
+    assert_eq!(p0_a.len(), 1, "zero-fill must not rescue leg A");
+    assert_eq!(p0_b.len(), 1, "zero-fill must not rescue leg B");
+    assert!((p0_a[0].quantity - 2.21).abs() < 1e-12);
+    assert!((p0_b[0].quantity - 2.20).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn http_429_pause_blocks_open_but_never_blocks_reduce_only_close() {
+    let now = 1_700_000_010_000i64;
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    // Simulate an active HTTP 429 rate-limit pause on leg A's exchange.
+    {
+        let mut g = h.deps.spread_guard.lock().unwrap();
+        g.pause_rate_limit("hyperliquid", now);
+    }
+    // Harness holds Long A (+2.21) / Short B (-2.20) with a closing SellA signal.
+    // Closing MUST NOT be blocked by the 429 pause.
+    run_round(&h.deps, now).await;
+    assert_eq!(
+        placed(&h.fake_a).len(),
+        1,
+        "429 pause must never block reduce_only close on leg A"
+    );
+    assert_eq!(
+        placed(&h.fake_b).len(),
+        1,
+        "429 pause must never block reduce_only close on leg B"
+    );
+    assert!(placed(&h.fake_a)[0].reduce_only);
+    assert!(placed(&h.fake_b)[0].reduce_only);
+}
+
+#[tokio::test]
+async fn non_terminal_open_or_partial_order_triggers_immediate_reconcile() {
+    let now = 1_700_000_020_000i64;
+    let h = setup_asymmetric_dust_close_harness(now).await;
+    // Leg A returns Open (fill_fraction = 0.0, ioc_miss_canceled = false), Leg B fills 1.0 ->
+    // engine MUST invoke `reconcile_pair_immediately` (authoritative REST position fetch).
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-a".to_string(), 0.0);
+    run_round(&h.deps, now).await;
+    let calls = h
+        .fake_a
+        .rest_position_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        calls > 0,
+        "OrderStatus::Open must trigger immediate reconciliation instead of being skipped"
+    );
+}
+
+proptest::proptest! {
+    /// P0-6 / de38149 invariant: `close_rescue_amounts` always aligns post-rescue
+    /// remaining positions exactly across arbitrary asymmetric dust sizes and partial fills.
+    #[test]
+    fn prop_asymmetric_close_rescue_conserves_hedge(
+        base_units in 10u32..500,
+        dust_a_units in 0u32..9,
+        fill_a_units in 0u32..509,
+        fill_b_steps in 0u32..50,
+    ) {
+        use rust_decimal::Decimal;
+        let ia_q = Decimal::new((base_units * 10 + dust_a_units) as i64, 2);
+        let ib_q = Decimal::new(base_units as i64, 1);
+        let fa = Decimal::new(fill_a_units.min(base_units * 10 + dust_a_units) as i64, 2);
+        let fb = Decimal::new(fill_b_steps.min(base_units) as i64, 1);
+        let (ra, rb) = super::engine::close_rescue_amounts(ia_q, ib_q, fa, fb);
+        if fa.is_zero() && fb.is_zero() {
+            proptest::prop_assert!(ra.is_zero() && rb.is_zero());
+        } else {
+            let rem_a = ia_q - fa - ra;
+            let rem_b = ib_q - fb - rb;
+            proptest::prop_assert!(rem_a >= Decimal::ZERO && rem_b >= Decimal::ZERO);
+            proptest::prop_assert_eq!(rem_a, rem_b);
+        }
+    }
+}
+
+
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use crate::strategy::spread::signal::{evaluate_detailed, SpreadState};
+    use crate::strategy::spread::{evaluate, BookSnapshot, MarketSpec};
+    use crate::strategy::testkit;
+
+    fn make_spec(step: f64, tick: f64) -> MarketSpec {
+        MarketSpec {
+            tick_size: tick,
+            step_size: step,
+            min_notional: Some(1.0),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_spread_closing_cap_dust_and_worst_px_notional(
+            margin in 20.0f64..500.0,
+            lev in 1.0f64..5.0,
+            base_px in 50.0f64..500.0,
+            net_qty in 0.05f64..50.0,
+        ) {
+            let spec_a = make_spec(0.01, 0.01);
+            let spec_b = make_spec(0.01, 0.01);
+
+            let ask_b1 = base_px;
+            let ask_b2 = base_px * 1.0005;
+            let bid_a1 = base_px * 1.0040;
+            let bid_a2 = base_px * 1.0035;
+            let book_a = BookSnapshot {
+                bids: vec![(bid_a1, 100.0), (bid_a2, 500.0)],
+                asks: vec![(bid_a1 * 1.0002, 100.0)],
+                last_update_ms: 10_000,
+            };
+            let book_b = BookSnapshot {
+                bids: vec![(ask_b1 * 0.9998, 100.0)],
+                asks: vec![(ask_b1, 100.0), (ask_b2, 500.0)],
+                last_update_ms: 10_000,
+            };
+
+            let mut p = testkit::params();
+            p.margin_per_leg_usd = margin;
+            p.leverage_a = lev;
+            p.leverage_b = lev;
+            p.pairs = 2.0;
+            p.upper_bps = 10.0;
+            p.lower_bps = 10.0;
+            p.midline_bps = 0.0;
+            p.persist_sec = 0.0;
+            p.take_fraction = 1.0;
+
+            let mut st = SpreadState::default();
+            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000) {
+                let qty = intents[0].quantity;
+                prop_assert!(qty <= net_qty + 1e-9, "closing qty {qty} exceeded net_qty {net_qty}");
+            }
+
+            let mut st_open = SpreadState::default();
+            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_open, 0.0, 10_000) {
+                let qty = intents[0].quantity;
+                prop_assert!(qty * ask_b1 <= margin * lev + 1e-6);
+            }
+
+            let mut st_dust = SpreadState::default();
+            let dust_res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_dust, 0.004, 10_000);
+            prop_assert!(dust_res.is_some(), "sub-step dust must not suppress opening order");
+        }
+
+        #[test]
+        fn prop_spread_close_no_tail_dust_and_full_dust_clear(
+            base_px in 50.0f64..300.0,
+            min_notional in 5.0f64..25.0,
+            pos_steps in 1u32..80,
+            depth_steps in 1u32..100,
+        ) {
+            let step = 0.01;
+            let spec_a = MarketSpec {
+                tick_size: 0.01,
+                step_size: step,
+                min_notional: Some(min_notional),
+            };
+            let spec_b = MarketSpec {
+                tick_size: 0.01,
+                step_size: step,
+                min_notional: Some(min_notional),
+            };
+            let net_qty = (pos_steps as f64) * step;
+            let depth = (depth_steps as f64) * step;
+            let ask_b = base_px;
+            let bid_a = base_px * 1.005;
+            let book_a = BookSnapshot {
+                bids: vec![(bid_a, depth)],
+                asks: vec![(bid_a * 1.0002, depth)],
+                last_update_ms: 10_000,
+            };
+            let book_b = BookSnapshot {
+                bids: vec![(ask_b * 0.9998, depth)],
+                asks: vec![(ask_b, depth)],
+                last_update_ms: 10_000,
+            };
+            let mut p = testkit::params();
+            p.margin_per_leg_usd = 5.0;
+            p.leverage_a = 1.0;
+            p.leverage_b = 1.0;
+            p.pairs = 2.0;
+            p.upper_bps = 10.0;
+            p.lower_bps = 10.0;
+            p.midline_bps = 0.0;
+            p.persist_sec = 0.0;
+            p.take_fraction = 1.0;
+
+            let mut st = SpreadState::default();
+            let res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000);
+            if depth + 1e-12 >= net_qty {
+                let intents = res.expect("full close with sufficient depth must fire");
+                prop_assert!(
+                    (intents[0].quantity - net_qty).abs() < 1e-9,
+                    "full close must equal net_qty {net_qty}, got {}",
+                    intents[0].quantity
+                );
+            } else if let Some(intents) = res {
+                let qty = intents[0].quantity;
+                let rem = net_qty - qty;
+                prop_assert!(qty <= depth + 1e-9);
+                prop_assert!(qty * ask_b + 1e-6 >= min_notional);
+                prop_assert!(qty * bid_a + 1e-6 >= min_notional);
+                prop_assert!(
+                    rem < 1e-9 || (rem * ask_b + 1e-6 >= min_notional && rem * bid_a + 1e-6 >= min_notional),
+                    "partial close left dust remainder rem={rem} at px={ask_b} < min={min_notional}"
+                );
+            }
+        }
+
+        #[test]
+        fn prop_spread_adding_never_exceeds_max_pos_usd(
+            margin in 10.0f64..500.0,
+            lev_a in 1.0f64..20.0,
+            lev_b in 1.0f64..20.0,
+            slice_frac in 0.1f64..=1.0,
+            fill_frac in 0.0f64..0.95,
+            px in 20.0f64..200.0,
+        ) {
+            let mut p = testkit::input().params;
+            p.margin_per_leg_usd = margin;
+            p.leverage_a = lev_a;
+            p.leverage_b = lev_b;
+            p.order_slice_frac = slice_frac;
+            p.upper_bps = 5.0;
+            p.lower_bps = 5.0;
+            p.fee_bps_a = 0.0;
+            p.fee_bps_b = 0.0;
+            p.persist_sec = 0.0;
+            p.take_fraction = 1.0;
+
+            let eff_lev = lev_a.min(lev_b);
+            let max_pos_usd = margin * eff_lev;
+            let open_qty = (max_pos_usd * fill_frac) / px;
+
+            let book_a = BookSnapshot {
+                bids: vec![(px * 0.999, 1000.0)],
+                asks: vec![(px, 1000.0)],
+                last_update_ms: 1000,
+            };
+            let book_b = BookSnapshot {
+                bids: vec![(px * 1.01, 1000.0)],
+                asks: vec![(px * 1.011, 1000.0)],
+                last_update_ms: 1000,
+            };
+            let spec = make_spec(0.01, 0.01);
+            let mut st = SpreadState::default();
+            if let Some(intents) = evaluate(&book_a, &book_b, &spec, &spec, &p, &mut st, open_qty, 1000) {
+                let added = intents[0].quantity;
+                let total_notional = (open_qty + added) * px;
+                prop_assert!(total_notional <= max_pos_usd + 1e-4);
+            }
+        }
+
+        #[test]
+        fn p7_17_holding_negative_p90_never_closes_at_loss_or_adds_at_zero_net(
+            raw_p90 in -20.0f64..=0.0f64,
+            min_gate in 2.0f64..=12.0f64,
+        ) {
+            let spec = MarketSpec {
+                tick_size: 0.01,
+                step_size: 0.01,
+                min_notional: Some(5.0),
+            };
+            let mut p = testkit::input().params;
+            p.midline_bps = 0.0;
+            p.fee_bps_a = 0.0;
+            p.fee_bps_b = 0.0;
+            p.persist_sec = 0.0;
+            p.margin_per_leg_usd = 500.0;
+            p.leverage_a = 1.0;
+            p.leverage_b = 1.0;
+            p.order_slice_frac = 0.5;
+            p.inventory_scale_bps = 0.0;
+            p.auto_min_upper_bps = min_gate;
+            p.auto_min_lower_bps = min_gate;
+
+            p.upper_bps = raw_p90;
+            p.lower_bps = raw_p90;
+            let a_loss_close = BookSnapshot {
+                bids: vec![(99.99, 10.0)],
+                asks: vec![(100.00, 10.0)],
+                last_update_ms: 1_000,
+            };
+            let b_loss_close = BookSnapshot {
+                bids: vec![(99.99, 10.0)],
+                asks: vec![(100.00, 10.0)],
+                last_update_ms: 1_000,
+            };
+            let mut st = SpreadState::default();
+            prop_assert!(
+                evaluate_detailed(&a_loss_close, &b_loss_close, &spec, &spec, &p, &mut st, 1.0, 1_000)
+                    .is_none(),
+                "negative upper_bps ({raw_p90}) must never trigger a losing close"
+            );
+
+            p.upper_bps = raw_p90.max(min_gate);
+            p.lower_bps = raw_p90.max(min_gate);
+            let a_tiny_add = BookSnapshot {
+                bids: vec![(99.99, 10.0)],
+                asks: vec![(100.00, 10.0)],
+                last_update_ms: 1_000,
+            };
+            let b_tiny_add = BookSnapshot {
+                bids: vec![(100.005, 10.0)],
+                asks: vec![(100.015, 10.0)],
+                last_update_ms: 1_000,
+            };
+            let mut st2 = SpreadState::default();
+            prop_assert!(
+                evaluate_detailed(&a_tiny_add, &b_tiny_add, &spec, &spec, &p, &mut st2, 1.0, 1_000)
+                    .is_none()
+            );
+        }
+    }
 }

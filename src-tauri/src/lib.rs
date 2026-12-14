@@ -14,15 +14,6 @@ pub mod strategy;
 pub mod vault;
 pub mod venues;
 
-#[cfg(test)]
-mod core_props;
-#[cfg(test)]
-mod v4_props;
-#[cfg(test)]
-mod v5_props;
-#[cfg(test)]
-mod v6_props;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +47,9 @@ pub struct AppState {
     pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared single-shot naked-dust bump guard cleared on manual close.
     pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
+    /// so `analyze_auto_pool` inspects the exact live recording pool.
+    pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -94,9 +88,12 @@ pub fn run() {
     let orders = Arc::new(OrderStore::with_runtime(db.clone(), bus.clone()));
     let strategy_stats = crate::strategy::StrategyStatsMap::default();
     let runner_shutdown = crate::core::types::ShutdownBarrier::new();
-    let open_rounds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let open_rounds = Arc::new(std::sync::Mutex::new(
+        crate::strategy::round_tracker::load_open_rounds(&db),
+    ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -111,6 +108,7 @@ pub fn run() {
         open_rounds,
         dust_exempt,
         dust_bump_tried,
+        auto_pools,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -179,7 +177,7 @@ pub fn run() {
                 });
             }
             // Strategy runtime supervisor: spawns one event-driven Actor
-            // per enabled strategy instance with isolated spread/instant engines.
+            // per enabled strategy instance with isolated spread execution.
             {
                 let state = strategy_state.clone();
                 tauri::async_runtime::spawn(async move {
@@ -198,6 +196,7 @@ pub fn run() {
                     deps.open_rounds = state.open_rounds.clone();
                     deps.dust_exempt = state.dust_exempt.clone();
                     deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    deps.auto_pools = state.auto_pools.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
             }
@@ -233,6 +232,7 @@ pub fn run() {
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
+            commands::strategy::analyze_auto_pool,
             commands::strategy::disable_all_strategies,
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions

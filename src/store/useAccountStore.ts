@@ -56,7 +56,7 @@ function errText(e: unknown): string {
 }
 
 function consoleError(message: string) {
-  useConsoleStore.getState().addLog({ ts: Date.now(), level: "error", source: "DeSSS", message });
+  useConsoleStore.getState().addLog({ ts: Date.now(), level: "error", source: "账户", message });
 }
 
 /** Last vault-init error already reported, so a refresh does not re-log it. */
@@ -133,6 +133,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
       try {
         await api.deleteAccount(id);
         connectTried.delete(id);
+        useLiveStore.getState().removeLive(id);
         await get().fetchAll();
         return true;
       } catch (e) {
@@ -170,7 +171,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
     hydrateLive: async () => {
       try {
         const list = await api.listAccountLive();
-        list.forEach((a) => useLiveStore.getState().setLive(a));
+        useLiveStore.getState().hydrateLiveBatch(list);
       } catch {
         // Live states hydrate again on the next list load.
       }

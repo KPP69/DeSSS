@@ -24,7 +24,9 @@ function readInitial(): ThemeName {
 }
 
 function apply(t: ThemeName) {
-  document.documentElement.dataset.theme = t;
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = t;
+  }
 }
 
 type S = {

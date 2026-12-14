@@ -1,7 +1,7 @@
 //! Shared venue formatting, parsing, and cool-down helpers.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -366,7 +366,7 @@ mod tests {
     /// aborts immediately on `stop.notify_waiters()`.
     #[tokio::test]
     async fn rest_poll_loop_coalesces_wakes_and_stops_cleanly() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::Arc;
 
         let running = Arc::new(AtomicBool::new(true));
@@ -386,7 +386,7 @@ mod tests {
         let rec2 = Arc::clone(&reconcile);
         let p2 = Arc::clone(&polls);
         let handle = tokio::spawn(async move {
-            run_rest_poll_loop(
+            crate::reconcile::run_account_reconcile_loop(
                 "acc-1",
                 Duration::from_millis(20),
                 &r2,
@@ -395,7 +395,7 @@ mod tests {
                 &lp2,
                 &rec2,
                 || true, // healthy WS: 30s cadence won't fire on its own
-                || {
+                |_force| {
                     let lp = Arc::clone(&lp2);
                     let p = Arc::clone(&p2);
                     async move {
@@ -403,6 +403,7 @@ mod tests {
                         p.fetch_add(1, Ordering::SeqCst);
                     }
                 },
+                || async {},
             )
             .await;
         });
@@ -432,42 +433,6 @@ mod tests {
     }
 }
 
-
-/// Compatibility wrapper around `crate::reconcile::run_account_reconcile_loop`
-/// (kept for existing unit tests; production venue loops invoke
-/// `crate::reconcile::run_account_reconcile_loop` directly with both account
-/// polling and open-order/unresolved reconciliation).
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_rest_poll_loop<F, Fut, H>(
-    account_id: &str,
-    poll_interval: Duration,
-    running: &AtomicBool,
-    wake: &tokio::sync::Notify,
-    stop: &tokio::sync::Notify,
-    last_poll: &Mutex<Option<Instant>>,
-    reconcile: &crate::reconcile::ReconcileState,
-    ws_healthy: H,
-    mut poll_once: F,
-) where
-    H: Fn() -> bool,
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    crate::reconcile::run_account_reconcile_loop(
-        account_id,
-        poll_interval,
-        running,
-        wake,
-        stop,
-        last_poll,
-        reconcile,
-        ws_healthy,
-        |_force| poll_once(),
-        || async {},
-    )
-    .await;
-}
 
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
 /// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).
@@ -522,6 +487,317 @@ pub(crate) trait AccountWsLifecycle {
             if let Some(entry) = map.get_mut(self.ws_account_id()) {
                 entry.ts = crate::core::util::now_ms();
             }
+        }
+    }
+}
+
+/// Measured REST round-trip latency in milliseconds (never wall-clock frame age).
+pub(crate) fn latency_ms_from(last_rest_rtt: &Mutex<Option<Duration>>) -> Option<u64> {
+    last_rest_rtt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|r| r.as_millis() as u64)
+}
+
+/// Record REST health + optional RTT measurement before republishing `AccountLive`.
+pub(crate) fn record_rest_state(
+    rest_ok: &AtomicBool,
+    last_rest_rtt: &Mutex<Option<Duration>>,
+    ok: bool,
+    rtt: Option<Duration>,
+) {
+    rest_ok.store(ok, Ordering::SeqCst);
+    if let Some(r) = rtt {
+        *last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    }
+}
+
+/// Shared `AccountLive` assembly & publication for venues whose connectivity is
+/// `rest_ok || ws_healthy` (Arcus, Lighter, Ondo Perps).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_ws_or_rest_live(
+    live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
+    bus: &crate::bus::EventBus,
+    ws_state: &Mutex<AccountWsState>,
+    rest_ok: &AtomicBool,
+    last_error: &Mutex<Option<String>>,
+    last_rest_rtt: &Mutex<Option<Duration>>,
+    account_id: &str,
+    adapter_id: &str,
+    equity_usd: f64,
+    available_usd: Option<f64>,
+    pnl_usd: Option<f64>,
+    currency: String,
+    positions: Vec<crate::core::types::LivePosition>,
+) {
+    let (ws_healthy, degraded) = {
+        let st = ws_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.is_healthy(), st.degraded)
+    };
+    let ok = rest_ok.load(Ordering::SeqCst) || ws_healthy;
+    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+    let live = crate::core::types::AccountLive {
+        account_id: account_id.to_string(),
+        adapter_id: adapter_id.to_string(),
+        wallet_key: None,
+        status,
+        latency_ms: latency_ms_from(last_rest_rtt),
+        equity_usd,
+        available_usd,
+        pnl_usd,
+        currency,
+        positions,
+        source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+        degraded,
+        error,
+        ts: crate::core::util::now_ms(),
+    };
+    if let Ok(mut map) = live_map.write() {
+        map.insert(account_id.to_string(), live.clone());
+    }
+    bus.publish(crate::bus::AppEvent::AccountLive(live));
+}
+
+/// Outbound heartbeat frame format for a private account WebSocket.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PrivateWsPing {
+    Protocol,
+    Text(&'static str),
+}
+
+/// Unified private account WebSocket driver contract implemented by all 4
+/// venue `account_ws` modules (eliminates 4x identical reconnect / select /
+/// heartbeat / zombie / RPC-hub loops).
+#[async_trait::async_trait]
+pub(crate) trait PrivateWsHandler: AccountWsLifecycle + Sync {
+    fn ws_url(&self) -> &str;
+    fn running_flag(&self) -> &AtomicBool;
+    fn stop_notify(&self) -> &tokio::sync::Notify;
+    fn ws_bus(&self) -> &crate::bus::EventBus;
+    fn ws_venue_label(&self) -> &'static str;
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        None
+    }
+    fn rest_takeover_label(&self) -> &'static str {
+        "1s"
+    }
+    fn ping_mode(&self) -> PrivateWsPing {
+        PrivateWsPing::Protocol
+    }
+    fn ping_interval(&self) -> Duration;
+    fn health_tick_interval(&self) -> Duration;
+    fn auth_refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+    /// Optional post-connect handshake (e.g. Ondo Perps signed login).
+    /// Returns `Ok(true)` to continue, `Ok(false)` on clean stop, or `Err((reason, fast))`.
+    async fn on_ws_connected(
+        &self,
+        _ws: &mut crate::net::ws::WsStream,
+    ) -> Result<bool, (String, bool)> {
+        Ok(true)
+    }
+    async fn baseline_sync(&self, attempt: u32);
+    async fn build_subscriptions(&self) -> Vec<String>;
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)>;
+    fn on_ws_control_frame(&self);
+}
+
+/// Shared outer reconnect loop + inner session select loop for private account WS.
+pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
+    let mut backoff = crate::net::ws::WsBackoff::new();
+    let mut attempt = 0u32;
+    let venue = h.ws_venue_label();
+    while h.running_flag().load(Ordering::SeqCst) {
+        let started = Instant::now();
+        let outcome = run_private_ws_once(h, attempt).await;
+        if let Some(rpc) = h.ws_rpc_hub() {
+            rpc.detach(&format!("{venue} 私有 WS 已断开"));
+        }
+        if !h.running_flag().load(Ordering::SeqCst) {
+            break;
+        }
+        backoff.maybe_reset(started.elapsed());
+        let (reason, fast_reconnect) = match outcome {
+            Ok(()) => ("连接结束".to_string(), false),
+            Err((e, fast)) => (e, fast),
+        };
+        let wait = if fast_reconnect {
+            Duration::from_millis(500)
+        } else {
+            backoff.next_delay()
+        };
+        h.ws_log(
+            "warn",
+            format!(
+                "[私有 WS] {} [断线] {}，切换 {} REST 接管，{} 后重连",
+                h.ws_account_tag(),
+                crate::core::util::sanitize_error(&reason),
+                h.rest_takeover_label(),
+                crate::net::ws::format_delay(wait)
+            ),
+        );
+        h.mark_ws_disconnected();
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = h.stop_notify().notified() => break,
+        }
+    }
+}
+
+async fn run_private_ws_once<H: PrivateWsHandler>(
+    h: &H,
+    attempt: u32,
+) -> Result<(), (String, bool)> {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let venue = h.ws_venue_label();
+    let (mut ws, _) = crate::net::ws::connect_ws_tagged(
+        h.ws_url(),
+        crate::net::ws::WS_CONNECT_TIMEOUT,
+        h.ws_bus(),
+        "账户",
+        "私有 WS",
+    )
+    .await
+    .map_err(|e| (format!("账户 WS 连接失败：{e}"), false))?;
+
+    if !h.on_ws_connected(&mut ws).await? {
+        return Ok(());
+    }
+    {
+        let mut st = h.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        st.on_connect(Instant::now());
+    }
+    h.baseline_sync(attempt).await;
+    for sub in h.build_subscriptions().await {
+        crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
+            .await
+            .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
+    }
+    let mut rpc_rx = if let Some(rpc) = h.ws_rpc_hub() {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        rpc.attach(tx);
+        Some(rx)
+    } else {
+        None
+    };
+    if attempt == 0 {
+        h.ws_log("info", format!("[私有 WS] {} 已连接", h.ws_account_tag()));
+    } else {
+        h.ws_log(
+            "info",
+            format!(
+                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单",
+                h.ws_account_tag()
+            ),
+        );
+    }
+
+    let mut health_tick = tokio::time::interval(h.health_tick_interval());
+    health_tick.tick().await;
+    let mut ping_tick = tokio::time::interval(h.ping_interval());
+    ping_tick.tick().await;
+    let mut auth_refresh = h.auth_refresh_interval().map(tokio::time::interval);
+    if let Some(ref mut t) = auth_refresh {
+        t.tick().await;
+    }
+
+    let detach = |reason: &str| {
+        if let Some(rpc) = h.ws_rpc_hub() {
+            rpc.detach(reason);
+        }
+    };
+
+    loop {
+        tokio::select! {
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(reply) = h.on_ws_text_frame(&text)? {
+                            if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(reply.into())).await {
+                                detach(&format!("{venue} 私有 WS 心跳回复超时"));
+                                return Err((format!("账户 WS 心跳回复发送失败：{e}"), false));
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        h.on_ws_control_frame();
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Pong(payload)).await {
+                            detach(&format!("{venue} 私有 WS Pong 发送超时"));
+                            return Err((format!("账户 WS Pong 发送失败：{e}"), false));
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        h.on_ws_control_frame();
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        return Err(("账户 WS 收到关闭帧".to_string(), false));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err((format!("账户 WS 读取失败：{e}"), false)),
+                    None => return Err(("账户 WS 已关闭".to_string(), false)),
+                }
+            }
+            outbound = async {
+                match rpc_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(frame) = outbound {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                        detach(&format!("{venue} 私有 WS RPC 发送超时"));
+                        return Err((format!("账户 WS RPC 发送失败：{e}"), false));
+                    }
+                }
+            }
+            _ = ping_tick.tick() => {
+                let frame = match h.ping_mode() {
+                    PrivateWsPing::Protocol => Message::Ping(Vec::new().into()),
+                    PrivateWsPing::Text(txt) => Message::Text(txt.to_string().into()),
+                };
+                if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, frame).await {
+                    detach(&format!("{venue} 私有 WS 心跳发送超时"));
+                    return Err((format!("账户 WS 心跳发送失败：{e}"), false));
+                }
+            }
+            _ = async {
+                match auth_refresh.as_mut() {
+                    Some(t) => { t.tick().await; }
+                    None => std::future::pending().await,
+                }
+            } => {
+                detach(&format!("{venue} 认证令牌满 6 小时轮换"));
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                return Err(("认证令牌满 6 小时，主动无缝重连续签".to_string(), true));
+            }
+            _ = health_tick.tick() => {
+                h.ws_health_tick();
+                let zombie = h
+                    .ws_state_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_zombie_at(Instant::now());
+                if zombie {
+                    detach(&format!("{venue} 私有 WS 僵尸连接重连"));
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
+                    return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
+                }
+            }
+            _ = h.stop_notify().notified() => {
+                detach(&format!("{venue} 私有 WS 已停止"));
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                return Ok(());
+            }
+        }
+        if !h.running_flag().load(Ordering::SeqCst) {
+            detach(&format!("{venue} 私有 WS 已停止"));
+            crate::net::ws::ws_close_timeout(&mut ws).await;
+            return Ok(());
         }
     }
 }

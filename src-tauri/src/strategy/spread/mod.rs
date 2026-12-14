@@ -2,7 +2,7 @@
 //! owning its signal evaluator, 24h premium recorder, auto-mode pool & ranking,
 //! readiness gate, execution loop, and rescue slippage policy.
 //!
-//! Strictly decoupled from Strategy 2 (`instant`).
+//! Self-contained mean-reversion spread strategy (`spread`).
 
 pub mod auto_pool;
 pub mod engine;
@@ -39,6 +39,7 @@ pub async fn run_tick(
     now: i64,
     acquire_lease: bool,
 ) {
+    auto_pool::prewarm_auto_rings_async(deps, base).await;
     let Some(resolved) = auto_pool::resolve_auto(deps, base, now) else {
         return;
     };

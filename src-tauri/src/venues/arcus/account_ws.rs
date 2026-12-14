@@ -6,21 +6,18 @@
 //! - Keepalive: 20s WS protocol Ping + passive `{"type":"pong"}` reply;
 //!   30s degraded / 50s silence disconnect; 20s healthy REST / 1s degraded takeover.
 
-use crate::venues::common::AccountWsLifecycle;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::rest::parse_position;
 use super::{ArcusAdapter, Snapshot};
 use crate::core::types::{Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
-use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
-use crate::venues::common::{id_str, to_ms};
+use crate::venues::common::{
+    id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
+};
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -129,144 +126,7 @@ impl ArcusAdapter {
     }
 
     pub(crate) async fn ws_loop(&self) {
-        let mut backoff = WsBackoff::new();
-        let mut attempt = 0u32;
-        while self.running.load(Ordering::SeqCst) {
-            let started = Instant::now();
-            let outcome = self.ws_once(attempt).await;
-            self.ws_rpc.detach("Arcus 私有 WS 已断开");
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-            backoff.maybe_reset(started.elapsed());
-            let wait = backoff.next_delay();
-            match outcome {
-                Ok(()) => {
-                    self.log(
-                        "warn",
-                        format!(
-                            "[私有 WS] {} [断线] 连接结束，切换 1s REST 接管，{} 后重连",
-                            self.account_tag(),
-                            crate::net::ws::format_delay(wait)
-                        ),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        "warn",
-                        format!(
-                            "[私有 WS] {} [断线] {}，切换 1s REST 接管，{} 后重连",
-                            self.account_tag(),
-                            crate::core::util::sanitize_error(&e),
-                            crate::net::ws::format_delay(wait)
-                        ),
-                    );
-                }
-            }
-            self.mark_ws_disconnected();
-            attempt += 1;
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.stop.notified() => break,
-            }
-        }
-    }
-
-    async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) =
-            connect_ws_tagged(ARCUS_WS_URL, WS_CONNECT_TIMEOUT, &self.bus, "账户", "私有 WS")
-                .await
-                .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
-        {
-            let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.on_connect(Instant::now());
-        }
-        // C6: WS reconnect baseline poll always bypasses 5s post-fill grace.
-        self.poll_account_force().await;
-        if attempt > 0 && self.check_cool().is_ok() {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                self.sync.as_deref(),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
-        for sub in self.ws_subscriptions() {
-            ws.send(Message::Text(sub.into()))
-                .await
-                .map_err(|e| format!("账户 WS 订阅失败：{e}"))?;
-        }
-        let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<String>();
-        self.ws_rpc.attach(rpc_tx);
-        if attempt == 0 {
-            self.log("info", format!("[私有 WS] {} 已连接", self.account_tag()));
-        } else {
-            self.log(
-                "info",
-                format!("[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单", self.account_tag()),
-            );
-        }
-        let mut health_tick = tokio::time::interval(HEALTH_TICK);
-        health_tick.tick().await;
-        let mut ping_tick = tokio::time::interval(PING_INTERVAL);
-        ping_tick.tick().await;
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Some(reply) = self.on_ws_text(&text) {
-                                let _ = ws.send(Message::Text(reply.into())).await;
-                            }
-                        }
-                        Some(Ok(Message::Ping(payload))) => {
-                            self.note_ws_frame();
-                            let _ = ws.send(Message::Pong(payload)).await;
-                        }
-                        Some(Ok(Message::Pong(_))) => {
-                            self.note_ws_frame();
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err(format!("账户 WS 读取失败：{e}")),
-                        None => return Err("账户 WS 已关闭".to_string()),
-                    }
-                }
-                outbound = rpc_rx.recv() => {
-                    if let Some(frame) = outbound {
-                        ws.send(Message::Text(frame.into()))
-                            .await
-                            .map_err(|e| format!("账户 WS RPC 发送失败：{e}"))?;
-                    }
-                }
-                _ = ping_tick.tick() => {
-                    if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
-                        return Err(format!("账户 WS 心跳发送失败：{e}"));
-                    }
-                }
-                _ = health_tick.tick() => {
-                    self.ws_health_tick();
-                    let zombie = self
-                        .ws_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_zombie_at(Instant::now());
-                    if zombie {
-                        let _ = ws.close(None).await;
-                        return Err("账户 WS 50 秒无帧，主动重连".to_string());
-                    }
-                }
-                _ = self.stop.notified() => {
-                    let _ = ws.close(None).await;
-                    return Ok(());
-                }
-            }
-            if !self.running.load(Ordering::SeqCst) {
-                let _ = ws.close(None).await;
-                return Ok(());
-            }
-        }
+        run_private_ws_loop(self).await;
     }
 
     fn on_ws_text(&self, text: &str) -> Option<String> {
@@ -432,7 +292,9 @@ impl ArcusAdapter {
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
         for f in arr {
             if let Some(fill) = parse_ws_fill(f, &self.id, &self.account_id, &|oid| {
-                self.orders.get_by_oid(oid).map(|o| o.client_order_id)
+                self.orders
+                    .get_by_account_oid(&self.account_id, oid)
+                    .map(|o| o.client_order_id)
             }) {
                 match by_cloid.iter_mut().find(|(c, _)| *c == fill.client_order_id) {
                     Some((_, v)) => v.push(fill),
@@ -452,6 +314,7 @@ impl ArcusAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
+            self.publish_live("ws");
             self.log("info", format!("[私有 WS] {} 数据已恢复", self.account_tag()));
         }
     }
@@ -477,6 +340,56 @@ impl crate::venues::common::AccountWsLifecycle for ArcusAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+}
+
+#[async_trait::async_trait]
+impl PrivateWsHandler for ArcusAdapter {
+    fn ws_url(&self) -> &str {
+        ARCUS_WS_URL
+    }
+    fn running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn stop_notify(&self) -> &tokio::sync::Notify {
+        &self.stop
+    }
+    fn ws_bus(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
+    fn ws_venue_label(&self) -> &'static str {
+        "Arcus"
+    }
+    fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
+        Some(&self.ws_rpc)
+    }
+    fn ping_interval(&self) -> Duration {
+        PING_INTERVAL
+    }
+    fn health_tick_interval(&self) -> Duration {
+        HEALTH_TICK
+    }
+    async fn baseline_sync(&self, attempt: u32) {
+        self.poll_account_force().await;
+        if attempt > 0 && self.check_cool().is_ok() {
+            let _ = crate::reconcile::sync_open_orders_for_adapter(
+                self,
+                &self.orders,
+                self.sync.as_deref(),
+                &self.bus,
+                &self.account_id,
+            )
+            .await;
+        }
+    }
+    async fn build_subscriptions(&self) -> Vec<String> {
+        self.ws_subscriptions().into_iter().collect()
+    }
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        Ok(self.on_ws_text(text))
+    }
+    fn on_ws_control_frame(&self) {
+        self.note_ws_frame();
     }
 }
 

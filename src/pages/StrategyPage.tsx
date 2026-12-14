@@ -1,9 +1,10 @@
-import React, { useLayoutEffect, useState } from "react";
-import { Badge, Button, ConfirmDialog, RefreshButton } from "../components/ui";
+import React, { useEffect, useLayoutEffect, useState } from "react";
+import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
-import StrategyEditor from "../components/strategy/StrategyEditor";
+import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
 import StrategyList from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
+import { pushEscape } from "../lib/escapeStack";
 import { displaySymbol } from "../lib/symbol";
 import type { StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
@@ -13,12 +14,7 @@ const STRATEGY_CARDS = [
   {
     kind: "spread",
     title: "价差均值回归",
-    desc: "监控两所同一标的价差偏离中线时开仓、回归时平仓，支持 24h 标定分析。",
-  },
-  {
-    kind: "spread_instant",
-    title: "即时价差套利",
-    desc: "A 腿挂单成交后 B 腿即时市价对冲，捕捉跨所瞬时价差机会。",
+    desc: "监控两所同一标的价差偏离 24h 中线时开仓、回归时按 50% 对侧轨平仓，支持手动标的与自动池 24h 标定分析。",
   },
 ] as const;
 
@@ -28,26 +24,43 @@ export default function StrategyPage() {
   const editingId = useStrategyUiStore((x) => x.editingId);
   const analyzeTarget = useStrategyUiStore((x) => x.analyzeTarget);
   const openPick = useStrategyUiStore((x) => x.openPick);
-  const selectKind = useStrategyUiStore((x) => x.selectKind);
+  const openNew = useStrategyUiStore((x) => x.openNew);
   const openEdit = useStrategyUiStore((x) => x.openEdit);
   const openAnalyze = useStrategyUiStore((x) => x.openAnalyze);
   const backToList = useStrategyUiStore((x) => x.backToList);
 
   const [confirmDisableAll, setConfirmDisableAll] = useState(false);
 
+  useEffect(() => {
+    if (view !== "pick") return;
+    return pushEscape(backToList);
+  }, [view, backToList]);
+
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
+  const analyzeInstance =
+    analyzeTarget != null ? s.instances.find((x) => x.id === analyzeTarget.id) ?? null : null;
 
   const handleAnalyze = async (v: StrategyView) => {
-    const result = await s.analyze(v);
-    if (result) {
-      const legs =
-        v.mode === "auto"
-          ? v.activeSymbol
-            ? displaySymbol(v.activeSymbol)
-            : "自动选标的"
-          : `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
-      openAnalyze({ id: v.id, legs, result });
+    const outcome = await s.analyze(v);
+    if (!outcome) return;
+    if (outcome.mode === "auto") {
+      const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
+      const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
+      openAnalyze({
+        mode: "auto",
+        id: v.id,
+        legs: `${exA} ↔ ${exB}`,
+        pool: outcome.pool,
+      });
+    } else {
+      const legs = `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
+      openAnalyze({
+        mode: "manual",
+        id: v.id,
+        legs,
+        result: outcome.result,
+      });
     }
   };
 
@@ -68,15 +81,17 @@ export default function StrategyPage() {
             新建策略
           </Button>
           <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
-          <Button
-            variant="danger"
-            disabled={!hasEnabled || s.disablingAll}
-            loading={s.disablingAll}
-            onClick={() => setConfirmDisableAll(true)}
-          >
-            全部停止
-          </Button>
         </>
+      ),
+      right: (
+        <Button
+          variant="danger"
+          disabled={!hasEnabled || s.disablingAll}
+          loading={s.disablingAll}
+          onClick={() => setConfirmDisableAll(true)}
+        >
+          全部停止
+        </Button>
       ),
     });
     return () => unregister("strategy");
@@ -84,7 +99,7 @@ export default function StrategyPage() {
   }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openPick]);
 
   return (
-    <div>
+    <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>
       {view === "list" && (
         <StrategyList
           data={s.listData}
@@ -115,44 +130,29 @@ export default function StrategyPage() {
           </div>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {STRATEGY_CARDS.map((card) => (
-              <div
+              <UnstyledButton
                 key={card.kind}
-                role="button"
-                tabIndex={0}
                 onClick={() => {
                   s.resetSymbols();
-                  selectKind(
-                    card.kind,
-                    s.tradable[0]?.id ?? "hyperliquid",
-                    s.tradable[1]?.id ?? s.tradable[0]?.id ?? "entropy",
-                  );
+                  const exA = s.tradable[0]?.id ?? "";
+                  const exB = s.tradable[1]?.id ?? exA;
+                  openNew(exA, exB);
                 }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    s.resetSymbols();
-                    selectKind(
-                      card.kind,
-                      s.tradable[0]?.id ?? "hyperliquid",
-                      s.tradable[1]?.id ?? s.tradable[0]?.id ?? "entropy",
-                    );
-                  }
-                }}
-                className="cursor-pointer rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card transition-colors duration-ds-fast hover:border-ds-accent ds-focus-ring"
+                className="w-full text-left cursor-pointer rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card transition-colors duration-ds-fast hover:border-ds-accent ds-focus-ring"
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="text-base font-semibold text-ds-text-1">{card.title}</div>
                   <Badge tone="up">可用</Badge>
                 </div>
                 <p className="text-[13px] text-ds-text-2 leading-relaxed">{card.desc}</p>
-              </div>
+              </UnstyledButton>
             ))}
           </div>
         </div>
       )}
 
       {view === "edit" && (
-        <StrategyEditor
+        <SpreadStrategyEditor
           instance={editingInstance}
           instances={s.instances}
           onSaved={backToList}
@@ -171,7 +171,12 @@ export default function StrategyPage() {
       )}
 
       {view === "analyze" && analyzeTarget && (
-        <AnalyzePanel analysis={analyzeTarget} onBack={backToList} />
+        <AnalyzePanel
+          analysis={analyzeTarget}
+          onBack={backToList}
+          onRefresh={analyzeInstance ? () => void handleAnalyze(analyzeInstance) : undefined}
+          refreshing={analyzeInstance != null && s.analyzingId === analyzeInstance.id}
+        />
       )}
 
       <ConfirmDialog

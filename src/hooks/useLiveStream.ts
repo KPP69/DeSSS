@@ -44,7 +44,7 @@ export function useLiveStream() {
       .getRuntimeSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        snap.live.forEach((a) => useLiveStore.getState().setLive(a));
+        useLiveStore.getState().hydrateLiveBatch(snap.live);
         snap.books.forEach((b) => useLiveStore.getState().setBook(b));
         useConsoleStore.getState().addLogs(snap.logs ?? []);
       })

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
-use crate::strategy::pool::{update_auto_recording_pool_with_quality, AutoPoolCacheEntry};
+use crate::strategy::pool::AutoPoolCacheEntry;
 use crate::strategy::runtime::{
     self, invalidate_strategy_cache, log, log_auto_pool_ready, set_status_note, set_status_phase,
     skip, RunnerDeps,
@@ -25,6 +25,32 @@ pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
     format!("{inst_id}|{pair_key}")
 }
 
+fn cached_auto_pool_hit(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    extra_owned: &Option<(String, String)>,
+    now: i64,
+) -> Option<Vec<crate::market::catalog::CommonSymbolRank>> {
+    let eff_pool_size = inst.params.effective_auto_pool_size();
+    let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
+    let cache = deps
+        .auto_pool_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(&inst.id).and_then(|e| {
+        if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
+            && &e.extra_pair == extra_owned
+            && e.auto_pool_size == eff_pool_size
+            && e.max_price_diff_bps_bits == eff_max_diff_bits
+            && !e.top5.is_empty()
+        {
+            Some(e.top5.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// Maintain the permanent full-recording auto-mode pool (cached for 15s to keep
 /// hot-path book ticks O(1) — I6), keep all pooled WS streams (plus an optional
 /// locked holding pair) subscribed, and sample 1m premium history for every
@@ -39,24 +65,7 @@ fn sync_auto_spread_pool_and_sample(
     let extra_owned = extra_pair.map(|(a, b)| (a.to_string(), b.to_string()));
     let eff_pool_size = inst.params.effective_auto_pool_size();
     let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
-    let cached_hit = {
-        let cache = deps
-            .auto_pool_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.get(&inst.id).and_then(|e| {
-            if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
-                && e.extra_pair == extra_owned
-                && e.auto_pool_size == eff_pool_size
-                && e.max_price_diff_bps_bits == eff_max_diff_bits
-                && !e.top5.is_empty()
-            {
-                Some(e.top5.clone())
-            } else {
-                None
-            }
-        })
-    };
+    let cached_hit = cached_auto_pool_hit(deps, inst, &extra_owned, now);
     let top5 = if let Some(hit) = cached_hit {
         hit
     } else {
@@ -81,38 +90,22 @@ fn sync_auto_spread_pool_and_sample(
             .map(|c| (c.base_symbol.as_str(), c))
             .collect();
         let ranked_bases: Vec<String> = ranked.iter().map(|c| c.base_symbol.clone()).collect();
-        let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
-        let mut progress_map: HashMap<String, usize> = HashMap::with_capacity(ranked.len());
-        let mut quality_map: HashMap<String, f64> = HashMap::with_capacity(ranked.len());
-        for cand in ranked {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
-            );
-            let mins = premium::recent_minute_count(&deps.db, &pk, 24);
-            progress_map.insert(cand.base_symbol.clone(), mins);
-            if mins >= 30 {
-                if let Some(prof) = premium::rolling_profile_with_thresholds(
-                    &deps.db,
-                    &pk,
-                    24,
-                    30,
-                    fees_bps,
-                    inst.params.effective_auto_min_side_bps(),
-                    inst.params.effective_auto_min_round_trip_bps(),
-                ) {
-                    quality_map.insert(cand.base_symbol.clone(), prof.hist_daily_bps);
-                }
-            }
-        }
+        let pair_keys: Vec<String> = ranked
+            .iter()
+            .map(|cand| {
+                format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+                )
+            })
+            .collect();
+        premium::hydrate_rings_batch(&deps.db, &pair_keys, 24);
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();
-            update_auto_recording_pool_with_quality(
+            crate::strategy::pool::update_auto_recording_pool_simple(
                 pool,
                 &ranked_bases,
-                &progress_map,
-                &quality_map,
                 inst.params.effective_auto_pool_size(),
             );
             pool.clone()
@@ -158,28 +151,81 @@ fn sync_auto_spread_pool_and_sample(
         }
         fresh
     };
-    for cand in &top5 {
-        let la = LegRef {
-            account_id: inst.leg_a.account_id.clone(),
-            exchange_id: inst.leg_a.exchange_id.clone(),
-            symbol: cand.symbol_a.clone(),
-        };
-        let lb = LegRef {
-            account_id: inst.leg_b.account_id.clone(),
-            exchange_id: inst.leg_b.exchange_id.clone(),
-            symbol: cand.symbol_b.clone(),
-        };
-        let pk = premium::pair_key(&la, &lb);
-        if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
-            if guard::book_is_fresh(&deps.exec, &la, &ba, now)
-                && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
-            {
-                let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+    let mut finished_batch = Vec::new();
+    {
+        let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        for cand in &top5 {
+            let la = LegRef {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: cand.symbol_a.clone(),
+            };
+            let lb = LegRef {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: cand.symbol_b.clone(),
+            };
+            let pk = premium::pair_key(&la, &lb);
+            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
+                if guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                    && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+                {
+                    if let Some(done) = rec.sample_collect_finished(&pk, &ba, &bb, now) {
+                        finished_batch.push(done);
+                    }
+                }
             }
         }
     }
+    if !finished_batch.is_empty() {
+        let db = deps.db.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = premium::insert_minutes_batch(&db, &finished_batch);
+            });
+        } else {
+            let _ = premium::insert_minutes_batch(&db, &finished_batch);
+        }
+    }
     top5
+}
+
+/// Offload cold-start SQLite ring hydration off Tokio worker threads before
+/// entering synchronous `resolve_auto`. Hot path is 100% RAM-only.
+pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyInstance) {
+    if inst.mode != "auto" || inst.active_symbol.is_some() {
+        return;
+    }
+    if cached_auto_pool_hit(deps, inst, &None, crate::core::util::now_ms()).is_some() {
+        return;
+    }
+    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
+        &inst.leg_a.exchange_id,
+        &inst.leg_b.exchange_id,
+        "spread",
+        inst.params.effective_max_price_diff_bps(),
+    );
+    if ranked.is_empty() {
+        return;
+    }
+    let pair_keys: Vec<String> = ranked
+        .iter()
+        .map(|cand| {
+            format!(
+                "{}|{}|{}|{}",
+                inst.leg_a.exchange_id, cand.symbol_a, inst.leg_b.exchange_id, cand.symbol_b
+            )
+        })
+        .collect();
+    let missing = premium::unhydrated_pair_keys(&deps.db, &pair_keys, 24);
+    if missing.is_empty() {
+        return;
+    }
+    let db = deps.db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        premium::hydrate_rings_batch(&db, &missing, 24);
+    })
+    .await;
 }
 
 pub(crate) fn resolve_auto(
@@ -211,18 +257,17 @@ pub(crate) fn resolve_auto(
                     && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
                 {
                     let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
-                    let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = rec.sample(&deps.db, &pk, &ba, &bb, now);
+                    premium::sample_nonblocking(&deps.recorder, &deps.db, &pk, &ba, &bb, now);
                 }
             }
         }
         // Unified auto-calibrated manual mode (`upper_bps == 0 || lower_bps == 0`):
-        // calibrate midline & p90 - 0.3 bands from 24h history and gate flat entries
-        // by per-strategy `auto_min_side_bps` / `auto_min_round_trip_bps`.
+        // calibrate midline & p90 bands from 24h history and gate flat entries
+        // by per-strategy `auto_min_upper_bps` / `auto_min_lower_bps`.
         if inst.params.upper_bps <= 0.0 || inst.params.lower_bps <= 0.0 {
             let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
-            let min_side_bps = inst.params.effective_auto_min_side_bps();
-            let min_rt_bps = inst.params.effective_auto_min_round_trip_bps();
+            let min_upper_bps = inst.params.effective_auto_min_upper_bps();
+            let min_lower_bps = inst.params.effective_auto_min_lower_bps();
             let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
             let prof_opt = premium::rolling_profile_with_thresholds(
                 &deps.db,
@@ -230,8 +275,8 @@ pub(crate) fn resolve_auto(
                 24,
                 30,
                 fees_bps,
-                min_side_bps,
-                min_rt_bps,
+                min_upper_bps,
+                min_lower_bps,
             );
             let holding = match (
                 live_of(&deps.exec, &inst.leg_a.account_id),
@@ -253,24 +298,26 @@ pub(crate) fn resolve_auto(
                 let mut out = inst.clone();
                 if let Some(prof) = prof_opt {
                     out.params.midline_bps = prof.midline_bps;
-                    out.params.upper_bps = prof.upper_bps;
-                    out.params.lower_bps = prof.lower_bps;
-                    out.params.min_open_net_bps = 0.0;
+                    out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
+                    out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
+                    out.params.close_only = prof.drifting || !prof.qualified;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
-                    out.params.upper_bps = out.params.upper_bps.max(min_side_bps);
-                    out.params.lower_bps = out.params.lower_bps.max(min_side_bps);
-                    out.params.min_open_net_bps = 0.0;
+                    out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
+                    out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
+                    out.params.close_only = true;
                 } else {
-                    out.params.upper_bps = out.params.upper_bps.max(min_side_bps);
-                    out.params.lower_bps = out.params.lower_bps.max(min_side_bps);
+                    out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
+                    out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
+                    out.params.close_only = true;
                 }
                 set_status_phase(deps, &inst.id, "holding");
-                set_status_note(
-                    deps,
-                    &inst.id,
-                    Some(format!("持仓监控：中 {:.1} bps", out.params.midline_bps)),
-                );
+                let hold_note = if prof_opt.is_some_and(|p| p.drifting) {
+                    format!("持仓止加（漂移）：中 {:.1} bps", out.params.midline_bps)
+                } else {
+                    format!("持仓监控：中 {:.1} bps", out.params.midline_bps)
+                };
+                set_status_note(deps, &inst.id, Some(hold_note));
                 return Some(ResolvedSpreadAuto {
                     inst: out,
                     precomputed: None,
@@ -285,22 +332,41 @@ pub(crate) fn resolve_auto(
             };
             if !prof.qualified {
                 set_status_phase(deps, &inst.id, "monitoring");
-                set_status_note(deps, &inst.id, Some("未达门槛".to_string()));
-                skip(
-                    deps,
-                    inst,
-                    &format!(
-                        "未达门槛（测得 上 {:.1}/下 {:.1}，要求单轨 ≥ {:.1} / 来回 ≥ {:.1} bps）",
-                        prof.raw_upper_bps, prof.raw_lower_bps, min_side_bps, min_rt_bps
-                    ),
-                );
+                if prof.drifting {
+                    set_status_note(
+                        deps,
+                        &inst.id,
+                        Some(format!("中枢漂移 {:.1}bps", prof.drift_bps)),
+                    );
+                    let mid2h_str = prof
+                        .midline_2h_bps
+                        .map(|m| format!("{m:.1}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    skip(
+                        deps,
+                        inst,
+                        &format!(
+                            "中枢漂移，暂不开新仓（2h 中线 {mid2h_str} / 24h 中线 {:.1} / 偏离 {:.1} bps）",
+                            prof.midline_bps, prof.drift_bps
+                        ),
+                    );
+                } else {
+                    set_status_note(deps, &inst.id, Some("未达门槛".to_string()));
+                    skip(
+                        deps,
+                        inst,
+                        &format!(
+                            "未达门槛（测得 上 {:.1}/下 {:.1}，要求上轨 ≥ {:.1} / 下轨 ≥ {:.1} bps）",
+                            prof.upper_bps, prof.lower_bps, min_upper_bps, min_lower_bps
+                        ),
+                    );
+                }
                 return None;
             }
             let mut out = inst.clone();
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
-            out.params.min_open_net_bps = 0.0;
             set_status_phase(deps, &inst.id, "monitoring");
             set_status_note(
                 deps,
@@ -365,22 +431,31 @@ pub(crate) fn resolve_auto(
                 now,
             );
             let pk = premium::pair_key(&locked.leg_a, &locked.leg_b);
-            if let Some(prof) = premium::rolling_profile_with_thresholds(
+            let min_upper_bps = locked.params.effective_auto_min_upper_bps();
+            let min_lower_bps = locked.params.effective_auto_min_lower_bps();
+            let prof_opt = premium::rolling_profile_with_thresholds(
                 &deps.db,
                 &pk,
                 24,
                 30,
                 fees_bps,
-                locked.params.effective_auto_min_side_bps(),
-                locked.params.effective_auto_min_round_trip_bps(),
-            ) {
+                min_upper_bps,
+                min_lower_bps,
+            );
+            if let Some(prof) = prof_opt {
                 locked.params.midline_bps = prof.midline_bps;
-                locked.params.upper_bps = prof.upper_bps;
-                locked.params.lower_bps = prof.lower_bps;
-                locked.params.min_open_net_bps = 0.0;
+                locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
+                locked.params.close_only = prof.drifting || !prof.qualified;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
-                locked.params.min_open_net_bps = 0.0;
+                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
+                locked.params.close_only = true;
+            } else {
+                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
+                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
+                locked.params.close_only = true;
             }
             set_status_note(
                 deps,
@@ -411,7 +486,7 @@ pub(crate) fn resolve_auto(
                     deps,
                     "info",
                     format!(
-                        "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待回归中线 {:.1} bps）",
+                        "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待回归 50% 对侧轨（中线 {:.1} bps））",
                         locked.display_tag(),
                         sym_label,
                         locked.params.midline_bps,
@@ -423,21 +498,10 @@ pub(crate) fn resolve_auto(
                 precomputed: None,
             });
         }
-        // Confirmed flat on both healthy legs: release lock.
+        // Confirmed flat on both healthy legs: release lock and clear any stale dust flags.
+        crate::strategy::runtime::clear_dust_state(deps, &inst.id);
         let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
         invalidate_strategy_cache(&deps.db);
-    }
-
-    let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
-        &inst.leg_a.exchange_id,
-        &inst.leg_b.exchange_id,
-        &inst.kind,
-        inst.params.effective_max_price_diff_bps(),
-    );
-    if ranked.is_empty() {
-        set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
-        skip(deps, inst, "自动模式：双边交易所暂无共同标的");
-        return None;
     }
 
     let apply_candidate = |base: &StrategyInstance,
@@ -447,11 +511,15 @@ pub(crate) fn resolve_auto(
         out.active_symbol = Some(cand.base_symbol.clone());
         out.leg_a.symbol = cand.symbol_a.clone();
         out.leg_b.symbol = cand.symbol_b.clone();
+        let min_upper = base.params.effective_auto_min_upper_bps();
+        let min_lower = base.params.effective_auto_min_lower_bps();
         if let Some(prof) = profile {
             out.params.midline_bps = prof.midline_bps;
-            out.params.upper_bps = prof.upper_bps;
-            out.params.lower_bps = prof.lower_bps;
-            out.params.min_open_net_bps = 0.0;
+            out.params.upper_bps = prof.upper_bps.max(min_upper);
+            out.params.lower_bps = prof.lower_bps.max(min_lower);
+        } else {
+            out.params.upper_bps = out.params.upper_bps.max(min_upper);
+            out.params.lower_bps = out.params.lower_bps.max(min_lower);
         }
         let auto_lev = cand.max_leverage.unwrap_or(1).max(1) as f64;
         out.params.leverage_a = auto_lev;
@@ -460,51 +528,85 @@ pub(crate) fn resolve_auto(
     };
 
     // Guard against async `Unresolved` fills escaping the auto lock.
+    // Only rank the full catalog when either account actually holds a non-zero
+    // position so flat hot-path ticks stay O(1) via the 15s `auto_pool_cache`.
     let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
+    let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
-        if let Some(existing) = ranked.iter().find(|cand| {
-            !is_flat(net_qty(live_a, &cand.symbol_a), 0.0)
-                || !is_flat(net_qty(live_b, &cand.symbol_b), 0.0)
-        }) {
-            let pk = format!(
-                "{}|{}|{}|{}",
-                inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+        let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
+            || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
+        if has_any_pos {
+            let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+                &inst.kind,
+                inst.params.effective_max_price_diff_bps(),
             );
-            let prof = premium::rolling_profile_with_thresholds(
-                &deps.db,
-                &pk,
-                24,
-                30,
-                fees_bps,
-                inst.params.effective_auto_min_side_bps(),
-                inst.params.effective_auto_min_round_trip_bps(),
-            );
-            let locked = apply_candidate(inst, existing, prof);
-            let _ = update_active_symbol(
-                &deps.db,
-                &inst.id,
-                locked.active_symbol.clone(),
-                Some(locked.leg_a.symbol.clone()),
-                Some(locked.leg_b.symbol.clone()),
-            );
-            invalidate_strategy_cache(&deps.db);
-            set_status_note(
-                deps,
-                &inst.id,
-                Some(format!("持仓锁定：{}", existing.base_symbol)),
-            );
-            set_status_phase(deps, &inst.id, "holding");
-            return Some(ResolvedSpreadAuto {
-                inst: locked,
-                precomputed: None,
-            });
+            if let Some(existing) = ranked.iter().find(|cand| {
+                let step_a = deps
+                    .exec
+                    .catalog
+                    .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
+                    .and_then(|i| i.step_size)
+                    .unwrap_or(0.0);
+                let step_b = deps
+                    .exec
+                    .catalog
+                    .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
+                    .and_then(|i| i.step_size)
+                    .unwrap_or(0.0);
+                !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
+                    || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
+            }) {
+                let pk = format!(
+                    "{}|{}|{}|{}",
+                    inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
+                );
+                let prof = premium::rolling_profile_with_thresholds(
+                    &deps.db,
+                    &pk,
+                    24,
+                    30,
+                    fees_bps,
+                    inst.params.effective_auto_min_upper_bps(),
+                    inst.params.effective_auto_min_lower_bps(),
+                );
+                let locked = apply_candidate(inst, existing, prof);
+                let _ = update_active_symbol(
+                    &deps.db,
+                    &inst.id,
+                    locked.active_symbol.clone(),
+                    Some(locked.leg_a.symbol.clone()),
+                    Some(locked.leg_b.symbol.clone()),
+                );
+                invalidate_strategy_cache(&deps.db);
+                set_status_note(
+                    deps,
+                    &inst.id,
+                    Some(format!("持仓锁定：{}", existing.base_symbol)),
+                );
+                set_status_phase(deps, &inst.id, "holding");
+                return Some(ResolvedSpreadAuto {
+                    inst: locked,
+                    precomputed: None,
+                });
+            }
+            ranked_for_pool = Some(ranked);
         }
     }
 
     let claimed = runtime::claimed_account_symbols(deps, &inst.id);
-    let pool = sync_auto_spread_pool_and_sample(deps, inst, Some(&ranked), None, now);
+    let pool = sync_auto_spread_pool_and_sample(
+        deps,
+        inst,
+        ranked_for_pool.as_deref(),
+        None,
+        now,
+    );
     if pool.is_empty() {
+        set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
+        skip(deps, inst, "自动模式：双边交易所暂无共同标的");
         return None;
     }
 
@@ -519,7 +621,7 @@ pub(crate) fn resolve_auto(
                 skip(
                     deps,
                     inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
                 return None;
             }
@@ -528,7 +630,7 @@ pub(crate) fn resolve_auto(
                 skip(
                     deps,
                     inst,
-                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
                 return None;
             }
@@ -539,7 +641,7 @@ pub(crate) fn resolve_auto(
                     inst,
                     &format!(
                         "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
-                        leg.exchange_id
+                        crate::core::util::exchange_label(&leg.exchange_id)
                     ),
                 );
                 return None;
@@ -548,50 +650,20 @@ pub(crate) fn resolve_auto(
     }
 
     let max_diff = inst.params.effective_max_price_diff_bps();
-    struct BestExecCandidate {
-        hist_daily_bps: f64,
-        exec_net_bps: f64,
-        rt_room_bps: f64,
-        base_symbol: String,
-        skey: String,
-        state: signal::SpreadState,
-        inst: StrategyInstance,
-        detail: signal::EvaluateDetail,
-        prof: premium::RollingProfile,
-    }
-    struct BestIdleCandidate {
-        hist_daily_bps: f64,
-        live_net_bps: f64,
-        rt_room_bps: f64,
-        base_symbol: String,
-        inst: StrategyInstance,
-    }
-    let rank_better =
-        |h1: f64, l1: f64, r1: f64, s1: &str, h2: f64, l2: f64, r2: f64, s2: &str| -> bool {
-            if h1 > h2 + 1e-6 {
-                true
-            } else if (h1 - h2).abs() <= 1e-6 {
-                if l1 > l2 + 1e-6 {
-                    true
-                } else if (l1 - l2).abs() <= 1e-6 {
-                    if r1 > r2 + 1e-6 {
-                        true
-                    } else if (r1 - r2).abs() <= 1e-6 {
-                        s1 < s2
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-    let mut best_exec: Option<BestExecCandidate> = None;
-    let mut best_idle: Option<BestIdleCandidate> = None;
-    let mut ready_count: usize = 0;
+    let min_upper = inst.params.effective_auto_min_upper_bps();
+    let min_lower = inst.params.effective_auto_min_lower_bps();
 
+    // Step 1: Collect all ready (>= 30m) candidates across the pool first, then
+    // rank the whole pool by 50% space percentile + 50% bidirectional freq percentile.
+    struct ReadyCand<'a> {
+        cand: &'a crate::market::catalog::CommonSymbolRank,
+        la: LegRef,
+        lb: LegRef,
+        pk: String,
+        prof: premium::RollingProfile,
+        total_score: f64,
+    }
+    let mut ready_list: Vec<ReadyCand<'_>> = Vec::with_capacity(pool.len());
     for cand in &pool {
         if claimed.contains(&(inst.leg_a.account_id.clone(), cand.symbol_a.clone()))
             || claimed.contains(&(inst.leg_b.account_id.clone(), cand.symbol_b.clone()))
@@ -624,22 +696,61 @@ pub(crate) fn resolve_auto(
             24,
             30,
             fees_bps,
-            inst.params.effective_auto_min_side_bps(),
-            inst.params.effective_auto_min_round_trip_bps(),
+            min_upper,
+            min_lower,
         ) else {
             continue;
         };
-        ready_count += 1;
-        if !prof.qualified {
+        ready_list.push(ReadyCand {
+            cand,
+            la,
+            lb,
+            pk,
+            prof,
+            total_score: 0.0,
+        });
+    }
+    let ready_count = ready_list.len();
+    let rank_inputs: Vec<(f64, f64, &str)> = ready_list
+        .iter()
+        .map(|r| {
+            (
+                r.prof.upper_bps + r.prof.lower_bps,
+                r.prof.min_freq_per_day,
+                r.cand.base_symbol.as_str(),
+            )
+        })
+        .collect();
+    let ranked_scores = premium::rank_pool_scores(&rank_inputs);
+    for &(idx, _, _, tot) in &ranked_scores {
+        ready_list[idx].total_score = tot;
+    }
+    let mut ranked_ready = Vec::with_capacity(ready_list.len());
+    let mut slots: Vec<Option<ReadyCand>> = ready_list.into_iter().map(Some).collect();
+    for (idx, _, _, _) in ranked_scores {
+        if let Some(item) = slots[idx].take() {
+            ranked_ready.push(item);
+        }
+    }
+    let ready_list = ranked_ready;
+
+    // Step 2: Walk the ranked pool top-to-bottom matching `upper >= min_upper && lower >= min_lower`.
+    let mut best_idle: Option<StrategyInstance> = None;
+
+    for item in ready_list {
+        if !item.prof.qualified {
             continue;
         }
-        let candidate_inst = apply_candidate(inst, cand, Some(prof));
+        let candidate_inst = apply_candidate(inst, item.cand, Some(item.prof));
 
-        let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) else {
+        let (Some(ba), Some(bb)) = (
+            find_book(&deps.exec, &item.la),
+            find_book(&deps.exec, &item.lb),
+        ) else {
             continue;
         };
-        if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
-            || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+        if !guard::book_is_fresh(&deps.exec, &item.la, &ba, now)
+            || !guard::book_is_fresh(&deps.exec, &item.lb, &bb, now)
         {
             continue;
         }
@@ -647,23 +758,25 @@ pub(crate) fn resolve_auto(
             .spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last_send_book_ts(&inst.id, &pk)
+            .last_send_book_ts(&inst.id, &item.pk)
         {
             if ba.ts <= last_ts || bb.ts <= last_ts {
                 continue;
             }
         }
-        let (Some(spec_a), Some(spec_b)) = (spec_for(&deps.exec, &la), spec_for(&deps.exec, &lb))
-        else {
+        let (Some(spec_a), Some(spec_b)) = (
+            spec_for(&deps.exec, &item.la),
+            spec_for(&deps.exec, &item.lb),
+        ) else {
             continue;
         };
         let sa = BookSnapshot::from_order_book_with_ts(
             &ba,
-            guard::effective_book_ts(&deps.exec, &la, &ba),
+            guard::effective_book_ts(&deps.exec, &item.la, &ba),
         );
         let sb = BookSnapshot::from_order_book_with_ts(
             &bb,
-            guard::effective_book_ts(&deps.exec, &lb, &bb),
+            guard::effective_book_ts(&deps.exec, &item.lb, &bb),
         );
         if let (Some(ma), Some(mb)) = (sa.mid(), sb.mid()) {
             if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb)
@@ -673,44 +786,11 @@ pub(crate) fn resolve_auto(
                 }
             }
         }
-        let target_notional = candidate_inst.params.spread_single_order_usd();
-        if !signal::has_live_depth_for_notional(&sa, &sb, target_notional) {
-            continue;
-        }
-        let live_net_bps = signal::live_depth_exec_net_bps(
-            &sa,
-            &sb,
-            candidate_inst.params.effective_fee_a(),
-            candidate_inst.params.effective_fee_b(),
-            prof.midline_bps,
-            target_notional,
-        );
-        let rt_room_bps = prof.raw_upper_bps + prof.raw_lower_bps;
-
-        let idle_better = match &best_idle {
-            None => true,
-            Some(b) => rank_better(
-                prof.hist_daily_bps,
-                live_net_bps,
-                rt_room_bps,
-                &cand.base_symbol,
-                b.hist_daily_bps,
-                b.live_net_bps,
-                b.rt_room_bps,
-                &b.base_symbol,
-            ),
-        };
-        if idle_better {
-            best_idle = Some(BestIdleCandidate {
-                hist_daily_bps: prof.hist_daily_bps,
-                live_net_bps,
-                rt_room_bps,
-                base_symbol: cand.base_symbol.clone(),
-                inst: candidate_inst.clone(),
-            });
+        if best_idle.is_none() {
+            best_idle = Some(candidate_inst.clone());
         }
 
-        let skey = spread_state_key(&inst.id, &pk);
+        let skey = spread_state_key(&inst.id, &item.pk);
         let mut st_probe = {
             let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.get(&skey).cloned().unwrap_or_default()
@@ -745,69 +825,32 @@ pub(crate) fn resolve_auto(
                 }
             }
         }
-        let is_better = match &best_exec {
-            None => true,
-            Some(b) => rank_better(
-                prof.hist_daily_bps,
-                detail.exec_net_bps,
-                rt_room_bps,
-                &cand.base_symbol,
-                b.hist_daily_bps,
-                b.exec_net_bps,
-                b.rt_room_bps,
-                &b.base_symbol,
-            ),
-        };
-        if is_better {
-            best_exec = Some(BestExecCandidate {
-                hist_daily_bps: prof.hist_daily_bps,
-                exec_net_bps: detail.exec_net_bps,
-                rt_room_bps,
-                base_symbol: cand.base_symbol.clone(),
-                skey,
-                state: st_probe,
-                inst: candidate_inst,
-                detail,
-                prof,
-            });
-        }
-    }
-
-    if let Some(BestExecCandidate {
-        skey: win_skey,
-        state: win_state_cleared,
-        inst: sel,
-        detail,
-        prof,
-        ..
-    }) = best_exec
-    {
         {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
-            states.insert(win_skey, win_state_cleared);
+            states.insert(skey, st_probe);
         }
-        log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
+        log_auto_pool_ready(deps, inst, &candidate_inst, pool.len(), now);
         set_status_note(
             deps,
             &inst.id,
-            sel.active_symbol.as_ref().map(|sym| {
+            candidate_inst.active_symbol.as_ref().map(|sym| {
                 format!(
-                    "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 日化 {:.0}bps）",
+                    "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 综合 {:.1}分）",
                     detail.exec_net_bps,
-                    prof.midline_bps,
-                    prof.upper_bps,
-                    prof.lower_bps,
-                    prof.hist_daily_bps
+                    item.prof.midline_bps,
+                    item.prof.upper_bps,
+                    item.prof.lower_bps,
+                    item.total_score
                 )
             }),
         );
         return Some(ResolvedSpreadAuto {
-            inst: sel,
+            inst: candidate_inst,
             precomputed: Some(detail.intents),
         });
     }
 
-    if let Some(BestIdleCandidate { inst: sel, .. }) = best_idle {
+    if let Some(sel) = best_idle {
         log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
         return Some(ResolvedSpreadAuto {
             inst: sel,

@@ -4,17 +4,15 @@ import PageState from "../PageState";
 import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
 
-const KIND_LABEL: Record<string, string> = {
+export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 
-const REASON_LABEL: Record<string, string> = {
+export const REASON_LABEL: Record<string, string> = {
   signal_close: "信号平仓",
-  instant_close: "即时平仓",
   reversion: "均值回归",
   mean_reversion: "均值回归",
-  instant_hedge: "即时对冲",
+  mean_revert: "均值回归",
   orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
@@ -71,14 +69,14 @@ export default function StrategyRecordsSection({
             </span>
           </span>,
           <span key="dur" className="num whitespace-nowrap">{fmtDuration(r.openedAt, r.closedAt)}</span>,
-          <span key="not" className="num whitespace-nowrap">{fmtUsd(r.notionalUsd)}</span>,
+          <span key="not" className="num font-medium whitespace-nowrap">{fmtUsd(r.notionalUsd)}</span>,
           <span key="fee" className="num whitespace-nowrap">{fmtUsd(r.feeUsd)}</span>,
-          <span key="pnl" className={`num whitespace-nowrap ${pnlCls}`}>
+          <span key="pnl" className={`num font-medium whitespace-nowrap ${pnlCls}`}>
             <span className="block">{fmtUsd(r.netPnlUsd, true)}</span>
             <span className="block text-xs">{fmtPct(r.returnPct, 2, true)}</span>
           </span>,
           <span key="res" className="whitespace-nowrap">
-            <Badge tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}>
+            <Badge variant="tag" tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}>
               {REASON_LABEL[r.closeReason] ?? r.closeReason}
             </Badge>
           </span>,

@@ -8,6 +8,6 @@
 pub enum StreamKind {
     Hyperliquid,
     Lighter,
-    Asterdex,
     Arcus,
+    OndoPerps,
 }

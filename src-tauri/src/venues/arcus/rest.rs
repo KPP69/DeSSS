@@ -9,11 +9,8 @@ use serde_json::Value;
 
 use super::order::map_order_error;
 use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
-use crate::bus::AppEvent;
 use crate::core::error::{VenueError, VenueResult};
-use crate::core::types::{
-    AccountLive, LivePosition, Order, OrderInfo, OrderRequest, TradeInfo,
-};
+use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
@@ -74,15 +71,6 @@ fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String
 }
 
 impl ArcusAdapter {
-    /// Latency is always one measured round-trip: the last REST request
-    /// time. Frame staleness and wall-clock subtraction are never used —
-    /// a stale frame timestamp is what made latency run away to 1.5M ms.
-    fn latency_ms(&self) -> Option<u64> {
-        self.last_rest_rtt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|r| r.as_millis() as u64)
-    }
     pub(crate) fn account_tag(&self) -> String {
         self.bus.account_tag_with_exchange(&self.account_id, &self.id)
     }
@@ -90,57 +78,28 @@ impl ArcusAdapter {
     pub(crate) fn log(&self, level: &str, message: String) {
         self.bus.log(level, "账户", message);
     }
-    pub(crate) fn publish_live(&self, source: &str) {
-        let snap = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let ws_healthy = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_healthy();
-        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
-        let error = self
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
-        let degraded = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .degraded;
-        let _ = source;
-        let effective_source = if ws_healthy { "ws" } else { "rest" };
-        let live = AccountLive {
-            account_id: self.account_id.clone(),
-            adapter_id: self.id.clone(),
-            wallet_key: None,
-            status,
-            latency_ms: self.latency_ms(),
-            equity_usd: snap.equity_usd,
-            available_usd: Some(snap.available_usd),
-            pnl_usd: Some(snap.pnl_usd),
-            currency: "USDG".to_string(),
-            positions: snap.positions,
-            source: effective_source.to_string(),
-            degraded,
-            error,
-            ts: now_ms(),
-        };
-        if let Ok(mut map) = self.live.write() {
-            map.insert(self.account_id.clone(), live.clone());
-        }
-        self.bus.publish(AppEvent::AccountLive(live));
+
+    pub(crate) fn publish_live(&self, _source: &str) {
+        let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::venues::common::publish_ws_or_rest_live(
+            &self.live,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            &self.id,
+            snap.equity_usd,
+            Some(snap.available_usd),
+            Some(snap.pnl_usd),
+            "USDG".to_string(),
+            snap.positions,
+        );
     }
+
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        self.rest_ok.store(ok, Ordering::SeqCst);
-        if let Some(r) = rtt {
-            *self.last_rest_rtt.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }
+        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
         self.publish_live("rest");
     }
     /// One REST read of the account (no auth — address only).
@@ -149,7 +108,7 @@ impl ArcusAdapter {
             "{ARCUS_REST_URL}/v1/account?address={}&accountIndex=0",
             self.address
         );
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| format!("Arcus 账户请求失败：{e}"))?;
         if let Some(d) = resp
@@ -252,9 +211,9 @@ impl ArcusAdapter {
         let signature = self.signer.sign_hex(canonical_msg.as_bytes());
         let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
         let req = if method == reqwest::Method::POST {
-            self.http.post(&url)
+            self.http().post(&url)
         } else {
-            self.http.delete(&url)
+            self.http().delete(&url)
         }
         .header("X-API-Key", self.signer.public_key_hex())
         .header("X-Timestamp", ts_ns.to_string())
@@ -272,7 +231,9 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
+        })?;
         if status.as_u16() == 429 || status.is_server_error() {
             self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {
@@ -417,7 +378,7 @@ impl ArcusAdapter {
             self.address.to_lowercase()
         );
         let req = self
-            .http
+            .http()
             .post(&url)
             .header("X-API-Key", self.signer.public_key_hex())
             .header("X-Timestamp", ts_ns.to_string())
@@ -440,7 +401,12 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            VenueError::UnknownOutcome(format!(
+                "Arcus {path} 读取响应体失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
         if status.as_u16() == 429 || status.is_server_error() {
             self.cool_down.note(Some(status.as_u16() as i64), 120);
             let msg = if status.as_u16() == 429 {
@@ -474,7 +440,7 @@ impl ArcusAdapter {
     /// only, no signature. Errors map to `VenueError`.
     pub(crate) async fn unsigned_get(&self, path: &str) -> VenueResult<Value> {
         let url = format!("{ARCUS_REST_URL}{path}");
-        let resp = crate::net::send_read(|| self.http.get(&url))
+        let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
@@ -504,9 +470,8 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
-        let http = self.http.clone();
+        let http = self.http();
         let bus = self.bus.clone();
-        let adapter_name = self.name().to_string();
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
@@ -522,7 +487,7 @@ impl ExchangeAdapter for ArcusAdapter {
                     if skew_ms > 30_000 {
                         bus.log(
                             "warn",
-                            &adapter_name,
+                            "账户",
                             format!(
                                 "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
                             ),

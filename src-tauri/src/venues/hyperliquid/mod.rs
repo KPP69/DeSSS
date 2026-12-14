@@ -42,7 +42,7 @@ use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
-    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+    CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
 use account_ws::{WsLegs, WsState};
@@ -53,10 +53,6 @@ pub const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
 /// Asset-index cache TTL: the meta universe changes only when the
 /// exchange lists/delists a market.
 const ASSET_META_TTL: Duration = Duration::from_secs(300);
-
-/// One-shot write timeout: an order send that hangs longer than this
-/// is an unknown outcome, not a failure — the caller reconciles.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -75,7 +71,6 @@ pub struct HyperliquidAdapter {
     dex: Option<String>,
     address: String,
     account_id: String,
-    http: reqwest::Client,
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
@@ -173,7 +168,6 @@ impl HyperliquidAdapter {
             dex: dex.map(|d| d.to_string()),
             address: address.to_lowercase(),
             account_id,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
@@ -197,6 +191,10 @@ impl HyperliquidAdapter {
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
     }
 
     /// The dex this adapter trades on: `""` for mainnet perp,
@@ -232,11 +230,23 @@ impl Venue for HyperliquidVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
+            trigger_limit_orders: true,
             account_ws: true,
             set_leverage: true,
             ws_trading: true,
             isolated_margin_only: self.dex.is_some(),
         }
+    }
+
+    fn order_rate_limit_per_min(&self) -> usize {
+        120
+    }
+
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        Some((
+            crate::core::stream_kind::StreamKind::Hyperliquid,
+            "wss://api.hyperliquid.xyz/ws",
+        ))
     }
 
     fn symbol_prefix(&self) -> Option<&'static str> {
@@ -307,7 +317,7 @@ impl Venue for HyperliquidVenue {
         // time: accounts saved before it was required (or saved
         // without one) stay read-only; place_order fails with a
         // clear message instead of a signing error. A present but
-        // malformed key fails fast here, like AsterDEX.
+        // malformed key fails fast here.
         let agent_secret = match creds.get("agent_private_key").and_then(|v| v.as_str()) {
             Some(k) if !k.trim().is_empty() => Some(
                 crate::core::signing::decode_agent_secret(k)
@@ -341,10 +351,6 @@ impl Venue for HyperliquidVenue {
         // response as the bulk fetch: map its rows to quote updates.
         let rows = catalog::fetch_hyperliquid(http, self.dex).await?;
         Ok(rows.iter().map(|r| r.to_quote_update()).collect())
-    }
-
-    fn stream(&self, symbol: &str, _market_id: Option<u64>) -> Result<StreamPlan, String> {
-        Ok(stream::stream_plan(symbol))
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {

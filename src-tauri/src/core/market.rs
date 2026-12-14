@@ -10,13 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::core::symbol::normalize_base_symbol;
 
 /// One standardized market row, shared by all six exchanges. `None` means
-/// the exchange has no public source for that field (e.g. AsterDEX max
-/// leverage — there is no public endpoint for it), or the value could not
-/// be confirmed (e.g. an AsterDEX funding interval missing from
-/// `fundingInfo` leaves the interval, the 1h rate and the APR all `None`);
-/// the frontend renders it as "—". Bid/ask come only from a real order
-/// book (per-hit fill); a bulk proxy is never written here. `market_id`
-/// is internal only (Lighter BBO fill) and never serialized.
+/// the exchange has no public source for that field, or the value could not
+/// be confirmed; the frontend renders it as "—". Bid/ask come only from a
+/// real order book (per-hit fill); a bulk proxy is never written here.
+/// `market_id` is internal only (Lighter BBO fill) and never serialized.
 ///
 /// Quote fields (PR-B1) — mark, index, funding, 24h volume, open
 /// interest, 24h change — are the live half ([`Quote`]): they move on
@@ -42,10 +39,9 @@ pub struct MarketInfo {
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
-    /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus,
-    /// per-symbol 1/2/4/8 on AsterDEX (from fundingInfo). `None` means the
-    /// period could not be confirmed (AsterDEX symbol missing from
-    /// fundingInfo) — then `funding_1h` and `funding_apr` are `None` too.
+    /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus/Ondo Perps.
+    /// `None` means the period could not be confirmed — then `funding_1h` and
+    /// `funding_apr` are `None` too.
     /// Note the two Lighter numbers differ by design: the published `rate`
     /// is an 8h-equivalent quote, so funding_1h = raw / 8, while the venue
     /// settles hourly (interval 1h). Never derive funding_1h from this
@@ -62,8 +58,7 @@ pub struct MarketInfo {
     /// Open interest in USD (None when unavailable).
     pub open_interest_usd: Option<f64>,
     /// 24h change as a fraction (0.0123 = +1.23%): Hyperliquid from
-    /// `prevDayPx`, AsterDEX from `ticker/24hr priceChangePercent`;
-    /// None where the venue publishes no bulk source (Arcus, Lighter).
+    /// `prevDayPx`; None where the venue publishes no bulk source (Arcus, Lighter).
     pub change_24h: Option<f64>,
     /// When the quote fields above were last written (unix ms, local
     /// clock): set by a bulk refresh or a quote refresh, never
@@ -102,8 +97,8 @@ pub struct Instrument {
 /// A market's live fields: everything a refresh or a WS frame can
 /// move. Memory-only by design — quotes are never persisted. `bbo`
 /// is `(bid_px, ask_px)`; `change_24h` is a fraction (0.0123 =
-/// +1.23%), wired per venue where a bulk source exists (Hyperliquid
-/// `prevDayPx`, AsterDEX `ticker/24hr priceChangePercent`).
+/// +1.23%), wired per venue where a bulk source exists (e.g. Hyperliquid
+/// `prevDayPx`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Quote {
     pub mark_px: Option<f64>,
@@ -288,7 +283,7 @@ mod tests {
 
     #[test]
     fn funding_conversions() {
-        // AsterDEX 8h raw 0.0008 -> 1h 0.0001, APR 87.6%.
+        // 8h raw 0.0008 -> 1h 0.0001, APR 87.6%.
         let one_h = funding_1h_from(0.0008, 8.0);
         assert!((one_h - 0.0001).abs() < 1e-12);
         assert!((funding_apr_pct(one_h) - 87.6).abs() < 1e-9);
@@ -296,15 +291,15 @@ mod tests {
         assert!((funding_apr_pct(0.0000125) - 10.95).abs() < 1e-9);
         // Lighter 8h-equivalent 7.2e-05 -> 1h 9e-06.
         assert!((funding_1h_from(7.2e-05, 8.0) - 9e-06).abs() < 1e-12);
-        // AsterDEX 4h raw 0.0004 -> 1h 0.0001 (same APR as the 8h case).
+        // 4h raw 0.0004 -> 1h 0.0001 (same APR as the 8h case).
         assert!((funding_1h_from(0.0004, 4.0) - 0.0001).abs() < 1e-12);
-        // AsterDEX 1h raw is already hourly.
+        // 1h raw is already hourly.
         assert!((funding_1h_from(0.00008, 1.0) - 0.00008).abs() < 1e-12);
     }
 
     /// Each venue's raw funding rate -> 1h rate, with the venue's real
-    /// quote period (HL/Entropy/Arcus 1h, Lighter 8h-equivalent,
-    /// AsterDEX per-symbol 1/2/4/8h). A venue converted with the wrong
+    /// quote period (HL/Entropy/Arcus/Ondo 1h, Lighter 8h-equivalent, plus
+    /// generic 2h/4h/8h normalization math). A venue converted with the wrong
     /// period is off by 2x-8x, so this pins the mapping, not just the math.
     #[test]
     fn funding_1h_per_venue() {
@@ -314,11 +309,11 @@ mod tests {
         assert!((funding_1h_from(0.000096, 8.0) - 0.000012).abs() < 1e-12);
         // Arcus BTC: hourly raw 0.0000125 stays as-is (APR 10.95%).
         assert!((funding_apr_pct(funding_1h_from(0.0000125, 1.0)) - 10.95).abs() < 1e-9);
-        // AsterDEX BTC (8h market): raw 0.00009616 -> 1h 0.00001202.
+        // 8h market: raw 0.00009616 -> 1h 0.00001202.
         assert!((funding_1h_from(0.00009616, 8.0) - 0.00001202).abs() < 1e-12);
-        // AsterDEX ETH (1h market): raw 0.00008 stays as-is.
+        // 1h market: raw 0.00008 stays as-is.
         assert!((funding_1h_from(0.00008, 1.0) - 0.00008).abs() < 1e-12);
-        // AsterDEX 2h market: raw 0.0002 -> 1h 0.0001.
+        // 2h market: raw 0.0002 -> 1h 0.0001.
         assert!((funding_1h_from(0.0002, 2.0) - 0.0001).abs() < 1e-12);
     }
 

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { displaySymbol, splitSymbol } from "../symbol";
-import { fmtBps, fmtPct, fmtPrice, fmtQty, fmtTimeSmart, fmtUsd } from "../format";
 
 const BASE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const baseArb = fc
@@ -31,10 +30,10 @@ const VENUE_DEFAULTS: Record<string, string> = {
   lighter: "USDC",
   lighter_robinhood: "USDG",
   arcus: "USDG",
-  asterdex: "USDT",
+  ondoperps: "USD",
 };
 
-describe("v5 UI symbol & formatting property invariants", () => {
+describe("symbol.ts property invariants", () => {
   it("splitSymbol strips io: prefix and known quote suffixes cleanly", () => {
     fc.assert(
       fc.property(
@@ -97,48 +96,8 @@ describe("v5 UI symbol & formatting property invariants", () => {
     }
   });
 
-  it("formatters never emit NaN, Infinity, or undefined on edge inputs", () => {
-    const edgeNum = fc.oneof(
-      fc.double({ min: -1e9, max: 1e9, noDefaultInfinity: false }),
-      fc.constant(Number.NaN),
-      fc.constant(Number.POSITIVE_INFINITY),
-      fc.constant(Number.NEGATIVE_INFINITY),
-      fc.constant(null as unknown as number),
-      fc.constant(undefined as unknown as number),
-    );
-
-    fc.assert(
-      fc.property(edgeNum, (n) => {
-        const outputs = [
-          fmtPrice(n),
-          fmtQty(n),
-          fmtUsd(n, false),
-          fmtUsd(n, true),
-          fmtPct(n),
-          fmtBps(n),
-          fmtTimeSmart(n),
-        ];
-        for (const out of outputs) {
-          expect(typeof out).toBe("string");
-          expect(out).not.toContain("NaN");
-          expect(out).not.toContain("Infinity");
-          expect(out).not.toContain("undefined");
-        }
-      }),
-      { numRuns: 200 },
-    );
-  });
-
-  it("fmtUsd(signed=true) preserves sign for non-trivial positive and negative amounts", () => {
-    fc.assert(
-      fc.property(
-        fc.double({ min: 0.01, max: 1e7, noNaN: true, noDefaultInfinity: true }),
-        (pos) => {
-          expect(fmtUsd(pos, true).startsWith("+")).toBe(true);
-          expect(fmtUsd(-pos, true).startsWith("-")).toBe(true);
-        },
-      ),
-      { numRuns: 150 },
-    );
+  it("strips arbitrary <venue>: prefixes cleanly", () => {
+    expect(splitSymbol("xyz:NVDA-USD")).toEqual({ base: "NVDA", quote: "USD" });
+    expect(splitSymbol("io:TSLA")).toEqual({ base: "TSLA", quote: null });
   });
 });

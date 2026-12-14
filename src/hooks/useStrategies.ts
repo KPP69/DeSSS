@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
+  AutoPoolAnalysis,
   CommonSymbolRank,
   PremiumAnalysis,
   SaveOutcome,
   StrategyFormValues,
   StrategyView,
 } from "../lib/types";
-import { validateInstantForm } from "../components/strategy/instant/validate";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
@@ -64,10 +64,10 @@ export function useStrategies() {
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
-    const validated =
-      form.kind === "spread_instant"
-        ? validateInstantForm(form, ranked, venueSchemas)
-        : validateSpreadForm(form, ranked, venueSchemas);
+    const existing = form.id
+      ? instances.find((i) => i.id === form.id) ?? null
+      : null;
+    const validated = validateSpreadForm(form, ranked, venueSchemas, existing);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
     }
@@ -124,10 +124,20 @@ export function useStrategies() {
   };
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
-  const analyze = async (v: StrategyView): Promise<PremiumAnalysis | null> => {
+  const analyze = async (
+    v: StrategyView,
+  ): Promise<
+    | { mode: "auto"; pool: AutoPoolAnalysis }
+    | { mode: "manual"; result: PremiumAnalysis }
+    | null
+  > => {
     if (analyzingId) return null;
     setAnalyzingId(v.id);
     try {
+      if (v.mode === "auto") {
+        const pool = await api.analyzeAutoPool(v.id);
+        return { mode: "auto", pool };
+      }
       const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
       const accA = accounts.find((a) => a.id === v.legA.accountId);
       const accB = accounts.find((a) => a.id === v.legB.accountId);
@@ -135,7 +145,8 @@ export function useStrategies() {
         accA || accB
           ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
           : v.params.feeBpsA + v.params.feeBpsB;
-      return await api.analyzePremium(pairKey, 24, feesBps);
+      const result = await api.analyzePremium(pairKey, 24, feesBps);
+      return { mode: "manual", result };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;

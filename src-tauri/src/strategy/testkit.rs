@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use super::instant::InstantParams;
 use super::{LegRef, SaveStrategyInput, SpreadParams, StrategyInstance};
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
@@ -50,6 +49,9 @@ pub struct FakeStrategyAdapter {
     pub min_notional_usd: Mutex<Option<f64>>,
     /// Counter of authoritative `fetch_positions_rest` invocations (for zero-REST assertions).
     pub rest_position_calls: std::sync::atomic::AtomicUsize,
+    /// Optional override status returned after `cancel_order` (simulates non-terminal
+    /// cancel responses such as `Open` / `PartiallyFilled` / `Unresolved`).
+    pub cancel_status_override: Mutex<Option<OrderStatus>>,
 }
 
 impl FakeStrategyAdapter {
@@ -66,6 +68,7 @@ impl FakeStrategyAdapter {
             rest_positions: Mutex::new(None),
             min_notional_usd: Mutex::new(None),
             rest_position_calls: std::sync::atomic::AtomicUsize::new(0),
+            cancel_status_override: Mutex::new(None),
         }
     }
 
@@ -168,8 +171,15 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         // — it never fills at once, whatever the fraction says
         // (filling one would also corrupt the live position
         // snapshot via the reconcile path).
+        let has_cancel_override = self
+            .cancel_status_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let status = if req.trigger_px.is_some() {
             OrderStatus::Open
+        } else if has_cancel_override && fraction > 0.0 && fraction < 1.0 {
+            OrderStatus::PartiallyFilled
         } else if fraction > 0.0 {
             OrderStatus::Filled
         } else if req.order_type.eq_ignore_ascii_case("ioc")
@@ -212,10 +222,12 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             tpsl: req.tpsl.clone(),
             filled_quantity: if status == OrderStatus::Filled {
                 quantity
+            } else if status == OrderStatus::PartiallyFilled {
+                req.quantity * fraction
             } else {
                 0.0
             },
-            average_fill_price: if status == OrderStatus::Filled {
+            average_fill_price: if matches!(status, OrderStatus::Filled | OrderStatus::PartiallyFilled) {
                 req.price
             } else {
                 None
@@ -256,7 +268,11 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|(id, _)| id == cloid || id == "1001");
+            .any(|(id, _)| id == cloid || id.parse::<u64>().is_ok());
+        let cancel_override = *self
+            .cancel_status_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let status = if req.trigger_px.is_some() {
             if was_canceled {
                 OrderStatus::Canceled
@@ -266,7 +282,7 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         } else if fraction >= 1.0 {
             OrderStatus::Filled
         } else if was_canceled {
-            OrderStatus::Canceled
+            cancel_override.unwrap_or(OrderStatus::Canceled)
         } else if fraction > 0.0 {
             OrderStatus::PartiallyFilled
         } else {
@@ -311,10 +327,32 @@ impl ExchangeAdapter for FakeStrategyAdapter {
 
 }
 
-/// A temp SQLite db for the strategy store tests (its own temp
-/// dir; the caller drops the dir when done, or leaves it to the
-/// OS temp cleaner).
-pub fn temp_db() -> (Arc<DataEngine>, PathBuf) {
+/// RAII temporary directory guard that automatically removes its SQLite WAL
+/// directory when dropped (prevents ~240 leaked temp dirs per `cargo test`).
+pub struct TempDirGuard(PathBuf);
+
+impl std::ops::Deref for TempDirGuard {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDirGuard {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A temp SQLite db for the strategy store tests; its temp directory is
+/// automatically cleaned up when the returned [`TempDirGuard`] drops.
+pub fn temp_db() -> (Arc<DataEngine>, TempDirGuard) {
     let root = std::env::temp_dir().join(format!("desss-strategy-test-{}", uuid::Uuid::new_v4()));
     let data = root.join("data");
     let paths = crate::portable::PortablePaths {
@@ -326,7 +364,7 @@ pub fn temp_db() -> (Arc<DataEngine>, PathBuf) {
         vault_enc_path: data.join("vault.enc"),
     };
     let db = Arc::new(DataEngine::open(paths).expect("open temp db"));
-    (db, root)
+    (db, TempDirGuard(root))
 }
 
 pub fn account_row(id: &str, exchange_id: &str) -> crate::store::accounts::AccountRow {
@@ -354,8 +392,6 @@ pub fn params() -> SpreadParams {
         max_notional_usd: 5000.0,
         fee_bps_a: 0.0,
         fee_bps_b: 0.0,
-        fee_a_bps: None,
-        fee_b_bps: None,
 
         margin_per_leg_usd: 5000.0,
         leverage_a: 1.0,
@@ -371,9 +407,9 @@ pub fn params() -> SpreadParams {
         cooldown_sec: 0.0,
         max_price_diff_bps: crate::market::catalog::MarketCatalog::DEFAULT_MAX_PRICE_DIFF_BPS,
         auto_pool_size: 20,
-        auto_min_round_trip_bps: super::spread::premium::AUTO_MIN_ROUND_TRIP_BPS,
-        auto_min_side_bps: super::spread::premium::AUTO_MIN_SIDE_BPS,
-        min_open_net_bps: 0.0,
+        auto_min_upper_bps: super::spread::premium::AUTO_MIN_UPPER_BPS,
+        auto_min_lower_bps: super::spread::premium::AUTO_MIN_LOWER_BPS,
+        close_only: false,
     }
 }
 
@@ -393,33 +429,9 @@ pub fn input() -> SaveStrategyInput {
             symbol: "io:BTC".to_string(),
         },
         params: params(),
-        instant_params: None,
         enabled: true,
         record_only: false,
     }
-}
-
-pub fn instant_params() -> InstantParams {
-    InstantParams {
-        size_base: 0.05,
-        max_position_base: 0.2,
-        enter_bps: 10.0,
-        fee_maker_bps: 3.0,
-        fee_taker_bps: 3.0,
-        fill_timeout_ms: 1500.0,
-        slippage_bps: 50.0,
-        long_threshold_bps: None,
-        short_threshold_bps: None,
-        cooldown_sec: 0.0,
-        hedge_slippage_bps: 20.0,
-    }
-}
-
-pub fn instant_input() -> SaveStrategyInput {
-    let mut i = input();
-    i.kind = "spread_instant".to_string();
-    i.instant_params = Some(instant_params());
-    i
 }
 
 /// Build a connected, fresh `AccountLive` snapshot for unit tests.
@@ -488,7 +500,7 @@ pub fn seed_instrument(db: &DataEngine, exchange: &str, symbol: &str, now: i64) 
 /// Ready-to-use two-leg (`hyperliquid/BTC` + `entropy/io:BTC`) strategy test environment.
 pub struct PairTestEnv {
     pub db: Arc<DataEngine>,
-    pub _dir: PathBuf,
+    pub _dir: TempDirGuard,
     pub exec: ExecDeps,
     pub instance: StrategyInstance,
     pub fake_a: Arc<FakeStrategyAdapter>,

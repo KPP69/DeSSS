@@ -46,8 +46,9 @@ pub struct OrderStore {
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
     /// B1: per-cloid wakeups for maker-then-hedge / fill waiters.
     order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-    /// B6: secondary index `order_id -> client_order_id` for O(1) `get_by_oid`.
-    oid_to_cloid: RwLock<HashMap<String, String>>,
+    /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
+    /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
+    oid_to_cloid: RwLock<HashMap<(String, String), String>>,
     /// B6: count of terminal orders in `self.orders` so eviction only scans
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
@@ -90,7 +91,10 @@ impl OrderStore {
                 term_count += 1;
             }
             if !o.order_id.is_empty() {
-                oid_idx.insert(o.order_id.clone(), o.client_order_id.clone());
+                oid_idx.insert(
+                    (o.account_id.clone(), o.order_id.clone()),
+                    o.client_order_id.clone(),
+                );
             }
             initial.insert(o.client_order_id.clone(), o);
         }
@@ -125,13 +129,31 @@ impl OrderStore {
     /// B1: return (or create) a `Notify` for `cloid`. Call BEFORE checking
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
-        let mut m = self
-            .order_notifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        m.entry(cloid.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-            .clone()
+        let notify = {
+            let mut m = self
+                .order_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.entry(cloid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                .clone()
+        };
+        // Drop `order_notifiers` before reading `self.orders` (never nest locks).
+        let already_terminal = self
+            .orders
+            .read()
+            .ok()
+            .and_then(|m| m.get(cloid).map(|o| o.status.is_terminal()))
+            .unwrap_or(false);
+        if already_terminal {
+            if let Ok(mut m) = self.order_notifiers.lock() {
+                if let Some(n) = m.remove(cloid) {
+                    n.notify_waiters();
+                }
+            }
+            notify.notify_waiters();
+        }
+        notify
     }
 
     /// Emit `OrderUpdate` on the bus, wake any `notifier_for(cloid)` waiters,
@@ -140,7 +162,10 @@ impl OrderStore {
     fn after_order_change(&self, order: &OrderInfo) {
         if !order.order_id.is_empty() {
             if let Ok(mut idx) = self.oid_to_cloid.write() {
-                idx.insert(order.order_id.clone(), order.client_order_id.clone());
+                idx.insert(
+                    (order.account_id.clone(), order.order_id.clone()),
+                    order.client_order_id.clone(),
+                );
             }
         }
         if let Ok(mut m) = self.order_notifiers.lock() {
@@ -206,9 +231,9 @@ impl OrderStore {
                 }
             }
             if let Ok(mut idx) = self.oid_to_cloid.write() {
-                for (_, oid, _) in &evicted {
+                for (_, oid, acc) in &evicted {
                     if !oid.is_empty() {
-                        idx.remove(oid);
+                        idx.remove(&(acc.clone(), oid.clone()));
                     }
                 }
             }
@@ -336,8 +361,9 @@ impl OrderStore {
         self.orders.read().ok().and_then(|m| m.get(cloid).cloned())
     }
 
-    /// O(1) lookup by exchange `order_id` via `oid_to_cloid` index.
-    pub fn get_by_oid(&self, oid: &str) -> Option<OrderInfo> {
+    /// Account-isolated O(1) lookup by `(account_id, order_id)` via
+    /// `oid_to_cloid` index, preventing cross-venue/cross-account oid collisions.
+    pub fn get_by_account_oid(&self, account_id: &str, oid: &str) -> Option<OrderInfo> {
         if oid.is_empty() {
             return None;
         }
@@ -345,17 +371,19 @@ impl OrderStore {
             .oid_to_cloid
             .read()
             .ok()
-            .and_then(|idx| idx.get(oid).cloned())
+            .and_then(|idx| idx.get(&(account_id.to_string(), oid.to_string())).cloned())
         {
             if let Some(order) = self.get(&cloid) {
-                return Some(order);
+                if order.account_id == account_id {
+                    return Some(order);
+                }
             }
         }
         self.orders
             .read()
             .ok()?
             .values()
-            .find(|o| !o.order_id.is_empty() && o.order_id == oid)
+            .find(|o| o.account_id == account_id && !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
     }
 
@@ -573,7 +601,7 @@ impl OrderStore {
             // M2: match by `order_id` OR `client_order_id` so a local `Submitted`/`Unresolved`
             // strategy order whose `order_id` was not yet assigned never has its
             // `"strategy:<id>"` origin overwritten by `"manual"`.
-            let existing = self.get_by_oid(&o.order_id).or_else(|| {
+            let existing = self.get_by_account_oid(account_id, &o.order_id).or_else(|| {
                 (!o.client_order_id.is_empty())
                     .then(|| self.get(&o.client_order_id))
                     .flatten()

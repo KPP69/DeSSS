@@ -208,4 +208,3 @@ export default function DataTable({
 export const trCls =
   "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
 export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
-export const tdClsCompactLeft = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";

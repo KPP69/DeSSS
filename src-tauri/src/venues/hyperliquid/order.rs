@@ -1371,3 +1371,36 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{align_hl_price, is_ioc_no_match_error};
+
+    proptest! {
+        #[test]
+        fn prop_taker_price_alignment_direction(
+            price in 0.5f64..100_000.0,
+            sz_dec in 0u8..5,
+        ) {
+            let buy_s = align_hl_price(price, sz_dec, true, true).unwrap();
+            let sell_s = align_hl_price(price, sz_dec, false, true).unwrap();
+            let buy_p: f64 = buy_s.parse().unwrap();
+            let sell_p: f64 = sell_s.parse().unwrap();
+            prop_assert!(buy_p + 1e-12 >= price, "buy {buy_p} < {price}");
+            prop_assert!(sell_p <= price + 1e-12, "sell {sell_p} > {price}");
+        }
+
+        #[test]
+        fn prop_hl_ioc_no_match_classified_as_cancel(asset_id in 0u32..500_000) {
+            let msg = format!(
+                "Order could not immediately match against any resting orders. asset={asset_id}"
+            );
+            prop_assert!(is_ioc_no_match_error(&msg));
+            prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
+            prop_assert!(!is_ioc_no_match_error("Invalid signature"));
+        }
+    }
+}

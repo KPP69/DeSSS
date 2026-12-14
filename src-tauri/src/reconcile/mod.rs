@@ -162,6 +162,39 @@ pub fn apply_cum_fill_deduped(
     }
 }
 
+/// Persist a deterministic synthetic fill (`local:{order_key}`) when an exchange
+/// confirms a fill synchronously or without returning real trade fills.
+pub(crate) fn record_synthetic_fill_for(
+    orders: &OrderStore,
+    info: &OrderInfo,
+    order_key: &str,
+    side: &str,
+    filled_qty: f64,
+    fill_px: f64,
+    ts: i64,
+) {
+    if filled_qty <= 0.0 {
+        return;
+    }
+    orders.record_synthetic_fill(
+        &info.client_order_id,
+        TradeInfo {
+            trade_id: format!("local:{order_key}"),
+            exchange_id: info.exchange_id.clone(),
+            order_id: info.order_id.clone(),
+            client_order_id: info.client_order_id.clone(),
+            account_id: info.account_id.clone(),
+            symbol: info.symbol.clone(),
+            side: side.to_string(),
+            price: fill_px,
+            quantity: filled_qty,
+            fee: None,
+            fee_currency: None,
+            timestamp: ts,
+        },
+    );
+}
+
 /// Record a newly discovered positive fill delta (`delta > 0.0`) once:
 /// tries authoritative `query_fills`, falls back to a deterministic synthetic
 /// fill (`local:{order_key}`), applies deduped position delta, and wakes
@@ -196,23 +229,16 @@ async fn record_fill_delta_and_wake(
     } else {
         info.client_order_id.as_str()
     };
-    if !recorded_real && merged.filled_quantity > 0.0 {
-        orders.record_synthetic_fill(
-            &info.client_order_id,
-            TradeInfo {
-                trade_id: format!("local:{order_key}"),
-                exchange_id: info.exchange_id.clone(),
-                order_id: merged.order_id.clone(),
-                client_order_id: info.client_order_id.clone(),
-                account_id: info.account_id.clone(),
-                symbol: info.symbol.clone(),
-                side: fill_side.to_string(),
-                price: merged.average_fill_price.or(merged.price).unwrap_or(0.0),
-                quantity: merged.filled_quantity,
-                fee: None,
-                fee_currency: None,
-                timestamp: crate::core::util::now_ms(),
-            },
+    let fill_px = merged.average_fill_price.or(merged.price).unwrap_or(0.0);
+    if !recorded_real {
+        record_synthetic_fill_for(
+            orders,
+            merged,
+            order_key,
+            fill_side,
+            merged.filled_quantity,
+            fill_px,
+            crate::core::util::now_ms(),
         );
     }
     apply_cum_fill_deduped(
@@ -224,9 +250,7 @@ async fn record_fill_delta_and_wake(
         &info.symbol,
         fill_side,
         merged.filled_quantity,
-        merged
-            .average_fill_price
-            .unwrap_or(merged.price.unwrap_or(0.0)),
+        fill_px,
         query_at,
     );
     adapter.wake_sync();
@@ -451,35 +475,38 @@ pub async fn confirm_order_after_submit(
     let mut latest = initial;
 
     for delay_ms in DELAYS_MS {
-        let notified = notifier.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        loop {
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-        if let Some(cur) = orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                log_order_outcome(bus, "[私有 WS]", &latest);
-                return latest;
+            if let Some(cur) = orders.get(&cloid) {
+                latest = cur;
+                if is_settled(&latest.status) {
+                    adapter.wake_sync();
+                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    return latest;
+                }
             }
-        }
 
-        let woke_by_ws = tokio::select! {
-            _ = notified => true,
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
-        };
+            let woke_by_ws = tokio::select! {
+                _ = notified => true,
+                _ = tokio::time::sleep_until(deadline) => false,
+            };
 
-        if let Some(cur) = orders.get(&cloid) {
-            latest = cur;
-            if is_settled(&latest.status) {
-                adapter.wake_sync();
-                log_order_outcome(bus, "[私有 WS]", &latest);
-                return latest;
+            if let Some(cur) = orders.get(&cloid) {
+                latest = cur;
+                if is_settled(&latest.status) {
+                    adapter.wake_sync();
+                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    return latest;
+                }
             }
-        }
 
-        if woke_by_ws {
-            continue;
+            if !woke_by_ws {
+                break;
+            }
         }
 
         latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false).await;
@@ -879,5 +906,113 @@ mod tests {
         let seen = flags.lock().unwrap().clone();
         assert_eq!(seen.first().copied(), Some(false), "initial poll must pass force=false");
         assert!(seen.contains(&true), "woken poll must pass force=true, got {seen:?}");
+    }
+
+    /// P1-B regression: 6 rapid non-terminal WS frames must NOT burn through
+    /// `confirm_order_after_submit`'s 4 delay slots — the REST fallback poll
+    /// must still run and observe the terminal `Filled` state.
+    #[tokio::test]
+    async fn confirm_order_survives_rapid_non_terminal_ws_frames() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+        use std::sync::atomic::AtomicUsize;
+
+        struct PollOnceFilled {
+            queries: AtomicUsize,
+        }
+        #[async_trait]
+        impl ExchangeAdapter for PollOnceFilled {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                let mut o = OrderInfo {
+                    order_id: "oid-1".into(),
+                    client_order_id: cloid.into(),
+                    exchange_id: "mock".into(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    order_type: "ioc".into(),
+                    status: OrderStatus::Filled,
+                    price: Some(100.0),
+                    quantity: 1.0,
+                    filled_quantity: 1.0,
+                    remaining_quantity: 0.0,
+                    average_fill_price: Some(100.0),
+                    error: None,
+                    trigger_px: None,
+                    tpsl: None,
+                    origin: "test".into(),
+                    created_at: 1000,
+                    updated_at: 1001,
+                };
+                o.status = OrderStatus::Filled;
+                Ok(o)
+            }
+        }
+
+        let orders = Arc::new(OrderStore::new());
+        let sync = Arc::new(SyncManager::new());
+        let bus = EventBus::new(16);
+        let adapter = Arc::new(PollOnceFilled { queries: AtomicUsize::new(0) });
+        let initial = OrderInfo {
+            order_id: "".into(),
+            client_order_id: "cloid-ws-burst".into(),
+            exchange_id: "mock".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Submitted,
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "test".into(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        orders.insert(initial.clone());
+
+        // Fire 6 rapid non-terminal updates via OrderStore notifier while confirm_order_after_submit runs.
+        let orders_bg = Arc::clone(&orders);
+        let init_bg = initial.clone();
+        let bg = tokio::spawn(async move {
+            for i in 1..=6 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let mut u = init_bg.clone();
+                u.status = OrderStatus::Open;
+                u.updated_at = 1000 + i;
+                orders_bg.apply_query(&u);
+            }
+        });
+
+        let final_order = confirm_order_after_submit(
+            adapter.as_ref(),
+            &orders,
+            Some(sync.as_ref()),
+            &bus,
+            initial,
+            false,
+        )
+        .await;
+        let _ = bg.await;
+        assert_eq!(final_order.status, OrderStatus::Filled);
+        assert!(adapter.queries.load(Ordering::SeqCst) >= 1);
     }
 }

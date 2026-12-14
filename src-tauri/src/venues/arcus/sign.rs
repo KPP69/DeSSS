@@ -64,7 +64,7 @@ pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> Strin
 
 /// Decode the API signing key the user pastes: 64 hex chars
 /// (optional `0x` prefix), 32 bytes. Hex only — the same format
-/// as the AsterDEX agent key; base64 is not accepted.
+/// as a 64-hex private key; base64 is not accepted.
 pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
     let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
     let bytes =
@@ -271,5 +271,27 @@ mod tests {
         let sig = signer.sign_legacy_action(ts, "setLeverage", &body);
         assert_eq!(sig, signer.sign_hex(msg.as_bytes()));
         assert_eq!(sig.len(), 128);
+    }
+}
+
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::compute_http_date_offset_ns;
+
+    proptest! {
+        #[test]
+        fn prop_arcus_clock_offset_recovers_arbitrary_drift(
+            server_sec in 1_700_000_000i64..1_900_000_000,
+            drift_sec in -300i64..300,
+        ) {
+            let dt = chrono::DateTime::from_timestamp(server_sec, 0).unwrap();
+            let hdr = dt.to_rfc2822();
+            let local_ns = (server_sec + drift_sec) * 1_000_000_000;
+            let offset = compute_http_date_offset_ns(&hdr, local_ns).expect("valid rfc2822");
+            prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000);
+        }
     }
 }

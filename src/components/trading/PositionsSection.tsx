@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -7,7 +7,7 @@ import {
   Icon,
   SplitPair,
   SymbolLabel,
-  tdClsCompactLeft,
+  tdClsCompact,
   trCls,
 } from "../ui";
 import { displaySymbol } from "../../lib/symbol";
@@ -28,7 +28,6 @@ const COL_WIDTHS = ["15%", "13%", "14%", "13%", "20%", "12%", "13%"];
 
 const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
-  spread_instant: "即时价差",
 };
 
 type Group = {
@@ -90,14 +89,23 @@ export default function PositionsSection({
   const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
+  const [freshTick, setFreshTick] = useState(0);
+  useEffect(() => {
+    if (positions.length === 0) return;
+    const t = setInterval(() => setFreshTick((n) => n + 1), 2_000);
+    return () => clearInterval(t);
+  }, [positions.length]);
+
   // Subscribe ONLY to a boolean freshness bitmap for current positions so
-  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips.
+  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips,
+  // while `freshTick` re-evaluates staleness every 2s when frames stop arriving.
   const freshnessMask = useLiveStore((s) =>
     positions.map((p) => (bookFresh(s.books[`${p.adapterId}:${p.symbol}`]) ? "1" : "0")).join(""),
   );
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
   const canTrade = (p: PositionRow) => {
     void freshnessMask;
+    void freshTick;
     return (
       tradable.has(p.adapterId) &&
       Math.abs(p.qty) > 0 &&
@@ -166,9 +174,9 @@ export default function PositionsSection({
                         toggleGroup(g.key);
                       }
                     }}
-                    className={`${trCls} cursor-pointer`}
+                    className={`${trCls} cursor-pointer bg-ds-panel-2/70`}
                   >
-                    <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                    <td className={`${tdClsCompact} relative whitespace-nowrap before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-0.5 before:bg-ds-accent/60`}>
                       <span className="inline-flex items-center gap-1.5">
                         <Icon
                           name="chevron-down"
@@ -182,10 +190,10 @@ export default function PositionsSection({
                         </span>
                       </span>
                     </td>
-                    <td className={tdClsCompactLeft}>
+                    <td className={tdClsCompact}>
                       {firstSym ? <SymbolLabel symbol={firstSym} showQuote={false} /> : "—"}
                     </td>
-                    <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                    <td className={`${tdClsCompact} whitespace-nowrap`}>
                       {isHedged ? (
                         <Badge tone="up">{g.rows.length}腿 · 已对冲</Badge>
                       ) : (
@@ -195,11 +203,11 @@ export default function PositionsSection({
                         </Badge>
                       )}
                     </td>
-                    <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>{qtySummary}</td>
-                    <td className={`${tdClsCompactLeft} num text-ds-text-2 whitespace-nowrap`}>
+                    <td className={`${tdClsCompact} num whitespace-nowrap`}>{qtySummary}</td>
+                    <td className={`${tdClsCompact} num text-ds-text-2 whitespace-nowrap`}>
                       {spreadText}
                     </td>
-                    <td className={`${tdClsCompactLeft} num font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
+                    <td className={`${tdClsCompact} num font-semibold whitespace-nowrap ${netPnlFmt.cls}`}>
                       {netPnlFmt.text}
                     </td>
                     <td
@@ -235,19 +243,23 @@ export default function PositionsSection({
                             <SymbolLabel symbol={p.symbol} exchangeId={p.adapterId} />
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap">
-                            <Badge tone={p.side === "long" ? "up" : "down"}>
+                            <Badge variant="tag" tone={p.side === "long" ? "up" : "down"}>
                               {p.side === "long" ? "多" : "空"}
                             </Badge>
                           </td>
-                          <td className="num text-left px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
+                          <td className="num font-medium px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
                             {fmtQty(Math.abs(p.qty))}
                           </td>
-                          <td className="num text-left px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
-                            <span className="text-ds-text-1">{fmtPrice(p.entryPrice)}</span>
-                            <span className="text-ds-text-3 mx-1">→</span>
-                            <span className="text-ds-text-2">{fmtPrice(p.markPrice)}</span>
+                          <td className="num px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
+                            <SplitPair
+                              left={fmtPrice(p.entryPrice)}
+                              right={fmtPrice(p.markPrice)}
+                              separator="→"
+                              leftClassName="text-ds-text-1 font-medium"
+                              rightClassName="text-ds-text-2"
+                            />
                           </td>
-                          <td className={`num text-left px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
+                          <td className={`num font-medium px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
                             {pnlFmt.text}
                           </td>
                           <td className="px-2.5 py-1.5" />
@@ -280,21 +292,21 @@ export default function PositionsSection({
                         }
                       }}
                     >
-                      <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} whitespace-nowrap`}>
                         <span className="text-ds-text-3 text-xs mr-1.5">手动</span>
                         <span className="text-ds-text-1">{venueName(p.adapterId)}</span>
                       </td>
-                      <td className={tdClsCompactLeft}>
+                      <td className={tdClsCompact}>
                         <SymbolLabel symbol={p.symbol} exchangeId={p.adapterId} />
                       </td>
-                      <td className={`${tdClsCompactLeft} whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} whitespace-nowrap`}>
                         <span className="inline-flex items-center gap-1.5">
-                          <Badge tone={p.side === "long" ? "up" : "down"}>
+                          <Badge variant="tag" tone={p.side === "long" ? "up" : "down"}>
                             {p.side === "long" ? "多" : "空"}
                           </Badge>
                           {hasProt && (
                             <span
-                              className="text-[11px] text-ds-text-2 hover:text-ds-text-1 cursor-pointer"
+                              className="text-xs text-ds-text-2 hover:text-ds-text-1 cursor-pointer"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (act) onProtect(p);
@@ -311,19 +323,19 @@ export default function PositionsSection({
                           )}
                         </span>
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} num font-medium whitespace-nowrap`}>
                         {fmtQty(Math.abs(p.qty))}
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+                      <td className={`${tdClsCompact} num whitespace-nowrap`}>
                         <SplitPair
                           left={fmtPrice(p.entryPrice)}
                           right={fmtPrice(p.markPrice)}
                           separator="→"
-                          leftClassName="text-ds-text-1"
+                          leftClassName="text-ds-text-1 font-medium"
                           rightClassName="text-ds-text-2"
                         />
                       </td>
-                      <td className={`${tdClsCompactLeft} num whitespace-nowrap ${pnlFmt.cls}`}>
+                      <td className={`${tdClsCompact} num font-medium whitespace-nowrap ${pnlFmt.cls}`}>
                         {pnlFmt.text}
                       </td>
                       <td
@@ -385,9 +397,9 @@ export default function PositionsSection({
                                   <tr className="border-b border-ds-line text-xs text-ds-text-3">
                                     <th className="py-1.5 pr-3 font-medium">订单号</th>
                                     <th className="py-1.5 pr-3 font-medium">类型</th>
-                                    <th className="py-1.5 pr-3 font-medium text-left">触发价</th>
-                                    <th className="py-1.5 pr-3 font-medium text-left">数量</th>
-                                    <th className="py-1.5 pr-3 font-medium">状态</th>
+                                    <th className="py-1.5 pr-3 font-medium">触发价</th>
+                                    <th className="py-1.5 pr-3 font-medium">数量</th>
+                                    <th className="py-1.5 px-3 font-medium">状态</th>
                                     <th className="py-1.5 font-medium text-left">操作</th>
                                   </tr>
                                 </thead>
@@ -400,26 +412,26 @@ export default function PositionsSection({
                                         key={oid}
                                         className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1"
                                       >
-                                        <td className="py-1.5 pr-3 num whitespace-nowrap">{oid}</td>
+                                        <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">{oid}</td>
                                         <td className="py-1.5 pr-3 whitespace-nowrap">
-                                          <Badge tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
+                                          <Badge variant="tag" tone={tpslLabel(o, p) === "tp" ? "up" : "down"}>
                                             {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
                                           </Badge>
                                         </td>
-                                        <td className="py-1.5 pr-3 num text-left whitespace-nowrap">
+                                        <td className="py-1.5 pr-3 num whitespace-nowrap">
                                           {fmtPrice(o.triggerPx)}
                                         </td>
-                                        <td className="py-1.5 pr-3 num text-left whitespace-nowrap">
+                                        <td className="py-1.5 pr-3 num whitespace-nowrap">
                                           {fmtQty(o.quantity)}
                                         </td>
-                                        <td className="py-1.5 pr-3 whitespace-nowrap">
+                                        <td className="py-1.5 px-3 whitespace-nowrap">
                                           <Badge tone={statusTone(o.status)}>
                                             {STATUS_LABEL[o.status] ?? o.status}
                                           </Badge>
                                         </td>
                                         <td className="py-1.5 text-left whitespace-nowrap">
                                           <Button
-                                            variant="ghost"
+                                            variant="ghost-danger"
                                             size="sm"
                                             disabled={isCanceling}
                                             onClick={() => setPendingCancel(o)}

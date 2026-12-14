@@ -1,4 +1,4 @@
-//! Lighter order methods (DLL signing + REST submit): POST
+//! Lighter order methods (pure Rust signing + REST submit): POST
 //! /api/v1/sendTx, GET /api/v1/accountActiveOrders,
 //! /api/v1/accountOrders, /api/v1/accountInactiveOrders,
 //! /api/v1/trades, GET /api/v1/nextNonce and
@@ -47,9 +47,7 @@ pub const TIF_POST_ONLY: u8 = 2;
 /// IOC orders carry expiry 0 (`DEFAULT_IOC_EXPIRY`).
 pub const ORDER_EXPIRY_IOC: i64 = 0;
 /// GTT / post-only orders carry -1 (`DEFAULT_28_DAY_ORDER_EXPIRY`):
-/// the Go wrapper converts it to now + 28d. Verified against the
-/// DLL locally: -1 and explicit future ms values sign fine, while
-/// expiry 0 is rejected for a GTT order ("OrderExpiry is invalid").
+/// expanded to `now + 28d - 60s` by `tx::resolve_order_expiry`.
 pub const ORDER_EXPIRY_GTT: i64 = -1;
 /// 429/5xx cool-down (same as Arcus).
 pub const COOL_DOWN_SECS: u64 = 120;
@@ -530,7 +528,7 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_create_order(
+                .sign_create_order_async(
                     precision.market_id as i64,
                     client_order_index,
                     base_amount,
@@ -543,6 +541,7 @@ impl LighterAdapter {
                     order_expiry,
                     nonce,
                 )
+                .await
                 .map_err(VenueError::rejected)?;
             // sendTx returns only a tx_hash (queued, not executed). Save it so
             // we can poll `/api/v1/tx` for execution/rejection status.
@@ -563,7 +562,8 @@ impl LighterAdapter {
         };
         self.remember_tx_hash(&cloid, &tx_hash);
 
-        let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
+        let is_taker =
+            req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         if is_taker {
             // Poll sequencer execution via `/api/v1/tx` + `/api/v1/accountOrders`
             // (Standard tier taker queue ~300ms; poll up to ~2.0s).
@@ -721,7 +721,8 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_cancel_order(precision.market_id as i64, cancel_index, nonce)
+                .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
+                .await
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(h) => {
@@ -776,7 +777,8 @@ impl LighterAdapter {
             let nonce = self.allocate_nonce().await?;
             let signed = self
                 .signer
-                .sign_update_leverage(precision.market_id as i64, fraction, 0, nonce)
+                .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
+                .await
                 .map_err(VenueError::rejected)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),
@@ -912,7 +914,7 @@ impl LighterAdapter {
         self.check_cool()?;
         let cloid = self
             .orders
-            .get_by_oid(&oid.to_string())
+            .get_by_account_oid(&self.account_id, &oid.to_string())
             .map(|o| o.client_order_id)
             .unwrap_or_default();
         let active = self
@@ -1033,20 +1035,16 @@ mod tests {
     use crate::reconcile::ReconcileState;
     use crate::store::orders::OrderStore;
 
-    /// An adapter with a dummy (never loaded) signer: enough for
-    /// the pure parse tests, which never touch the DLL or network.
+    /// An adapter with a test signer for pure parse tests (never touches network).
     fn test_adapter() -> LighterAdapter {
         LighterAdapter::new(
             "lighter",
             super::super::LighterNetwork::Mainnet,
             0,
             4,
-            Arc::new(LighterSigner::new(
-                304,
-                4,
-                0,
-                format!("0x{}", "11".repeat(40)),
-            )),
+            Arc::new(
+                LighterSigner::new(304, 4, 0, format!("0x{}", "11".repeat(40))).unwrap(),
+            ),
             "acc-1".to_string(),
             EventBus::new(16),
             Arc::new(RwLock::new(HashMap::new())),

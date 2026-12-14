@@ -2,12 +2,8 @@
 //!
 //! Owns the running adapters (one per connected account) and the latest
 //! live snapshot map the frontend reads through `list_account_live`.
-//! Adapters are built from the account row + vault credentials — only the
-//! public identifiers are used (wallet address for Hyperliquid/Entropy,
-//! account index for Lighter, wallet address for Arcus). Private keys are
-//! never read here and never leave the vault. AsterDEX is the exception
-//! that needs a secret: an Agent wallet's private key is passed to the
-//! adapter for V3 EIP-712 signing only; it is never logged.
+//! Adapters are built from the account row + vault credentials — signing
+//! keys are passed only into the adapter's in-memory signer and never logged.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -311,12 +307,8 @@ pub(crate) fn valid_address(credentials: &Value, key: &str, label: &str) -> Resu
     Ok(address)
 }
 
-/// Build a read-only adapter for one stored account. The venue
-/// registry owns every exchange now (PR-1.3 commit 3): an id the
-/// registry does not know is "未知交易所", never a silent fallback.
-/// AsterDEX still fails fast on stored API Key-mode credentials
-/// (retired with V1: migration error) — that check lives in the
-/// venue's own build.
+/// Build an exchange adapter for one stored account via the venue registry:
+/// an unknown id returns "未知交易所", never a silent fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn build_adapter(
     row: &AccountRow,
@@ -386,72 +378,6 @@ mod tests {
             map.insert("acc-1".to_string(), live_with_positions());
         }
         m
-    }
-
-    fn asterdex_row() -> AccountRow {
-        AccountRow {
-            id: "acc-1".to_string(),
-            label: "AsterDEX".to_string(),
-            exchange_id: "asterdex".to_string(),
-            masked_identifier: "0x…".to_string(),
-            created_at: 0,
-            updated_at: 0,
-            status: "connected".to_string(),
-            credential_configured: true,
-        maker_fee_pct: 0.0,
-        taker_fee_pct: 0.0,
-        }
-    }
-
-    /// D3: a stored API Key-mode AsterDEX account has no
-    /// wallet_address, so build fails on the missing field — the
-    /// mode check and its migration error are deleted. An agent-mode
-    /// account with missing fields fails with the field error
-    /// instead, proving the dispatch reaches the agent path.
-    #[test]
-    fn asterdex_old_api_blob_build_fails_with_missing_field_error() {
-        let row = asterdex_row();
-        let api_creds = serde_json::json!({
-            "mode": "api", "api_key": "key", "api_secret": "secret"
-        });
-        let bus1 = EventBus::new(16);
-        let err = match build_adapter(
-            &row,
-            &api_creds,
-            bus1.clone(),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(ReconcileState::new()),
-            Arc::new(crate::store::orders::OrderStore::new()),
-            Arc::new(SyncManager::new()),
-            Arc::new(crate::market::catalog::MarketCatalog::new(bus1)),
-        ) {
-            Ok(_) => panic!("api-mode build must fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.contains("缺少主钱包地址"),
-            "field error expected, not migration: {err}"
-        );
-        assert!(!err.contains("已停用"), "{err}");
-        let agent_creds = serde_json::json!({"mode": "agent"});
-        let bus2 = EventBus::new(16);
-        let err = match build_adapter(
-            &row,
-            &agent_creds,
-            bus2.clone(),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(ReconcileState::new()),
-            Arc::new(crate::store::orders::OrderStore::new()),
-            Arc::new(SyncManager::new()),
-            Arc::new(crate::market::catalog::MarketCatalog::new(bus2)),
-        ) {
-            Ok(_) => panic!("agent-mode build without fields must fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.contains("缺少主钱包地址"),
-            "field error expected, not migration: {err}"
-        );
     }
 
     #[test]

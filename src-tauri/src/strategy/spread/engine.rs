@@ -167,6 +167,51 @@ fn to_exec_intent(
     }
 }
 
+/// Exact multiplicative net spread edge in bps (matches `signal.rs`).
+/// - `side_a == "sell"`: `((px_a * (1 - fee_a)) / (px_b * (1 + fee_b)) - 1) * 10_000 - midline_bps`
+/// - `side_a == "buy"`:  `((px_b * (1 - fee_b)) / (px_a * (1 + fee_a)) - 1) * 10_000 + midline_bps`
+fn net_edge_bps(
+    side_a: &str,
+    px_a: f64,
+    px_b: f64,
+    fee_a_bps: f64,
+    fee_b_bps: f64,
+    midline_bps: f64,
+) -> Option<f64> {
+    if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+        return None;
+    }
+    let fa = fee_a_bps.max(0.0) / 10_000.0;
+    let fb = fee_b_bps.max(0.0) / 10_000.0;
+    let edge = if side_a == "sell" {
+        ((px_a * (1.0 - fa)) / (px_b * (1.0 + fb)) - 1.0) * 10_000.0 - midline_bps
+    } else {
+        ((px_b * (1.0 - fb)) / (px_a * (1.0 + fa)) - 1.0) * 10_000.0
+            - signal::reciprocal_midline_bps(midline_bps)
+    };
+    edge.is_finite().then_some(edge)
+}
+
+/// Pure decimal conservation formula for closing-round rescue quantities:
+/// given intended close sizes `(ia_q, ib_q)` and actual fills `(fa, fb)`,
+/// returns `(rescue_a, rescue_b)` so post-rescue remainders align exactly.
+pub(crate) fn close_rescue_amounts(
+    ia_q: rust_decimal::Decimal,
+    ib_q: rust_decimal::Decimal,
+    fa: rust_decimal::Decimal,
+    fb: rust_decimal::Decimal,
+) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    if fa <= rust_decimal::Decimal::ZERO && fb <= rust_decimal::Decimal::ZERO {
+        return (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO);
+    }
+    let unfill_a = (ia_q - fa).max(rust_decimal::Decimal::ZERO);
+    let unfill_b = (ib_q - fb).max(rust_decimal::Decimal::ZERO);
+    (
+        (unfill_a - unfill_b).max(rust_decimal::Decimal::ZERO),
+        (unfill_b - unfill_a).max(rust_decimal::Decimal::ZERO),
+    )
+}
+
 pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -195,27 +240,11 @@ pub(crate) async fn execute(
         ReadyResult::Skip(reason) => return skip(deps, inst, &reason),
         ReadyResult::RecordOnly { book_a, book_b } => {
             let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
-            let mut rec = deps.recorder.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = rec.sample(&deps.db, &pair_key, &book_a, &book_b, now) {
-                log(deps, "error", format!("溢价采样失败：{e}"));
-            }
+            premium::sample_nonblocking(&deps.recorder, &deps.db, &pair_key, &book_a, &book_b, now);
             return;
         }
         ReadyResult::Ready(ctx) => *ctx,
     };
-    {
-        let guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        for leg in [&inst.leg_a, &inst.leg_b] {
-            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
-                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
-                return skip(
-                    deps,
-                    inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", leg.exchange_id),
-                );
-            }
-        }
-    }
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
     if is_flat(net, spec_a.step_size) && is_flat(net_b, spec_b.step_size) {
@@ -308,7 +337,7 @@ pub(crate) async fn execute(
         match adapter.get_open_orders(&leg.account_id).await {
             Ok(_) => note_success(deps, &leg.exchange_id, now),
             Err(e) => {
-                return skip(deps, inst, &format!("{} 预热失败：{e}", leg.exchange_id));
+                return skip(deps, inst, &format!("{} 预热失败：{e}", crate::core::util::exchange_label(&leg.exchange_id)));
             }
         }
     }
@@ -319,7 +348,11 @@ pub(crate) async fn execute(
     // On full close of opposite-direction legs, close each leg's exact actual
     // position aligned to its own step so any Step 3 holding-period dust
     // imbalance clears cleanly in one round with zero extra fees.
-    if is_closing && ia.quantity >= net.abs() - 0.5 * spec_a.step_size && net * net_b < 0.0 {
+    let full_close_lcm = signal::align_qty(net.abs(), spec_a.step_size, spec_b.step_size);
+    let is_full_close_intent = is_closing
+        && ((full_close_lcm > 0.0 && ia.quantity >= full_close_lcm - 1e-12)
+            || ia.quantity >= net.abs() - 0.5 * spec_a.step_size);
+    if is_full_close_intent && net * net_b < 0.0 {
         let adj_a = align_down(to_decimal(net.abs()), to_decimal(spec_a.step_size))
             .to_f64()
             .unwrap_or(0.0);
@@ -327,6 +360,26 @@ pub(crate) async fn execute(
             .to_f64()
             .unwrap_or(0.0);
         if adj_a > 0.0 && adj_b > 0.0 {
+            let prot = inst.params.effective_leg_slippage_bps() / 10_000.0;
+            let (levels_a, levels_b) = if ia.side == "sell" {
+                (&snap_a.bids, &snap_b.asks)
+            } else {
+                (&snap_a.asks, &snap_b.bids)
+            };
+            if let Some(lim_a) = signal::marginal_px_for_qty(levels_a, adj_a) {
+                ia.price = if ia.side == "sell" {
+                    lim_a * (1.0 - prot)
+                } else {
+                    lim_a * (1.0 + prot)
+                };
+            }
+            if let Some(lim_b) = signal::marginal_px_for_qty(levels_b, adj_b) {
+                ib.price = if ib.side == "sell" {
+                    lim_b * (1.0 - prot)
+                } else {
+                    lim_b * (1.0 + prot)
+                };
+            }
             ia.quantity = adj_a;
             ib.quantity = adj_b;
         }
@@ -334,6 +387,19 @@ pub(crate) async fn execute(
     let (ia, ib) = (&ia, &ib);
     if !is_closing {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+        for leg in [&inst.leg_a, &inst.leg_b] {
+            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(
+                    deps,
+                    inst,
+                    &format!(
+                        "{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）",
+                        crate::core::util::exchange_label(&leg.exchange_id)
+                    ),
+                );
+            }
+        }
         if let Some(rem_ms) = guard.symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now) {
             let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
             return skip(
@@ -351,7 +417,7 @@ pub(crate) async fn execute(
                 return skip(
                     deps,
                     inst,
-                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", leg.exchange_id),
+                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
                 );
             }
             let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
@@ -361,7 +427,7 @@ pub(crate) async fn execute(
                     inst,
                     &format!(
                         "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
-                        leg.exchange_id
+                        crate::core::util::exchange_label(&leg.exchange_id)
                     ),
                 );
             }
@@ -420,6 +486,25 @@ pub(crate) async fn execute(
         guard.record_send(&inst.leg_a.exchange_id, now);
         guard.record_send(&inst.leg_b.exchange_id, now);
     }
+    let (levels_a, levels_b) = if ia.side == "sell" {
+        (&snap_a.bids, &snap_b.asks)
+    } else {
+        (&snap_a.asks, &snap_b.bids)
+    };
+    let fee_a_bps = inst.params.effective_fee_a();
+    let fee_b_bps = inst.params.effective_fee_b();
+    let expected_net_bps = signal::vwap_for_qty(levels_a, ia.quantity)
+        .zip(signal::vwap_for_qty(levels_b, ib.quantity))
+        .and_then(|(va, vb)| {
+            net_edge_bps(
+                &ia.side,
+                va,
+                vb,
+                fee_a_bps,
+                fee_b_bps,
+                inst.params.midline_bps,
+            )
+        });
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
@@ -642,28 +727,16 @@ pub(crate) async fn execute(
                 inst.display_tag()
             ),
         );
-        let needs_async_reconcile = [&ra, &rb].into_iter().any(|r| {
-            r.as_ref().is_ok_and(|i| {
-                matches!(
-                    i.status,
-                    crate::core::types::OrderStatus::Submitted
-                        | crate::core::types::OrderStatus::Unresolved
-                        | crate::core::types::OrderStatus::Pending
-                )
-            })
-        });
-        if needs_async_reconcile {
-            rescue::reconcile_pair_immediately(
-                deps,
-                inst,
-                &inst.leg_a,
-                &inst.leg_b,
-                &ra,
-                &rb,
-                policy,
-            )
-            .await;
-        }
+        rescue::reconcile_pair_immediately(
+            deps,
+            inst,
+            &inst.leg_a,
+            &inst.leg_b,
+            &ra,
+            &rb,
+            policy,
+        )
+        .await;
         if coin_bad {
             disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");
         }
@@ -676,21 +749,31 @@ pub(crate) async fn execute(
             .to_f64()
             .unwrap_or(0.0)
     };
-    let excess_a = diff_dec(fill_a);
-    let excess_b = diff_dec(fill_b);
+    let (rescue_amt_a, rescue_amt_b) = if is_closing {
+        let (for_a, for_b) = close_rescue_amounts(
+            to_decimal(ia.quantity),
+            to_decimal(ib.quantity),
+            to_decimal(fill_a),
+            to_decimal(fill_b),
+        );
+        (for_a.to_f64().unwrap_or(0.0), for_b.to_f64().unwrap_or(0.0))
+    } else {
+        (diff_dec(fill_a), diff_dec(fill_b))
+    };
     let mut triggered_rescue = false;
+    let mut rescue_failed = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
     let flip = |side: &str| if side == "sell" { "buy" } else { "sell" };
     let rescue_plan: [(bool, &LegRef, &str, f64, f64, &MarketSpec); 2] = if is_closing {
         [
-            (false, &inst.leg_b, flip(&ib.side), excess_a, ib.price, &spec_b),
-            (true, &inst.leg_a, flip(&ia.side), excess_b, ia.price, &spec_a),
+            (false, &inst.leg_b, flip(&ib.side), rescue_amt_b, ib.price, &spec_b),
+            (true, &inst.leg_a, flip(&ia.side), rescue_amt_a, ia.price, &spec_a),
         ]
     } else {
         [
-            (true, &inst.leg_a, ia.side.as_str(), excess_a, ia.price, &spec_a),
-            (false, &inst.leg_b, ib.side.as_str(), excess_b, ib.price, &spec_b),
+            (true, &inst.leg_a, ia.side.as_str(), rescue_amt_a, ia.price, &spec_a),
+            (false, &inst.leg_b, ib.side.as_str(), rescue_amt_b, ib.price, &spec_b),
         ]
     };
     for (is_leg_a, leg, orig_side, excess, fallback_px, spec) in rescue_plan {
@@ -805,9 +888,36 @@ pub(crate) async fn execute(
                 }
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.entry(inst.id.clone()).or_default().last_error = Some(msg);
-                return;
+                rescue_failed = true;
+                break;
             }
         }
+    }
+    if rescue_failed {
+        if is_closing && matched > 0.0 {
+            let px_a = ra
+                .as_ref()
+                .ok()
+                .and_then(|i| i.average_fill_price.or(i.price))
+                .unwrap_or(ia.price);
+            let px_b = rb
+                .as_ref()
+                .ok()
+                .and_then(|i| i.average_fill_price.or(i.price))
+                .unwrap_or(ib.price);
+            record_round_close(
+                deps,
+                inst,
+                Some(matched),
+                px_a,
+                px_b,
+                "signal_close",
+                now,
+                Some(&live_a),
+                Some(&live_b),
+            );
+        }
+        return;
     }
     if coin_bad {
         disable_instance(deps, inst, "首单校验失败，订单标的与腿标的不符");
@@ -870,6 +980,21 @@ pub(crate) async fn execute(
             }
             _ => base_px_b,
         };
+        let actual_net_bps = net_edge_bps(
+            &ia.side,
+            px_a,
+            px_b,
+            fee_a_bps,
+            fee_b_bps,
+            inst.params.midline_bps,
+        );
+        let slip_note = match (expected_net_bps, actual_net_bps) {
+            (Some(exp), Some(act)) => {
+                let exec_slip = act - exp;
+                format!("，预期净 {exp:+.1} / 实盘净 {act:+.1} bps（滑点 {exec_slip:+.1} bps）")
+            }
+            _ => String::new(),
+        };
         let closing = !is_flat(net, spec_a.step_size)
             && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
         if closing {
@@ -884,13 +1009,16 @@ pub(crate) async fn execute(
                 Some(&live_a),
                 Some(&live_b),
             );
-            let rem = (net.abs() - matched).max(0.0);
-            if rem < 0.5 * spec_a.step_size {
+            let total_fill_a = fill_a + rescue_fill_a.map(|(q, _)| q).unwrap_or(0.0);
+            let total_fill_b = fill_b + rescue_fill_b.map(|(q, _)| q).unwrap_or(0.0);
+            let rem_a = (net.abs() - total_fill_a).max(0.0);
+            let rem_b = (net_b.abs() - total_fill_b).max(0.0);
+            if rem_a < 0.5 * spec_a.step_size && rem_b < 0.5 * spec_b.step_size {
                 log(
                     deps,
                     "info",
                     format!(
-                        "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}（双腿归零，恢复监控）",
+                        "[已平仓] 策略 {} 平仓完成：A/B 各成交 {} @ A {} / B {}（双腿归零，恢复监控）{slip_note}",
                         inst.display_tag(),
                         fmt_num(matched),
                         fmt_num(px_a),
@@ -898,11 +1026,12 @@ pub(crate) async fn execute(
                     ),
                 );
             } else {
+                let rem = rem_a.max(rem_b);
                 log(
                     deps,
                     "info",
                     format!(
-                        "[已平仓] 策略 {} 减仓完成：A/B 各成交 {} @ A {} / B {}（剩余持仓 {}）",
+                        "[已平仓] 策略 {} 减仓完成：A/B 各成交 {} @ A {} / B {}（剩余持仓 {}）{slip_note}",
                         inst.display_tag(),
                         fmt_num(matched),
                         fmt_num(px_a),
@@ -917,7 +1046,7 @@ pub(crate) async fn execute(
                 deps,
                 "info",
                 format!(
-                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归中线 {:.1} bps）",
+                    "[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（双腿已对齐，等待回归 50% 对侧轨（中线 {:.1} bps））{slip_note}",
                     inst.display_tag(),
                     fmt_num(matched),
                     fmt_num(px_a),

@@ -12,9 +12,8 @@
 //!   accounts 0-13), so the old account-level read was a constant 0.
 //!   When a position lacks the field the sum cannot be trusted and
 //!   PnL is `None` (the frontend shows —).
-//! - Orders (Lighter trading integration): DLL signing via the
-//!   official lighter-go shared library (sidecar, lazy-loaded,
-//!   SHA256-verified) + REST `sendTx` submit, order reads
+//! - Orders (Lighter trading integration): pure Rust ECgFp5 Schnorr +
+//!   Goldilocks Poseidon2 signing + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
 //!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
@@ -27,6 +26,7 @@ pub mod order;
 pub mod rest;
 pub mod sign;
 pub mod stream;
+pub mod tx;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -44,7 +44,7 @@ use crate::reconcile::ReconcileState;
 use crate::store::orders::OrderStore;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
-    CredentialField, CredentialKind, StreamPlan, Venue, VenueCapabilities, VenueCtx,
+    CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,10 +102,9 @@ pub struct LighterAdapter {
     account_index: u64,
     /// The API key index, for the nonce URL and the signer.
     api_key_index: i32,
-    /// The lazily loaded DLL signer (sidecar, SHA256-verified).
+    /// Pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signer.
     signer: Arc<LighterSigner>,
     account_id: String,
-    http: reqwest::Client,
     bus: EventBus,
     live: Arc<RwLock<HashMap<String, AccountLive>>>,
     running: Arc<AtomicBool>,
@@ -175,7 +174,6 @@ impl LighterAdapter {
             api_key_index,
             signer,
             account_id,
-            http: crate::net::shared_http_client(),
             bus,
             live,
             running: Arc::new(AtomicBool::new(false)),
@@ -207,6 +205,10 @@ impl LighterAdapter {
 
     /// Attach the shared global market catalog so `symbol_for` reads it first
     /// without firing a redundant `/api/v1/orderBooks` request on connect.
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
+    }
+
     pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
         self.catalog = Some(catalog);
         self
@@ -324,11 +326,24 @@ impl Venue for LighterVenue {
         VenueCapabilities {
             trading: true,
             trigger_orders: true,
+            trigger_limit_orders: true,
             account_ws: true,
             set_leverage: true,
             ws_trading: true,
             isolated_margin_only: false,
         }
+    }
+
+    fn order_rate_limit_per_min(&self) -> usize {
+        30
+    }
+
+    fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
+        let url = match self.network {
+            LighterNetwork::Mainnet => "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
+            LighterNetwork::Robinhood => "wss://api.rh.lighter.xyz/stream?readonly=true",
+        };
+        Some((crate::core::stream_kind::StreamKind::Lighter, url))
     }
 
     fn credentials(&self) -> &'static [CredentialField] {
@@ -392,17 +407,14 @@ impl Venue for LighterVenue {
             .get("api_key_private_key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "保存的凭证缺少 API Key 私钥".to_string())?;
-        // Normalize (80 hex chars, 0x-prefixed lowercase) here so a
-        // bad key fails at build, not at the first order. The signer
-        // itself is only created — the DLL is not touched until the
-        // first order / cancel / authenticated query.
+        // Normalize and validate scalar here so a bad key fails at build time.
         let api_key = sign::normalize_api_key(api_key)?;
         let signer = Arc::new(LighterSigner::new(
             self.network.chain_id() as i32,
             api_key_index,
             index as i64,
             api_key,
-        ));
+        )?);
         Ok(Arc::new(
             LighterAdapter::new(
                 self.id,
@@ -434,10 +446,6 @@ impl Venue for LighterVenue {
         // orderBookDetails — not last_trade_price). Map the rows.
         let rows = catalog::fetch_lighter(http, self.network).await?;
         Ok(rows.iter().map(|r| r.to_quote_update()).collect())
-    }
-
-    fn stream(&self, symbol: &str, market_id: Option<u64>) -> Result<StreamPlan, String> {
-        stream::stream_plan(symbol, self.network, market_id)
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {

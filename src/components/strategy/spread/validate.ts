@@ -1,3 +1,4 @@
+import { displaySymbol } from "../../../lib/symbol";
 import { DEFAULT_PARAMS, PARAM_KEYS, toNativeSymbol } from "../../../lib/types";
 import type {
   CommonSymbolRank,
@@ -40,22 +41,48 @@ export type ValidationResult =
   | { ok: true; input: SaveStrategyInput }
   | { ok: false; errors: Record<string, string> };
 
+export type ExistingLegsRef = {
+  legA: { exchangeId: string; symbol: string };
+  legB: { exchangeId: string; symbol: string };
+};
+
 /** Strategy 1 (`spread` — mean reversion) independent form parser & validator. */
 export function validateSpreadForm(
   form: StrategyFormValues,
   ranked: CommonSymbolRank[] | null,
   venueSchemas: VenueSchema[] | null,
+  existingInstance?: ExistingLegsRef | null,
 ): ValidationResult {
   const isAuto = form.mode === "auto";
   const errors: Record<string, string> = {};
 
   if (!form.legA.accountId) errors.legA = "请选择 A 腿账户。";
   if (!form.legB.accountId) errors.legB = "请选择 B 腿账户。";
+  if (
+    form.legA.accountId &&
+    form.legB.accountId &&
+    form.legA.accountId === form.legB.accountId
+  ) {
+    errors.legB = "A/B 腿不能选择同一个账户。";
+  }
+  const existingMatchesBase = (base: string): boolean =>
+    existingInstance != null &&
+    existingInstance.legA.exchangeId === form.legA.exchangeId &&
+    existingInstance.legB.exchangeId === form.legB.exchangeId &&
+    Boolean(existingInstance.legA.symbol) &&
+    Boolean(existingInstance.legB.symbol) &&
+    displaySymbol(existingInstance.legA.symbol) === base &&
+    displaySymbol(existingInstance.legB.symbol) === base;
+
   if (!isAuto) {
     const sym = form.legA.symbol.trim();
     if (!sym) {
       errors.symbol = "请选择交易标的。";
-    } else if (ranked !== null && !ranked.some((r) => r.baseSymbol === sym)) {
+    } else if (ranked === null) {
+      if (!existingMatchesBase(sym)) {
+        errors.symbol = "共同标的列表尚未加载完成，请稍候再保存。";
+      }
+    } else if (!ranked.some((r) => r.baseSymbol === sym)) {
       errors.symbol = "所选标的不在两所共同标的中。";
     }
   }
@@ -82,8 +109,8 @@ export function validateSpreadForm(
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
     autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
-    autoMinRoundTripBps: DEFAULT_PARAMS.autoMinRoundTripBps ?? 16,
-    autoMinSideBps: DEFAULT_PARAMS.autoMinSideBps ?? 3,
+    autoMinUpperBps: DEFAULT_PARAMS.autoMinUpperBps ?? 4,
+    autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 4,
   };
 
   const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalDefaults) as Record<
@@ -91,7 +118,7 @@ export function validateSpreadForm(
     number
   >;
   // Strategy 1 (both manual & auto) calibrates midline and upper/lower bands
-  // automatically from 24h history gated by `autoMinRoundTripBps`/`autoMinSideBps`.
+  // automatically from 24h history gated by `autoMinUpperBps`/`autoMinLowerBps`.
   parsed.midlineBps = 0;
   parsed.upperBps = 0;
   parsed.lowerBps = 0;
@@ -123,17 +150,16 @@ export function validateSpreadForm(
     errors.maxPriceDiffBps = "最大价差保护不能为负数。";
   }
   if (
-    isAuto &&
     parsed.autoPoolSize !== undefined &&
     (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
   }
-  if (parsed.upperBps !== undefined && parsed.upperBps < 0) {
-    errors.upperBps = "上轨不能为负数。";
-  }
-  if (parsed.lowerBps !== undefined && parsed.lowerBps < 0) {
-    errors.lowerBps = "下轨不能为负数。";
+  if (
+    parsed.maxConsecutiveFailures !== undefined &&
+    (!Number.isInteger(parsed.maxConsecutiveFailures) || parsed.maxConsecutiveFailures < 0)
+  ) {
+    errors.maxConsecutiveFailures = "连续失败次数必须为非负整数。";
   }
   if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
     errors.legSlippageBps = "滑点保护不能为负数。";
@@ -141,11 +167,11 @@ export function validateSpreadForm(
   if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps < 0) {
     errors.hedgeSlippageBps = "补平滑点不能为负数。";
   }
-  if (parsed.autoMinRoundTripBps !== undefined && parsed.autoMinRoundTripBps < 0) {
-    errors.autoMinRoundTripBps = "来回门槛不能为负数。";
+  if (parsed.autoMinUpperBps !== undefined && parsed.autoMinUpperBps < 0) {
+    errors.autoMinUpperBps = "上轨门槛不能为负数。";
   }
-  if (parsed.autoMinSideBps !== undefined && parsed.autoMinSideBps < 0) {
-    errors.autoMinSideBps = "单轨门槛不能为负数。";
+  if (parsed.autoMinLowerBps !== undefined && parsed.autoMinLowerBps < 0) {
+    errors.autoMinLowerBps = "下轨门槛不能为负数。";
   }
   if (
     parsed.takeFraction !== undefined &&
@@ -166,12 +192,19 @@ export function validateSpreadForm(
 
   const base = isAuto ? "" : form.legA.symbol.trim();
   const matched = ranked?.find((r) => r.baseSymbol === base);
+  const preserveExisting = !isAuto && !matched && existingMatchesBase(base);
   const symA = isAuto
     ? ""
-    : matched?.symbolA ?? toNativeSymbol(form.legA.exchangeId, base, venueSchemas);
+    : matched?.symbolA ??
+      (preserveExisting
+        ? existingInstance!.legA.symbol
+        : toNativeSymbol(form.legA.exchangeId, base, venueSchemas));
   const symB = isAuto
     ? ""
-    : matched?.symbolB ?? toNativeSymbol(form.legB.exchangeId, base, venueSchemas);
+    : matched?.symbolB ??
+      (preserveExisting
+        ? existingInstance!.legB.symbol
+        : toNativeSymbol(form.legB.exchangeId, base, venueSchemas));
 
   return {
     ok: true,
@@ -182,7 +215,6 @@ export function validateSpreadForm(
       legA: { ...form.legA, symbol: symA },
       legB: { ...form.legB, symbol: symB },
       params: { ...DEFAULT_PARAMS, ...parsed },
-      instantParams: null,
       enabled: form.enabled,
       recordOnly: form.recordOnly,
     },

@@ -11,6 +11,7 @@ export default function ConfirmDialog({
   message,
   confirmText = "确认删除",
   cancelText = "取消",
+  tone = "danger",
   onConfirm,
   onCancel,
 }: {
@@ -19,6 +20,7 @@ export default function ConfirmDialog({
   message: React.ReactNode;
   confirmText?: string;
   cancelText?: string;
+  tone?: "danger" | "primary";
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
 }) {
@@ -44,13 +46,17 @@ export default function ConfirmDialog({
           <Button variant="secondary" onClick={onCancel} disabled={busy}>
             {cancelText}
           </Button>
-          <Button variant="danger" onClick={confirm} loading={busy}>
+          <Button
+            variant={tone === "danger" ? "danger-solid" : "primary"}
+            onClick={confirm}
+            loading={busy}
+          >
             {confirmText}
           </Button>
         </>
       }
     >
-      <div className="text-ds-text-2 pb-2">{message}</div>
+      <div className="text-[13px] text-ds-text-2 pb-2">{message}</div>
     </Modal>
   );
 }

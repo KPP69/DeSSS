@@ -324,7 +324,7 @@ impl ArcusAdapter {
             }
         }
         let v = crate::core::market::get_json(
-            &self.http,
+            &self.http(),
             &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
         )
         .await
@@ -828,7 +828,7 @@ impl ArcusAdapter {
                 .flatten()
                 .or_else(|| {
                     self.orders
-                        .get_by_oid(&parsed.order_id)
+                        .get_by_account_oid(&self.account_id, &parsed.order_id)
                         .and_then(|o| self.orders.real_fill_vwap(&o.client_order_id))
                 });
             if let Some(px) = cached_vwap {
@@ -879,10 +879,10 @@ impl ArcusAdapter {
     /// resolves the exchange orderId from the store when present, or queries
     /// directly when `cloid` itself is a non-0x Arcus server orderId.
     pub(crate) async fn query_order_by_cloid_arcus(&self, cloid: &str) -> VenueResult<OrderInfo> {
-        let oid = self
-            .orders
-            .get(cloid)
-            .map(|o| o.order_id)
+        let stored = self.orders.get(cloid);
+        let known_oid = stored
+            .as_ref()
+            .map(|o| o.order_id.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 if is_arcus_order_id(cloid) {
@@ -890,13 +890,75 @@ impl ArcusAdapter {
                 } else {
                     None
                 }
-            })
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
-        let mut parsed = self.query_order_by_id_arcus(&oid).await?;
-        if parsed.client_order_id.is_empty() {
-            parsed.client_order_id = cloid.to_string();
+            });
+        if let Some(oid) = known_oid {
+            let mut parsed = self.query_order_by_id_arcus(&oid).await?;
+            if parsed.client_order_id.is_empty() {
+                parsed.client_order_id = cloid.to_string();
+            }
+            return Ok(parsed);
         }
-        Ok(parsed)
+
+        // UnknownOutcome recovery: order_id is not yet cached locally, so probe
+        // Arcus over the network before ever reporting UNKNOWN_OID.
+        self.check_cool()?;
+        let open_v = self
+            .unsigned_get(&format!(
+                "/v1/openOrders?address={}&accountIndex=0",
+                self.address
+            ))
+            .await?;
+        if let Some(arr) = open_v["orders"].as_array() {
+            if let Some(row) = arr.iter().find(|o| {
+                o["clientId"]
+                    .as_str()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+            }) {
+                let mut parsed = self.parse_order_object(row);
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                return Ok(parsed);
+            }
+        }
+
+        let mut fills_url = format!(
+            "/v1/fills?address={}&accountIndex=0&limit=50",
+            self.address
+        );
+        if let Some(sym) = stored.as_ref().map(|o| o.symbol.as_str()).filter(|s| !s.is_empty()) {
+            fills_url.push_str(&format!("&market={sym}"));
+        }
+        let fills_v = self.unsigned_get(&fills_url).await?;
+        if let Some(arr) = fills_v["fills"].as_array() {
+            if let Some(found_oid) = arr
+                .iter()
+                .find(|f| {
+                    f["clientId"]
+                        .as_str()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+                })
+                .map(|f| id_str(&f["orderId"]))
+                .filter(|s| !s.is_empty())
+            {
+                let mut parsed = self.query_order_by_id_arcus(&found_oid).await?;
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                return Ok(parsed);
+            }
+        }
+
+        match self.query_order_by_id_arcus(&cloid.to_ascii_lowercase()).await {
+            Ok(mut parsed) => {
+                if parsed.client_order_id.is_empty() {
+                    parsed.client_order_id = cloid.to_string();
+                }
+                Ok(parsed)
+            }
+            Err(VenueError::Rejected { .. }) => Err(VenueError::rejected(UNKNOWN_OID.to_string())),
+            Err(e) => Err(e),
+        }
     }
 
     /// Query by numeric oid.

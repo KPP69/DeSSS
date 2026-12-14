@@ -25,34 +25,16 @@
 //!   is an **8h-equivalent quote** (settlement itself is hourly); divide by
 //!   8 for the hourly rate. No bid/ask in bulk REST — the BBO is filled
 //!   per search hit via `GET orderBookOrders?market_id=..&limit=2`.
-//! - AsterDEX: `exchangeInfo` (specs, refreshed at most once an hour —
-//!   890 KB) + `premiumIndex` + `bookTicker` + `fundingInfo` +
-//!   `ticker/24hr` (all symbols, one call) every cycle. Funding intervals
-//!   are **per-symbol** (`fundingInfo` live data: 360 symbols at 4h, 333
-//!   at 8h, 105 at 1h, 3 at 2h — never assume 8h). When `fundingInfo`
-//!   fails or a symbol is missing from it, the interval is **unknown**:
-//!   `funding_interval_hours`, `funding_1h` and `funding_apr` all stay
-//!   `None` (the frontend shows "—") — no 8h default, no invented APR.
-//!   24h volume comes from `ticker/24hr` (`quoteVolume`). Open interest
-//!   is always `None`: the V3 spec has **no openInterest endpoint** (the
-//!   string does not appear in it at all), so nothing is fetched and
-//!   nothing is faked — the frontend shows "—". `max_leverage` has **no
-//!   public source** (exchangeInfo carries no leverage field; `maintMarginPercent` 2.5% /
-//!   `requiredMarginPercent` 5% are margin ratios, not max leverage —
-//!   Binance lists identical values for BTCUSDT whose max is 125x), so
-//!   it stays null. The catalog holds no account credentials at all:
-//!   public market data never depends on any account's lifecycle.
 //! - Arcus: `GET /v1/markets` alone covers specs, prices and funding.
 //!   Funding is already the **hourly** rate. No bid/ask in bulk REST —
 //!   the BBO is filled per search hit via `GET /v1/bbo/{market}`
 //!   (e.g. `BTC-USD`).
-//!   (docs.arcus.xyz/api-reference/openapi.yml is 404, as is /v1/mid-prices;
-//!   the per-market funding-rates endpoint is not bulk-usable.)
+//! - Ondo Perps: `GET /v1/markets` + `GET /v1/perps/contracts` for specs,
+//!   funding, and open interest; BBO from `depthBooksPerps` WS or REST fallback.
 //! - Liquidity: Hyperliquid `dayNtlVlm` + `openInterest * markPx`,
 //!   Lighter `daily_quote_token_volume` + `open_interest_usd` (direct),
 //!   Arcus `volume24hNotional` + `openInterest * markPrice`,
-//!   AsterDEX `ticker/24hr quoteVolume` + open interest always `None`
-//!   (no V3 openInterest endpoint exists).
+//!   Ondo Perps `volume24h` + `openInterest`.
 //! - Search matches `base_symbol` exactly or by prefix, or the native
 //!   `symbol` by substring (case insensitive) — e.g. "BT" finds BTC but a
 //!   mid-string fragment of a base name alone does not.
@@ -305,9 +287,7 @@ impl MarketCatalog {
     /// Log a refresh failure as a console warning, but only when the
     /// message changed since the last failure for this `key` — a
     /// persistently failing exchange must not spam the console on every
-    /// search. `key` is usually the exchange id; the AsterDEX
-    /// fundingInfo fetch has its own key so its failure doesn't spam or
-    /// get cleared by the main AsterDEX refresh.
+    /// search. `key` is usually the exchange id (or a sub-endpoint key).
     fn log_refresh_error(&self, key: &str, message: String) {
         let mut last = self.last_errors.lock().unwrap_or_else(|e| e.into_inner());
         let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
@@ -784,14 +764,11 @@ impl MarketCatalog {
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
     /// exactly the rows a search returned (never for the whole market):
     /// true BBO for Hyperliquid/Entropy (`l2Book`), Lighter/RH
-    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). AsterDEX has
-    /// no per-symbol fill: its BBO already comes from the bulk
-    /// `bookTicker` call, and V3 has no openInterest endpoint, so its
-    /// open interest stays `None`. The fills run concurrently but
-    /// simultaneous requests, so a wide search cannot trigger 429s. A
-    /// failed fill leaves the row as it was (bulk values stay; a missing
-    /// BBO stays `None`, never a proxy) and logs one deduped warning per
-    /// exchange.
+    /// (`orderBookOrders`) and Arcus (`/v1/bbo/{market}`). The fills run
+    /// concurrently with bounded simultaneous requests, so a wide search
+    /// cannot trigger 429s. A failed fill leaves the row as it was (bulk
+    /// values stay; a missing BBO stays `None`, never a proxy) and logs
+    /// one deduped warning per exchange.
     pub async fn enrich_rows(&self, rows: Vec<MarketInfo>) -> Vec<MarketInfo> {
         use futures_util::future::join_all;
         let futs: Vec<_> = rows
@@ -1570,24 +1547,24 @@ mod tests {
         hl_eth.volume_24h_usd = Some(2_000_000.0);
         catalog.store("hyperliquid", vec![hl_btc, hl_eth]);
 
-        let mut as_btc = quote_row("BTCUSDT", 100_000.0, 1);
-        as_btc.exchange_id = "asterdex".into();
+        let mut as_btc = quote_row("BTC-USD", 100_000.0, 1);
+        as_btc.exchange_id = "arcus".into();
         as_btc.base_symbol = "BTC".into();
         as_btc.max_leverage = Some(20.0);
         as_btc.volume_24h_usd = Some(3_000_000.0);
-        let mut as_eth = quote_row("ETHUSDT", 2_985.0, 1);
-        as_eth.exchange_id = "asterdex".into();
+        let mut as_eth = quote_row("ETH-USD", 2_985.0, 1);
+        as_eth.exchange_id = "arcus".into();
         as_eth.base_symbol = "ETH".into();
         as_eth.max_leverage = None;
         as_eth.volume_24h_usd = Some(1_000_000.0);
-        catalog.store("asterdex", vec![as_btc, as_eth]);
+        catalog.store("arcus", vec![as_btc, as_eth]);
 
-        let ranked = catalog.rank_common_symbols("hyperliquid", "asterdex", "spread");
+        let ranked = catalog.rank_common_symbols("hyperliquid", "arcus", "spread");
         assert_eq!(ranked.len(), 2);
         // ETH has ~50 bps spread vs BTC ~10 bps -> ETH ranks first.
         assert_eq!(ranked[0].base_symbol, "ETH");
         assert_eq!(ranked[0].symbol_a, "ETH");
-        assert_eq!(ranked[0].symbol_b, "ETHUSDT");
+        assert_eq!(ranked[0].symbol_b, "ETH-USD");
         assert_eq!(ranked[0].max_leverage, Some(25));
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));

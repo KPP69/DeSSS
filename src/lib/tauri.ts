@@ -22,6 +22,7 @@ import type {
   StrategyRecord,
   SaveStrategyInput,
   SaveStrategyResult,
+  AutoPoolAnalysis,
   PremiumAnalysis,
 } from "./types";
 
@@ -83,8 +84,10 @@ export const api = {
   refreshQuotes: (exchangeIds: string[], force: boolean) =>
     invoke<QuoteVenueResult[]>("refresh_quotes", { exchangeIds, force }),
   getCatalogStatus: () => invoke<CatalogStatus>("get_catalog_status"),
-  setStreamSymbols: (keys: { exchangeId: string; symbol: string }[]) =>
-    invoke<void>("set_stream_symbols", { keys }),
+  setStreamSymbols: (
+    keys: { exchangeId: string; symbol: string }[],
+    owner?: string,
+  ) => invoke<void>("set_stream_symbols", { keys, owner }),
 
   // Orders & fills
   placeOrder: (input: {
@@ -122,6 +125,8 @@ export const api = {
   disableAllStrategies: () => invoke<number>("disable_all_strategies"),
   analyzePremium: (pairKey: string, hours: number, feesBps: number) =>
     invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
+  analyzeAutoPool: (strategyId: string) =>
+    invoke<AutoPoolAnalysis>("analyze_auto_pool", { strategyId }),
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),

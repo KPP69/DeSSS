@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, onCatalogUpdated } from "../lib/tauri";
 import type { CatalogStatus, MarketInfo } from "../lib/types";
 import { useDataUiStore } from "../store/useDataUiStore";
+import { toast } from "../store/useToastStore";
 import { useInvoke } from "./useInvoke";
 
 /** Canonical order-invariant signature for deduplicating `setStreamSymbols` IPC calls. */
@@ -136,22 +137,26 @@ export function useMarketSearch() {
     const sig = streamSignature(keys);
     if (sig === lastStreamSigRef.current) return;
     lastStreamSigRef.current = sig;
-    void api.setStreamSymbols(keys).catch(() => {});
+    void api.setStreamSymbols(keys, "page:data").catch(() => {});
   }, [submittedQuery, results]);
 
   // Unsubscribe on unmount.
   useEffect(() => () => {
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, []);
 
-  const searchNow = useCallback(() => {
-    const q = query.trim();
-    setSubmittedQuery(q);
-    void runSearch(q, checked, "fresh");
-  }, [query, checked, runSearch, setSubmittedQuery]);
+  const searchNow = useCallback(
+    (overrideQuery?: string) => {
+      const q = (overrideQuery ?? query).trim();
+      if (overrideQuery !== undefined) setQuery(overrideQuery);
+      setSubmittedQuery(q);
+      void runSearch(q, checked, "fresh");
+    },
+    [query, checked, runSearch, setQuery, setSubmittedQuery],
+  );
 
   const clearSearch = useCallback(() => {
     setQuery("");
@@ -159,7 +164,7 @@ export function useMarketSearch() {
     void runSearch("", checked, "fresh");
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([]).catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch(() => {});
     }
   }, [checked, runSearch, setQuery, setSubmittedQuery]);
 
@@ -175,6 +180,8 @@ export function useMarketSearch() {
       if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
       status.refresh();
       if (submittedQuery.trim()) await runSearch(submittedQuery, checked, "fresh");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setRefreshing(false);
     }

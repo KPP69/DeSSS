@@ -10,7 +10,8 @@ import {
   SymbolLabel,
   TableSkeleton,
   Tooltip,
-  tdClsCompactLeft,
+  UnstyledButton,
+  tdClsCompact,
   trCls,
 } from "../components/ui";
 import PageState from "../components/PageState";
@@ -103,7 +104,7 @@ const MarketBookCells = React.memo(function MarketBookCells({
 
   return (
     <>
-      <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+      <td className={`${tdClsCompact} num whitespace-nowrap`}>
         {liveMark != null ? fmtPrice(liveMark, tickSize) : <span className="text-ds-text-3">—</span>}
       </td>
       <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
@@ -111,8 +112,8 @@ const MarketBookCells = React.memo(function MarketBookCells({
           <SplitPair
             left={fmtPrice(bidPx, tickSize)}
             right={fmtPrice(askPx, tickSize)}
-            leftClassName="text-ds-up"
-            rightClassName="text-ds-down"
+            leftClassName="text-ds-up font-medium"
+            rightClassName="text-ds-down font-medium"
           />
         ) : (
           <SplitPair
@@ -229,8 +230,8 @@ function marketRowNodes({
             }
           }}
         >
-          <td className={tdClsCompactLeft}>{venueName(m.exchangeId)}</td>
-          <td className={tdClsCompactLeft}>
+          <td className={tdClsCompact}>{venueName(m.exchangeId)}</td>
+          <td className={tdClsCompact}>
             <Tooltip content={m.symbol}>
               <SymbolLabel
                 symbol={m.symbol}
@@ -263,7 +264,7 @@ function marketRowNodes({
               />
             )}
           </td>
-          <td className={`${tdClsCompactLeft} num whitespace-nowrap`}>
+          <td className={`${tdClsCompact} num whitespace-nowrap`}>
             {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
           </td>
         </tr>
@@ -376,19 +377,26 @@ export default function DataPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [register, unregister, refreshing, onRefresh, clearSearch]);
 
+  const submitSearch = useCallback(
+    (override?: string) => {
+      const target = (override ?? query).trim();
+      if (!target) return;
+      searchNow(override);
+    },
+    [query, searchNow],
+  );
+
   const headers: React.ReactNode[] = [
     "交易所",
     "标的",
-    <Button
+    <UnstyledButton
       key="price-sort"
-      variant="ghost"
-      size="sm"
       onClick={() => setPriceSort((d) => (d === "desc" ? "asc" : "desc"))}
-      className="!px-1 !py-0 inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1"
+      className="inline-flex items-center gap-1 text-xs font-medium text-ds-text-2 hover:text-ds-text-1 transition-colors ds-focus-ring rounded-ds-xs"
     >
       <span>标记价</span>
       <Icon name={priceSort === "desc" ? "arrow-down" : "arrow-up"} size={12} />
-    </Button>,
+    </UnstyledButton>,
     "买/卖",
     "资金费 / 年化",
     "杠杆",
@@ -404,14 +412,14 @@ export default function DataPage() {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                if (query.trim()) searchNow();
+                if (query.trim()) submitSearch();
                 else clearSearch();
               }
             }}
             placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称"
           />
         </div>
-        <Button onClick={searchNow} disabled={!query.trim()} className="shrink-0">
+        <Button onClick={() => submitSearch()} disabled={!query.trim()} className="shrink-0">
           搜索
         </Button>
         <div className="w-48 shrink-0">

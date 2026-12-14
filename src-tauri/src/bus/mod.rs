@@ -136,6 +136,19 @@ impl EventBus {
                 by_sym.remove(symbol);
             }
         }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                if by_sym
+                    .get(symbol)
+                    .is_some_and(|n| Arc::strong_count(n) == 1)
+                {
+                    by_sym.remove(symbol);
+                }
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
     }
 
     /// C9: Clear every cached orderbook for an exchange (used on public WS
@@ -144,12 +157,26 @@ impl EventBus {
         if let Ok(mut m) = self.latest_books.write() {
             m.remove(adapter_id);
         }
+        if let Ok(mut n_map) = self.book_notifiers.write() {
+            if let Some(by_sym) = n_map.get_mut(adapter_id) {
+                by_sym.retain(|_, n| Arc::strong_count(n) > 1);
+                if by_sym.is_empty() {
+                    n_map.remove(adapter_id);
+                }
+            }
+        }
     }
 
     /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
     pub fn register_account_label(&self, account_id: &str, label: String) {
         if let Ok(mut m) = self.account_labels.write() {
             m.insert(account_id.to_string(), label);
+        }
+    }
+
+    pub fn remove_account_label(&self, account_id: &str) {
+        if let Ok(mut m) = self.account_labels.write() {
+            m.remove(account_id);
         }
     }
 
