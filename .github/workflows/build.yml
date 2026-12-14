@@ -28,7 +28,7 @@ jobs:
           Copy-Item src-tauri/target/release/desss.exe portable/DeSSS/
           New-Item -ItemType Directory -Force -Path portable/DeSSS/data
           New-Item -ItemType File -Force -Path portable/DeSSS/data/.keep
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: DeSSS-windows-portable
           path: portable/DeSSS
