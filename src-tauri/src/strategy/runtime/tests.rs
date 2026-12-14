@@ -796,7 +796,7 @@ mod prop_tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use proptest::prelude::*;
 
@@ -1185,7 +1185,7 @@ mod prop_tests {
             drop(guard);
         });
 
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let res = close_strategy_positions_with_rounds(
             &env.exec,
             &env.db,
@@ -1202,4 +1202,79 @@ mod prop_tests {
         assert_eq!(recs[0].opened_at, open_ts);
         assert_eq!(recs[0].close_reason, "manual_strategy_close");
     }
+}
+
+#[tokio::test]
+async fn auto_flat_wakes_via_exchange_book_notify_under_20ms() {
+    let now = now_ms();
+    let mut input = testkit::input();
+    input.mode = "auto".to_string();
+    input.leg_a.symbol = String::new();
+    input.leg_b.symbol = String::new();
+    let env = testkit::pair_env(now, input);
+    // Clear any pre-seeded books so initial tick cannot sample BTC yet.
+    env.exec.bus.remove_book("hyperliquid", "BTC");
+    env.exec.bus.remove_book("entropy", "io:BTC");
+    invalidate_strategy_cache(&env.db);
+    let deps = Arc::new(RunnerDeps::new(
+        env.exec,
+        env.db,
+        Arc::new(Mutex::new(HashMap::new())),
+    ));
+    let inst = env.instance;
+    let inst_id = inst.id.clone();
+    let actor_gen = Arc::new(Mutex::new(HashMap::from([(inst_id.clone(), 1u64)])));
+    let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(Some(inst));
+    let handle = tokio::spawn(run_strategy_actor(
+        Arc::clone(&deps),
+        inst_id.clone(),
+        1,
+        actor_gen,
+        cfg_rx,
+    ));
+    // Wait until the initial actor tick has completed and parked in tokio::select!.
+    let init_wait = std::time::Instant::now();
+    while init_wait.elapsed() < Duration::from_secs(2) {
+        if deps.stats.lock().unwrap().contains_key(&inst_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Wait 25ms past AUTO_MIN_EVAL_INTERVAL (8ms) inside the 200ms ROUND_MS fallback window.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let before = deps
+        .recorder
+        .lock()
+        .unwrap()
+        .samples_for("hyperliquid|BTC|entropy|io:BTC");
+    let inject_at = std::time::Instant::now();
+    let ts_now = now_ms();
+    let b_book = book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], ts_now);
+    let a_book = book("hyperliquid", "BTC", &[(90000.0, 1.0)], &[(90010.0, 1.0)], ts_now);
+    deps.exec
+        .streams
+        .inject_book(&("entropy".into(), "io:BTC".into()), b_book);
+    deps.exec
+        .streams
+        .inject_book(&("hyperliquid".into(), "BTC".into()), a_book);
+    let mut wakeup_ms = None;
+    while inject_at.elapsed() < Duration::from_millis(400) {
+        let sampled = deps
+            .recorder
+            .lock()
+            .unwrap()
+            .samples_for("hyperliquid|BTC|entropy|io:BTC")
+            > before;
+        if sampled {
+            wakeup_ms = Some(inject_at.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let _ = cfg_tx.send(None);
+    let _ = handle.await;
+    let st = deps.stats.lock().unwrap().get(&inst_id).cloned();
+    let after = deps.recorder.lock().unwrap().samples_for("hyperliquid|BTC|entropy|io:BTC");
+    let w = wakeup_ms.unwrap_or_else(|| panic!("auto eval missed: before={before} after={after} stats={st:?}"));
+    assert!(w < 20, "expected <20ms event-driven wakeup, got {w}ms");
 }

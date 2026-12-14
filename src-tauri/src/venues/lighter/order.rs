@@ -117,6 +117,21 @@ fn next_monotonic_nonce(fetched: i64, last: Option<i64>) -> i64 {
     }
 }
 
+/// Local monotonic nonce allocator: when `last` is cached (`Some(prev)`),
+/// advances locally (`prev + 1`) with 0 REST calls; only invokes `fetch` on cold
+/// start (`None`) or after `invalid nonce` calls `reset_nonce()`.
+async fn allocate_nonce_with<F, Fut>(last: Option<i64>, fetch: F) -> VenueResult<i64>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = VenueResult<i64>>,
+{
+    if let Some(prev) = last {
+        return Ok(prev.saturating_add(1));
+    }
+    let fetched = fetch().await?;
+    Ok(next_monotonic_nonce(fetched, None))
+}
+
 /// True when Lighter rejected a tx specifically for an invalid/stale nonce.
 fn is_invalid_nonce_err(err: &VenueError) -> bool {
     matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
@@ -307,13 +322,12 @@ impl LighterAdapter {
     }
 
     async fn allocate_nonce(&self) -> VenueResult<i64> {
-        let fetched = self.next_nonce().await?;
         let last = last_nonces()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.nonce_key())
             .copied();
-        Ok(next_monotonic_nonce(fetched, last))
+        allocate_nonce_with(last, || self.next_nonce()).await
     }
 
     fn record_nonce(&self, nonce: i64) {
@@ -1347,5 +1361,117 @@ mod tests {
         assert_eq!(tif, TIF_GTT);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 55_100.5).abs() < 1e-9);
+    }
+
+    mod nonce_prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Debug)]
+        enum NonceOp {
+            Success,
+            InvalidNonceReset(i64),
+            UnknownTransport,
+        }
+
+        fn arb_op() -> impl Strategy<Value = NonceOp> {
+            prop_oneof![
+                6 => Just(NonceOp::Success),
+                2 => (0i64..50i64).prop_map(NonceOp::InvalidNonceReset),
+                2 => Just(NonceOp::UnknownTransport),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn prop_lighter_nonce_monotonic_and_zero_rest_on_warm_path(
+                init_chain_nonce in 0i64..100_000i64,
+                ops in prop::collection::vec(arb_op(), 1..40),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let mut cached: Option<i64> = None;
+                    let mut chain_nonce = init_chain_nonce;
+                    let fetches = AtomicUsize::new(0);
+                    let mut expected_fetches = 0usize;
+                    let mut prev_issued: Option<i64> = None;
+
+                    for op in ops {
+                        let was_cold = cached.is_none();
+                        let cur_chain = chain_nonce;
+                        let n = allocate_nonce_with(cached, || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(cur_chain) }
+                        })
+                        .await
+                        .unwrap();
+
+                        if was_cold {
+                            expected_fetches += 1;
+                            prop_assert_eq!(n, cur_chain);
+                        } else {
+                            prop_assert_eq!(n, cached.unwrap() + 1);
+                        }
+                        if let Some(prev) = prev_issued {
+                            prop_assert!(n > prev || was_cold, "nonce regressed without reset: prev={prev}, n={n}");
+                        }
+                        prev_issued = Some(n);
+
+                        match op {
+                            NonceOp::Success => {
+                                cached = Some(n);
+                                chain_nonce = chain_nonce.max(n + 1);
+                            }
+                            NonceOp::UnknownTransport => {
+                                // Non-pre_send transport failure still records nonce to avoid reuse.
+                                cached = Some(n);
+                                chain_nonce = chain_nonce.max(n + 1);
+                            }
+                            NonceOp::InvalidNonceReset(bump) => {
+                                cached = None;
+                                chain_nonce = chain_nonce.max(n + 1) + bump;
+                            }
+                        }
+                    }
+                    prop_assert_eq!(fetches.load(Ordering::SeqCst), expected_fetches);
+                    Ok(())
+                })?;
+            }
+
+            #[test]
+            fn prop_lighter_consecutive_successes_always_fetch_once(
+                init_chain_nonce in 0i64..100_000i64,
+                count in 1usize..30usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let mut cached: Option<i64> = None;
+                    let fetches = AtomicUsize::new(0);
+                    let mut issued = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let n = allocate_nonce_with(cached, || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(init_chain_nonce) }
+                        })
+                        .await
+                        .unwrap();
+                        cached = Some(n);
+                        issued.push(n);
+                    }
+                    prop_assert_eq!(fetches.load(Ordering::SeqCst), 1);
+                    for w in issued.windows(2) {
+                        prop_assert_eq!(w[1], w[0] + 1);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
     }
 }

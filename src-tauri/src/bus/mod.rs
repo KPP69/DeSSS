@@ -42,6 +42,7 @@ pub struct EventBus {
     book_tx: broadcast::Sender<Arc<OrderBook>>,
     latest_books: Arc<RwLock<BookMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
+    exchange_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
     /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
     account_labels: Arc<RwLock<HashMap<String, String>>>,
@@ -57,6 +58,7 @@ impl EventBus {
             book_tx,
             latest_books: Default::default(),
             book_notifiers: Default::default(),
+            exchange_notifiers: Default::default(),
             recent_logs: Default::default(),
             account_labels: Default::default(),
         }
@@ -84,6 +86,11 @@ impl EventBus {
                     .get(&arc_book.adapter_id)
                     .and_then(|s| s.get(&arc_book.symbol))
                 {
+                    notify.notify_waiters();
+                }
+            }
+            if let Ok(en) = self.exchange_notifiers.read() {
+                if let Some(notify) = en.get(&arc_book.adapter_id) {
                     notify.notify_waiters();
                 }
             }
@@ -118,6 +125,23 @@ impl EventBus {
             w.entry(adapter_id.to_string())
                 .or_default()
                 .entry(symbol.to_string())
+                .or_insert_with(|| Arc::new(Notify::new())),
+        )
+    }
+
+    /// Per-exchange wakeup notifier for Auto-mode flat strategy actors (`<1ms`).
+    pub fn exchange_book_notify(&self, adapter_id: &str) -> Arc<Notify> {
+        if let Ok(r) = self.exchange_notifiers.read() {
+            if let Some(n) = r.get(adapter_id) {
+                return Arc::clone(n);
+            }
+        }
+        let mut w = self
+            .exchange_notifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            w.entry(adapter_id.to_string())
                 .or_insert_with(|| Arc::new(Notify::new())),
         )
     }

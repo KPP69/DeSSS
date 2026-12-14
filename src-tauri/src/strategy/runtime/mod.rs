@@ -367,9 +367,11 @@ async fn run_strategy_actor(
     actor_gen: Arc<Mutex<HashMap<String, u64>>>,
     mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
 ) {
+    const AUTO_MIN_EVAL_INTERVAL: Duration = Duration::from_millis(8);
     let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fallback.tick().await;
+    let mut last_auto_eval: Option<std::time::Instant> = None;
     loop {
         if deps.shutdown.is_stopping() {
             break;
@@ -380,12 +382,34 @@ async fn run_strategy_actor(
         if !inst.enabled {
             break;
         }
+        let is_auto = inst.mode == "auto";
+        let is_auto_flat =
+            is_auto && inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty();
+        if is_auto_flat {
+            if let Some(prev) = last_auto_eval {
+                let elapsed = prev.elapsed();
+                if elapsed < AUTO_MIN_EVAL_INTERVAL {
+                    let wait = AUTO_MIN_EVAL_INTERVAL - elapsed;
+                    tokio::select! {
+                        changed = cfg_rx.changed() => {
+                            if changed.is_err() || cfg_rx.borrow().is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
         let notify_a = if !inst.leg_a.symbol.is_empty() {
             Some(
                 deps.exec
                     .bus
                     .book_notify(&inst.leg_a.exchange_id, &inst.leg_a.symbol),
             )
+        } else if is_auto && !inst.leg_a.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_a.exchange_id))
         } else {
             None
         };
@@ -395,6 +419,8 @@ async fn run_strategy_actor(
                     .bus
                     .book_notify(&inst.leg_b.exchange_id, &inst.leg_b.symbol),
             )
+        } else if is_auto && !inst.leg_b.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id))
         } else {
             None
         };
@@ -410,6 +436,9 @@ async fn run_strategy_actor(
         }
 
         run_one_instance(&deps, &inst, now_ms()).await;
+        if is_auto_flat {
+            last_auto_eval = Some(std::time::Instant::now());
+        }
 
         let fut_a = async {
             if let Some(f) = armed_a {

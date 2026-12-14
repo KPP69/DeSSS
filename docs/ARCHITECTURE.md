@@ -22,7 +22,7 @@
 | --- | --- |
 | `src-tauri/src/core/` | 交易所无关基础层：类型、Decimal 精度、盘口状态机、签名与清洗器 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read` / `send_write`）、全局热代理与 WS |
-| `src-tauri/src/bus/` | 内存事件总线（盘口最新帧快照 + `book_notify` + 33ms 合并推送） |
+| `src-tauri/src/bus/` | 内存事件总线（盘口快照 + `book_notify`/`exchange_book_notify` + 33ms 推送） |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM 便携凭证加密库） |
 | `src-tauri/src/accounts/` | 账户元数据 CRUD 与凭证字段边界校验 |
 | `src-tauri/src/venues/` | 6 家永续 DEX 适配器 + `common.rs` 公共私有 WS 循环与格式化 |

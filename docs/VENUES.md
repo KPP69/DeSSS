@@ -41,7 +41,7 @@
 
 - **源码**：`src-tauri/src/venues/lighter/`
 - **认证与签名**：`chainId: 304`；全量内置纯 Rust **ECgFp5 Schnorr + Goldilocks Poseidon2** 签名（`sign.rs` / `tx.rs`，锁版本 `goldilocks-crypto = "=0.1.2"` 与 `poseidon-hash = "=0.1.4"`，**零外部 DLL / FFI**）；hedged nonce（SHA3-512 混合域标签、密钥、消息与 32B OS 随机数）+ 内存去重，`LighterSigner::drop` 使用 `zeroize` 清零私钥。
-- **协议与防坑**：支持 SL/TP 触发单与调杠杆（`tx type 20`）；`write_lock` + 本地单调 `LAST_NONCES` 防 mempool 滞后 nonce 碰撞（遇 `invalid nonce` 自动重置）；REST 轮询遵守 `1.05s` 最小间隔防 429；私有 WS 满 **6h** 平滑重连续期 7h `auth_token`；公共 WS 检测 `begin_nonce / nonce` 断号立即重订阅；拒绝保留账户 `account_index == 0` 与保留 `api_key_index`（`0..=3`）；`funding-rates` 严格过滤 `exchange == "lighter"` 并除以 `8.0` 归一 `1h`；`min_base_amount` 按基础币数量校验。
+- **协议与防坑**：支持 SL/TP 触发单与调杠杆（`tx type 20`）；`write_lock` + 本地单调 `LAST_NONCES` 热路径 `+1` 零 REST（仅冷启或 `invalid nonce` 重置时请求 `nextNonce`）；REST 轮询遵守 `1.05s` 最小间隔防 429；私有 WS 满 **6h** 平滑重连续期 7h `auth_token`；公共 WS 检测 `begin_nonce / nonce` 断号立即重订阅；拒绝保留账户 `account_index == 0` 与保留 `api_key_index`（`0..=3`）；`funding-rates` 严格过滤 `exchange == "lighter"` 并除以 `8.0` 归一 `1h`；`min_base_amount` 按基础币数量校验。
 
 ### 4. RH Lighter（`lighter_robinhood`）
 
@@ -51,8 +51,8 @@
 ### 5. Arcus（`arcus`）
 
 - **源码**：`src-tauri/src/venues/arcus/`
-- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4`，`goodTilTime = now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock` 串行发送。
-- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；HTTP `200` 返回 `REJECTED` / `ERROR` / `MARGIN_CANCELED` 强制判失败，HTTP `202` 映射 `Submitted`；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；`mark_price` 缓存 60s；连接时预检 `/v1/time`（时钟偏差 >30s 告警）。
+- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4`，`goodTilTime = now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock`（私有 WS 仅锁取时/签名/入队，不跨 RTT；REST 回退串行）。
+- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；HTTP `200` 返回 `REJECTED` / `ERROR` / `MARGIN_CANCELED` 强制判失败，HTTP `202` 映射 `Submitted`；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；市场规格采用 60s SWR 缓存（热路径零阻塞 REST）+ 连接时预热 `/v1/markets` 与预检 `/v1/time`（时钟偏差 >30s 告警）。
 
 ### 6. Ondo Perps（`ondoperps`）
 

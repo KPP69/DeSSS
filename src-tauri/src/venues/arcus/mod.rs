@@ -52,6 +52,8 @@ use self::sign::ArcusSigner;
 /// V3 REST base (v1). Also used by the catalog (/v1/markets, /v1/bbo).
 pub const ARCUS_REST_URL: &str = "https://api.arcus.xyz";
 
+pub(crate) type MarketCache = Arc<Mutex<HashMap<String, (Arc<MarketRow>, Instant)>>>;
+
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -81,9 +83,11 @@ pub struct ArcusAdapter {
     orders: Arc<OrderStore>,
     /// Shared sync manager for unified open-order/unresolved fill reconciliation.
     sync: Option<Arc<crate::market::sync::SyncManager>>,
-    /// Market precision cache (60s TTL): one public fetch per
-    /// symbol, for the place path's tick tiers and fresh mark price.
-    markets: Mutex<HashMap<String, (Arc<MarketRow>, Instant)>>,
+    /// Market precision cache (Stale-While-Revalidate, 60s TTL):
+    /// tick tiers and mark price for the place/cancel hot path.
+    markets: MarketCache,
+    /// Per-symbol single-flight guard for background market-row refreshes.
+    markets_refreshing: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Post-fill reconciliation grace (spec §3): polls skip their write
     /// while the account is inside the window.
     reconcile: Arc<ReconcileState>,
@@ -132,7 +136,8 @@ impl ArcusAdapter {
             cool_down: crate::venues::common::CoolDown::new(),
             orders,
             sync: None,
-            markets: Mutex::new(HashMap::new()),
+            markets: Arc::new(Mutex::new(HashMap::new())),
+            markets_refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reconcile,
             wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: tokio::sync::Mutex::new(()),
