@@ -499,7 +499,7 @@ pub async fn run(deps: RunnerDeps) {
         let instances = match cached_strategies(&deps.db) {
             Ok(v) => v,
             Err(e) => {
-                log(&deps, "error", format!("策略配置读取失败：{e}"));
+                log(&deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
                 continue;
             }
         };
@@ -560,7 +560,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     let instances = match cached_strategies(&deps.db) {
         Ok(v) => v,
         Err(e) => {
-            log(deps, "error", format!("策略配置读取失败：{e}"));
+            log(deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
             return;
         }
     };
@@ -710,7 +710,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "warn",
                 format!(
-                    "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
+                    "[逐仓补保证金] 策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -720,7 +720,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "info",
                 format!(
-                    "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
+                    "[逐仓补保证金] 策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -777,7 +777,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         log(
             deps,
             "error",
-            format!("策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
+            format!("[策略停用失败] 策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
         );
         return;
     }
@@ -791,7 +791,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.last_error = Some(reason.to_string());
     }
-    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
+    log(deps, "error", format!("[策略异常停用] 策略 {} 已停用：{reason}", inst.display_tag()));
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating

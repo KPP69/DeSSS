@@ -70,7 +70,7 @@ pub async fn connect_account(
             if e == "找不到该账户" || e == "该账户已被移除" {
                 state
                     .bus
-                    .log("warn", "账户", format!("{tag} 已移除，连接已取消"));
+                    .log("warn", "账户", format!("[账户连接取消] {tag} 已移除"));
             } else {
                 state.bus.log("error", "账户", format!("[账户连接失败] {tag}：{e}"));
             }
@@ -198,11 +198,11 @@ async fn stop_account_sync_parts(
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let tag = bus.account_tag(id);
-                bus.log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
+                bus.log("warn", "账户", format!("[账户断开异常] {tag}：{e}"));
             }
             Err(_) => {
                 let tag = bus.account_tag(id);
-                bus.log("warn", "账户", format!("断开 {tag} 超时（3 秒），已强制释放"));
+                bus.log("warn", "账户", format!("[账户断开异常] {tag} 超时（3 秒），已强制释放"));
             }
         }
     }

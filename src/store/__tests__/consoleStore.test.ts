@@ -76,6 +76,41 @@ describe("useConsoleStore & filterConsoleLogs", () => {
 
     expect(warnCount(sample)).toBe(3);
     expect(errorCount(sample)).toBe(2);
+
+    const strategyScoped = sample.filter((l) => l.source === "策略");
+    expect(warnCount(strategyScoped)).toBe(2);
+    expect(errorCount(strategyScoped)).toBe(1);
+
+    const accountScoped = sample.filter((l) => l.source === "账户");
+    expect(warnCount(accountScoped)).toBe(1);
+    expect(errorCount(accountScoped)).toBe(1);
+  });
+
+  it("assigns strictly increasing stable seq keys on addLog and addLogs", () => {
+    const store = useConsoleStore.getState();
+    store.addLog(entry("info", "策略", "first", 100));
+    const firstSeq = useConsoleStore.getState().logs[0].seq;
+
+    store.addLog(entry("warn", "策略", "second", 100));
+    const afterSecond = useConsoleStore.getState().logs;
+    expect(afterSecond[0].message).toBe("second");
+    expect(afterSecond[1].message).toBe("first");
+    expect(afterSecond[1].seq).toBe(firstSeq);
+    expect(afterSecond[0].seq).toBeGreaterThan(firstSeq);
+
+    store.addLogs([
+      entry("error", "委托", "batch-1", 100),
+      entry("info", "策略", "first", 100), // duplicate ignored
+      entry("info", "账户", "batch-2", 100),
+    ]);
+    const afterBatch = useConsoleStore.getState().logs;
+    const seqs = afterBatch.map((l) => l.seq);
+    expect(new Set(seqs).size).toBe(afterBatch.length);
+    expect(afterBatch.find((l) => l.message === "first")?.seq).toBe(firstSeq);
+    const b1 = afterBatch.find((l) => l.message === "batch-1")!;
+    const b2 = afterBatch.find((l) => l.message === "batch-2")!;
+    expect(b1.seq).toBeGreaterThan(afterSecond[0].seq);
+    expect(b2.seq).toBeGreaterThan(b1.seq);
   });
 
   it("evicts oldest debug logs before business logs when buffer exceeds 500", () => {

@@ -9,6 +9,13 @@ export const DEFAULT_CONSOLE_HEIGHT = 260;
 export const MIN_CONSOLE_HEIGHT = 160;
 export const MAX_CONSOLE_HEIGHT = 520;
 
+export type ConsoleLogItem = LogEntry & { seq: number };
+
+let nextLogSeq = 1;
+function stampSeq(entry: LogEntry): ConsoleLogItem {
+  return { ...entry, seq: nextLogSeq++ };
+}
+
 function readInitialConsoleHeight(): number {
   try {
     const saved = Number(localStorage.getItem(CONSOLE_HEIGHT_KEY));
@@ -33,10 +40,10 @@ export type ConsoleFilterOptions = {
  * Trim newest-first logs to `max` entries, evicting the oldest `"debug"` entries
  * first so low-level telemetry never crowds out business/error logs.
  */
-export function trimLogsPreservingBusiness(
-  logs: LogEntry[],
+export function trimLogsPreservingBusiness<T extends LogEntry>(
+  logs: T[],
   max: number = MAX_CONSOLE_LOGS,
-): LogEntry[] {
+): T[] {
   if (logs.length <= max) return logs;
   const out = [...logs];
   while (out.length > max) {
@@ -58,10 +65,10 @@ export function trimLogsPreservingBusiness(
 }
 
 /** Pure filter helper for ConsoleDrawer and unit tests. */
-export function filterConsoleLogs(
-  logs: LogEntry[],
+export function filterConsoleLogs<T extends LogEntry>(
+  logs: T[],
   opts: ConsoleFilterOptions,
-): LogEntry[] {
+): T[] {
   const { filter, sourceFilter, showDebug } = opts;
   return logs.filter((l) => {
     if (l.level === "debug" && !showDebug) return false;
@@ -73,17 +80,17 @@ export function filterConsoleLogs(
 }
 
 /** Count of warn- and error-level log lines (the drawer's 异常 tab total). */
-export function warnCount(logs: LogEntry[]): number {
+export function warnCount(logs: readonly LogEntry[]): number {
   return logs.reduce((n, l) => (l.level === "warn" || l.level === "error" ? n + 1 : n), 0);
 }
 
 /** Count of error-level log lines (the drawer's 错误 tab total). */
-export function errorCount(logs: LogEntry[]): number {
+export function errorCount(logs: readonly LogEntry[]): number {
   return logs.reduce((n, l) => (l.level === "error" ? n + 1 : n), 0);
 }
 
 type S = {
-  logs: LogEntry[];
+  logs: ConsoleLogItem[];
   filter: ConsoleLevelFilter;
   sourceFilter: string;
   showDebug: boolean;
@@ -114,7 +121,7 @@ export const useConsoleStore = create<S>((set, get) => ({
   consoleHeight: readInitialConsoleHeight(),
   addLog: (l) =>
     set((s) => ({
-      logs: trimLogsPreservingBusiness([l, ...s.logs], MAX_CONSOLE_LOGS),
+      logs: trimLogsPreservingBusiness([stampSeq(l), ...s.logs], MAX_CONSOLE_LOGS),
       unreadErrorCount:
         l.level === "error" && !s.consoleOpen
           ? s.unreadErrorCount + 1
@@ -123,7 +130,9 @@ export const useConsoleStore = create<S>((set, get) => ({
   addLogs: (ls) =>
     set((s) => {
       const seen = new Set(s.logs.map((l) => `${l.ts}|${l.level}|${l.source}|${l.message}`));
-      const fresh = ls.filter((l) => !seen.has(`${l.ts}|${l.level}|${l.source}|${l.message}`));
+      const fresh = ls
+        .filter((l) => !seen.has(`${l.ts}|${l.level}|${l.source}|${l.message}`))
+        .map(stampSeq);
       return { logs: trimLogsPreservingBusiness([...fresh, ...s.logs], MAX_CONSOLE_LOGS) };
     }),
   setFilter: (filter) => set({ filter }),

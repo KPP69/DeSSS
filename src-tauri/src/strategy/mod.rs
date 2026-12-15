@@ -846,6 +846,15 @@ pub fn delete_strategy(
     streams: &RealtimeEngine,
     id: &str,
 ) -> Result<StrategyInstance, String> {
+    delete_strategy_with_canceled(db, streams, id, 0)
+}
+
+pub fn delete_strategy_with_canceled(
+    db: &DataEngine,
+    streams: &RealtimeEngine,
+    id: &str,
+    canceled: usize,
+) -> Result<StrategyInstance, String> {
     let _cfg_guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let Some(pos) = list.iter().position(|s| s.id == id) else {
@@ -854,7 +863,15 @@ pub fn delete_strategy(
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
     streams.release_all_for(&format!("strategy:{id}"), "策略已删除");
-    streams.log("info", "策略", format!("[策略删除] {}", removed.display_tag()));
+    let msg = if canceled > 0 {
+        format!(
+            "[策略删除] {}（撤销在途委托 {canceled} 笔）",
+            removed.display_tag()
+        )
+    } else {
+        format!("[策略删除] {}", removed.display_tag())
+    };
+    streams.log("info", "策略", msg);
     Ok(removed)
 }
 

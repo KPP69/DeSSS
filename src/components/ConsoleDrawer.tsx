@@ -10,6 +10,7 @@ import {
   useConsoleStore,
   warnCount,
   type ConsoleLevelFilter,
+  type ConsoleLogItem,
 } from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
 
@@ -40,14 +41,30 @@ function formatLine(log: LogEntry): string {
   return `${fmtClock(log.ts)} [${levelLabel(log.level)}] ${log.source}: ${log.message}`;
 }
 
-function Row({ log }: { log: LogEntry }) {
+const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const copyRow = async () => {
     try {
       await navigator.clipboard.writeText(formatLine(log));
       setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1200);
     } catch {
       // ignore clipboard errors
     }
@@ -89,7 +106,7 @@ function Row({ log }: { log: LogEntry }) {
       </UnstyledButton>
     </div>
   );
-}
+});
 
 /** Mounted only when open so hidden drawer never subscribes to `logs`. */
 function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
@@ -107,10 +124,17 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const [copiedAll, setCopiedAll] = useState(false);
 
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const copyAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => () => {
-    dragCleanupRef.current?.();
-  }, []);
+  useEffect(
+    () => () => {
+      dragCleanupRef.current?.();
+      if (copyAllTimerRef.current !== null) {
+        clearTimeout(copyAllTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const onDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -134,20 +158,31 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     );
   };
 
+  const scopedLogs = useMemo(
+    () => (sourceFilter === "all" ? logs : logs.filter((l) => l.source === sourceFilter)),
+    [logs, sourceFilter],
+  );
+
   const shown = useMemo(
     () => filterConsoleLogs(logs, { filter, sourceFilter, showDebug }),
     [logs, filter, sourceFilter, showDebug],
   );
 
-  const warnings = warnCount(logs);
-  const errors = errorCount(logs);
+  const warnings = useMemo(() => warnCount(scopedLogs), [scopedLogs]);
+  const errors = useMemo(() => errorCount(scopedLogs), [scopedLogs]);
 
   const copyAll = async () => {
     if (shown.length === 0) return;
     try {
       await navigator.clipboard.writeText(shown.map(formatLine).join("\n"));
       setCopiedAll(true);
-      setTimeout(() => setCopiedAll(false), 1200);
+      if (copyAllTimerRef.current !== null) {
+        clearTimeout(copyAllTimerRef.current);
+      }
+      copyAllTimerRef.current = setTimeout(() => {
+        setCopiedAll(false);
+        copyAllTimerRef.current = null;
+      }, 1200);
     } catch {
       // ignore
     }
@@ -224,7 +259,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
         {shown.length === 0 ? (
           <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>
         ) : (
-          shown.map((l, i) => <Row key={`${l.ts}-${i}`} log={l} />)
+          shown.map((l) => <Row key={l.seq} log={l} />)
         )}
       </div>
     </div>

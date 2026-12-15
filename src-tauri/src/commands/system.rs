@@ -32,7 +32,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
             "debug",
             "系统",
             format!(
-                "控制台已连接 · 代理：{}",
+                "[系统就绪] 控制台已连接 · 代理：{}",
                 crate::net::proxy::resolve_proxy().unwrap_or_else(|| "直连".to_string())
             ),
         );

@@ -506,7 +506,7 @@ pub(crate) async fn settle_terminal_imbalance(
     for (is_leg_a, leg, orig_side, excess, fallback_px, step) in plan {
         if excess <= 0.0 { continue; }
         if excess < step {
-            deps.exec.bus.log("info", "策略", format!("策略 {} 未匹配余量 {excess} 小于一步长，暂不补平", inst.display_tag()));
+            deps.exec.bus.log("info", "策略", format!("[敞口补平] 策略 {} 未匹配余量 {} 小于一步长，暂不补平", inst.display_tag(), crate::core::util::fmt_num(excess)));
             continue;
         }
         out.triggered = true;

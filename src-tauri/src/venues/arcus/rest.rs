@@ -521,7 +521,7 @@ impl ExchangeAdapter for ArcusAdapter {
                             "warn",
                             "账户",
                             format!(
-                                "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
+                                "[REST] Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
                             ),
                         );
                     }

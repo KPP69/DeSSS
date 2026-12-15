@@ -553,7 +553,7 @@ impl OndoPerpsAdapter {
                 self.log(
                     "warn",
                     format!(
-                        "{} 条件挂单列表查询失败（已保留普通挂单）：{e}",
+                        "[REST] {} 条件挂单列表查询失败（已保留普通挂单）：{e}",
                         self.account_tag()
                     ),
                 );

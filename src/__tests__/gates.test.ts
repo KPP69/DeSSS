@@ -143,7 +143,7 @@ describe("Frontend repo-wide static & design gates", () => {
       expect(text, `toast.success forbidden in ${rel}`).not.toMatch(/toast\.success\b/);
       expect(text, `Unicode UI icon forbidden in ${rel}`).not.toMatch(/[▾▸▼▲►◄✓✗✕✖]/);
       expect(text, `banned terminology 选币/换币 in ${rel}`).not.toMatch(/选币|换币/);
-      for (const m of text.matchAll(/<Button\b[^>]*>/g)) {
+      for (const m of text.matchAll(/<Button\b(?:=>|[^>])*>/g)) {
         expect(m[0], `!important color/border override on <Button> forbidden in ${rel}`).not.toMatch(
           /!(?:text|bg|border)-/,
         );
