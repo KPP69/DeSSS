@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::core::precision::is_flat;
-use crate::core::types::{OrderInfo, ShutdownBarrier};
+use crate::core::types::ShutdownBarrier;
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::{self, ExecDeps};
@@ -25,13 +25,12 @@ use super::rescue;
 use super::spread::premium::RecorderState;
 use super::spread::SpreadState;
 use super::{
-    load_strategies, set_strategy_enabled, update_active_symbol, LegRef, StrategyInstance,
+    load_strategies, set_strategy_enabled, update_active_symbol, StrategyInstance,
     StrategyStatsMap,
 };
 
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
-const WARMUP_IDLE_MS: i64 = 60_000;
 const ROUND_MS: u64 = 200;
 
 /// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
@@ -105,7 +104,6 @@ pub(crate) use super::pool::isolated_margin_top_up_usd;
 pub use super::round_tracker::OpenRound;
 pub(crate) use super::round_tracker::record_round_close;
 
-type VerifiedCoinKey = (String, String, usize, u64);
 type AutoLeasePair = [(String, String); 2];
 type AutoLeaseMap = HashMap<String, AutoLeasePair>;
 
@@ -115,8 +113,6 @@ pub struct RunnerDeps {
     pub stats: StrategyStatsMap,
     /// Armed spread state per instance (memory only, restart resets).
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
-    /// Last successful runner request per exchange id (warm-up).
-    pub last_success: Arc<Mutex<HashMap<String, i64>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
@@ -132,10 +128,6 @@ pub struct RunnerDeps {
     /// I4: atomic per-account margin reservation pool preventing concurrent
     /// strategies from double-spending `available_usd`.
     pub margin_res: Arc<MarginReservations>,
-    /// C3/P1: `(account_id, symbol, adapter_ptr, catalog_version)` tuples that have
-    /// already passed first-order coin verification on the current adapter connection
-    /// and catalog version (auto-invalidates on account reconnect OR catalog refresh).
-    pub verified_coins: Arc<Mutex<HashSet<VerifiedCoinKey>>>,
     /// H10: in-memory RAII leases of `strategy_id -> [(acc_a, sym_a), (acc_b, sym_b)]`
     /// preventing two concurrent Auto strategies sharing an account from simultaneously
     /// selecting and entering the same symbol before `active_symbol` persists.
@@ -157,14 +149,12 @@ impl RunnerDeps {
             db,
             stats,
             states: Default::default(),
-            last_success: Default::default(),
             recorder: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
             auto_pools: Default::default(),
             auto_pool_cache: Default::default(),
             margin_res: Default::default(),
-            verified_coins: Default::default(),
             auto_leases: Default::default(),
             dust_exempt: Default::default(),
             dust_bump_tried: Default::default(),
@@ -367,9 +357,11 @@ async fn run_strategy_actor(
     actor_gen: Arc<Mutex<HashMap<String, u64>>>,
     mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
 ) {
+    const AUTO_MIN_EVAL_INTERVAL: Duration = Duration::from_millis(8);
     let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fallback.tick().await;
+    let mut last_auto_eval: Option<std::time::Instant> = None;
     loop {
         if deps.shutdown.is_stopping() {
             break;
@@ -380,12 +372,34 @@ async fn run_strategy_actor(
         if !inst.enabled {
             break;
         }
+        let is_auto = inst.mode == "auto";
+        let is_auto_flat =
+            is_auto && inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty();
+        if is_auto_flat {
+            if let Some(prev) = last_auto_eval {
+                let elapsed = prev.elapsed();
+                if elapsed < AUTO_MIN_EVAL_INTERVAL {
+                    let wait = AUTO_MIN_EVAL_INTERVAL - elapsed;
+                    tokio::select! {
+                        changed = cfg_rx.changed() => {
+                            if changed.is_err() || cfg_rx.borrow().is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
         let notify_a = if !inst.leg_a.symbol.is_empty() {
             Some(
                 deps.exec
                     .bus
                     .book_notify(&inst.leg_a.exchange_id, &inst.leg_a.symbol),
             )
+        } else if is_auto && !inst.leg_a.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_a.exchange_id))
         } else {
             None
         };
@@ -395,10 +409,12 @@ async fn run_strategy_actor(
                     .bus
                     .book_notify(&inst.leg_b.exchange_id, &inst.leg_b.symbol),
             )
+        } else if is_auto && !inst.leg_b.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id))
         } else {
             None
         };
-        // Stage 3 (H5): arm & enable `notified` BEFORE `run_one_instance` so
+        // Arm & enable `notified` BEFORE `run_one_instance` so
         // any orderbook update arriving during execution is queued rather than lost.
         let mut armed_a = notify_a.as_ref().map(|n| Box::pin(n.notified()));
         if let Some(ref mut f) = armed_a {
@@ -410,6 +426,9 @@ async fn run_strategy_actor(
         }
 
         run_one_instance(&deps, &inst, now_ms()).await;
+        if is_auto_flat {
+            last_auto_eval = Some(std::time::Instant::now());
+        }
 
         let fut_a = async {
             if let Some(f) = armed_a {
@@ -446,7 +465,7 @@ async fn run_strategy_actor(
         clear_dust_state(&deps, &inst_id);
         deps.exec
             .streams
-            .release_all_for(&format!("strategy:{inst_id}"));
+            .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
     }
 }
 
@@ -480,7 +499,7 @@ pub async fn run(deps: RunnerDeps) {
         let instances = match cached_strategies(&deps.db) {
             Ok(v) => v,
             Err(e) => {
-                log(&deps, "error", format!("策略配置读取失败：{e}"));
+                log(&deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
                 continue;
             }
         };
@@ -541,7 +560,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     let instances = match cached_strategies(&deps.db) {
         Ok(v) => v,
         Err(e) => {
-            log(deps, "error", format!("策略配置读取失败：{e}"));
+            log(deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
             return;
         }
     };
@@ -691,7 +710,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "warn",
                 format!(
-                    "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
+                    "[逐仓补保证金] 策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -701,7 +720,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "info",
                 format!(
-                    "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
+                    "[逐仓补保证金] 策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -750,25 +769,6 @@ pub(crate) fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
     }
 }
 
-pub(crate) fn note_success(deps: &RunnerDeps, exchange_id: &str, now: i64) {
-    if let Ok(mut m) = deps.last_success.lock() {
-        m.insert(exchange_id.to_string(), now);
-    }
-}
-
-pub(crate) fn recent_success(deps: &RunnerDeps, exchange_id: &str, now: i64) -> bool {
-    deps.last_success
-        .lock()
-        .ok()
-        .and_then(|m| m.get(exchange_id).copied())
-        .map(|t| now - t <= WARMUP_IDLE_MS)
-        .unwrap_or(false)
-}
-
-pub(crate) fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
-    r.as_ref().map(|info| info.filled_quantity).unwrap_or(0.0)
-}
-
 pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
     if let Some(w) = super::residual_position_warn(&deps.exec.sync, &deps.exec.catalog, inst) {
         log(deps, "warn", w);
@@ -777,7 +777,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
         log(
             deps,
             "error",
-            format!("策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
+            format!("[策略停用失败] 策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
         );
         return;
     }
@@ -785,85 +785,13 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     invalidate_strategy_cache(&deps.db);
     deps.exec
         .streams
-        .release_all_for(&format!("strategy:{}", inst.id));
+        .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.last_error = Some(reason.to_string());
     }
-    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
-}
-
-pub(crate) async fn verify_coin(
-    deps: &RunnerDeps,
-    leg: &LegRef,
-    info: &OrderInfo,
-) -> Result<(), String> {
-    let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
-        return Err("账户未连接".to_string());
-    };
-    let cache_key = (
-        leg.account_id.clone(),
-        leg.symbol.clone(),
-        Arc::as_ptr(&adapter) as *const () as usize,
-        deps.exec.catalog.catalog_version(),
-    );
-    if info.symbol == leg.symbol
-        && deps
-            .verified_coins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&cache_key)
-    {
-        return Ok(());
-    }
-    if let Ok(orders) = adapter.get_open_orders(&leg.account_id).await {
-        if let Some(o) = orders
-            .iter()
-            .find(|o| o.client_order_id == info.client_order_id)
-        {
-            if o.symbol == leg.symbol {
-                deps.verified_coins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key);
-                return Ok(());
-            }
-            return Err(format!(
-                "订单标的不符：期望 {}，实际 {}",
-                leg.symbol, o.symbol
-            ));
-        }
-    }
-    match adapter
-        .query_order_by_cloid(&leg.account_id, &info.client_order_id)
-        .await
-    {
-        Ok(q) if q.symbol == leg.symbol => {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Ok(q) => Err(format!(
-            "订单标的不符：期望 {}，实际 {}",
-            leg.symbol, q.symbol
-        )),
-        Err(e)
-            if info.status.is_terminal()
-                && info.filled_quantity > 0.0
-                && info.symbol == leg.symbol
-                && e.to_string().contains("unknownOid") =>
-        {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Err(e) => Err(format!("首单校验查询失败：{e}")),
-    }
+    log(deps, "error", format!("[策略异常停用] 策略 {} 已停用：{reason}", inst.display_tag()));
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating
@@ -1053,10 +981,7 @@ pub async fn close_strategy_positions_with_rounds(
         exec.bus.log(
             "error",
             "策略",
-            format!(
-                "策略 {} 手动平仓部分/全部失败：{msg}",
-                crate::core::util::short_id(strategy_id)
-            ),
+            format!("[手动平仓] 策略 {} 失败：{msg}", inst.display_tag()),
         );
         return Err(msg);
     }
@@ -1151,10 +1076,7 @@ pub async fn close_strategy_positions_with_rounds(
     exec.bus.log(
         "info",
         "策略",
-        format!(
-            "策略 {} 手动平仓完成：{summary}",
-            crate::core::util::short_id(strategy_id)
-        ),
+        format!("[手动平仓] 策略 {} 完成：{summary}", inst.display_tag()),
     );
     Ok(summary)
 }

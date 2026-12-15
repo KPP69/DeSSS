@@ -42,6 +42,7 @@ pub struct EventBus {
     book_tx: broadcast::Sender<Arc<OrderBook>>,
     latest_books: Arc<RwLock<BookMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
+    exchange_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
     /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
     account_labels: Arc<RwLock<HashMap<String, String>>>,
@@ -57,6 +58,7 @@ impl EventBus {
             book_tx,
             latest_books: Default::default(),
             book_notifiers: Default::default(),
+            exchange_notifiers: Default::default(),
             recent_logs: Default::default(),
             account_labels: Default::default(),
         }
@@ -84,6 +86,11 @@ impl EventBus {
                     .get(&arc_book.adapter_id)
                     .and_then(|s| s.get(&arc_book.symbol))
                 {
+                    notify.notify_waiters();
+                }
+            }
+            if let Ok(en) = self.exchange_notifiers.read() {
+                if let Some(notify) = en.get(&arc_book.adapter_id) {
                     notify.notify_waiters();
                 }
             }
@@ -118,6 +125,23 @@ impl EventBus {
             w.entry(adapter_id.to_string())
                 .or_default()
                 .entry(symbol.to_string())
+                .or_insert_with(|| Arc::new(Notify::new())),
+        )
+    }
+
+    /// Per-exchange wakeup notifier for Auto-mode flat strategy actors (`<1ms`).
+    pub fn exchange_book_notify(&self, adapter_id: &str) -> Arc<Notify> {
+        if let Ok(r) = self.exchange_notifiers.read() {
+            if let Some(n) = r.get(adapter_id) {
+                return Arc::clone(n);
+            }
+        }
+        let mut w = self
+            .exchange_notifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            w.entry(adapter_id.to_string())
                 .or_insert_with(|| Arc::new(Notify::new())),
         )
     }
@@ -205,9 +229,12 @@ impl EventBus {
     }
 
     /// One runtime log line for the in-app console drawer (level:
-    /// "info" | "warn" | "error"). Retained (newest 300) so a refresh
+    /// "debug" | "info" | "warn" | "error"). Retained (newest 500) so a refresh
     /// restores the console, and published so the drawer sees it live.
+    /// When the buffer is full, oldest "debug" entries are evicted first so
+    /// low-level telemetry never crowds out business/error logs.
     pub fn log(&self, level: &str, source: &str, message: String) {
+        const MAX_RECENT_LOGS: usize = 500;
         let message = crate::core::util::sanitize_console_message(&crate::net::redact_url_query(&message));
         let line = LogEntry {
             level: level.to_string(),
@@ -217,8 +244,12 @@ impl EventBus {
         };
         if let Ok(mut logs) = self.recent_logs.lock() {
             logs.push_back(line.clone());
-            while logs.len() > 300 {
-                logs.pop_front();
+            while logs.len() > MAX_RECENT_LOGS {
+                if let Some(pos) = logs.iter().position(|e| e.level == "debug") {
+                    logs.remove(pos);
+                } else {
+                    logs.pop_front();
+                }
             }
         }
         self.publish(AppEvent::Log(line));
@@ -248,5 +279,39 @@ impl EventBus {
 impl Default for EventBus {
     fn default() -> Self {
         Self::new(4096)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_logs_evicts_debug_before_business_logs() {
+        let bus = EventBus::new(64);
+        for i in 0..10 {
+            bus.log("info", "策略", format!("biz-{i}"));
+        }
+        for i in 0..600 {
+            bus.log("debug", "行情", format!("dbg-{i}"));
+        }
+        let snap = bus.snapshot_logs();
+        assert_eq!(snap.len(), 500);
+        let biz: Vec<_> = snap.iter().filter(|l| l.level == "info").collect();
+        assert_eq!(biz.len(), 10, "all 10 business logs must survive debug flood");
+        assert!(snap.iter().any(|l| l.message == "dbg-599"));
+        assert!(!snap.iter().any(|l| l.message == "dbg-0"));
+    }
+
+    #[test]
+    fn recent_logs_evicts_oldest_business_when_no_debug_remains() {
+        let bus = EventBus::new(64);
+        for i in 0..550 {
+            bus.log("error", "账户", format!("err-{i}"));
+        }
+        let snap = bus.snapshot_logs();
+        assert_eq!(snap.len(), 500);
+        assert!(snap.iter().any(|l| l.message == "err-549"));
+        assert!(!snap.iter().any(|l| l.message == "err-0"));
     }
 }

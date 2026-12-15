@@ -20,60 +20,21 @@ pub fn exchange_order_limit(exchange_id: &str) -> usize {
         .unwrap_or(60)
 }
 
-/// True if an order error indicates exchange HTTP 429 / 418 / 405 rate throttling.
+use crate::core::error::{classify_order_error, OrderErrorKind};
+
 pub fn is_rate_limit_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("http 418")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("ratelimit")
-        || lower.contains("too many requests")
-        || err.contains("请求过于频繁")
-        || err.contains("限流")
-        || err.contains("频率超限")
+    matches!(classify_order_error(err), OrderErrorKind::RateLimited)
 }
 
-/// True if an order error indicates insufficient margin / collateral
-/// (Hyperliquid `PerpMargin`, code `-2019`, Lighter `not enough margin`).
-/// Deliberately excludes generic `"margin"` config errors (e.g. `"invalid margin mode"`)
-/// so permanent configuration failures still trip `max_consecutive_failures`.
 pub fn is_margin_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("-2019")
-        || lower.contains("insufficient margin")
-        || lower.contains("insufficient balance")
-        || lower.contains("insufficient available")
-        || lower.contains("not enough margin")
-        || lower.contains("insufficient collateral")
-        || lower.contains("margin is insufficient")
-        || lower.contains("exceeds available margin")
-        || err.contains("保证金不足")
-        || err.contains("余额不足")
-        || err.contains("可用保证金不足")
+    matches!(classify_order_error(err), OrderErrorKind::InsufficientMargin)
 }
 
-/// True if an order error is a symbol-specific exchange restriction rather than
-/// an account/system outage (Hyperliquid `Oracle` / `OpenInterestCap` /
-/// `MinTradeNtl` / `PerpMaxPosition`, Lighter `21753` / `21638` /
-/// `min_base_amount` / `min_quote_amount`, code `-4164`).
-/// In Auto mode (when `cooldown_sec > 0`), isolates & cools down only that
-/// symbol for `cooldown_sec` seconds instead of halting the entire strategy.
 pub fn is_symbol_limit_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("order price too far from oracle")
-        || lower.contains("open interest")
-        || lower.contains("order must have minimum value")
-        || lower.contains("exceed margin tier limit")
-        || lower.contains("no liquidity available for market order")
-        || lower.contains("21753")
-        || lower.contains("21638")
-        || lower.contains("too far from the index price")
-        || lower.contains("min_base_amount")
-        || lower.contains("min_quote_amount")
-        || lower.contains("-4164")
-        || lower.contains("notional must be no smaller than")
-        || err.contains("订单名义价值低于")
+    matches!(
+        classify_order_error(err),
+        OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
+    )
 }
 
 #[derive(Debug, Default)]

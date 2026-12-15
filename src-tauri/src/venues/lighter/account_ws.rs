@@ -287,7 +287,7 @@ impl LighterAdapter {
             _ => {
                 if v.get("error").is_some() {
                     self.log(
-                        "warn",
+                        "error",
                         format!("[私有 WS] {} 报错：{}", self.account_tag(), v["error"]),
                     );
                 }
@@ -336,7 +336,7 @@ impl LighterAdapter {
                 let apply_ms = recv.elapsed().as_millis();
                 drop(st);
                 self.log(
-                    "info",
+                    "debug",
                     format!(
                         "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
                         self.account_tag()
@@ -356,11 +356,21 @@ impl LighterAdapter {
             if let Some(arr) = list.as_array() {
                 for item in arr {
                     let mut info = self.parse_order_object(item, "");
-                    // H14: Lighter WS carries its 48-bit decimal `client_order_index`,
-                    // not DeSSS's 128-bit `0x...` `client_order_id`. Correlate back to
-                    // the tracked local record by `order_id` so WS updates update the
-                    // live strategy/manual order instead of spawning `"external"` dupes.
-                    if let Some(tracked) = (!info.order_id.is_empty())
+                    // Lighter WS carries its 48-bit decimal `client_order_index`, not
+                    // DeUn's 128-bit `0x...` `client_order_id`. Correlate via
+                    // `client_index_to_cloid` first (works even before `order_id` is
+                    // known, waking `notifier_for(&cloid)` in 0ms), then fall back to
+                    // `order_id` lookup.
+                    let cidx = item.get("client_order_index").and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    });
+                    if let Some(cloid) = cidx.and_then(|idx| self.cloid_for_client_index(idx)) {
+                        info.client_order_id = cloid.clone();
+                        if let Some(tracked) = self.orders.get(&cloid) {
+                            info.origin = tracked.origin;
+                        }
+                    } else if let Some(tracked) = (!info.order_id.is_empty())
                         .then(|| self.orders.get_by_account_oid(&self.account_id, &info.order_id))
                         .flatten()
                     {
@@ -633,5 +643,160 @@ mod tests {
         merge_ws_positions(&mut existing, &close_soxl, &sym_fn, false);
         assert_eq!(existing.len(), 1);
         assert_eq!(existing[0].symbol, "BTC");
+    }
+
+    #[tokio::test]
+    async fn baseline_on_orders_frame_client_order_index_correlates_cloid_and_wakes_notifier() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::core::types::{OrderInfo, OrderStatus};
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::lighter::sign::{cloid_to_client_order_index, LighterSigner};
+        use crate::venues::lighter::{LighterAdapter, LighterNetwork};
+
+        let bus = EventBus::new(16);
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            10,
+            4,
+            signer,
+            "acc-lighter-1".into(),
+            bus,
+            live,
+            orders.clone(),
+            reconcile,
+        );
+
+        let cloid = "0x00112233445566778899aabbccddeeff".to_string();
+        let cidx = cloid_to_client_order_index(&cloid).expect("client_order_index");
+        adapter.remember_client_index(cidx, &cloid);
+        orders.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.clone(),
+            exchange_id: "lighter".into(),
+            account_id: "acc-lighter-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Submitted,
+            price: Some(60000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "strategy:s1".into(),
+            created_at: 1,
+            updated_at: 1,
+        });
+
+        let notify = orders.notifier_for(&cloid);
+        let mut fut = Box::pin(notify.notified());
+        fut.as_mut().enable();
+
+        let frame = serde_json::json!({
+            "type": "update/account_all_orders",
+            "orders": {
+                "1": [{
+                    "order_index": 999888,
+                    "client_order_index": cidx,
+                    "market_index": 1,
+                    "market_symbol": "BTC",
+                    "is_ask": false,
+                    "type": "limit",
+                    "time_in_force": "immediate-or-cancel",
+                    "status": "filled",
+                    "price": "60000",
+                    "initial_base_amount": "0.1",
+                    "filled_base_amount": "0.1",
+                    "remaining_base_amount": "0",
+                    "filled_quote_amount": "6000",
+                    "timestamp": 1700000000
+                }]
+            }
+        });
+        adapter.on_orders_frame(&frame, false);
+
+        let t0 = Instant::now();
+        let woke = tokio::time::timeout(Duration::from_millis(20), fut).await.is_ok();
+        let wake_ms = t0.elapsed().as_millis();
+        let stored = orders.get(&cloid).expect("stored order");
+        assert!(
+            woke && wake_ms < 20 && stored.status == OrderStatus::Filled && stored.origin == "strategy:s1",
+            "woke={woke}, wake_ms={wake_ms}, status={:?}, filled={}, origin={}",
+            stored.status,
+            stored.filled_quantity,
+            stored.origin
+        );
+
+        // Also verify string-encoded client_order_index and bounded 512 map cap.
+        let cloid2 = "0xffeeddccbbaa99887766554433221100".to_string();
+        let cidx2 = cloid_to_client_order_index(&cloid2).expect("cidx2");
+        adapter.remember_client_index(cidx2, &cloid2);
+        orders.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid2.clone(),
+            exchange_id: "lighter".into(),
+            account_id: "acc-lighter-1".into(),
+            symbol: "BTC".into(),
+            side: "sell".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(61000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 2,
+            updated_at: 2,
+        });
+        let notify2 = orders.notifier_for(&cloid2);
+        let mut fut2 = Box::pin(notify2.notified());
+        fut2.as_mut().enable();
+        let cancel_frame = serde_json::json!({
+            "type": "update/account_all_orders",
+            "orders": {
+                "1": [{
+                    "order_index": 999889,
+                    "client_order_index": cidx2.to_string(),
+                    "market_index": 1,
+                    "market_symbol": "BTC",
+                    "is_ask": true,
+                    "type": "limit",
+                    "time_in_force": "good-till-time",
+                    "status": "canceled",
+                    "price": "61000",
+                    "initial_base_amount": "0.1",
+                    "filled_base_amount": "0",
+                    "remaining_base_amount": "0",
+                    "filled_quote_amount": "0",
+                    "timestamp": 1700000001
+                }]
+            }
+        });
+        adapter.on_orders_frame(&cancel_frame, false);
+        assert!(tokio::time::timeout(Duration::from_millis(20), fut2).await.is_ok());
+        let stored2 = orders.get(&cloid2).expect("stored2");
+        assert_eq!(stored2.status, OrderStatus::Canceled);
+        assert_eq!(stored2.origin, "manual");
+
+        for i in 0..600i64 {
+            adapter.remember_client_index(10_000 + i, &format!("0x{i:032x}"));
+        }
+        assert!(adapter.client_index_to_cloid.lock().unwrap().len() <= 512);
     }
 }

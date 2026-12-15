@@ -552,6 +552,37 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        let rest_base = self.network.rest_base();
+        let precision_cache = std::sync::Arc::clone(&self.precision);
+        let http_prec = self.http();
+        tokio::spawn(async move {
+            let url = format!("{rest_base}/api/v1/orderBookDetails");
+            if let Ok(v) = crate::core::market::get_json(&http_prec, &url).await {
+                let rows = super::order::parse_all_precisions(&v);
+                if !rows.is_empty() {
+                    let mut cache = precision_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for (sym, row) in rows {
+                        cache.insert(sym, std::sync::Arc::new(row));
+                    }
+                }
+            }
+        });
+        let nonce_key = self.nonce_key();
+        if !super::order::has_cached_nonce(nonce_key) {
+            let account_index = self.account_index;
+            let api_key_index = self.api_key_index;
+            let http_nonce = self.http();
+            tokio::spawn(async move {
+                let url = format!(
+                    "{rest_base}/api/v1/nextNonce?account_index={account_index}&api_key_index={api_key_index}"
+                );
+                if let Ok(v) = crate::core::market::get_json(&http_nonce, &url).await {
+                    if let Some(fetched) = v.get("nonce").and_then(|n| n.as_i64()) {
+                        super::order::prewarm_nonce_if_absent(nonce_key, fetched);
+                    }
+                }
+            });
+        }
         Ok(())
     }
 

@@ -1,6 +1,5 @@
-//! Hyperliquid / Entropy catalog: the bulk `metaAndAssetCtxs` fetch
-//! and the per-hit `l2Book` BBO fill. Moved verbatim from
-//! `adapters/market_catalog.rs` (PR-1.2).
+//! Hyperliquid / Entropy catalog: bulk `metaAndAssetCtxs` fetch
+//! and per-hit `l2Book` BBO fill.
 
 use super::HL_INFO_URL;
 use crate::core::market::{funding_apr_pct, next_hour_utc_ms, num_field, str_field, MarketInfo};

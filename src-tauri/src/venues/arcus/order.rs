@@ -2,7 +2,7 @@
 //! POST /v1/cancelOrder, GET /v1/openOrders, /v1/order/{id},
 //! /v1/fills. Reads are address-only (no signature); writes sign
 //! the canonical JSON payload and carry it in the headers.
-//! `supports_trading()` is true (enabled by user order 2026-11-28).
+//! `capabilities().trading` is true (enabled by user order 2026-11-28).
 //!
 //! Tick tiers live on the market row: the adapter fetches
 //! `/v1/markets?market=` per symbol (60s TTL cache) and the
@@ -270,6 +270,35 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
     })
 }
 
+/// Parse every valid market row from a bulk `GET /v1/markets` response for
+/// `connect()` prewarming.
+pub(crate) fn parse_all_market_rows(v: &Value) -> Vec<(String, MarketRow)> {
+    let Some(list) = v.get("markets").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|m| {
+            let sym = m.get("marketDisplayName").and_then(|s| s.as_str())?;
+            let market_id = m.get("marketId").and_then(|n| n.as_u64()).unwrap_or(0);
+            let tick_size = f64_from(&m["tickSize"]);
+            let step_size = f64_from(&m["stepSize"]);
+            if sym.is_empty() || market_id == 0 || tick_size <= 0.0 || step_size <= 0.0 {
+                return None;
+            }
+            Some((
+                sym.to_string(),
+                MarketRow {
+                    market_id,
+                    tick_size,
+                    step_size,
+                    tick_tiers: parse_tick_tiers(m),
+                    mark_price: f64_from(&m["markPrice"]),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// The canonical order type from an order object's `type` +
 /// `timeInForce` + trigger fields. FOK has no canonical kind — it reads as ioc.
 fn order_type_of(v: &Value) -> String {
@@ -308,36 +337,118 @@ fn parse_arcus_tpsl(v: &Value) -> Option<String> {
     }
 }
 
-impl ArcusAdapter {
-    /// The market row for `symbol` (60s TTL cache; one public fetch
-    /// on a miss or expiry). The place/cancel paths need it for `m`,
-    /// the tick tiers and a fresh mark price.
-    pub(crate) async fn market_row(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
-        if let Some((row, fetched_at)) = self
-            .markets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(symbol)
-        {
-            if fetched_at.elapsed() < MARKET_CACHE_TTL {
-                return Ok(row.clone());
+async fn market_row_swr<F, Fut>(
+    markets: &super::MarketCache,
+    refreshing: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    symbol: &str,
+    fetch: F,
+) -> VenueResult<Arc<MarketRow>>
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = VenueResult<MarketRow>> + Send + 'static,
+{
+    let cached = markets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(symbol)
+        .map(|(row, fetched_at)| (Arc::clone(row), fetched_at.elapsed() >= MARKET_CACHE_TTL));
+    if let Some((row, stale)) = cached {
+        if stale {
+            let should_spawn = refreshing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(symbol.to_string());
+            if should_spawn {
+                let cache = Arc::clone(markets);
+                let inflight = Arc::clone(refreshing);
+                let sym = symbol.to_string();
+                tokio::spawn(async move {
+                    if let Ok(fresh) = fetch(sym.clone()).await {
+                        cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(sym.clone(), (Arc::new(fresh), Instant::now()));
+                    }
+                    inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&sym);
+                });
             }
         }
-        let v = crate::core::market::get_json(
-            &self.http(),
-            &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
-        )
+        return Ok(row);
+    }
+    let row = Arc::new(fetch(symbol.to_string()).await?);
+    markets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(symbol.to_string(), (Arc::clone(&row), Instant::now()));
+    Ok(row)
+}
+
+async fn await_arcus_cancel_settle<'a>(
+    orders: &crate::store::orders::OrderStore,
+    cloid: Option<&str>,
+    notify: Option<&'a tokio::sync::Notify>,
+    mut wake: Option<&mut std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>>,
+    max_wait: Duration,
+) {
+    let Some(c) = cloid else {
+        tokio::time::sleep(max_wait).await;
+        return;
+    };
+    if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+        return;
+    }
+    let Some(notify) = notify else {
+        tokio::time::sleep(max_wait).await;
+        return;
+    };
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let woke = if let Some(w) = wake.as_mut() {
+            let res = tokio::time::timeout(remaining, w.as_mut()).await.is_ok();
+            if res {
+                w.set(notify.notified());
+                w.as_mut().enable();
+            }
+            res
+        } else {
+            tokio::time::timeout(remaining, notify.notified())
+                .await
+                .is_ok()
+        };
+        if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+            return;
+        }
+        if !woke {
+            break;
+        }
+    }
+}
+
+impl ArcusAdapter {
+    /// The market row for `symbol` (Stale-While-Revalidate, 60s TTL):
+    /// returns cached specs immediately with 0 blocking REST even past TTL,
+    /// refreshing asynchronously via a per-symbol single-flight task.
+    pub(crate) async fn market_row(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
+        let http = self.http();
+        market_row_swr(&self.markets, &self.markets_refreshing, symbol, move |sym| {
+            let http = http.clone();
+            async move {
+                let v = crate::core::market::get_json(
+                    &http,
+                    &format!("{ARCUS_REST_URL}/v1/markets?market={sym}"),
+                )
+                .await
+                .map_err(VenueError::transport)?;
+                parse_market_row(&v, &sym).ok_or_else(|| {
+                    VenueError::rejected(format!("无法下单：标的 {sym} 未在 Arcus 上线"))
+                })
+            }
+        })
         .await
-        .map_err(VenueError::transport)?;
-        let row = parse_market_row(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
-        })?;
-        let row = Arc::new(row);
-        self.markets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(symbol.to_string(), (row.clone(), Instant::now()));
-        Ok(row)
     }
 
     /// The signed canonical payload for a place (op 1). Pure: the
@@ -588,10 +699,16 @@ impl ArcusAdapter {
             }
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
-            let v = self
-                .signed_post("/v1/placeOrder", &msg, &body_str, ts)
-                .await?;
-            (ts, v)
+            if let Some(waiter) = self.try_enqueue_ws_post("placeOrder", &msg, &body_str, ts)? {
+                drop(_write_guard);
+                let v = Self::await_ws_post("placeOrder", waiter).await?;
+                (ts, v)
+            } else {
+                let v = self
+                    .signed_post("/v1/placeOrder", &msg, &body_str, ts)
+                    .await?;
+                (ts, v)
+            }
         };
         Ok(Order::from(
             &self.parse_place_response(&v, &req, rounded, ts),
@@ -684,6 +801,18 @@ impl ArcusAdapter {
                 CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
             }
         };
+        let tracked_cloid = self
+            .orders
+            .get(order_id)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+            .map(|o| o.client_order_id);
+        let ws_notify = tracked_cloid.as_deref().map(|c| self.orders.notifier_for(c));
+        let mut ws_wake = ws_notify.as_ref().map(|n| {
+            let mut f = Box::pin(n.notified());
+            f.as_mut().enable();
+            f
+        });
+
         let market = self.market_row(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
@@ -708,11 +837,24 @@ impl ArcusAdapter {
             body[kind] = json!(target_id);
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
-            self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
-                .await?;
+            if let Some(waiter) = self.try_enqueue_ws_post("cancelOrder", &msg, &body_str, ts)? {
+                drop(_write_guard);
+                Self::await_ws_post("cancelOrder", waiter).await?;
+            } else {
+                self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
+                    .await?;
+            }
         }
-        // Arcus cancel may return 202 (async); brief settle so immediate reconcile sees Canceled.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Arcus cancel may return 202 (async); wake at 0ms when private WS pushes
+        // terminal state, capping fallback wait at 250ms when WS has not arrived.
+        await_arcus_cancel_settle(
+            &self.orders,
+            tracked_cloid.as_deref(),
+            ws_notify.as_deref(),
+            ws_wake.as_mut(),
+            Duration::from_millis(250),
+        )
+        .await;
         Ok(())
     }
 
@@ -737,8 +879,16 @@ impl ArcusAdapter {
         {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
-            self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
-                .await?;
+            let sig = self.signer.sign_legacy_action(ts, "setLeverage", &body_json);
+            if let Some(waiter) =
+                self.try_enqueue_ws_post_signed("setLeverage", &body_json, ts, &sig)?
+            {
+                drop(_write_guard);
+                Self::await_ws_post("setLeverage", waiter).await?;
+            } else {
+                self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1411,6 +1561,202 @@ mod tests {
         assert_eq!(
             msg,
             r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"ct":1795588490732000000,"op":4,"os":[{"c":"0xabc","g":1799044490732000000,"m":1,"p":570000,"q":100000,"r":1,"s":1,"t":2,"tp":600000,"tt":"sl"}],"v":1}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn arcus_concurrent_ws_writes_do_not_block_across_rtt() {
+        let a = Arc::new(adapter());
+        a.markets.lock().unwrap().insert(
+            "BTC-USD".to_string(),
+            (
+                Arc::new(MarketRow {
+                    market_id: 1,
+                    tick_size: 0.1,
+                    step_size: 0.001,
+                    tick_tiers: tiers(),
+                    mark_price: 60000.0,
+                }),
+                Instant::now(),
+            ),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        a.ws_rpc.attach(tx);
+        let a_bg = Arc::clone(&a);
+        let timestamps = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let ts_bg = Arc::clone(&timestamps);
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let v: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                let id = v["id"].as_u64().unwrap().to_string();
+                let ts: i64 = v["request"]["timestamp"].as_str().unwrap().parse().unwrap();
+                ts_bg.lock().unwrap().push(ts);
+                let hub = Arc::clone(&a_bg);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    hub.ws_rpc.resolve(
+                        &id,
+                        serde_json::json!({
+                            "status": 200,
+                            "result": {
+                                "orderId": format!("ord-{id}"),
+                                "status": "OPEN",
+                                "filledSize": "0",
+                                "originalSize": "0.1"
+                            }
+                        }),
+                    );
+                });
+            }
+        });
+        let req = OrderRequest {
+            exchange_id: "arcus".into(),
+            account_id: "acc".into(),
+            symbol: "BTC-USD".into(),
+            is_market: None,
+            trigger_is_market: None,
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 0.1,
+            price: Some(60000.0),
+            reduce_only: false,
+            client_order_id: Some("0x00000000000000000000000000000001".into()),
+            trigger_px: None,
+            tpsl: None,
+        };
+        let t0 = Instant::now();
+        let (r1, r2) = tokio::join!(
+            a.place_order_arcus(req.clone()),
+            a.place_order_arcus(req)
+        );
+        let elapsed_ms = t0.elapsed().as_millis();
+        r1.unwrap();
+        r2.unwrap();
+        let ts = timestamps.lock().unwrap().clone();
+        assert_eq!(ts.len(), 2);
+        assert!(ts[1] > ts[0], "timestamps must be strictly increasing");
+        assert!(elapsed_ms < 130, "expected concurrent WS RTT <130ms, got {elapsed_ms}ms");
+    }
+
+    #[tokio::test]
+    async fn arcus_stale_market_row_swr_returns_zero_blocking_rest_and_refreshes_bg() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stale_at = Instant::now() - MARKET_CACHE_TTL - Duration::from_secs(30);
+        let cache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+            "BTC-USD".to_string(),
+            (
+                Arc::new(MarketRow {
+                    market_id: 1,
+                    tick_size: 0.1,
+                    step_size: 0.001,
+                    tick_tiers: tiers(),
+                    mark_price: 60000.0,
+                }),
+                stale_at,
+            ),
+        )])));
+        let refreshing = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+
+        let t0 = Instant::now();
+        let row = market_row_swr(&cache, &refreshing, "BTC-USD", move |_sym| {
+            let calls_bg = Arc::clone(&calls_bg);
+            async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(MarketRow {
+                    market_id: 1,
+                    tick_size: 0.1,
+                    step_size: 0.001,
+                    tick_tiers: tiers(),
+                    mark_price: 61000.0,
+                })
+            }
+        })
+        .await
+        .unwrap();
+        let hot_ms = t0.elapsed().as_millis();
+        assert_eq!(row.market_id, 1);
+        assert!(hot_ms < 20, "expected <20ms hot-path return, got {hot_ms}ms");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (updated, fetched_at) = cache.lock().unwrap().get("BTC-USD").unwrap().clone();
+        assert!((updated.mark_price - 61000.0).abs() < 1e-6);
+        assert!(fetched_at.elapsed() < Duration::from_secs(5));
+        assert!(refreshing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn arcus_cancel_ws_early_exit_wakes_under_20ms() {
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let cloid = "0x11223344556677889900aabbccddeeff".to_string();
+        orders.insert(OrderInfo {
+            order_id: "0123456789abcdef".into(),
+            client_order_id: cloid.clone(),
+            exchange_id: "arcus".into(),
+            account_id: "acc-arcus-1".into(),
+            symbol: "BTC-USD".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(60000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "strategy:s1".into(),
+            created_at: 1,
+            updated_at: 1,
+        });
+        let notify = orders.notifier_for(&cloid);
+        let mut wake = Box::pin(notify.notified());
+        wake.as_mut().enable();
+
+        let orders_bg = std::sync::Arc::clone(&orders);
+        let cloid_bg = cloid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            orders_bg.apply_query(&OrderInfo {
+                order_id: "0123456789abcdef".into(),
+                client_order_id: cloid_bg,
+                exchange_id: "arcus".into(),
+                account_id: "acc-arcus-1".into(),
+                symbol: "BTC-USD".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                status: OrderStatus::Canceled,
+                price: Some(60000.0),
+                quantity: 0.1,
+                filled_quantity: 0.0,
+                remaining_quantity: 0.0,
+                average_fill_price: None,
+                trigger_px: None,
+                tpsl: None,
+                error: None,
+                origin: "strategy:s1".into(),
+                created_at: 1,
+                updated_at: 2,
+            });
+        });
+
+        let t0 = Instant::now();
+        await_arcus_cancel_settle(
+            &orders,
+            Some(&cloid),
+            Some(notify.as_ref()),
+            Some(&mut wake),
+            Duration::from_millis(250),
+        )
+        .await;
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 20,
+            "expected <20ms WS early-exit on Arcus cancel, got {elapsed_ms}ms"
         );
     }
 

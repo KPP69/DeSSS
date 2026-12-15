@@ -1,9 +1,5 @@
-//! Market rows + shared catalog parse helpers (PR-1.3 commit 3).
-//! Moved from `adapters/market_catalog.rs`: the row types
-//! (`MarketInfo` / `Instrument` / `Quote`) and the JSON/number
-//! helpers every venue catalog shares. `MarketCatalog` itself
-//! (cache, freshness, refresh, search, enrich, persistence) stays
-//! in `adapters/market_catalog.rs`.
+//! Market rows (`MarketInfo` / `Instrument` / `Quote`) and shared
+//! JSON/number catalog parse helpers used across all venue catalogs.
 
 use serde::{Deserialize, Serialize};
 

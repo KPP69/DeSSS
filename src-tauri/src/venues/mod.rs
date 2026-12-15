@@ -1,8 +1,5 @@
-//! One venue, one directory: the registry every exchange plugs into
-//! (v3 §1.1). Adding an exchange is one new directory + one line in
-//! [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
-//! Hyperliquid / Entropy, Lighter / RH Lighter, Arcus, and Ondo Perps. Dispatch is
-//! registry-only since PR-1.3 commit 3 (no match arms remain).
+//! One venue, one directory: the registry every exchange plugs into.
+//! Adding an exchange is one new directory + one line in [`all()`].
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -142,10 +139,6 @@ pub trait Venue: Send + Sync {
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String>;
-    /// Whether this venue can take orders today (derived from `capabilities().trading`).
-    fn supports_trading(&self) -> bool {
-        self.capabilities().trading
-    }
     /// Capabilities this venue exposes (trading, trigger orders,
     /// account WS, set_leverage). Defaults to all false.
     fn capabilities(&self) -> VenueCapabilities {
@@ -304,9 +297,7 @@ pub trait ExchangeAdapter: Send + Sync {
 }
 
 /// The registry: adding a venue is one directory + one line here.
-/// Hyperliquid / Entropy moved in PR-1.2, Lighter in PR-1.3
-/// Registered venues (Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps). All six venues are
-/// registered; the old match arms are deleted in commit 3.
+/// Registered venues: Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps.
 pub fn all() -> &'static [&'static dyn Venue] {
     static ALL: [&'static dyn Venue; 6] = [
         &hyperliquid::HYPERLIQUID,
@@ -358,7 +349,6 @@ pub struct VenueSchema {
     pub note: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_prefix: Option<&'static str>,
-    pub supports_trading: bool,
     pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
 }
@@ -375,7 +365,6 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             name: v.display_name(),
             note: v.note(),
             symbol_prefix: v.symbol_prefix(),
-            supports_trading: v.supports_trading(),
             capabilities: v.capabilities(),
             fields: v
                 .credentials()
@@ -407,10 +396,7 @@ mod tests {
 
     #[test]
     fn registry_lists_the_moved_venues() {
-        // PR-1.2/1.3: the moved venues are registered; the assembly
-        // path iterates all() and dispatches to the registered venue
-        // first (the real AppState assembly still needs ./data +
-        // SQLite + vault, so it stays a manual check).
+        // All six venues are registered in canonical display order.
         let ids: Vec<&str> = all().iter().map(|v| v.id()).collect();
         assert_eq!(
             ids,
@@ -481,13 +467,11 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All six venues take orders now (Arcus / Lighter / Ondo Perps
-        // enabled by user order 2026-11-28; none real-machine
-        // verified yet): the Strategy page filters its exchange
-        // dropdown on this flag.
-        assert!(schemas.iter().all(|s| s.supports_trading));
-        assert_eq!(v[1]["supportsTrading"], true);
-        assert_eq!(v[2]["supportsTrading"], true);
+        // All six venues support trading; the Strategy page filters its
+        // exchange dropdown on `capabilities.trading`.
+        assert!(schemas.iter().all(|s| s.capabilities.trading));
+        assert_eq!(v[1]["capabilities"]["trading"], true);
+        assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["triggerOrders"], true);
         assert_eq!(v[0]["capabilities"]["accountWs"], true);

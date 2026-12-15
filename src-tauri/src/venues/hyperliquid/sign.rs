@@ -1,7 +1,6 @@
 //! Hyperliquid / Entropy signing: the agent key and the one-shot
 //! `/exchange` write, plus the cancel action builders (pinned to the
-//! official SDK's vectors). Moved verbatim from
-//! `adapters/hyperliquid.rs` (PR-1.2).
+//! official SDK's vectors).
 
 use serde_json::Value;
 

@@ -396,7 +396,6 @@ proptest! {
         params.margin_per_leg_usd = 5000.0;
         params.leverage_a = 2.0;
         params.leverage_b = 2.0;
-        params.pairs = 2.0;
         params.upper_bps = 15.0;
         params.lower_bps = 15.0;
 

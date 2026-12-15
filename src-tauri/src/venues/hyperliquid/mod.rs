@@ -1,4 +1,4 @@
-//! Hyperliquid / Entropy venue (PR-1.2): one implementation, two
+//! Hyperliquid / Entropy venue: one implementation, two
 //! registry entries — the mainnet perp dex and the HIP-3 `io` dex
 //! differ only by the dex parameter, never by a branch on the
 //! exchange id.
@@ -94,11 +94,15 @@ pub struct HyperliquidAdapter {
     /// Address the agent key signs as (derived from the key).
     agent_address: Option<String>,
     /// Cached asset-index universe for order placement (meta +
-    /// perpDexs offset for HIP-3). Refreshed lazily, 5 min TTL.
-    asset_meta: Mutex<Option<AssetMeta>>,
+    /// perpDexs offset for HIP-3). Stale-While-Revalidate (5 min TTL).
+    asset_meta: Arc<Mutex<Option<AssetMeta>>>,
+    /// Single-flight guard preventing concurrent background refreshes of `asset_meta`.
+    asset_meta_refreshing: Arc<AtomicBool>,
     /// Secondary main-dex asset-index cache used by HIP-3 adapters (Entropy)
     /// when canceling/managing main-dex symbols (e.g. `BTC`) alongside `io:*`.
-    main_asset_meta: Mutex<Option<AssetMeta>>,
+    main_asset_meta: Arc<Mutex<Option<AssetMeta>>>,
+    /// Single-flight guard for `main_asset_meta` background refresh.
+    main_asset_meta_refreshing: Arc<AtomicBool>,
     /// Order store (Phase 3.3): the account WS applies orderUpdates /
     /// openOrders / userFills frames to it. Shared with the execution
     /// layer — the store is the single record of orders and fills.
@@ -180,8 +184,10 @@ impl HyperliquidAdapter {
             stop: Arc::new(tokio::sync::Notify::new()),
             agent_secret,
             agent_address,
-            asset_meta: Mutex::new(None),
-            main_asset_meta: Mutex::new(None),
+            asset_meta: Arc::new(Mutex::new(None)),
+            asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
+            main_asset_meta: Arc::new(Mutex::new(None)),
+            main_asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
             orders,
             sync,
             ws_legs: Mutex::new(WsLegs::default()),

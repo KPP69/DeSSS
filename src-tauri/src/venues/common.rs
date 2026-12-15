@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -184,10 +184,41 @@ impl AccountWsState {
 /// Shared outbound RPC hub for sending signed write frames (place/cancel/leverage)
 /// over an active private WebSocket and awaiting correlated responses by `id`
 /// with a bounded timeout (default 3s) before falling back to REST.
+type PendingRpcMap = HashMap<String, oneshot::Sender<Result<Value, String>>>;
+
 #[derive(Default)]
 pub(crate) struct WsRpcHub {
     tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    pending: Arc<Mutex<PendingRpcMap>>,
+}
+
+/// Handle returned by [`WsRpcHub::enqueue`] after a signed frame is placed into
+/// the FIFO outbound WS channel, allowing callers to release any ordering mutex
+/// before awaiting the network round-trip.
+pub(crate) struct WsRpcWaiter {
+    id: String,
+    resp_rx: oneshot::Receiver<Result<Value, String>>,
+    pending: Arc<Mutex<PendingRpcMap>>,
+}
+
+impl Drop for WsRpcWaiter {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+impl WsRpcWaiter {
+    pub(crate) async fn wait(mut self, timeout: Duration) -> Result<Value, WsRpcErr> {
+        match tokio::time::timeout(timeout, &mut self.resp_rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(reason))) => Err(WsRpcErr::Disconnected(reason)),
+            Ok(Err(_)) => Err(WsRpcErr::Disconnected("WS RPC 通道已关闭".to_string())),
+            Err(_) => Err(WsRpcErr::Timeout),
+        }
+    }
 }
 
 impl WsRpcHub {
@@ -235,16 +266,9 @@ impl WsRpcHub {
         }
     }
 
-    /// Send one JSON frame over the attached WS and wait up to `timeout` for
-    /// the matching `id` response. Returns `Err(WsRpcErr::NotConnected)` if no
-    /// WS is attached (safe to fall back to REST before any wire send), or
-    /// `Err(WsRpcErr::Timeout)` / `Err(WsRpcErr::Disconnected(_))` after send.
-    pub(crate) async fn call(
-        &self,
-        id: String,
-        frame: String,
-        timeout: Duration,
-    ) -> Result<Value, WsRpcErr> {
+    /// Synchronously enqueue one JSON frame onto the FIFO WS outbound channel
+    /// and register its response waiter without awaiting network RTT.
+    pub(crate) fn enqueue(&self, id: String, frame: String) -> Result<WsRpcWaiter, WsRpcErr> {
         let tx = {
             let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -264,18 +288,24 @@ impl WsRpcHub {
                 .remove(&id);
             return Err(WsRpcErr::NotConnected);
         }
-        match tokio::time::timeout(timeout, resp_rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(reason))) => Err(WsRpcErr::Disconnected(reason)),
-            Ok(Err(_)) => Err(WsRpcErr::Disconnected("WS RPC 通道已关闭".to_string())),
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                Err(WsRpcErr::Timeout)
-            }
-        }
+        Ok(WsRpcWaiter {
+            id,
+            resp_rx,
+            pending: Arc::clone(&self.pending),
+        })
+    }
+
+    /// Send one JSON frame over the attached WS and wait up to `timeout` for
+    /// the matching `id` response. Returns `Err(WsRpcErr::NotConnected)` if no
+    /// WS is attached (safe to fall back to REST before any wire send), or
+    /// `Err(WsRpcErr::Timeout)` / `Err(WsRpcErr::Disconnected(_))` after send.
+    pub(crate) async fn call(
+        &self,
+        id: String,
+        frame: String,
+        timeout: Duration,
+    ) -> Result<Value, WsRpcErr> {
+        self.enqueue(id, frame)?.wait(timeout).await
     }
 }
 
@@ -799,5 +829,27 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             crate::net::ws::ws_close_timeout(&mut ws).await;
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod ws_rpc_waiter_tests {
+    use super::*;
+
+    #[test]
+    fn ws_rpc_waiter_drop_cleans_pending_map() {
+        let hub = WsRpcHub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        hub.attach(tx);
+        {
+            let _waiter = hub
+                .enqueue("req-drop-1".to_string(), "{}".to_string())
+                .expect("enqueue ok");
+            assert_eq!(hub.pending.lock().unwrap().len(), 1);
+        }
+        assert!(
+            hub.pending.lock().unwrap().is_empty(),
+            "dropping WsRpcWaiter must remove its entry from pending"
+        );
     }
 }

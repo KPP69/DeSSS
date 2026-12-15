@@ -69,6 +69,10 @@ export default function StrategyPage() {
   const hasEnabled = s.instances.some((i) => i.enabled);
 
   useLayoutEffect(() => {
+    if (view !== "list") {
+      unregister("strategy");
+      return;
+    }
     register("strategy", {
       left: (
         <>
@@ -83,20 +87,21 @@ export default function StrategyPage() {
           <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
         </>
       ),
-      right: (
-        <Button
-          variant="danger"
-          disabled={!hasEnabled || s.disablingAll}
-          loading={s.disablingAll}
-          onClick={() => setConfirmDisableAll(true)}
-        >
-          全部停止
-        </Button>
-      ),
+      right:
+        hasEnabled || s.disablingAll ? (
+          <Button
+            variant="danger"
+            disabled={!hasEnabled || s.disablingAll}
+            loading={s.disablingAll}
+            onClick={() => setConfirmDisableAll(true)}
+          >
+            全部停止
+          </Button>
+        ) : undefined,
     });
     return () => unregister("strategy");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openPick]);
+  }, [register, unregister, view, hasEnabled, s.disablingAll, s.listLoading, openPick]);
 
   return (
     <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>

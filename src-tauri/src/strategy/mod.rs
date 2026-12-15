@@ -92,13 +92,9 @@ pub struct SpreadParams {
     pub lower_bps: f64,
     pub persist_sec: f64,
     pub take_fraction: f64,
-    /// Legacy per-order notional cap (kept for migration only). The
-    /// live cap is derived: per-order notional = margin * leverage,
-    /// per-leg position cap = margin * leverage * pairs.
-    pub max_notional_usd: f64,
-    #[serde(default, alias = "feeABps")]
+    #[serde(default)]
     pub fee_bps_a: f64,
-    #[serde(default, alias = "feeBBps")]
+    #[serde(default)]
     pub fee_bps_b: f64,
 
     /// Margin allocated per leg, in USD.
@@ -110,9 +106,6 @@ pub struct SpreadParams {
     /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// Legacy compatibility field (kept on `SpreadParams` for backward compatibility with old DB configs).
-    #[serde(default)]
-    pub pairs: f64,
     /// Strategy 1 (`spread`) single-order opening/adding fraction of total position cap (`margin * eff_lev`), (0, 1], default 0.5.
     #[serde(default = "default_order_slice_frac")]
     pub order_slice_frac: f64,
@@ -409,11 +402,6 @@ pub fn reconcile_saved_leg_symbols(
 }
 
 /// All persisted instances (empty when nothing was saved yet).
-/// One-time migration: configs saved before the margin model carry
-/// only `max_notional_usd`. Margin is back-derived as
-/// notional / leverage (leverage defaults to 1, so margin = notional),
-/// pairs = 1, close = 100%. The migrated list is persisted once so
-/// later loads see the new fields.
 pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     let _guard = strategy_cfg_lock();
     load_strategies_unlocked(db)
@@ -423,42 +411,7 @@ fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, St
     match db.get_setting(SETTINGS_KEY)? {
         None => Ok(Vec::new()),
         Some(raw) => {
-            let mut list: Vec<StrategyInstance> =
-                serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))?;
-            let before_len = list.len();
-            list.retain(|s| s.kind == "spread");
-            let mut changed = list.len() != before_len;
-            for inst in &mut list {
-                let p = &mut inst.params;
-                let is_auto = inst.mode == "auto";
-                if p.margin_per_leg_usd == 0.0 && p.max_notional_usd > 0.0 {
-                    if p.leverage_a == 0.0 {
-                        p.leverage_a = 1.0;
-                    }
-                    if p.leverage_b == 0.0 {
-                        p.leverage_b = 1.0;
-                    }
-                    p.margin_per_leg_usd = p.max_notional_usd / p.leverage_a;
-                    changed = true;
-                }
-                if !is_auto && p.leverage_a == 0.0 {
-                    p.leverage_a = 1.0;
-                    changed = true;
-                }
-                if !is_auto && p.leverage_b == 0.0 {
-                    p.leverage_b = 1.0;
-                    changed = true;
-                }
-                if p.pairs == 0.0 {
-                    p.pairs = 1.0;
-                    changed = true;
-                }
-
-            }
-            if changed {
-                let _ = store_strategies(db, &list);
-            }
-            Ok(list)
+            serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))
         }
     }
 }
@@ -475,13 +428,11 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
         (p.lower_bps, "下轨"),
         (p.persist_sec, "持续秒数"),
         (p.take_fraction, "吃深度比例"),
-        (p.max_notional_usd, "最大名义额"),
         (p.fee_bps_a, "A 腿费率"),
         (p.fee_bps_b, "B 腿费率"),
         (p.margin_per_leg_usd, "每腿保证金"),
         (p.leverage_a, "A 腿杠杆"),
         (p.leverage_b, "B 腿杠杆"),
-        (p.pairs, "配对"),
         (p.order_slice_frac, "单笔比例"),
         (p.inventory_scale_bps, "加仓步进"),
         (p.inventory_floor_frac, "偏移起点"),
@@ -511,8 +462,6 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
         return Err("吃深度比例必须大于 0 且不超过 1".to_string());
     }
-    // max_notional_usd is legacy (migration source only); the live
-    // cap is margin * leverage, so it is no longer required > 0.
     if p.fee_bps_a < 0.0 || p.fee_bps_b < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
@@ -566,7 +515,7 @@ fn validate_legs(
         else {
             return Err(format!("{name} 腿：未知交易所 {}", leg.exchange_id));
         };
-        if !venue.supports_trading() {
+        if !venue.capabilities().trading {
             return Err(format!("{name} 腿：{} 暂不支持下单", venue.display_name()));
         }
         let row = db
@@ -897,6 +846,15 @@ pub fn delete_strategy(
     streams: &RealtimeEngine,
     id: &str,
 ) -> Result<StrategyInstance, String> {
+    delete_strategy_with_canceled(db, streams, id, 0)
+}
+
+pub fn delete_strategy_with_canceled(
+    db: &DataEngine,
+    streams: &RealtimeEngine,
+    id: &str,
+    canceled: usize,
+) -> Result<StrategyInstance, String> {
     let _cfg_guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let Some(pos) = list.iter().position(|s| s.id == id) else {
@@ -904,8 +862,16 @@ pub fn delete_strategy(
     };
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
-    streams.release_all_for(&format!("strategy:{id}"));
-    streams.log("info", "策略", format!("策略 {} 已删除", crate::core::util::short_id(id)));
+    streams.release_all_for(&format!("strategy:{id}"), "策略已删除");
+    let msg = if canceled > 0 {
+        format!(
+            "[策略删除] {}（撤销在途委托 {canceled} 笔）",
+            removed.display_tag()
+        )
+    } else {
+        format!("[策略删除] {}", removed.display_tag())
+    };
+    streams.log("info", "策略", msg);
     Ok(removed)
 }
 
@@ -1152,21 +1118,21 @@ mod tests {
         assert!(load_strategies(&db).unwrap().is_empty());
         assert!(!streams.is_wanted(&leg_b), "released leg is gone");
         assert!(streams.is_wanted(&leg_a), "ui leg survives the delete");
-        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
-        for key in [&leg_a, &leg_b] {
-            let line = format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1);
-            assert_eq!(
-                msgs.iter().filter(|m| m.as_str() == line.as_str()).count(),
-                1,
-                "release log appears once per leg: {msgs:?}"
-            );
-        }
+        let logs = bus.snapshot_logs();
+        let msgs: Vec<String> = logs.iter().map(|l| l.message.clone()).collect();
         assert_eq!(
-            msgs.iter()
-                .filter(|m| m.as_str() == "策略 #strat-del 已删除")
+            logs.iter()
+                .filter(|l| l.level == "debug" && l.message == "[行情退订] Entropy io:BTC（原因：策略已删除）")
                 .count(),
             1,
-            "delete logs one line: {msgs:?}"
+            "only truly unsubscribed leg logs release at debug with exact reason: {msgs:?}"
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.level == "info" && l.message.starts_with("[策略删除]") && l.message.contains("#strat-del"))
+                .count(),
+            1,
+            "delete logs one info line with display_tag: {msgs:?}"
         );
         let err = delete_strategy(&db, &streams, "no-such-id").unwrap_err();
         assert!(err.contains("策略不存在"), "{err}");
@@ -1180,29 +1146,6 @@ mod tests {
         p.leverage_a = 10.0;
         p.leverage_b = 5.0;
         assert!((p.spread_max_pos_usd() - 500.0).abs() < 1e-12);
-    }
-
-    /// §二-14: an old config (max_notional_usd only, no new fields)
-    /// migrates once: margin = notional / leverage (leverage 1, so
-    /// margin = notional), pairs = 1, close = 100%.
-    #[test]
-    fn old_config_migrates_margin_from_notional() {
-        let (db, _dir) = testkit::temp_db();
-        let old = r#"[{"id":"old-1","kind":"spread","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"maxNotionalUsd":5000,"feeBpsA":0,"feeBpsB":0,"tpBps":0,"slBps":0},"enabled":true,"recordOnly":false,"createdAt":0}]"#;
-        db.set_setting(SETTINGS_KEY, old).expect("seed old config");
-        let list = load_strategies(&db).expect("load migrates");
-        assert_eq!(list.len(), 1);
-        let p = &list[0].params;
-        assert!((p.margin_per_leg_usd - 5000.0).abs() < 1e-12);
-        assert!((p.leverage_a - 1.0).abs() < 1e-12);
-        assert!((p.leverage_b - 1.0).abs() < 1e-12);
-        assert!((p.pairs - 1.0).abs() < 1e-12);
-
-        // Migrated once: the stored JSON now carries the new fields.
-        let again = load_strategies(&db).expect("load again");
-        assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
-        let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
-        assert!(raw.contains("marginPerLegUsd"), "{raw}");
     }
 
     #[tokio::test]
@@ -1234,8 +1177,8 @@ mod tests {
         let (db, _dir) = testkit::temp_db();
         let bus = EventBus::new(16);
         let raw = r#"[
-            {"id":"s-early","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":100},
-            {"id":"s-late","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-c","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":200}
+            {"id":"s-early","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":100},
+            {"id":"s-late","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-c","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":200}
         ]"#;
         db.set_setting(SETTINGS_KEY, raw).expect("seed");
         let disabled = enforce_startup_account_exclusivity(&db, &bus);
@@ -1307,20 +1250,6 @@ mod tests {
         assert!(tag.contains("Arcus/Lighter"), "got {tag}");
     }
 
-    #[test]
-    fn legacy_spread_instant_is_pruned_on_load() {
-        let (db, _dir) = testkit::temp_db();
-        let raw = r#"[
-            {"id":"keep-1","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":0},
-            {"id":"drop-1","kind":"spread_instant","mode":"manual","legA":{"accountId":"acc-c","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-d","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"instantParams":{"sizeBase":0.1},"enabled":true,"recordOnly":false,"createdAt":0}
-        ]"#;
-        db.set_setting(SETTINGS_KEY, raw).expect("seed");
-        let list = load_strategies(&db).expect("load");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "keep-1");
-        let persisted = db.get_setting(SETTINGS_KEY).unwrap().unwrap();
-        assert!(!persisted.contains("spread_instant"), "cleaned list must be persisted: {persisted}");
-    }
 }
 
 

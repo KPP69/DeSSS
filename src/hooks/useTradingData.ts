@@ -234,7 +234,7 @@ export function useTradingData() {
   const { schemas } = useVenueSchemas();
   const tradable = new Set(
     (schemas ?? [])
-      .filter((s) => s.capabilities?.trading ?? s.supportsTrading)
+      .filter((s) => s.capabilities.trading)
       .map((s) => s.id),
   );
   const tradableKey = [...tradable].sort().join(",");

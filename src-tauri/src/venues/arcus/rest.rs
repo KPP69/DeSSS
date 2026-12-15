@@ -2,6 +2,7 @@
 //! (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -253,13 +254,30 @@ impl ArcusAdapter {
     /// Attempt a signed Arcus write over the live private WS (`type: "post"`).
     /// Returns `Ok(Some(value))` when handled by WS, `Ok(None)` when WS is not
     /// connected (caller falls back to REST), or `Err(VenueError)` on rejection/timeout.
-    async fn try_ws_post(
+    /// Synchronously sign and enqueue a private WS RPC frame onto the FIFO
+    /// outbound channel (called under `write_lock` so timestamps stay strictly
+    /// monotonic without holding `write_lock` across the network RTT).
+    pub(crate) fn try_enqueue_ws_post(
+        &self,
+        action_type: &str,
+        canonical_msg: &str,
+        payload_json: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Option<crate::venues::common::WsRpcWaiter>> {
+        if !self.ws_rpc.is_connected() {
+            return Ok(None);
+        }
+        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+        self.try_enqueue_ws_post_signed(action_type, payload_json, ts_ns, &signature)
+    }
+
+    pub(crate) fn try_enqueue_ws_post_signed(
         &self,
         action_type: &str,
         payload_json: &str,
         ts_ns: i64,
         signature: &str,
-    ) -> VenueResult<Option<Value>> {
+    ) -> VenueResult<Option<crate::venues::common::WsRpcWaiter>> {
         if !self.ws_rpc.is_connected() {
             return Ok(None);
         }
@@ -279,11 +297,26 @@ impl ArcusAdapter {
             },
         })
         .to_string();
-        match self
-            .ws_rpc
-            .call(req_id.to_string(), frame, Duration::from_secs(3))
-            .await
-        {
+        match self.ws_rpc.enqueue(req_id.to_string(), frame) {
+            Ok(waiter) => Ok(Some(waiter)),
+            Err(crate::venues::common::WsRpcErr::NotConnected) => Ok(None),
+            Err(crate::venues::common::WsRpcErr::Timeout) => Err(VenueError::UnknownOutcome(
+                format!("Arcus 私有 WS {action_type} 3s 超时，状态未知"),
+            )),
+            Err(crate::venues::common::WsRpcErr::Disconnected(reason)) => {
+                Err(VenueError::UnknownOutcome(format!(
+                    "Arcus 私有 WS {action_type} 期间断开（{reason}），状态未知"
+                )))
+            }
+        }
+    }
+
+    /// Await an already-enqueued WS RPC waiter outside `write_lock`.
+    pub(crate) async fn await_ws_post(
+        action_type: &str,
+        waiter: crate::venues::common::WsRpcWaiter,
+    ) -> VenueResult<Value> {
+        match waiter.wait(Duration::from_secs(3)).await {
             Ok(v) => {
                 let code = v["status"].as_u64().unwrap_or(200) as u16;
                 if v["type"].as_str() == Some("error") || code >= 400 {
@@ -302,9 +335,11 @@ impl ArcusAdapter {
                 ) {
                     return Err(map_order_error(reqwest::StatusCode::OK, &result.to_string()));
                 }
-                Ok(Some(result))
+                Ok(result)
             }
-            Err(crate::venues::common::WsRpcErr::NotConnected) => Ok(None),
+            Err(crate::venues::common::WsRpcErr::NotConnected) => Err(VenueError::UnknownOutcome(
+                format!("Arcus 私有 WS {action_type} 未连接，状态未知"),
+            )),
             Err(crate::venues::common::WsRpcErr::Timeout) => Err(VenueError::UnknownOutcome(
                 format!("Arcus 私有 WS {action_type} 3s 超时，状态未知"),
             )),
@@ -323,17 +358,6 @@ impl ArcusAdapter {
         http_body: &str,
         ts_ns: i64,
     ) -> VenueResult<Value> {
-        let ws_action = match path {
-            "/v1/placeOrder" => Some("placeOrder"),
-            "/v1/cancelOrder" => Some("cancelOrder"),
-            _ => None,
-        };
-        if let Some(action) = ws_action {
-            let signature = self.signer.sign_hex(canonical_msg.as_bytes());
-            if let Some(val) = self.try_ws_post(action, http_body, ts_ns, &signature).await? {
-                return Ok(val);
-            }
-        }
         let (status, body) = self
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
@@ -365,14 +389,7 @@ impl ArcusAdapter {
         ts_ns: i64,
     ) -> VenueResult<Value> {
         let signature = self.signer.sign_legacy_action(ts_ns, action, body_json);
-        if path == "/v1/setLeverage" {
-            if let Some(val) = self
-                .try_ws_post("setLeverage", body_json, ts_ns, &signature)
-                .await?
-            {
-                return Ok(val);
-            }
-        }
+
         let url = format!(
             "{ARCUS_REST_URL}{path}?address={}",
             self.address.to_lowercase()
@@ -472,6 +489,21 @@ impl ExchangeAdapter for ArcusAdapter {
         self.running.store(true, Ordering::SeqCst);
         let http = self.http();
         let bus = self.bus.clone();
+        let markets_cache = Arc::clone(&self.markets);
+        let prewarm_http = http.clone();
+        tokio::spawn(async move {
+            let url = format!("{ARCUS_REST_URL}/v1/markets");
+            if let Ok(v) = crate::core::market::get_json(&prewarm_http, &url).await {
+                let rows = super::order::parse_all_market_rows(&v);
+                if !rows.is_empty() {
+                    let now = Instant::now();
+                    let mut cache = markets_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for (sym, row) in rows {
+                        cache.insert(sym, (Arc::new(row), now));
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
@@ -489,7 +521,7 @@ impl ExchangeAdapter for ArcusAdapter {
                             "warn",
                             "账户",
                             format!(
-                                "Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
+                                "[REST] Arcus 时钟偏差过大（{skew_ms}ms > 30000ms），签名请求可能被拒，请校准系统时间"
                             ),
                         );
                     }

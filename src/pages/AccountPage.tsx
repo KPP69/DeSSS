@@ -291,7 +291,7 @@ export default function AccountPage() {
                       </Button>
                     ) : lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting") ? (
                       <Button
-                        variant="ghost"
+                        variant="secondary"
                         size="sm"
                         loading={disconnecting}
                         disabled={Boolean(rowBusy)}
@@ -320,7 +320,6 @@ export default function AccountPage() {
                     <Button
                       variant="ghost-danger"
                       size="sm"
-                      className="!text-ds-text-3 hover:!text-ds-down"
                       disabled={Boolean(rowBusy)}
                       onClick={() => setPendingDelete(a)}
                     >

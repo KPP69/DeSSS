@@ -1,4 +1,4 @@
-# DeSSS 量化策略引擎文档
+# DeUn 量化策略引擎文档
 
 > 对应源码：`src-tauri/src/strategy/`（核心引擎在 `src-tauri/src/strategy/spread/`，救援闭环在 `src-tauri/src/strategy/rescue/`）。  
 > **红线**：每个账户仅可参加一个策略（跨模式与启停状态强互斥）；手动平仓与异常补平均**绝不自动停用策略**；断连或降级期间绝不解锁换标。
@@ -39,34 +39,18 @@
 ## 四、异常兜底、限频与记账
 
 - **跨步长尘仓全平（`src-tauri/src/strategy/spread/engine.rs`）**：双腿步长不同（如 `0.01` vs `0.1`）且反向持仓触发全平时，同时检查 `full_close_lcm = align_qty(|net|, step_a, step_b)`，满足即按双腿实仓 `align_down(|net_a|, step_a)` / `align_down(|net_b|, step_b)` 一次清零；单腿补平按每腿未成交缺口 `unfill_a / unfill_b` 计算（附双腿 0 成交保护防误补尘仓差额），双腿剩余均平才记全平。
-- **单腿补平与 5 步粉尘闭环（`src-tauri/src/strategy/rescue/`）**：下单后经 WS + REST 短轮询确认终态并刷新权威持仓；异常敞口先做双边 REST 权威复核（失败/超时按 `NaN` 中止），再按 5 步收敛：
+- **双腿结算与 5 步粉尘闭环（`src-tauri/src/strategy/rescue/mod.rs`）**：双腿下单回报统一经纯规划函数 `PairSettlementPlan` 分派——双终态裸腿直接零前置 I/O 触发补平（不发多余查单/撤单）；若任一腿为非终态（`Open`/`Unresolved`），先并发撤掉所有非终态挂单，再做双边 REST 权威持仓复核（失败/超时按 `NaN` 中止），随后按 5 步收敛：
   1. 重腿 4 档阶梯 `reduce_only` IOC（默认 `20 → 30 → 40 → 80 bps`，遇最小名义硬拒单即停加档）；
   2. 遇最小名义拒单时，在轻腿尝试 1 次同向补仓（校验 `1.05x` 保证金）；
   3. 双边均不可执行则记入持有期粉尘豁免（差额扩大重触发、平仓自动清除）；
   4. 单边裸尾仓直接 `reduce_only` 全平；
   5. 单边裸尾仓仍被最小名义拒单时，最多触发 1 次 `bump_and_flatten_leg`（同向凑单后按最新总仓全平），失败则置 `status_phase = "paused"` 并写入 `last_error`。
-- **限频与冷却（`src-tauri/src/strategy/spread/rate_guard.rs`，绝不拦截平仓与补平）**：
+- **统一错误分类与冷却（`src-tauri/src/core/error.rs` & `src-tauri/src/strategy/spread/rate_guard.rs`，绝不拦截平仓与补平）**：
   - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus / Ondo Perps `60`）；
-  - HTTP 429/418 按交易所暂停开仓 10s，保证金不足按账户暂停开仓 10s，自动模式单标的硬限制按标的冷却 `cooldownSec`；
+  - 全仓下单错误统一经 `core::error::OrderErrorKind` 分类：`RateLimited`（429/418）按交易所暂停开仓 10s，`InsufficientMargin` 按账户暂停开仓 10s，`SymbolRestricted`（含 Arcus `FILL_WILL_EXCEED_TRADING_BOUND` 与盘后交易价格限制）按标的冷却 `cooldownSec` 且不计硬错；
   - 开仓/加仓连续未成交或触发单腿补平各计 1 次 strike，累计 3 次后冷却 `cooldownSec`（默认 10s，自动模式切其他健康标的）；同标的一次发单后刷新 `last_send_book_ts` 等待新盘口帧。
 - **实盘滑点归因与手动平仓**：成交后复用 `signal::vwap_for_qty` 对比预期与实盘净边际，日志输出 `预期净 / 实盘净 bps（滑点 bps）`。手动点击「策略平仓」调用 `close_strategy_positions`：持轮次排他锁并做双边权威查仓，并发阶梯 `reduce_only` IOC 平清双腿、解除自动锁标，并将净收益/手续费/时长写入 `strategy_records`（未平仓回合 `open_rounds` 持久化于 `settings`，重启不丢），**不自动停用策略**；停用策略时 `residual_position_warn` 按双腿独立检查残仓并提醒。
 
-## 五、参数说明（`SpreadParams` 与前端默认值）
+## 五、参数唯一真源
 
-| 参数 | 默认 | 说明 |
-| --- | --- | --- |
-| `marginPerLegUsd` | `10.0` | 每腿保证金（USD），总仓上限 = `margin × min(lev_a, lev_b)` |
-| `leverageA` / `leverageB` | `1` / 自动 | 手动指定杠杆；自动模式取双所共同最大杠杆 |
-| `orderSliceFrac` | `0.5` | 单笔开仓/加仓占总仓上限比例，范围 `(0, 1]` |
-| `inventoryScaleBps` | `5.0` | 满仓时最大加仓门槛偏移（bps），仅加仓方向生效 |
-| `inventoryFloorFrac` | `0` | 触发加仓偏移的仓位利用率起点，范围 `[0, 1]` |
-| `autoPoolSize` | `200` | 自动模式全池录制上限 `1..=200`（`0` 按 `200`） |
-| `autoMinUpperBps` | `4.0` | 上轨（卖 A 买 B）p90 净空间门槛（bps） |
-| `autoMinLowerBps` | `4.0` | 下轨（买 A 卖 B）p90 净空间门槛（bps） |
-| `persistSec` | `0.3` | L1 信号连续满足的持续确认秒数 |
-| `takeFraction` | `0.5` | 按可用合格深度吃单的比例，范围 `(0, 1]` |
-| `legSlippageBps` | `20.0` | 开平仓双腿 IOC 限价保护滑点（bps） |
-| `hedgeSlippageBps` | `20.0` | 异常敞口单腿补平起始保护滑点（bps） |
-| `maxPriceDiffBps` | `500.0` | 跨所异常价差熔断阈值（bps，默认 5%） |
-| `cooldownSec` | `10.0` | 连续未成交或补平冷却秒数（`0` 关闭） |
-| `maxConsecutiveFailures` | `3` | 连续失败自动停用阈值（`0` 关闭） |
+全部策略参数、默认值与合法区间以代码为唯一真源，不再在文档重复抄表：后端定义见 `src-tauri/src/strategy/mod.rs::SpreadParams`，前端默认值见 `src/lib/types.ts::DEFAULT_PARAMS`。

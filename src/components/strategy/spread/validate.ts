@@ -93,11 +93,9 @@ export function validateSpreadForm(
     lowerBps: DEFAULT_PARAMS.lowerBps,
     persistSec: DEFAULT_PARAMS.persistSec,
     takeFraction: DEFAULT_PARAMS.takeFraction,
-    maxNotionalUsd: DEFAULT_PARAMS.maxNotionalUsd,
     marginPerLegUsd: DEFAULT_PARAMS.marginPerLegUsd,
     leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
     leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
-    pairs: DEFAULT_PARAMS.pairs,
     orderSliceFrac: DEFAULT_PARAMS.orderSliceFrac ?? 0.5,
     maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
     feeBpsA: DEFAULT_PARAMS.feeBpsA,
@@ -138,8 +136,6 @@ export function validateSpreadForm(
       errors.leverageB = "杠杆必须大于等于 1。";
     }
   }
-  // Strategy 1 locks total position cap to `marginPerLegUsd * effLev` (never multiplied by `pairs`).
-  parsed.pairs = 1;
   if (
     parsed.orderSliceFrac !== undefined &&
     (parsed.orderSliceFrac <= 0 || parsed.orderSliceFrac > 1)

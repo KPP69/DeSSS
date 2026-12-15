@@ -1,8 +1,8 @@
 //! Hyperliquid / Entropy orders: placement, cancel, status queries
-//! and fills, plus the `ExchangeAdapter` surface. Moved verbatim from
-//! `adapters/hyperliquid.rs` (PR-1.2).
+//! and fills, plus the `ExchangeAdapter` surface.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -437,106 +437,25 @@ impl HyperliquidAdapter {
         let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
         let dex = if use_main_fallback { "" } else { primary_dex };
         let dex_is_isolated = !dex.is_empty();
-        let meta_slot = if use_main_fallback {
-            &self.main_asset_meta
+        let (meta_slot, refreshing) = if use_main_fallback {
+            (&self.main_asset_meta, &self.main_asset_meta_refreshing)
         } else {
-            &self.asset_meta
+            (&self.asset_meta, &self.asset_meta_refreshing)
         };
-        {
-            let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = cache.as_ref() {
-                if m.fetched_at.elapsed() < ASSET_META_TTL {
-                    return m
-                        .universe
-                        .iter()
-                        .position(|n| n == symbol)
-                        .map(|i| {
-                            (
-                                m.dex_offset + i as u32,
-                                m.sz_decimals.get(i).copied().unwrap_or(0),
-                                dex_is_isolated
-                                    || m.only_isolated.get(i).copied().unwrap_or(false),
-                            )
-                        })
-                        .ok_or_else(|| {
-                            VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中"))
-                        });
-                }
-            }
-        }
-        let mut meta_body = serde_json::json!({"type": "meta"});
-        if !dex.is_empty() {
-            meta_body["dex"] = Value::String(dex.to_string());
-        }
-        let meta = self.post_info(meta_body).await?;
-        let universe: Vec<String> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|u| u["name"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sz_decimals: Vec<u8> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|u| u["szDecimals"].as_u64().unwrap_or(0) as u8)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let only_isolated: Vec<bool> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|u| dex_is_isolated || u["onlyIsolated"].as_bool().unwrap_or(false))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if universe.is_empty() {
-            return Err(VenueError::rejected(
-                "Hyperliquid 标的列表为空，无法解析标的".to_string(),
-            ));
-        }
-        let mut dex_offset = 0u32;
-        if !dex.is_empty() {
-            let dexs = self
-                .post_info(serde_json::json!({"type": "perpDexs"}))
-                .await?;
-            // Preserve exact positional index in `perpDexs[1..]` (SDK: `110000 + i * 10000`)
-            // even if a future slot after `[0]` is null.
-            let names: Vec<String> = dexs
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .skip(1)
-                        .map(|d| d["name"].as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            dex_offset = dex_offset_for(&names, dex).ok_or_else(|| {
-                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
-            })?;
-        }
-        let (asset, sz_dec, iso) = universe
-            .iter()
-            .position(|n| n == symbol)
-            .map(|i| {
-                (
-                    dex_offset + i as u32,
-                    sz_decimals.get(i).copied().unwrap_or(0),
-                    only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
-                )
-            })
-            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
-        *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
-            fetched_at: Instant::now(),
-            universe,
-            sz_decimals,
-            only_isolated,
-            dex_offset,
-        });
-        Ok((asset, sz_dec, iso))
+        let http = self.http();
+        let dex_owned = dex.to_string();
+        resolve_asset_info_swr(
+            meta_slot,
+            refreshing,
+            symbol,
+            &dex_owned,
+            dex_is_isolated,
+            move |body| {
+                let http = http.clone();
+                async move { post_info_http(&http, body).await }
+            },
+        )
+        .await
     }
 
     async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
@@ -617,6 +536,211 @@ impl HyperliquidAdapter {
     }
 }
 
+
+async fn post_info_http(http: &reqwest::Client, body: Value) -> Result<Value, VenueError> {
+    let resp = crate::net::send_read(|| http.post(super::HL_INFO_URL).json(&body))
+        .await
+        .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(VenueError::transport(format!(
+            "Hyperliquid 查询返回 HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| VenueError::transport(format!("Hyperliquid 响应解析失败：{e}")))
+}
+
+fn lookup_asset_in_meta(m: &AssetMeta, symbol: &str, dex_is_isolated: bool) -> Option<(u32, u8, bool)> {
+    m.universe.iter().position(|n| n == symbol).map(|i| {
+        (
+            m.dex_offset + i as u32,
+            m.sz_decimals.get(i).copied().unwrap_or(0),
+            dex_is_isolated || m.only_isolated.get(i).copied().unwrap_or(false),
+        )
+    })
+}
+
+async fn fetch_asset_meta_with<F, Fut>(
+    dex: &str,
+    dex_is_isolated: bool,
+    post: F,
+) -> Result<AssetMeta, VenueError>
+where
+    F: Fn(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, VenueError>>,
+{
+    let mut meta_body = serde_json::json!({"type": "meta"});
+    if !dex.is_empty() {
+        meta_body["dex"] = Value::String(dex.to_string());
+    }
+    let (meta, dexs_opt) = if !dex.is_empty() {
+        let (m_res, d_res) = tokio::join!(
+            post(meta_body),
+            post(serde_json::json!({"type": "perpDexs"}))
+        );
+        (m_res?, Some(d_res?))
+    } else {
+        (post(meta_body).await?, None)
+    };
+    let universe: Vec<String> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u["name"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sz_decimals: Vec<u8> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|u| u["szDecimals"].as_u64().unwrap_or(0) as u8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let only_isolated: Vec<bool> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|u| dex_is_isolated || u["onlyIsolated"].as_bool().unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    if universe.is_empty() {
+        return Err(VenueError::rejected(
+            "Hyperliquid 标的列表为空，无法解析标的".to_string(),
+        ));
+    }
+    let dex_offset = if let Some(dexs) = dexs_opt {
+        let names: Vec<String> = dexs
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .skip(1)
+                    .map(|d| d["name"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dex_offset_for(&names, dex).ok_or_else(|| {
+            VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
+        })?
+    } else {
+        0u32
+    };
+    Ok(AssetMeta {
+        fetched_at: Instant::now(),
+        universe,
+        sz_decimals,
+        only_isolated,
+        dex_offset,
+    })
+}
+
+fn spawn_swr_meta_refresh<F, Fut>(
+    meta_slot: &Arc<Mutex<Option<AssetMeta>>>,
+    refreshing: &Arc<AtomicBool>,
+    dex: String,
+    dex_is_isolated: bool,
+    post: F,
+) where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, VenueError>> + Send + 'static,
+{
+    if refreshing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let slot = Arc::clone(meta_slot);
+    let flag = Arc::clone(refreshing);
+    tokio::spawn(async move {
+        if let Ok(fresh) = fetch_asset_meta_with(&dex, dex_is_isolated, post).await {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+        }
+        flag.store(false, Ordering::Release);
+    });
+}
+
+async fn resolve_asset_info_swr<F, Fut>(
+    meta_slot: &Arc<Mutex<Option<AssetMeta>>>,
+    refreshing: &Arc<AtomicBool>,
+    symbol: &str,
+    dex: &str,
+    dex_is_isolated: bool,
+    post: F,
+) -> Result<(u32, u8, bool), VenueError>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, VenueError>> + Send + 'static,
+{
+    let cached_hit = {
+        let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().map(|m| {
+            let stale = m.fetched_at.elapsed() >= ASSET_META_TTL;
+            (lookup_asset_in_meta(m, symbol, dex_is_isolated), stale)
+        })
+    };
+    if let Some((hit, stale)) = cached_hit {
+        if let Some(found) = hit {
+            if stale {
+                spawn_swr_meta_refresh(
+                    meta_slot,
+                    refreshing,
+                    dex.to_string(),
+                    dex_is_isolated,
+                    post,
+                );
+            }
+            return Ok(found);
+        }
+        if !stale {
+            return Err(VenueError::rejected(format!(
+                "{symbol} 不在该交易所的标的列表中"
+            )));
+        }
+        // Stale cache miss (e.g. newly listed symbol): fall through to synchronous refresh.
+    }
+    let fresh = fetch_asset_meta_with(dex, dex_is_isolated, post).await?;
+    let found = lookup_asset_in_meta(&fresh, symbol, dex_is_isolated)
+        .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
+    *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+    Ok(found)
+}
+
+impl HyperliquidAdapter {
+    fn spawn_asset_meta_prewarm(&self) {
+        let http = self.http();
+        let dex = self.dex_name().to_string();
+        let dex_is_isolated = !dex.is_empty();
+        spawn_swr_meta_refresh(
+            &self.asset_meta,
+            &self.asset_meta_refreshing,
+            dex,
+            dex_is_isolated,
+            move |body| {
+                let http = http.clone();
+                async move { post_info_http(&http, body).await }
+            },
+        );
+        if self.dex.is_some() {
+            let http = self.http();
+            spawn_swr_meta_refresh(
+                &self.main_asset_meta,
+                &self.main_asset_meta_refreshing,
+                String::new(),
+                false,
+                move |body| {
+                    let http = http.clone();
+                    async move { post_info_http(&http, body).await }
+                },
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl ExchangeAdapter for HyperliquidAdapter {
     fn id(&self) -> &str {
@@ -633,6 +757,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
         self.spawn_agent_expiry_preflight();
+        self.spawn_asset_meta_prewarm();
         Ok(())
     }
 
@@ -655,7 +780,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         }
         // Entropy balances/positions merge `main` + `io`, so open orders must
         // query both legs (deduped by order_id) so website orders on either
-        // dex always appear in DeSSS.
+        // dex always appear in DeUn.
         let body_io = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
@@ -718,7 +843,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
             }
             let tpsl = match req.tpsl.as_deref() {
-                Some("tp") | Some("sl") => req.tpsl.as_deref().unwrap(),
+                Some(tag @ ("tp" | "sl")) => tag,
                 _ => {
                     return Err(VenueError::rejected(
                         "触发单必须指定 tpsl 为 tp 或 sl".to_string(),
@@ -1370,6 +1495,76 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn hl_stale_asset_meta_swr_returns_zero_blocking_rest_and_refreshes_bg() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let stale_at = Instant::now() - ASSET_META_TTL - Duration::from_secs(60);
+        let slot = Arc::new(Mutex::new(Some(AssetMeta {
+            fetched_at: stale_at,
+            universe: vec!["io:BTC".to_string()],
+            sz_decimals: vec![4],
+            only_isolated: vec![true],
+            dex_offset: 110_000,
+        })));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+
+        let t0 = Instant::now();
+        let res = resolve_asset_info_swr(&slot, &refreshing, "io:BTC", "io", true, move |body| {
+            let calls_bg = Arc::clone(&calls_bg);
+            async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if body["type"] == "perpDexs" {
+                    Ok(serde_json::json!([null, {"name": "io"}]))
+                } else {
+                    Ok(serde_json::json!({
+                        "universe": [{"name": "io:BTC", "szDecimals": 4, "onlyIsolated": true}]
+                    }))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let hot_ms = t0.elapsed().as_millis();
+        assert_eq!(res, (110_000, 4, true));
+        // Hot path must return immediately without awaiting the 60ms REST calls.
+        assert!(hot_ms < 20, "expected <20ms hot-path return, got {hot_ms}ms");
+
+        // Wait for single-flight background refresh to complete and update fetched_at.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let updated_elapsed = slot.lock().unwrap().as_ref().unwrap().fetched_at.elapsed();
+        assert!(updated_elapsed < Duration::from_secs(5));
+        assert!(!refreshing.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn hl_cold_start_fetches_meta_and_perp_dexs_concurrently() {
+        use std::time::Duration;
+        let slot = Arc::new(Mutex::new(None));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let res = resolve_asset_info_swr(&slot, &refreshing, "io:BTC", "io", true, |body| async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if body["type"] == "perpDexs" {
+                Ok(serde_json::json!([null, {"name": "io"}]))
+            } else {
+                Ok(serde_json::json!({
+                    "universe": [{"name": "io:BTC", "szDecimals": 4, "onlyIsolated": true}]
+                }))
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(res, (110_000, 4, true));
+        // Two 60ms REST calls run concurrently via tokio::join! -> ~60ms, well below serial 120ms.
+        assert!(elapsed_ms < 105, "expected concurrent join <105ms, got {elapsed_ms}ms");
+    }
 }
 
 
@@ -1402,5 +1597,41 @@ mod prop_tests {
             prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
             prop_assert!(!is_ioc_no_match_error("Invalid signature"));
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_asset_info_swr_stale_cache_miss_refreshes_synchronously() {
+        use crate::venues::hyperliquid::{AssetMeta, ASSET_META_TTL};
+        use super::resolve_asset_info_swr;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+        use std::time::Instant;
+        let slot = Arc::new(Mutex::new(Some(AssetMeta {
+            universe: vec!["BTC".to_string()],
+            sz_decimals: vec![5],
+            only_isolated: vec![false],
+            dex_offset: 0,
+            fetched_at: Instant::now() - ASSET_META_TTL - std::time::Duration::from_secs(5),
+        })));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_clone = fetches.clone();
+
+        let res = resolve_asset_info_swr(&slot, &refreshing, "NEWCOIN", "", false, move |_body| {
+            let f = fetches_clone.clone();
+            async move {
+                f.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "universe": [
+                        {"name": "BTC", "szDecimals": 5},
+                        {"name": "NEWCOIN", "szDecimals": 2}
+                    ]
+                }))
+            }
+        })
+        .await
+        .expect("stale cache miss must synchronously refresh newly listed coin");
+
+        assert_eq!(res, (1, 2, false));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 }

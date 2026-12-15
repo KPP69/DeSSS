@@ -1,4 +1,4 @@
-# DeSSS 系统架构与代码地图
+# DeUn 系统架构与代码地图
 
 面向新接手的开发者与 AI Agent：1 分钟掌握目录边界、三大核心数据流、存储约定与扩展入口。
 
@@ -20,9 +20,9 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src-tauri/src/core/` | 交易所无关基础层：类型、Decimal 精度、盘口状态机、签名与清洗器 |
+| `src-tauri/src/core/` | 交易所无关基础层：类型、Decimal 精度、盘口状态机、`error.rs`（`OrderErrorKind` 统一错误分类）、签名与清洗器 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read` / `send_write`）、全局热代理与 WS |
-| `src-tauri/src/bus/` | 内存事件总线（盘口最新帧快照 + `book_notify` + 33ms 合并推送） |
+| `src-tauri/src/bus/` | 内存事件总线（盘口快照 + `book_notify`/`exchange_book_notify` + 33ms 推送） |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM 便携凭证加密库） |
 | `src-tauri/src/accounts/` | 账户元数据 CRUD 与凭证字段边界校验 |
 | `src-tauri/src/venues/` | 6 家永续 DEX 适配器 + `common.rs` 公共私有 WS 循环与格式化 |
@@ -65,7 +65,7 @@ reconcile/ (健康 20s / 断线 1s) ----+       |
 
 ## 三、持久化与状态边界
 
-- **SQLite WAL（`./data/desss.db`，7 张表）**：
+- **SQLite WAL（`./data/deun.db`，7 张表）**：
   - 长期保存：`settings`（策略配置与未平仓回合 `open_rounds`）、`accounts`、`instruments`。
   - 自动滚动保留 90 天：`order_history`（独立后台线程非阻塞落盘，退出时 `flush_order_history`）、`trade_fills`、`strategy_records`、`premium_minutes`（热路径走 24h 内存环）。
 - **加密凭证**：`./data/vault.key` + `vault.enc`（AES-256-GCM），损毁时绝不覆写原文件。

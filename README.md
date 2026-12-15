@@ -1,20 +1,22 @@
-<p align="center">
-  <img src="./docs/assets/logo.svg" alt="DeSSS" width="84" height="84" />
-</p>
+<div align="center">
+  <img src="./docs/assets/logo.svg" alt="DeUn" width="84" height="84" />
+  <h3>DeUn</h3>
+  <p>便携式桌面策略交易终端</p>
+</div>
 
-<h1 align="center">DeSSS</h1>
-
-<p align="center">便携式桌面策略交易终端</p>
+<br />
 
 ## 界面功能
 
-深色低眩光默认主题（支持暖纸浅色切换），固定 5 个页面，切页自动保留草稿与视图状态：
+深色低眩光默认主题（支持石纸浅色切换），固定 5 个页面，切页自动保留草稿与视图状态：
 
 - **账户**：多所凭证本地 AES-256-GCM 加密（Vault）、单行独立连接/断开与同主钱包去重权益统计。
 - **策略**：策略类型选择页、双腿跨所价差均值回归编辑、24 小时标定分析面板与一键「全部停止」。
 - **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
 - **数据**：本地标的目录手动搜索、六所实时盘口（33ms 合并）与资金费率对比、锁定排序防跳行。
 - **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
+
+<br />
 
 ## 交易所
 
@@ -29,6 +31,8 @@
 | Arcus | `arcus` | 私有 WS | 1h · 60/分 |
 | Ondo Perps | `ondoperps` | REST 写 | 1h · 60/分 |
 
+<br />
+
 ## 策略
 
 内置双腿跨所**价差均值回归（`spread`）**引擎（完整算法与参数见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)）：
@@ -37,6 +41,8 @@
 - **深度执行与 50% 对侧轨平仓**：L1 快筛 → 持续确认 → 多档深度乘法扣费 → 实际吃单边际价设 IOC 保护价；开/加仓按 100% 轨道，平仓固定瞄准 50% 对侧轨。
 - **兜底闭环与安全底线**：跨步长尘仓全平、5 步粉尘兜底闭环、60s 滑动下单预算与 429/保证金冷却；手动平仓与异常补平均绝不自动停用策略。
 
+<br />
+
 ## 技术架构
 
 - **核心技术栈**：Tauri v2（Rust 后端 + React 18 / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）；TLS 统一使用纯 Rust `ring`，无 OpenSSL/外部 DLL 依赖。
@@ -44,10 +50,10 @@
 - **便携单目录持久化**：所有数据仅读写可执行文件同级 `./data`，不写入 `%APPDATA%` 或 `~/.config`：
 
 ```text
-DeSSS/
-  desss.exe
+DeUn/
+  deun.exe
   data/
-    desss.db     # SQLite WAL（7 张业务表）
+    deun.db     # SQLite WAL（7 张业务表）
     vault.key    # AES-256-GCM 主密钥（迁移需与 vault.enc 同拷）
     vault.enc    # 加密后的交易所凭证
     proxy.json   # 自定义本地代理配置（可选）
@@ -55,7 +61,9 @@ DeSSS/
     webview/     # WebView2 本地缓存
 ```
 
-`desss.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
+`deun.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
+
+<br />
 
 ## 快速开始
 
@@ -72,6 +80,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
 推送非 `main` 分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
+
+<br />
 
 ## 文档索引
 

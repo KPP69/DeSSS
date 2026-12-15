@@ -320,14 +320,14 @@ mod tests {
 
     fn temp_paths(tag: &str) -> PortablePaths {
         let root = std::env::temp_dir().join(format!(
-            "desss-vault-test-{}-{}",
+            "deun-vault-test-{}-{}",
             std::process::id(),
             tag
         ));
         let _ = std::fs::remove_dir_all(&root);
         let data_dir = root.join("data");
         PortablePaths {
-            db_path: data_dir.join("desss.db"),
+            db_path: data_dir.join("deun.db"),
             log_dir: data_dir.join("logs"),
             vault_key_path: data_dir.join("vault.key"),
             vault_enc_path: data_dir.join("vault.enc"),

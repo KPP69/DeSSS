@@ -102,7 +102,7 @@ pub(crate) fn map_write_error(status: reqwest::StatusCode, body: &str) -> VenueE
     }
 }
 
-/// Map Ondo Perps order status string to DeSSS `OrderStatus`.
+/// Map Ondo Perps order status string to DeUn `OrderStatus`.
 pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
     match raw.to_ascii_lowercase().as_str() {
         "open" | "untriggered" | "pending" => {
@@ -553,7 +553,7 @@ impl OndoPerpsAdapter {
                 self.log(
                     "warn",
                     format!(
-                        "{} 条件挂单列表查询失败（已保留普通挂单）：{e}",
+                        "[REST] {} 条件挂单列表查询失败（已保留普通挂单）：{e}",
                         self.account_tag()
                     ),
                 );

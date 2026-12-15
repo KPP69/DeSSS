@@ -41,7 +41,7 @@ export default function StatCard({
       <div className="text-xs text-ds-text-2">{title}</div>
       <div
         className={`num font-semibold tracking-tight mt-1 ${
-          compact ? "text-[17px]" : "text-xl"
+          compact ? "text-base" : "text-xl"
         } ${valueColor}`}
       >
         {value}

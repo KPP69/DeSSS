@@ -59,7 +59,7 @@ fn build_shared_client() -> reqwest::Client {
         .http2_keep_alive_interval(std::time::Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
         .pool_idle_timeout(std::time::Duration::from_secs(75))
-        .user_agent("DeSSS/0.1.0");
+        .user_agent("DeUn/0.1.0");
     if let Some(url) = proxy::resolve_proxy() {
         match reqwest::Proxy::all(&url) {
             Ok(p) => {

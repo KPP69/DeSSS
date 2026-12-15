@@ -912,4 +912,231 @@ mod prop_tests {
         assert_eq!(st.status_phase.as_deref(), Some("paused"));
         assert!(st.last_error.is_some());
     }
+
+    // ── Stage 2 Step 3: Formal dual-leg settlement state-machine proptests (I2/I3/I4/NaN/I6) ──
+
+    #[derive(Clone, Debug)]
+    enum LegOutcome {
+        OkTerminal { status: crate::core::types::OrderStatus, fill: f64 },
+        OkNonTerminal { status: crate::core::types::OrderStatus, fill: f64 },
+        Err(String),
+    }
+
+    fn arb_leg_outcome() -> impl Strategy<Value = LegOutcome> {
+        use crate::core::types::OrderStatus;
+        prop_oneof![
+            3 => (0u32..=100u32).prop_map(|k| LegOutcome::OkTerminal {
+                status: OrderStatus::Filled,
+                fill: k as f64 * 0.01,
+            }),
+            2 => Just(LegOutcome::OkTerminal { status: OrderStatus::Canceled, fill: 0.0 }),
+            1 => Just(LegOutcome::OkTerminal { status: OrderStatus::Rejected, fill: 0.0 }),
+            2 => Just(LegOutcome::OkNonTerminal { status: OrderStatus::Open, fill: 0.0 }),
+            1 => (1u32..=50u32).prop_map(|k| LegOutcome::OkNonTerminal {
+                status: OrderStatus::PartiallyFilled,
+                fill: k as f64 * 0.01,
+            }),
+            1 => Just(LegOutcome::OkNonTerminal { status: OrderStatus::Unresolved, fill: 0.0 }),
+            1 => Just(LegOutcome::Err("Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND".to_string())),
+            1 => Just(LegOutcome::Err("HTTP 429 rate limit".to_string())),
+        ]
+    }
+
+    fn outcome_to_result(o: &LegOutcome, oid: &str, sym: &str) -> Result<OrderInfo, String> {
+        match o {
+            LegOutcome::OkTerminal { status, fill } | LegOutcome::OkNonTerminal { status, fill } => Ok(OrderInfo {
+                order_id: oid.to_string(),
+                client_order_id: format!("cl-{oid}"),
+                exchange_id: "fake".to_string(),
+                account_id: "acc".to_string(),
+                symbol: sym.to_string(),
+                side: "buy".to_string(),
+                order_type: "ioc".to_string(),
+                quantity: 1.0,
+                price: Some(100.0),
+                status: *status,
+                filled_quantity: *fill,
+                remaining_quantity: (1.0 - *fill).max(0.0),
+                average_fill_price: (*fill > 0.0).then_some(100.0),
+                error: None,
+                origin: "strategy:s1".to_string(),
+                created_at: 0,
+                updated_at: 0,
+                trigger_px: None,
+                tpsl: None,
+            }),
+            LegOutcome::Err(e) => Err(e.clone()),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn prop_stage2_dual_leg_settlement_invariants_i2_i4_i6(
+            oa in arb_leg_outcome(),
+            ob in arb_leg_outcome(),
+            is_closing in any::<bool>(),
+            req_a_steps in 1u32..=100u32,
+            req_b_steps in 1u32..=100u32,
+        ) {
+            use crate::strategy::rescue::{plan_pair_settlement, PairSettlementPlan};
+
+            let req_a = req_a_steps as f64 * 0.01;
+            let req_b = req_b_steps as f64 * 0.01;
+            let ra = outcome_to_result(&oa, "oid-a", "BTC");
+            let rb = outcome_to_result(&ob, "oid-b", "BTC");
+
+            let non_term_a = ra.as_ref().is_ok_and(|i| !i.status.is_terminal());
+            let non_term_b = rb.as_ref().is_ok_and(|i| !i.status.is_terminal());
+
+            let plan = plan_pair_settlement(&ra, &rb, is_closing, req_a, req_b);
+
+            // I4: Any non-terminal leg MUST produce CancelThenReconcile canceling
+            // EVERY non-terminal leg and ZERO terminal legs.
+            if non_term_a || non_term_b {
+                prop_assert_eq!(
+                    plan,
+                    PairSettlementPlan::CancelThenReconcile {
+                        cancel_a: non_term_a,
+                        cancel_b: non_term_b,
+                    }
+                );
+            } else {
+                // I2: Both legs terminal -> NEVER CancelThenReconcile (zero extra cancel/query I/O).
+                let fa = ra.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
+                let fb = rb.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
+                match plan {
+                    PairSettlementPlan::CancelThenReconcile { .. } => {
+                        prop_assert!(false, "I2 violated: terminal pair must never plan CancelThenReconcile");
+                    }
+                    PairSettlementPlan::Aligned => {
+                        if !is_closing {
+                            prop_assert!((fa - fb).abs() < 1e-9);
+                        }
+                    }
+                    PairSettlementPlan::RescueTerminal { excess_a, excess_b } => {
+                        // At most one leg needs rescue; both are non-negative.
+                        prop_assert!(excess_a >= 0.0 && excess_b >= 0.0);
+                        prop_assert!(!(excess_a > 0.0 && excess_b > 0.0));
+                        // I6: Applying the planned rescue converges net exposure to 0.
+                        if !is_closing {
+                            let post_a = fa - excess_a;
+                            let post_b = fb - excess_b;
+                            prop_assert!((post_a - post_b).abs() < 1e-9, "I6 open convergence failed: post_a={post_a}, post_b={post_b}");
+                        } else if fa <= req_a + 1e-9 && fb <= req_b + 1e-9 {
+                            let rem_a = (req_a - fa - excess_a).max(0.0);
+                            let rem_b = (req_b - fb - excess_b).max(0.0);
+                            prop_assert!((rem_a - rem_b).abs() < 1e-9, "I6 close convergence failed: rem_a={rem_a}, rem_b={rem_b}");
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_stage2_reconcile_nan_safe_and_never_disables_strategy(
+            rest_a_ok in any::<bool>(),
+            rest_b_ok in any::<bool>(),
+            non_term_a in any::<bool>(),
+            non_term_b in any::<bool>(),
+            pos_a_qty in 0u32..=20u32,
+        ) {
+            use crate::core::types::OrderStatus;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let now = now_ms();
+                let env = testkit::pair_env(now, testkit::input());
+                let deps = RunnerDeps::new(env.exec.clone(), env.db.clone(), Arc::new(Mutex::new(HashMap::new())));
+                let inst = env.instance.clone();
+
+                let qty_a = pos_a_qty as f64 * 0.01;
+                *env.fake_a.rest_positions.lock().unwrap() = Some(if rest_a_ok {
+                    Ok(if qty_a > 0.0 {
+                        vec![LivePosition {
+                            symbol: inst.leg_a.symbol.clone(),
+                            side: "long".into(),
+                            qty: qty_a,
+                            entry_price: 90000.0,
+                            mark_price: 90000.0,
+                            unrealized_pnl: 0.0,
+                        }]
+                    } else {
+                        vec![]
+                    })
+                } else {
+                    Err("simulated REST timeout".into())
+                });
+                *env.fake_b.rest_positions.lock().unwrap() = Some(if rest_b_ok {
+                    Ok(vec![])
+                } else {
+                    Err("simulated REST timeout".into())
+                });
+
+                let mk = |oid: &str, ex: &str, acc: &str, sym: &str, non_term: bool| {
+                    Ok(OrderInfo {
+                        order_id: oid.into(),
+                        client_order_id: format!("cl-{oid}"),
+                        exchange_id: ex.into(),
+                        account_id: acc.into(),
+                        symbol: sym.into(),
+                        side: "buy".into(),
+                        order_type: "ioc".into(),
+                        quantity: 0.1,
+                        price: Some(90000.0),
+                        status: if non_term { OrderStatus::Open } else { OrderStatus::Filled },
+                        filled_quantity: if non_term { 0.0 } else { 0.1 },
+                        remaining_quantity: if non_term { 0.1 } else { 0.0 },
+                        average_fill_price: (!non_term).then_some(90000.0),
+                        error: None,
+                        origin: format!("strategy:{}", inst.id),
+                        created_at: now,
+                        updated_at: now,
+                        trigger_px: None,
+                        tpsl: None,
+                    })
+                };
+                let ra = mk("oid-a", &inst.leg_a.exchange_id, &inst.leg_a.account_id, &inst.leg_a.symbol, non_term_a);
+                let rb = mk("oid-b", &inst.leg_b.exchange_id, &inst.leg_b.account_id, &inst.leg_b.symbol, non_term_b);
+
+                reconcile_pair_immediately(
+                    &deps,
+                    &inst,
+                    &inst.leg_a,
+                    &inst.leg_b,
+                    &ra,
+                    &rb,
+                    RescuePolicy { base_slippage_bps: 20.0, leverage_a: 5.0, leverage_b: 5.0 },
+                )
+                .await;
+
+                // I4: exact non-terminal cancellation check
+                let cancels_a = env.fake_a.cancels.lock().unwrap().len();
+                let cancels_b = env.fake_b.cancels.lock().unwrap().len();
+                prop_assert_eq!(cancels_a > 0, non_term_a);
+                prop_assert_eq!(cancels_b > 0, non_term_b);
+
+                // NaN-safe: if either leg's authoritative REST failed, ZERO rescue orders placed!
+                let placed_a = env.fake_a.placed.lock().unwrap().len();
+                let placed_b = env.fake_b.placed.lock().unwrap().len();
+                if !rest_a_ok || !rest_b_ok {
+                    prop_assert_eq!(placed_a + placed_b, 0, "NaN-safe violated: rescue placed when REST failed");
+                }
+
+                // I3: rescue/reconcile NEVER disables the strategy!
+                let reloaded = crate::strategy::load_strategies(&env.db).unwrap().into_iter().find(|s| s.id == inst.id).unwrap();
+                prop_assert!(reloaded.enabled, "I3 violated: reconcile_pair_immediately disabled strategy");
+                Ok(())
+            })?;
+        }
+    }
 }

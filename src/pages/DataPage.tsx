@@ -367,7 +367,12 @@ export default function DataPage() {
       left: (
         <>
           <RefreshButton onClick={onRefresh} loading={refreshing} />
-          <Button variant="secondary" size="md" onClick={clearSearch}>
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={!query.trim() && !submittedQuery && !searched}
+            onClick={clearSearch}
+          >
             重置
           </Button>
         </>
@@ -375,7 +380,7 @@ export default function DataPage() {
     });
     return () => unregister("data");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, refreshing, onRefresh, clearSearch]);
+  }, [register, unregister, refreshing, onRefresh, clearSearch, query, submittedQuery, searched]);
 
   const submitSearch = useCallback(
     (override?: string) => {

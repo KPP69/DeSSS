@@ -17,7 +17,7 @@
 //! - `SignCancelOrder` takes the client order index **or** the
 //!   exchange order index (lighter-go `L2CancelOrderTxInfo.Index`:
 //!   "Client Order Index or Order Index of the order to cancel").
-//!   `supports_trading()` stays false until a real-machine minimal
+//!   `capabilities().trading` stays false until a real-machine minimal
 //!   order passes.
 
 use std::collections::HashMap;
@@ -117,6 +117,21 @@ fn next_monotonic_nonce(fetched: i64, last: Option<i64>) -> i64 {
     }
 }
 
+/// Local monotonic nonce allocator: when `last` is cached (`Some(prev)`),
+/// advances locally (`prev + 1`) with 0 REST calls; only invokes `fetch` on cold
+/// start (`None`) or after `invalid nonce` calls `reset_nonce()`.
+async fn allocate_nonce_with<F, Fut>(last: Option<i64>, fetch: F) -> VenueResult<i64>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = VenueResult<i64>>,
+{
+    if let Some(prev) = last {
+        return Ok(prev.saturating_add(1));
+    }
+    let fetched = fetch().await?;
+    Ok(next_monotonic_nonce(fetched, None))
+}
+
 /// True when Lighter rejected a tx specifically for an invalid/stale nonce.
 fn is_invalid_nonce_err(err: &VenueError) -> bool {
     matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
@@ -140,37 +155,74 @@ pub(crate) struct MarketPrecision {
     pub min_base_amount: f64,
 }
 
-/// Parse the precision row for `symbol` out of an
-/// `orderBookDetails` response. Perp + active rows only; `None`
-/// when the market is absent or unusable.
-fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
-    let rows = v.get("order_book_details")?.as_array()?;
-    let r = rows.iter().find(|r| {
-        if r.get("symbol").and_then(|s| s.as_str()) != Some(symbol) {
-            return false;
-        }
+/// Parse all active perpetual market precision rows out of an
+/// `orderBookDetails` response for bulk connect-time prewarming.
+pub(crate) fn parse_all_precisions(v: &Value) -> Vec<(String, MarketPrecision)> {
+    let Some(rows) = v.get("order_book_details").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in rows {
         if let Some(t) = r.get("market_type").and_then(|s| s.as_str()) {
             if t != "perp" {
-                return false;
+                continue;
             }
         }
         if let Some(s) = r.get("status").and_then(|s| s.as_str()) {
             if s != "active" {
-                return false;
+                continue;
             }
         }
-        true
-    })?;
-    let market_id = r.get("market_id").and_then(|n| n.as_u64())?;
-    Some(MarketPrecision {
-        market_id,
-        size_decimals: r.get("size_decimals").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-        price_decimals: r
-            .get("price_decimals")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0) as u32,
-        min_base_amount: f64_from(&r["min_base_amount"]),
-    })
+        let Some(sym) = r.get("symbol").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(market_id) = r.get("market_id").and_then(|n| n.as_u64()) else {
+            continue;
+        };
+        out.push((
+            sym.to_string(),
+            MarketPrecision {
+                market_id,
+                size_decimals: r.get("size_decimals").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                price_decimals: r
+                    .get("price_decimals")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0) as u32,
+                min_base_amount: f64_from(&r["min_base_amount"]),
+            },
+        ));
+    }
+    out
+}
+
+/// Parse the precision row for `symbol` out of an
+/// `orderBookDetails` response. Perp + active rows only; `None`
+/// when the market is absent or unusable.
+fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
+    parse_all_precisions(v)
+        .into_iter()
+        .find(|(s, _)| s == symbol)
+        .map(|(_, p)| p)
+}
+
+/// Prewarm `LAST_NONCES` with `fetched - 1` ONLY when `key` is still absent,
+/// so the first `allocate_nonce` returns exact `fetched` with 0 REST calls
+/// without ever overwriting an in-flight nonce.
+pub(crate) fn prewarm_nonce_if_absent(key: (u64, u64, i32), fetched: i64) -> bool {
+    let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+    if map.contains_key(&key) {
+        return false;
+    }
+    map.insert(key, fetched.saturating_sub(1));
+    true
+}
+
+/// Check if `LAST_NONCES` already holds a cached nonce for `key`.
+pub(crate) fn has_cached_nonce(key: (u64, u64, i32)) -> bool {
+    last_nonces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
 }
 
 /// Lighter order status → our `OrderStatus`. The enum is the
@@ -298,7 +350,7 @@ impl LighterAdapter {
             .ok_or_else(|| VenueError::transport("Lighter nextNonce 响应缺少 nonce".to_string()))
     }
 
-    fn nonce_key(&self) -> (u64, u64, i32) {
+    pub(crate) fn nonce_key(&self) -> (u64, u64, i32) {
         (
             self.network.chain_id(),
             self.account_index,
@@ -306,14 +358,39 @@ impl LighterAdapter {
         )
     }
 
+    /// Record `client_order_index -> cloid` (capped at 512 entries) before
+    /// `sendTx` so private WS `account_all_orders` correlates immediately.
+    pub(crate) fn remember_client_index(&self, client_order_index: i64, cloid: &str) {
+        if cloid.is_empty() {
+            return;
+        }
+        let mut map = self
+            .client_index_to_cloid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 512 && !map.contains_key(&client_order_index) {
+            if let Some(evict) = map.keys().next().copied() {
+                map.remove(&evict);
+            }
+        }
+        map.insert(client_order_index, cloid.to_string());
+    }
+
+    pub(crate) fn cloid_for_client_index(&self, client_order_index: i64) -> Option<String> {
+        self.client_index_to_cloid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_order_index)
+            .cloned()
+    }
+
     async fn allocate_nonce(&self) -> VenueResult<i64> {
-        let fetched = self.next_nonce().await?;
         let last = last_nonces()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.nonce_key())
             .copied();
-        Ok(next_monotonic_nonce(fetched, last))
+        allocate_nonce_with(last, || self.next_nonce()).await
     }
 
     fn record_nonce(&self, nonce: i64) {
@@ -521,6 +598,13 @@ impl LighterAdapter {
             };
         let price_int =
             sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
+        // Register client_order_index -> cloid and arm the WS notifier BEFORE
+        // sending `sendTx` so an instant private WS terminal frame is never missed.
+        self.remember_client_index(client_order_index, &cloid);
+        let ws_notify = self.orders.notifier_for(&cloid);
+        let mut ws_wake = Box::pin(ws_notify.notified());
+        ws_wake.as_mut().enable();
+
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
         // place/cancel calls never collide on the same nonce.
         let tx_hash = {
@@ -565,13 +649,37 @@ impl LighterAdapter {
         let is_taker =
             req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         if is_taker {
-            // Poll sequencer execution via `/api/v1/tx` + `/api/v1/accountOrders`
-            // (Standard tier taker queue ~300ms; poll up to ~2.0s).
+            // Fast path: if private WS already pushed a terminal/filled frame
+            // while `sendTx` was in flight, return immediately (0ms, 0 REST).
+            if let Some(o) = self.orders.get(&cloid) {
+                if o.status.is_terminal() || o.filled_quantity > 0.0 {
+                    return Ok(Order::from(&o));
+                }
+            }
+            // Wait on private WS notifier first; fall back to `/api/v1/accountOrders`
+            // + `/api/v1/tx` polling only when WS does not deliver within `interval`.
             let deadline = Instant::now() + Duration::from_millis(2_000);
             let mut interval = Duration::from_millis(200);
             let mut last_parsed: Option<OrderInfo> = None;
             while Instant::now() < deadline {
-                tokio::time::sleep(interval).await;
+                let wait_dur = interval.min(deadline.saturating_duration_since(Instant::now()));
+                let ws_woke = tokio::select! {
+                    biased;
+                    _ = ws_wake.as_mut() => {
+                        ws_wake.set(ws_notify.notified());
+                        ws_wake.as_mut().enable();
+                        true
+                    }
+                    _ = tokio::time::sleep(wait_dur) => false,
+                };
+                if let Some(o) = self.orders.get(&cloid) {
+                    if o.status.is_terminal() || o.filled_quantity > 0.0 {
+                        return Ok(Order::from(&o));
+                    }
+                }
+                if ws_woke {
+                    continue;
+                }
                 interval = (interval + Duration::from_millis(100)).min(Duration::from_millis(400));
 
                 if let Ok(v) = self.account_orders_by_client_index(client_order_index).await {
@@ -715,6 +823,22 @@ impl LighterAdapter {
                 "无法识别的订单号：{order_id}"
             )));
         };
+        let tracked_cloid = if order_id.starts_with("0x") {
+            Some(order_id.to_string())
+        } else {
+            self.orders
+                .get(order_id)
+                .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+                .map(|o| o.client_order_id)
+                .or_else(|| self.cloid_for_client_index(cancel_index))
+        };
+        let ws_notify = tracked_cloid.as_deref().map(|c| self.orders.notifier_for(c));
+        let mut ws_wake = ws_notify.as_ref().map(|n| {
+            let mut f = Box::pin(n.notified());
+            f.as_mut().enable();
+            f
+        });
+
         let precision = self.market_precision(symbol).await?;
         let cancel_tx_hash = {
             let _write_guard = self.write_lock.lock().await;
@@ -739,13 +863,46 @@ impl LighterAdapter {
                 }
             }
         };
-        // Wait briefly for Lighter sequencer to execute the cancel tx so the
-        // immediate reconcile sees Canceled on the very first click instead of
-        // returning stale Open ("挂单中").
+        // Fast path: if private WS already pushed a terminal state (Canceled/Expired/Filled),
+        // return at 0ms without hitting `fetch_tx_status` or sleeping 150ms.
+        let is_terminal_stored = |orders: &crate::store::orders::OrderStore, cloid: &Option<String>| {
+            cloid
+                .as_deref()
+                .and_then(|c| orders.get(c))
+                .is_some_and(|o| o.status.is_terminal())
+        };
+        if is_terminal_stored(&self.orders, &tracked_cloid) {
+            return Ok(());
+        }
+        // Wait for private WS terminal push first; fall back to `fetch_tx_status`
+        // polling only when WS does not deliver within 200ms.
         if !cancel_tx_hash.is_empty() {
             let deadline = Instant::now() + Duration::from_millis(1_800);
             while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                let wait_dur = Duration::from_millis(200)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let ws_woke = if let (Some(notify), Some(wake)) =
+                    (ws_notify.as_ref(), ws_wake.as_mut())
+                {
+                    tokio::select! {
+                        biased;
+                        _ = wake.as_mut() => {
+                            wake.set(notify.notified());
+                            wake.as_mut().enable();
+                            true
+                        }
+                        _ = tokio::time::sleep(wait_dur) => false,
+                    }
+                } else {
+                    tokio::time::sleep(wait_dur).await;
+                    false
+                };
+                if is_terminal_stored(&self.orders, &tracked_cloid) {
+                    return Ok(());
+                }
+                if ws_woke {
+                    continue;
+                }
                 if let Some(tx) = self.fetch_tx_status(&cancel_tx_hash).await {
                     if tx.status == 2 {
                         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1347,5 +1504,178 @@ mod tests {
         assert_eq!(tif, TIF_GTT);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 55_100.5).abs() < 1e-9);
+    }
+
+    mod nonce_prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Debug)]
+        enum NonceOp {
+            Success,
+            InvalidNonceReset(i64),
+            UnknownTransport,
+            PreSendRejected,
+        }
+
+        fn arb_op() -> impl Strategy<Value = NonceOp> {
+            prop_oneof![
+                5 => Just(NonceOp::Success),
+                2 => (0i64..50i64).prop_map(NonceOp::InvalidNonceReset),
+                2 => Just(NonceOp::UnknownTransport),
+                2 => Just(NonceOp::PreSendRejected),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn prop_lighter_nonce_monotonic_and_zero_rest_on_warm_path(
+                init_chain_nonce in 0i64..100_000i64,
+                ops in prop::collection::vec(arb_op(), 1..40),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let mut cached: Option<i64> = None;
+                    let mut chain_nonce = init_chain_nonce;
+                    let fetches = AtomicUsize::new(0);
+                    let mut expected_fetches = 0usize;
+                    let mut prev_consumed: Option<i64> = None;
+
+                    for op in ops {
+                        let was_cold = cached.is_none();
+                        let cur_chain = chain_nonce;
+                        let n = allocate_nonce_with(cached, || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(cur_chain) }
+                        })
+                        .await
+                        .unwrap();
+
+                        if was_cold {
+                            expected_fetches += 1;
+                            prop_assert_eq!(n, cur_chain);
+                        } else {
+                            prop_assert_eq!(n, cached.unwrap() + 1);
+                        }
+                        if let Some(prev) = prev_consumed {
+                            prop_assert!(n > prev || was_cold, "nonce regressed without reset: prev={prev}, n={n}");
+                        }
+
+                        match op {
+                            NonceOp::Success => {
+                                cached = Some(n);
+                                prev_consumed = Some(n);
+                                chain_nonce = chain_nonce.max(n + 1);
+                            }
+                            NonceOp::UnknownTransport => {
+                                // Non-pre_send transport failure still records nonce to avoid reuse.
+                                cached = Some(n);
+                                prev_consumed = Some(n);
+                                chain_nonce = chain_nonce.max(n + 1);
+                            }
+                            NonceOp::PreSendRejected => {
+                                // Pre-send rejection never reached the exchange: do NOT advance
+                                // `cached`, so the unconsumed nonce is reused on the next attempt.
+                            }
+                            NonceOp::InvalidNonceReset(bump) => {
+                                cached = None;
+                                prev_consumed = Some(n);
+                                chain_nonce = chain_nonce.max(n + 1) + bump;
+                            }
+                        }
+                    }
+                    prop_assert_eq!(fetches.load(Ordering::SeqCst), expected_fetches);
+                    Ok(())
+                })?;
+            }
+
+            #[test]
+            fn prop_lighter_consecutive_successes_always_fetch_once(
+                init_chain_nonce in 0i64..100_000i64,
+                count in 1usize..30usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let mut cached: Option<i64> = None;
+                    let fetches = AtomicUsize::new(0);
+                    let mut issued = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let n = allocate_nonce_with(cached, || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(init_chain_nonce) }
+                        })
+                        .await
+                        .unwrap();
+                        cached = Some(n);
+                        issued.push(n);
+                    }
+                    prop_assert_eq!(fetches.load(Ordering::SeqCst), 1);
+                    for w in issued.windows(2) {
+                        prop_assert_eq!(w[1], w[0] + 1);
+                    }
+                    Ok(())
+                })?;
+            }
+
+            #[test]
+            fn prop_lighter_prewarm_nonce_first_order_exact_and_zero_rest(
+                fetched in 1i64..1_000_000i64,
+                n_orders in 1usize..20usize,
+                key_salt in 1u64..100_000u64,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let key = (999_000u64 + key_salt, key_salt, 99);
+                    last_nonces().lock().unwrap().remove(&key);
+
+                    // Prewarm sets `fetched - 1` when absent.
+                    prop_assert!(prewarm_nonce_if_absent(key, fetched));
+                    // Second prewarm MUST NOT overwrite an existing/in-flight entry.
+                    prop_assert!(!prewarm_nonce_if_absent(key, fetched + 500));
+
+                    let fetches = AtomicUsize::new(0);
+                    for i in 0..n_orders {
+                        let last = last_nonces().lock().unwrap().get(&key).copied();
+                        let allocated = allocate_nonce_with(last, || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(-1i64) }
+                        })
+                        .await
+                        .unwrap();
+                        prop_assert_eq!(allocated, fetched + i as i64);
+                        last_nonces().lock().unwrap().insert(key, allocated);
+                    }
+                    prop_assert_eq!(fetches.load(Ordering::SeqCst), 0);
+                    last_nonces().lock().unwrap().remove(&key);
+                    Ok(())
+                })?;
+            }
+        }
+
+        #[test]
+        fn parse_all_precisions_filters_active_perps_only() {
+            let v = serde_json::json!({
+                "order_book_details": [
+                    {"symbol": "BTC", "market_id": 1, "market_type": "perp", "status": "active", "size_decimals": 4, "price_decimals": 1, "min_base_amount": "0.001"},
+                    {"symbol": "ETH", "market_id": 0, "market_type": "perp", "status": "active", "size_decimals": 3, "price_decimals": 2, "min_base_amount": "0.01"},
+                    {"symbol": "BTC/USDC", "market_id": 2049, "market_type": "spot", "status": "active", "size_decimals": 4, "price_decimals": 1, "min_base_amount": "0.001"},
+                    {"symbol": "OLD", "market_id": 9, "market_type": "perp", "status": "inactive", "size_decimals": 2, "price_decimals": 2, "min_base_amount": "1"}
+                ]
+            });
+            let rows = parse_all_precisions(&v);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|(s, p)| s == "BTC" && p.market_id == 1 && p.size_decimals == 4));
+            assert!(rows.iter().any(|(s, p)| s == "ETH" && p.market_id == 0 && p.price_decimals == 2));
+        }
     }
 }

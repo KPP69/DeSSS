@@ -236,10 +236,10 @@ export default function PositionsSection({
                           key={positionKey(p)}
                           className="h-8 border-t border-ds-line/60 bg-ds-bg-2 hover:bg-ds-hover/70 transition-colors"
                         >
-                          <td className="relative pl-7 pr-2.5 py-1.5 text-[12.5px] text-ds-text-2 whitespace-nowrap before:content-[''] before:absolute before:left-3.5 before:top-0 before:bottom-0 before:w-0.5 before:bg-ds-line-strong">
+                          <td className="relative pl-7 pr-2.5 py-1.5 text-xs text-ds-text-2 whitespace-nowrap before:content-[''] before:absolute before:left-3.5 before:top-0 before:bottom-0 before:w-0.5 before:bg-ds-line-strong">
                             <span className="block truncate">{venueName(p.adapterId)}</span>
                           </td>
-                          <td className="px-2.5 py-1.5 text-[12.5px]">
+                          <td className="px-2.5 py-1.5 text-xs">
                             <SymbolLabel symbol={p.symbol} exchangeId={p.adapterId} />
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap">
@@ -247,10 +247,10 @@ export default function PositionsSection({
                               {p.side === "long" ? "多" : "空"}
                             </Badge>
                           </td>
-                          <td className="num font-medium px-2.5 py-1.5 text-[12.5px] text-ds-text-1 whitespace-nowrap">
+                          <td className="num font-medium px-2.5 py-1.5 text-xs text-ds-text-1 whitespace-nowrap">
                             {fmtQty(Math.abs(p.qty))}
                           </td>
-                          <td className="num px-2.5 py-1.5 text-[12.5px] whitespace-nowrap">
+                          <td className="num px-2.5 py-1.5 text-xs whitespace-nowrap">
                             <SplitPair
                               left={fmtPrice(p.entryPrice)}
                               right={fmtPrice(p.markPrice)}
@@ -259,7 +259,7 @@ export default function PositionsSection({
                               rightClassName="text-ds-text-2"
                             />
                           </td>
-                          <td className={`num font-medium px-2.5 py-1.5 text-[12.5px] whitespace-nowrap ${pnlFmt.cls}`}>
+                          <td className={`num font-medium px-2.5 py-1.5 text-xs whitespace-nowrap ${pnlFmt.cls}`}>
                             {pnlFmt.text}
                           </td>
                           <td className="px-2.5 py-1.5" />
@@ -343,7 +343,7 @@ export default function PositionsSection({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <span className="inline-flex items-center justify-start gap-1">
-                          <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
+                          <Button variant="danger" size="sm" disabled={!act} onClick={() => onClose(p)}>
                             平仓
                           </Button>
                           <Button
@@ -369,7 +369,7 @@ export default function PositionsSection({
                             <span className="font-semibold text-xs text-ds-text-2">保护单</span>
                             {prot.orders.length > 0 && (
                               <Button
-                                variant="ghost"
+                                variant="secondary"
                                 size="sm"
                                 disabled={!act}
                                 onClick={() => onProtect(p)}

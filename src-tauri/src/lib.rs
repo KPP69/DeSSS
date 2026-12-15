@@ -67,7 +67,7 @@ pub fn run() {
     // File logging first (PR-0.3): ./data/logs/app.log, 5 MB x 2
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
-    let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
+    let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open deun.db"));
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -142,7 +142,7 @@ pub fn run() {
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            .title("DeSSS")
+            .title("DeUn")
             .inner_size(1280.0, 800.0)
             .min_inner_size(960.0, 640.0)
             .data_directory(portable::data_dir().join("webview"))
@@ -238,7 +238,7 @@ pub fn run() {
             commands::strategy::close_strategy_positions
         ])
         .build(tauri::generate_context!())
-        .expect("error while building DeSSS")
+        .expect("error while building DeUn")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;

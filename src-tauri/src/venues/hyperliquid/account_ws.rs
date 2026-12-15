@@ -316,7 +316,7 @@ impl HyperliquidAdapter {
                 let apply_ms = recv.elapsed().as_millis();
                 drop(st);
                 self.log(
-                    "info",
+                    "debug",
                     format!(
                         "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
                         self.account_tag()

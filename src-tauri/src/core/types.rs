@@ -565,7 +565,7 @@ mod tests {
     fn info() -> OrderInfo {
         OrderInfo {
             order_id: String::new(),
-            client_order_id: "desss-test-1".to_string(),
+            client_order_id: "deun-test-1".to_string(),
             exchange_id: "hyperliquid".to_string(),
             account_id: "acc-1".to_string(),
             symbol: "BTC".to_string(),
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(w.status, OrderStatus::Submitted);
         assert_eq!(w.quantity, 0.01);
         assert_eq!(w.price, Some(90000.0));
-        assert_eq!(w.client_order_id, "desss-test-1");
+        assert_eq!(w.client_order_id, "deun-test-1");
     }
 
     #[test]
@@ -776,7 +776,7 @@ mod tests {
     fn order_info_serializes_with_camel_case_keys() {
         let json = serde_json::to_string(&info()).unwrap();
         assert!(
-            json.contains("\"clientOrderId\":\"desss-test-1\""),
+            json.contains("\"clientOrderId\":\"deun-test-1\""),
             "{json}"
         );
         assert!(json.contains("\"filledQuantity\""), "{json}");

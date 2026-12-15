@@ -8,29 +8,29 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use ring::digest::{digest, SHA256};
 
-use desss_lib::bus::{AppEvent, EventBus};
-use desss_lib::core::types::{
+use deun_lib::bus::{AppEvent, EventBus};
+use deun_lib::core::types::{
     AccountLive, LivePosition, OrderBook, OrderInfo, OrderStatus, PlaceOrderInput, PriceLevel,
     TradeInfo,
 };
-use desss_lib::data_engine::DataEngine;
-use desss_lib::market::catalog::CommonSymbolRank;
-use desss_lib::market::sync::SyncManager;
-use desss_lib::portable::PortablePaths;
-use desss_lib::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
-use desss_lib::store::orders::OrderStore;
-use desss_lib::vault::VaultStore;
+use deun_lib::data_engine::DataEngine;
+use deun_lib::market::catalog::CommonSymbolRank;
+use deun_lib::market::sync::SyncManager;
+use deun_lib::portable::PortablePaths;
+use deun_lib::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
+use deun_lib::store::orders::OrderStore;
+use deun_lib::vault::VaultStore;
 
 fn temp_paths(tag: &str) -> PortablePaths {
     let root = std::env::temp_dir().join(format!(
-        "desss-int-{}-{}",
+        "deun-int-{}-{}",
         std::process::id(),
         tag
     ));
     let _ = std::fs::remove_dir_all(&root);
     let data_dir = root.join("data");
     PortablePaths {
-        db_path: data_dir.join("desss.db"),
+        db_path: data_dir.join("deun.db"),
         log_dir: data_dir.join("logs"),
         vault_key_path: data_dir.join("vault.key"),
         vault_enc_path: data_dir.join("vault.enc"),

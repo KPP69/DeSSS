@@ -70,9 +70,9 @@ pub async fn connect_account(
             if e == "找不到该账户" || e == "该账户已被移除" {
                 state
                     .bus
-                    .log("warn", "账户", format!("{tag} 已移除，连接已取消"));
+                    .log("warn", "账户", format!("[账户连接取消] {tag} 已移除"));
             } else {
-                state.bus.log("error", "账户", format!("{tag} 连接失败：{e}"));
+                state.bus.log("error", "账户", format!("[账户连接失败] {tag}：{e}"));
             }
             Err(e)
         }
@@ -116,7 +116,7 @@ async fn connect_account_inner(
     state.bus.register_account_label(&row.id, acct_tag.clone());
     state
         .bus
-        .log("info", "账户", format!("正在连接 {acct_tag}"));
+        .log("info", "账户", format!("[账户连接中] {acct_tag}"));
     tokio::time::timeout(Duration::from_secs(15), adapter.connect())
         .await
         .map_err(|_| "账户连接超时（15 秒）".to_string())?
@@ -150,6 +150,9 @@ async fn connect_account_inner(
         state.sync.remove_live(&id);
         return Err("该账户已被移除".to_string());
     }
+    state
+        .bus
+        .log("info", "账户", format!("[账户已连接] {acct_tag}"));
     // Return the latest live snapshot (connecting), if any was published.
     Ok(state
         .sync
@@ -195,11 +198,11 @@ async fn stop_account_sync_parts(
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let tag = bus.account_tag(id);
-                bus.log("warn", "账户", format!("断开 {tag} 时出错：{e}"));
+                bus.log("warn", "账户", format!("[账户断开异常] {tag}：{e}"));
             }
             Err(_) => {
                 let tag = bus.account_tag(id);
-                bus.log("warn", "账户", format!("断开 {tag} 超时（3 秒），已强制释放"));
+                bus.log("warn", "账户", format!("[账户断开异常] {tag} 超时（3 秒），已强制释放"));
             }
         }
     }
@@ -214,7 +217,7 @@ async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     stop_account_sync(state.inner(), &id).await;
     let tag = state.bus.account_tag(&id);
-    state.bus.log("info", "账户", format!("已断开 {tag}"));
+    state.bus.log("info", "账户", format!("[账户已断开] {tag}"));
     Ok(())
 }
 
@@ -341,7 +344,7 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
             m.remove(&id);
         }
     }
-    state.bus.log("info", "账户", format!("已移除 {tag}"));
+    state.bus.log("info", "账户", format!("[账户已移除] {tag}"));
     Ok(())
 }
 
