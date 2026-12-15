@@ -23,7 +23,7 @@ export default function SymbolLabel({
     <span className={`inline-flex items-baseline gap-1 whitespace-nowrap ${className}`}>
       <span className="num font-medium text-ds-text-1">{base}</span>
       {showQuote && quote && (
-        <span className="text-[10.5px] font-medium tracking-[0.02em] text-ds-text-3">
+        <span className="text-[11px] font-medium tracking-[0.02em] text-ds-text-3">
           {quote}
         </span>
       )}

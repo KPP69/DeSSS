@@ -264,11 +264,11 @@ export default function Sidebar() {
         <div className={`flex items-center ${collapsed ? "flex-col gap-1.5" : "gap-1"}`}>
           <UnstyledButton
             onClick={() => setTheme(nextTheme)}
-            title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
-            aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
+            title={theme === "dark" ? "切换到石纸主题" : "切换到深色主题"}
+            aria-label={theme === "dark" ? "切换到石纸主题" : "切换到深色主题"}
             className="h-6 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center gap-1"
           >
-            <span>{collapsed ? (theme === "dark" ? "暗" : "暖") : theme === "dark" ? "深色" : "暖纸"}</span>
+            <span>{collapsed ? (theme === "dark" ? "暗" : "浅") : theme === "dark" ? "深色" : "石纸"}</span>
           </UnstyledButton>
           <UnstyledButton
             onClick={toggleCollapsed}

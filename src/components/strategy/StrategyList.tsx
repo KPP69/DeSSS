@@ -20,7 +20,7 @@ function legRow(
   const account = accounts.find((a) => a.id === leg.accountId);
   return (
     <div className="flex items-center gap-1.5 min-w-0">
-      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-ds-xs border border-ds-line bg-ds-hover text-[10px] font-semibold num text-ds-text-2">
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-ds-xs border border-ds-line bg-ds-hover text-[11px] font-semibold num text-ds-text-2">
         {tag}
       </span>
       <span

@@ -49,7 +49,7 @@ describe("Frontend repo-wide static & design gates", () => {
     expect(accountStoreSrc).not.toContain('source: "DeUn"');
   });
 
-  it("prop_theme_tokens_contrast_bounds: both themes pass WCAG AA (>=4.5:1) and dark text-1 stays anti-glare [9.0, 13.0]", () => {
+  it("prop_theme_tokens_contrast_bounds: both themes pass WCAG AA (>=4.5:1), dark text-1 stays low-glare [6.8, 8.8], and warm surfaces avoid pure white", () => {
     const css: string = readFileSync(new URL("../styles/tokens.css", import.meta.url), "utf-8");
     const parseBlock = (selector: string): Record<string, [number, number, number]> => {
       const idx = css.indexOf(selector);
@@ -93,13 +93,35 @@ describe("Frontend repo-wide static & design gates", () => {
             textKey === "--ds-text-1" &&
             (surfaceKey === "--ds-panel" || surfaceKey === "--ds-panel-2")
           ) {
-            expect(ratio).toBeGreaterThanOrEqual(9.0);
-            expect(ratio).toBeLessThanOrEqual(13.0);
+            expect(ratio).toBeGreaterThanOrEqual(6.8);
+            expect(ratio).toBeLessThanOrEqual(8.8);
+          }
+          if (themeName === "warm") {
+            expect(relLum(palette[surfaceKey])).toBeLessThanOrEqual(0.88);
           }
         },
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("static_font_size_scale_gate: no ad-hoc off-scale font sizes in src/", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    const banned = /\btext-\[(?:10|10\.5|12\.5|15|17)px\]/;
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/")) continue;
+      const text: string = readFileSync(file, "utf8");
+      expect(text, `off-scale font size forbidden in ${rel}`).not.toMatch(banned);
+    }
   });
 
   it("static_ui_discipline_gate: no native <button>/<input>, toast.success, Unicode icons, or banned terms outside ui/", () => {
