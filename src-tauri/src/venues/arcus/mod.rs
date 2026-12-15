@@ -14,13 +14,7 @@
 //! - Orders (Ed25519, Scheme 1): POST /v1/placeOrder, POST
 //!   /v1/cancelOrder (signed canonical JSON + X-API-Key /
 //!   X-Timestamp / X-Signature); GET /v1/openOrders, /v1/order/{id},
-//!   /v1/fills (address only, no signature). `capabilities().trading`
-//!   is true (enabled by user order 2026-11-28); no real-machine
-//!   minimal order has passed yet.
-
-//!   Venue home (PR-1.3 commit 2): the adapter moved verbatim from
-//!   `adapters/arcus.rs`; the catalog moved from
-//!   `adapters/market_catalog.rs`. One registry entry.
+//!   /v1/fills (address only, no signature).
 
 pub mod account_ws;
 pub mod catalog;

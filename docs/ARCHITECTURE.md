@@ -20,7 +20,7 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src-tauri/src/core/` | 交易所无关基础层：类型、Decimal 精度、盘口状态机、签名与清洗器 |
+| `src-tauri/src/core/` | 交易所无关基础层：类型、Decimal 精度、盘口状态机、`error.rs`（`OrderErrorKind` 统一错误分类）、签名与清洗器 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read` / `send_write`）、全局热代理与 WS |
 | `src-tauri/src/bus/` | 内存事件总线（盘口快照 + `book_notify`/`exchange_book_notify` + 33ms 推送） |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM 便携凭证加密库） |

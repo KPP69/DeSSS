@@ -24,7 +24,7 @@ pub mod system;
 // generates its `__tauri_command_name_*` / `__cmd__*` helpers in the
 // module where the function is defined — a plain `pub use` of the
 // function would not carry them, and `generate_handler!` would fail
-// with E0433 (PR-1.4 CI double-red, fixed here). Only the bus forwarder
+// with E0433. Only the bus forwarder
 // is re-exported: it is a plain function, and `lib.rs` calls it as
 // `commands::spawn_bus_forwarder`.
 pub use system::spawn_bus_forwarder;

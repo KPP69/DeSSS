@@ -846,7 +846,9 @@ pub async fn flatten_leg_ladder(
                 remaining = (remaining - info.filled_quantity).max(0.0);
                 last_order = Some(info);
                 if crate::core::precision::is_flat(remaining, step_size) {
-                    let mut summary = last_order.unwrap();
+                    let Some(mut summary) = last_order else {
+                        return Err("敞口补平缺少订单回报".to_string());
+                    };
                     if total_filled > 0.0 {
                         summary.filled_quantity = total_filled;
                         if total_notional > 0.0 {

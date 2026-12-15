@@ -414,7 +414,7 @@ async fn run_strategy_actor(
         } else {
             None
         };
-        // Stage 3 (H5): arm & enable `notified` BEFORE `run_one_instance` so
+        // Arm & enable `notified` BEFORE `run_one_instance` so
         // any orderbook update arriving during execution is queued rather than lost.
         let mut armed_a = notify_a.as_ref().map(|n| Box::pin(n.notified()));
         if let Some(ref mut f) = armed_a {

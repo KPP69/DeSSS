@@ -1,4 +1,4 @@
-//! Hyperliquid / Entropy venue (PR-1.2): one implementation, two
+//! Hyperliquid / Entropy venue: one implementation, two
 //! registry entries — the mainnet perp dex and the HIP-3 `io` dex
 //! differ only by the dex parameter, never by a branch on the
 //! exchange id.

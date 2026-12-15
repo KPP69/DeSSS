@@ -1,6 +1,5 @@
 //! Hyperliquid / Entropy orders: placement, cancel, status queries
-//! and fills, plus the `ExchangeAdapter` surface. Moved verbatim from
-//! `adapters/hyperliquid.rs` (PR-1.2).
+//! and fills, plus the `ExchangeAdapter` surface.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -844,7 +843,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
             }
             let tpsl = match req.tpsl.as_deref() {
-                Some("tp") | Some("sl") => req.tpsl.as_deref().unwrap(),
+                Some(tag @ ("tp" | "sl")) => tag,
                 _ => {
                     return Err(VenueError::rejected(
                         "触发单必须指定 tpsl 为 tp 或 sl".to_string(),

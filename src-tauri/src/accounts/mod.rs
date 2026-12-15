@@ -100,8 +100,7 @@ pub(crate) fn mask_address(addr: &str) -> String {
 
 /// Validate a full credential set for `exchange_id` and derive the masked
 /// identifier stored in SQLite. Error messages name fields, never values.
-/// Every venue validates its own credentials (PR-1.3 commit 2: the
-/// per-exchange match is gone); an unregistered id is unsupported.
+/// Every venue validates its own credentials; an unregistered id is unsupported.
 pub fn validate_credentials(
     exchange_id: &str,
     creds: &Map<String, Value>,
@@ -231,7 +230,9 @@ pub fn update_account(
         .unwrap_or(false);
 
     if replacing {
-        let creds = credentials.unwrap();
+        let Some(creds) = credentials else {
+            return Err("凭证不能为空".to_string());
+        };
         let masked = validate_credentials(&existing.exchange_id, &creds)?;
         let old_creds = vault.get(id);
         vault

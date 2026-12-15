@@ -1,7 +1,6 @@
-//! Lighter / RH Lighter catalog (PR-1.3 commit 1): bulk market rows
-//! from `orderBookDetails` + `funding-rates`, and the per-symbol BBO
-//! fill from `orderBookOrders`. Moved verbatim from
-//! `adapters/market_catalog.rs`.
+//! Lighter / RH Lighter catalog: bulk market rows from
+//! `orderBookDetails` + `funding-rates`, and per-symbol BBO fill
+//! from `orderBookOrders`.
 
 use std::collections::HashMap;
 

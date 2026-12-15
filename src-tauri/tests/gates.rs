@@ -184,6 +184,10 @@ fn docs_referenced_repo_paths_exist() {
 /// 2) No `.place_order(` or `.cancel_order(` outside `execution/` and `venues/` (single write path).
 /// 3) No hardcoded venue IDs outside `venues/` and `core/util.rs` (capability-driven).
 /// 4) `Cargo.toml` contains no `aws-lc-rs` or `native-tls` (`ring` TLS only).
+/// 5) No UTF-8 BOM in Rust sources or build scripts.
+/// 6) Zero `.unwrap()` in production Rust sources (`#[cfg(test)]` excluded).
+/// 7) Redline #3: `strategy/rescue/` and `close_strategy_positions*` never auto-disable a strategy.
+/// 8) Single source of truth for order error classification (`core::error::classify_order_error`).
 #[test]
 fn static_architecture_gates_hold() {
     use std::fs;
@@ -217,6 +221,16 @@ fn static_architecture_gates_hold() {
         "\"arcus\"",
         "\"ondoperps\"",
     ];
+    const ORDER_ERROR_TOKENS: &[&str] = &[
+        "FILL_WILL_EXCEED_TRADING_BOUND",
+        "-2019",
+        "-4164",
+        "21753",
+        "21638",
+        "min_quote_amount",
+        "not enough margin",
+    ];
+    let mut checked_close_fns = 0usize;
 
     for path in &files {
         let rel = path
@@ -263,7 +277,85 @@ fn static_architecture_gates_hold() {
                 }
             }
         }
+        // 6) Zero `.unwrap()` in production code.
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !t.contains(".unwrap()"),
+                "`.unwrap()` forbidden in production {rel}:{}: {t}",
+                idx + 1
+            );
+        }
+        // 7) Redline #3: rescue & manual strategy close never auto-disable a strategy.
+        if rel.starts_with("strategy/rescue/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("disable_instance") && !t.contains(".enabled = false"),
+                    "rescue must never auto-disable strategy in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        if rel == "strategy/runtime/mod.rs" {
+            let mut in_close_fn = false;
+            let mut depth: i32 = 0;
+            let mut saw_open = false;
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if !in_close_fn && !t.starts_with("//") && t.contains("fn close_strategy_positions") {
+                    in_close_fn = true;
+                    depth = 0;
+                    saw_open = false;
+                    checked_close_fns += 1;
+                }
+                if in_close_fn && !t.starts_with("//") {
+                    assert!(
+                        !t.contains("disable_instance") && !t.contains(".enabled = false"),
+                        "close_strategy_positions* must never auto-disable strategy in {rel}:{}: {t}",
+                        idx + 1
+                    );
+                    for ch in t.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_open = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if saw_open && depth <= 0 {
+                        in_close_fn = false;
+                    }
+                }
+            }
+        }
+        // 8) Single source of truth for order error classification (`core::error::classify_order_error`).
+        if rel.starts_with("strategy/") || rel.starts_with("execution/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for tok in ORDER_ERROR_TOKENS {
+                    assert!(
+                        !t.contains(tok),
+                        "hardcoded order error token `{tok}` in {rel}:{} (use core::error::classify_order_error): {t}",
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
+    assert!(
+        checked_close_fns >= 1,
+        "expected at least one `close_strategy_positions*` function in strategy/runtime/mod.rs"
+    );
 
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(

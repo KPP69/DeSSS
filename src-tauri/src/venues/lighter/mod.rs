@@ -1,4 +1,4 @@
-//! Lighter / RH Lighter venue (PR-1.3 commit 1): one implementation,
+//! Lighter / RH Lighter venue: one implementation,
 //! two registry entries — mainnet (chain 304, USDC) and Robinhood
 //! Chain (chain 466324, USDG) differ only by the `LighterNetwork`
 //! parameter, never by a branch on the exchange id.

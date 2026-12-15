@@ -1,6 +1,5 @@
 //! Hyperliquid / Entropy account reads: the REST poll loop and the
 //! unified-account aggregation (mainnet perp + Entropy + spot).
-//! Moved verbatim from `adapters/hyperliquid.rs` (PR-1.2).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

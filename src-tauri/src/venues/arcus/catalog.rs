@@ -1,5 +1,4 @@
-//! Arcus catalog (PR-1.3 commit 2): /v1/markets + /v1/bbo.
-//! Moved verbatim from `adapters/market_catalog.rs`.
+//! Arcus catalog: /v1/markets + /v1/bbo.
 
 use super::ARCUS_REST_URL;
 use crate::core::market::{funding_apr_pct, get_json, num_field, str_field, MarketInfo};
@@ -57,9 +56,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             market_id: None,
             settlement_currency: "USDG".to_string(),
             max_leverage,
-            // Arcus ticks are tiered (tickTiers; 82/87 markets carry 6
-            // tiers) — only the base tier is used here. Tiered ticks
-            // are NOT implemented in this phase (PR-1.3 known gap).
+            // Arcus ticks are tiered (`tickTiers`); only the base tier is used here.
             tick_size: num_field(m, "tickSize"),
             step_size: num_field(m, "stepSize"),
             min_notional: num_field(m, "minOrderNotional"),

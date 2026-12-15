@@ -123,4 +123,61 @@ describe("Frontend repo-wide static & design gates", () => {
       expect(text, `banned terminology 选币/换币 in ${rel}`).not.toMatch(/选币|换币/);
     }
   });
+
+  it("static_fixed_five_pages_gate: src/pages/ contains strictly the 5 canonical pages", () => {
+    const pagesDir: string = fileURLToPath(new URL("../pages/", import.meta.url));
+    const pages = readdirSync(pagesDir, { withFileTypes: true })
+      .filter((e: { isFile: () => boolean; name: string }) => e.isFile() && e.name.endsWith(".tsx"))
+      .map((e: { name: string }) => e.name)
+      .sort();
+    expect(pages).toEqual([
+      "AccountPage.tsx",
+      "DataPage.tsx",
+      "StrategyPage.tsx",
+      "SystemPage.tsx",
+      "TradingPage.tsx",
+    ]);
+  });
+
+  it("static_no_extra_drawer_gate: no Drawer components outside ConsoleDrawer and no non-ConsoleDrawer imports in pages", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/")) continue;
+      if (rel !== "components/ConsoleDrawer.tsx") {
+        expect(rel, `new Drawer component forbidden: ${rel}`).not.toMatch(/Drawer[^/]*\.tsx?$/);
+      }
+      if (rel.startsWith("pages/")) {
+        const text: string = readFileSync(file, "utf8");
+        for (const m of text.matchAll(/import\s+[^;]*from\s+["']([^"']*Drawer[^"']*)["']/g)) {
+          expect(m[1], `non-ConsoleDrawer import forbidden in ${rel}: ${m[1]}`).toMatch(/ConsoleDrawer$/);
+        }
+      }
+    }
+  });
+
+  it("static_datatable_left_aligned_gate: DataTable and pages/ never use text-right or justify-end", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const pagesDir: string = join(srcRoot, "pages");
+    const targets = [
+      join(srcRoot, "components/ui/DataTable.tsx"),
+      ...readdirSync(pagesDir, { withFileTypes: true })
+        .filter((e: { isFile: () => boolean; name: string }) => e.isFile() && e.name.endsWith(".tsx"))
+        .map((e: { name: string }) => join(pagesDir, e.name)),
+    ];
+    for (const file of targets) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      const text: string = readFileSync(file, "utf8");
+      expect(text, `text-right forbidden in ${rel}`).not.toMatch(/\btext-right\b/);
+      expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
+    }
+  });
 });
