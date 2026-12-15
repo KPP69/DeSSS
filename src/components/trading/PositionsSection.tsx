@@ -343,7 +343,7 @@ export default function PositionsSection({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <span className="inline-flex items-center justify-start gap-1">
-                          <Button variant="ghost" size="sm" disabled={!act} onClick={() => onClose(p)}>
+                          <Button variant="danger" size="sm" disabled={!act} onClick={() => onClose(p)}>
                             平仓
                           </Button>
                           <Button
@@ -369,7 +369,7 @@ export default function PositionsSection({
                             <span className="font-semibold text-xs text-ds-text-2">保护单</span>
                             {prot.orders.length > 0 && (
                               <Button
-                                variant="ghost"
+                                variant="secondary"
                                 size="sm"
                                 disabled={!act}
                                 onClick={() => onProtect(p)}

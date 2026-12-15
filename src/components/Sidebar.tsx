@@ -47,9 +47,9 @@ function BrandIcon({ compact }: { compact?: boolean }) {
         d="M84.5 53.5 H68.2 C69 57.8 72.3 60.4 77.2 60.4 C80.4 60.4 82.8 59.3 84.6 57.6 L88.8 62.6 C85.8 66 81.6 68 76.2 68 C66.2 68 60 61.3 60 51.4 C60 41.7 66.2 35 75.5 35 C84.5 35 89.8 41.4 89.8 50.6 C89.8 51.7 89.7 52.7 89.5 53.5 Z M68.3 47.2 H81.4 C81.1 43.2 78.7 41 75.2 41 C71.6 41 69 43.2 68.3 47.2 Z"
         fill="rgb(var(--ds-text-1))"
       />
-      <rect x={24} y={79} width={22} height={7} rx={3.5} fill="#4B5B6E" />
-      <rect x={50} y={79} width={16} height={7} rx={3.5} fill="#E2A864" />
-      <rect x={70} y={79} width={19} height={7} rx={3.5} fill="#2EC4B6" />
+      <rect x={24} y={79} width={22} height={7} rx={3.5} fill="rgb(var(--ds-text-3))" />
+      <rect x={50} y={79} width={16} height={7} rx={3.5} fill="rgb(var(--ds-warn))" />
+      <rect x={70} y={79} width={19} height={7} rx={3.5} fill="rgb(var(--ds-accent))" />
     </svg>
   );
 }

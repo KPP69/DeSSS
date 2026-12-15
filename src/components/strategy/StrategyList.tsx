@@ -50,13 +50,29 @@ type StrategyListProps = {
   accounts: AccountView[];
 };
 
-function phaseMeta(v: StrategyView): {
+export function phaseMeta(
+  v: Pick<StrategyView, "enabled" | "statusPhase" | "lastError" | "statusNote">,
+): {
   label: string;
-  tone: "neutral" | "info" | "up" | "down";
+  tone: "neutral" | "info" | "up" | "down" | "warn";
   sub: string | null;
 } {
   if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
-  if (v.statusPhase === "rescuing" || v.statusPhase === "paused" || Boolean(v.lastError)) {
+  if (v.statusPhase === "rescuing") {
+    return {
+      label: "补平中",
+      tone: "warn",
+      sub: v.statusNote || "正在对冲残余敞口",
+    };
+  }
+  if (v.statusPhase === "reconciling") {
+    return {
+      label: "对账中",
+      tone: "warn",
+      sub: v.statusNote || null,
+    };
+  }
+  if (v.statusPhase === "paused" || Boolean(v.lastError)) {
     return {
       label: "异常",
       tone: "down",
@@ -66,9 +82,17 @@ function phaseMeta(v: StrategyView): {
   if (v.statusPhase === "holding") {
     return { label: "持仓中", tone: "up", sub: null };
   }
-  const warmNote =
-    v.statusPhase === "recording" && v.statusNote?.startsWith("预热 ") ? v.statusNote : null;
-  return { label: "运行中", tone: "info", sub: warmNote };
+  if (v.statusPhase === "trading") {
+    return { label: "下单中", tone: "info", sub: null };
+  }
+  if (v.statusPhase === "recording") {
+    return {
+      label: v.statusNote?.startsWith("预热 ") ? "预热中" : "录制中",
+      tone: "info",
+      sub: v.statusNote || null,
+    };
+  }
+  return { label: "监控中", tone: "info", sub: null };
 }
 
 export default function StrategyList({
@@ -158,7 +182,7 @@ export default function StrategyList({
                 <Tooltip content={pm.sub}>
                   <span
                     className={`block min-w-0 flex-1 whitespace-normal break-words line-clamp-3 leading-[1.25] text-xs ${
-                      pm.tone === "down" ? "text-ds-down" : "text-ds-text-2"
+                      pm.tone === "down" ? "text-ds-down" : pm.tone === "warn" ? "text-ds-warn" : "text-ds-text-2"
                     }`}
                   >
                     {pm.sub}
@@ -242,7 +266,6 @@ export default function StrategyList({
               <Button
                 size="sm"
                 variant="ghost-danger"
-                className="!text-ds-text-3 hover:!text-ds-down"
                 onClick={() => setPendingDelete(v)}
               >
                 删除
@@ -259,8 +282,12 @@ export default function StrategyList({
         message={
           pendingDisable && (
             <>
-              停用后该实例不再开仓，正在执行的平仓逻辑也会停止。
-              已有仓位的保护单在交易所不受影响，仍需手动处理。
+              <div>停用后该策略不再开仓，正在执行的平仓逻辑也会停止，并撤销该策略挂出的活动委托。</div>
+              {pendingDisable.statusPhase === "holding" && (
+                <div className="mt-1.5 text-xs text-ds-warn">
+                  当前策略存在持仓，停用不会自动平仓，请前往交易页处理。
+                </div>
+              )}
             </>
           )
         }

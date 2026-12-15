@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
-import { useConsoleStore, warnCount } from "../store/useConsoleStore";
+import {
+  CONSOLE_HEIGHT_KEY,
+  MAX_CONSOLE_HEIGHT,
+  MIN_CONSOLE_HEIGHT,
+  useConsoleStore,
+  warnCount,
+} from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
-
-const HEIGHT_KEY = "deun:console-height";
-const DEFAULT_HEIGHT = 260;
-const MIN_HEIGHT = 160;
-const MAX_HEIGHT = 520;
 
 function levelDot(level: string): string {
   if (level === "error") return "bg-ds-down";
@@ -59,17 +60,10 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
   const clear = useConsoleStore((s) => s.clear);
+  const height = useConsoleStore((s) => s.consoleHeight);
+  const setHeight = useConsoleStore((s) => s.setConsoleHeight);
 
   const [copiedAll, setCopiedAll] = useState(false);
-  const [height, setHeight] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem(HEIGHT_KEY));
-      if (Number.isFinite(saved) && saved >= MIN_HEIGHT && saved <= MAX_HEIGHT) return saved;
-    } catch {
-      // ignore
-    }
-    return DEFAULT_HEIGHT;
-  });
 
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -88,7 +82,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       (finalH) => {
         dragCleanupRef.current = null;
         try {
-          localStorage.setItem(HEIGHT_KEY, String(finalH));
+          localStorage.setItem(CONSOLE_HEIGHT_KEY, String(finalH));
         } catch {
           // ignore
         }
@@ -147,7 +141,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
             <span>{copiedAll ? "已复制" : "复制"}</span>
           </span>
         </Button>
-        <Button variant="ghost" size="sm" onClick={clear}>
+        <Button variant="ghost" size="sm" onClick={clear} disabled={logs.length === 0}>
           清空
         </Button>
         <Button variant="ghost" size="sm" onClick={onClose}>
@@ -182,7 +176,7 @@ export function attachConsoleDragListeners(
   const onMove = (ev: MouseEvent) => {
     if (!active) return;
     const delta = startY - ev.clientY;
-    latestH = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, startH + delta));
+    latestH = Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, startH + delta));
     onHeight(latestH);
   };
   const detach = () => {

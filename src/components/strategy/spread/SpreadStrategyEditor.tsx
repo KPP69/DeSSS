@@ -548,6 +548,7 @@ export default function SpreadStrategyEditor({
         open={confirmDiscard}
         title="放弃未保存的修改"
         confirmText="确认放弃"
+        tone="primary"
         message="当前策略参数有未保存的改动，返回列表将丢失这些修改。"
         onCancel={() => setConfirmDiscard(false)}
         onConfirm={() => {

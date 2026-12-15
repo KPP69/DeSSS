@@ -83,7 +83,7 @@ export default function SystemPage() {
         ) : proxy.error && !proxy.data ? (
           <div className="mt-2 flex items-center gap-2 text-xs text-ds-down">
             <span>代理设置加载失败：{proxy.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => proxy.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => proxy.refresh()}>
               重试
             </Button>
           </div>
@@ -121,7 +121,7 @@ export default function SystemPage() {
         ) : catalog.error && !catalog.data ? (
           <div className="flex items-center gap-2 text-xs text-ds-down">
             <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
               重试
             </Button>
           </div>
@@ -194,7 +194,7 @@ export default function SystemPage() {
         ) : catalog.error && !catalog.data ? (
           <div className="flex items-center gap-2 text-xs text-ds-down">
             <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
               重试
             </Button>
           </div>
