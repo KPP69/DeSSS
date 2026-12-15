@@ -465,7 +465,7 @@ async fn run_strategy_actor(
         clear_dust_state(&deps, &inst_id);
         deps.exec
             .streams
-            .release_all_for(&format!("strategy:{inst_id}"));
+            .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
     }
 }
 
@@ -785,7 +785,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     invalidate_strategy_cache(&deps.db);
     deps.exec
         .streams
-        .release_all_for(&format!("strategy:{}", inst.id));
+        .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(inst.id.clone()).or_default();
@@ -981,10 +981,7 @@ pub async fn close_strategy_positions_with_rounds(
         exec.bus.log(
             "error",
             "策略",
-            format!(
-                "策略 {} 手动平仓部分/全部失败：{msg}",
-                crate::core::util::short_id(strategy_id)
-            ),
+            format!("[手动平仓] 策略 {} 失败：{msg}", inst.display_tag()),
         );
         return Err(msg);
     }
@@ -1079,10 +1076,7 @@ pub async fn close_strategy_positions_with_rounds(
     exec.bus.log(
         "info",
         "策略",
-        format!(
-            "策略 {} 手动平仓完成：{summary}",
-            crate::core::util::short_id(strategy_id)
-        ),
+        format!("[手动平仓] 策略 {} 完成：{summary}", inst.display_tag()),
     );
     Ok(summary)
 }

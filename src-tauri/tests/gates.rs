@@ -244,6 +244,14 @@ fn static_architecture_gates_hold() {
         let raw = fs::read_to_string(path).expect("read rust source");
         let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
 
+        assert!(
+            !prod.contains("已释放（策略停止）"),
+            "hardcoded stream release reason forbidden in {rel}"
+        );
+        assert!(
+            !prod.contains("按 NaN"),
+            "internal NaN jargon forbidden in user-facing logs in {rel}"
+        );
         if rel != "net/mod.rs" {
             assert!(
                 !prod.contains(".send().await"),

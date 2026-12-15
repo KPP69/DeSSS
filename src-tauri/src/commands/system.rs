@@ -29,7 +29,7 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         // this line shows up in the drawer, the whole log path works.
         // (A log published before subscribe would be lost.)
         state.bus.log(
-            "info",
+            "debug",
             "系统",
             format!(
                 "控制台已连接 · 代理：{}",

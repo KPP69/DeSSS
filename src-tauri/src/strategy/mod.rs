@@ -853,8 +853,8 @@ pub fn delete_strategy(
     };
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
-    streams.release_all_for(&format!("strategy:{id}"));
-    streams.log("info", "策略", format!("策略 {} 已删除", crate::core::util::short_id(id)));
+    streams.release_all_for(&format!("strategy:{id}"), "策略已删除");
+    streams.log("info", "策略", format!("[策略删除] {}", removed.display_tag()));
     Ok(removed)
 }
 
@@ -1101,21 +1101,21 @@ mod tests {
         assert!(load_strategies(&db).unwrap().is_empty());
         assert!(!streams.is_wanted(&leg_b), "released leg is gone");
         assert!(streams.is_wanted(&leg_a), "ui leg survives the delete");
-        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
-        for key in [&leg_a, &leg_b] {
-            let line = format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1);
-            assert_eq!(
-                msgs.iter().filter(|m| m.as_str() == line.as_str()).count(),
-                1,
-                "release log appears once per leg: {msgs:?}"
-            );
-        }
+        let logs = bus.snapshot_logs();
+        let msgs: Vec<String> = logs.iter().map(|l| l.message.clone()).collect();
         assert_eq!(
-            msgs.iter()
-                .filter(|m| m.as_str() == "策略 #strat-del 已删除")
+            logs.iter()
+                .filter(|l| l.level == "debug" && l.message == "[行情退订] Entropy io:BTC（原因：策略已删除）")
                 .count(),
             1,
-            "delete logs one line: {msgs:?}"
+            "only truly unsubscribed leg logs release at debug with exact reason: {msgs:?}"
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.level == "info" && l.message.starts_with("[策略删除]") && l.message.contains("#strat-del"))
+                .count(),
+            1,
+            "delete logs one info line with display_tag: {msgs:?}"
         );
         let err = delete_strategy(&db, &streams, "no-such-id").unwrap_err();
         assert!(err.contains("策略不存在"), "{err}");

@@ -62,7 +62,7 @@ export type LivePosition = { symbol: string; side: string; qty: number; entryPri
 
 /** One runtime log line pushed by the Rust backend for the console drawer. */
 export type LogEntry = {
-  level: "info" | "warn" | "error" | string;
+  level: "debug" | "info" | "warn" | "error" | string;
   source: string;
   message: string;
   ts: number;

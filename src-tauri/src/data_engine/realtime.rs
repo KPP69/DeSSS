@@ -391,7 +391,7 @@ impl RealtimeEngine {
         for key in removed {
             removed_count += 1;
             self.bus.log(
-                "info",
+                "debug",
                 "行情",
                 format!("[公共 WS] {} {} 实时流已断开", crate::core::util::exchange_label(&key.0), key.1),
             );
@@ -400,7 +400,7 @@ impl RealtimeEngine {
         }
         if clearing && removed_count > 0 {
             self.bus.log(
-                "info",
+                "debug",
                 "行情",
                 format!("[公共 WS] 已清空 {removed_count} 个订阅"),
             );
@@ -510,7 +510,8 @@ impl RealtimeEngine {
 
     /// Release `keys` pinned by `owner`. If no other owner holds a key and it
     /// is not on the `ui` half, unsubscribe it (and abort the exchange mux if empty).
-    pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey]) {
+    /// Truly unsubscribed keys are aggregated into at most one `"debug"` log line.
+    pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey], reason: &str) {
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
         for key in keys {
@@ -528,12 +529,35 @@ impl RealtimeEngine {
                 self.clear_stream_state(key);
                 by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
             }
-            self.bus.log(
-                "info",
-                "行情",
-                format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1),
-            );
         }
+        let total_removed: usize = by_ex_removed.values().map(|v| v.len()).sum();
+        let log_line = if total_removed == 1 {
+            by_ex_removed.iter().next().and_then(|(ex, syms)| {
+                syms.first().map(|sym| {
+                    format!(
+                        "[行情退订] {} {}（原因：{reason}）",
+                        crate::core::util::exchange_label(ex),
+                        sym
+                    )
+                })
+            })
+        } else if total_removed > 1 {
+            let mut per_ex: Vec<(String, usize)> = by_ex_removed
+                .iter()
+                .map(|(ex, syms)| (crate::core::util::exchange_label(ex).to_string(), syms.len()))
+                .collect();
+            per_ex.sort_by(|a, b| a.0.cmp(&b.0));
+            let detail = per_ex
+                .into_iter()
+                .map(|(lbl, n)| format!("{lbl} {n}"))
+                .collect::<Vec<_>>()
+                .join("、");
+            Some(format!(
+                "[行情退订] 释放 {total_removed} 个订阅（{detail}；原因：{reason}）"
+            ))
+        } else {
+            None
+        };
         for (ex, rem) in by_ex_removed {
             if !reg.has_any_wanted_for(&ex) {
                 if let Some(handle) = reg.mux.remove(&ex) {
@@ -545,10 +569,14 @@ impl RealtimeEngine {
                 }
             }
         }
+        drop(reg);
+        if let Some(msg) = log_line {
+            self.bus.log("debug", "行情", msg);
+        }
     }
 
     /// Release every key currently pinned by `owner`.
-    pub fn release_all_for(&self, owner: &str) {
+    pub fn release_all_for(&self, owner: &str, reason: &str) {
         let keys: Vec<StreamKey> = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.pinned
@@ -558,7 +586,7 @@ impl RealtimeEngine {
                 .collect()
         };
         if !keys.is_empty() {
-            self.release_pinned_for(owner, &keys);
+            self.release_pinned_for(owner, &keys, reason);
         }
     }
 
@@ -819,7 +847,7 @@ impl RealtimeEngine {
         }
 
         self.bus.log(
-            "info",
+            "debug",
             "行情",
             format!(
                 "[公共 WS] {} 复用流已连接（{} 个标的）",
@@ -1363,9 +1391,9 @@ mod tests {
         assert_eq!(engine.mux_count(), 1, "5 RH symbols share 1 WS connection");
         engine.ensure_wanted_for("strategy:1", ent_keys.clone());
         assert_eq!(engine.mux_count(), 2, "10 symbols across 2 exchanges = 2 WS connections");
-        engine.release_pinned_for("strategy:1", &rh_keys);
+        engine.release_pinned_for("strategy:1", &rh_keys, "测试释放");
         assert_eq!(engine.mux_count(), 1, "releasing all RH symbols drops RH mux");
-        engine.release_all_for("strategy:1");
+        engine.release_all_for("strategy:1", "测试释放");
         assert_eq!(engine.mux_count(), 0, "no demand -> zero WS connections");
     }
 
@@ -1408,27 +1436,44 @@ mod tests {
         engine.set_wanted(vec![row.clone()]);
         engine.ensure_wanted_for("test", vec![row.clone()]);
         assert!(engine.has_task(&leg) && engine.has_task(&row));
-        engine.release_pinned_for("test", &[leg.clone(), row.clone()]);
+        engine.release_pinned_for("test", &[leg.clone(), row.clone()], "策略已停用");
         assert!(!engine.is_wanted(&leg), "released pin is gone");
         assert!(engine.is_wanted(&row), "ui key survives the release");
         assert!(!engine.has_task(&leg), "pinned-only stream is aborted");
         assert!(engine.has_task(&row), "ui stream is kept");
-        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
+        let logs = bus.snapshot_logs();
+        let unsub_logs: Vec<_> = logs
+            .iter()
+            .filter(|l| l.message.starts_with("[行情退订]"))
+            .collect();
+        assert_eq!(unsub_logs.len(), 1, "only truly unsubscribed leg logs once: {unsub_logs:?}");
+        assert_eq!(unsub_logs[0].level, "debug");
+        assert_eq!(unsub_logs[0].message, "[行情退订] Hyperliquid BTC（原因：策略已停用）");
         assert!(
-            msgs.iter()
-                .any(|m| m == "[公共 WS] Hyperliquid BTC 已释放（策略停止）"),
-            "released pin logs 已释放: {msgs:?}"
+            !unsub_logs[0].message.contains("Entropy"),
+            "ui-held stream must not be reported as unsubscribed: {unsub_logs:?}"
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m == "[公共 WS] Entropy ETH 已释放（策略停止）"),
-            "released pin logs 已释放: {msgs:?}"
+        // Batch release of multiple pinned-only streams must emit strictly 1 aggregated debug line.
+        let batch_a = ("hyperliquid".to_string(), "SOL".to_string());
+        let batch_b = ("arcus".to_string(), "ETH-USD".to_string());
+        engine.ensure_wanted_for("batch", vec![batch_a.clone(), batch_b.clone()]);
+        engine.release_all_for("batch", "行情页清空/离开");
+        let batch_logs: Vec<_> = bus
+            .snapshot_logs()
+            .into_iter()
+            .filter(|l| l.message.contains("行情页清空/离开"))
+            .collect();
+        assert_eq!(batch_logs.len(), 1, "batch release must aggregate into 1 log: {batch_logs:?}");
+        assert_eq!(batch_logs[0].level, "debug");
+        assert_eq!(
+            batch_logs[0].message,
+            "[行情退订] 释放 2 个订阅（Arcus 1、Hyperliquid 1；原因：行情页清空/离开）"
         );
-        engine.release_pinned_for("test", &[("arcus".to_string(), "BTC-USD".to_string())]);
+        engine.release_pinned_for("test", &[("arcus".to_string(), "BTC-USD".to_string())], "测试释放");
         assert!(!bus
             .snapshot_logs()
             .into_iter()
-            .any(|l| l.message.contains("Arcus BTC-USD 已释放")));
+            .any(|l| l.message.contains("Arcus BTC-USD")));
     }
 
     #[tokio::test]
@@ -1440,10 +1485,10 @@ mod tests {
         engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
         engine.ensure_wanted_for("strategy:a", vec![leg.clone()]);
         engine.ensure_wanted_for("strategy:b", vec![leg.clone()]);
-        engine.release_all_for("strategy:a");
+        engine.release_all_for("strategy:a", "测试释放");
         assert!(engine.is_wanted(&leg), "strategy:b still holds pin");
         assert!(engine.has_task(&leg), "task stays alive while strategy:b holds pin");
-        engine.release_pinned_for("strategy:b", std::slice::from_ref(&leg));
+        engine.release_pinned_for("strategy:b", std::slice::from_ref(&leg), "测试释放");
         assert!(!engine.is_wanted(&leg), "released once last owner drops");
         assert!(!engine.has_task(&leg), "task aborted once last owner drops");
     }
@@ -1594,7 +1639,7 @@ mod prop_tests {
                         StreamOp::Release(o_idx, idxs) => {
                             let owner = owners[o_idx];
                             let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
-                            engine.release_pinned_for(owner, &ks);
+                            engine.release_pinned_for(owner, &ks, "测试释放");
                             for k in ks {
                                 if let Some(set) = model_pinned.get_mut(&k) {
                                     set.remove(owner);
@@ -1606,7 +1651,7 @@ mod prop_tests {
                         }
                         StreamOp::ReleaseAll(o_idx) => {
                             let owner = owners[o_idx];
-                            engine.release_all_for(owner);
+                            engine.release_all_for(owner, "测试释放");
                             model_pinned.retain(|_, set| {
                                 set.remove(owner);
                                 !set.is_empty()
@@ -1621,7 +1666,7 @@ mod prop_tests {
                 }
                 engine.set_wanted(vec![]);
                 for owner in owners {
-                    engine.release_all_for(owner);
+                    engine.release_all_for(owner, "测试释放");
                 }
             });
         }
@@ -1700,7 +1745,7 @@ mod prop_tests {
                     model.get(other).cloned().unwrap_or_default();
 
                 if syms.is_empty() {
-                    streams.release_all_for(owner);
+                    streams.release_all_for(owner, "测试释放");
                     model.remove(owner);
                 } else {
                     let keys: Vec<(String, String)> =
@@ -1742,12 +1787,12 @@ mod prop_tests {
         rt.replace_wanted_for("strategy:a", vec![k2.clone(), k1.clone()]);
         assert!(rt.is_wanted(&k1) && rt.is_wanted(&k2) && rt.is_wanted(&k3));
 
-        rt.release_all_for("strategy:a");
+        rt.release_all_for("strategy:a", "测试释放");
         assert!(!rt.is_wanted(&k1));
         assert!(rt.is_wanted(&k2));
         assert!(rt.is_wanted(&k3));
 
-        rt.release_all_for("strategy:b");
+        rt.release_all_for("strategy:b", "测试释放");
         assert!(!rt.is_wanted(&k2));
         assert!(!rt.is_wanted(&k3));
     }

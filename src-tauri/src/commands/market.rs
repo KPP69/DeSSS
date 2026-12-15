@@ -189,7 +189,7 @@ pub fn set_stream_symbols(
         .filter(|s| !s.is_empty())
         .unwrap_or("page:ui");
     if keys.is_empty() {
-        state.streams.release_all_for(owner);
+        state.streams.release_all_for(owner, "行情页清空/离开");
     } else {
         state.streams.replace_wanted_for(owner, keys);
     }

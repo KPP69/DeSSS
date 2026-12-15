@@ -114,6 +114,18 @@ fn log(deps: &ExecDeps, level: &str, message: String) {
     deps.bus.log(level, "委托", message);
 }
 
+fn origin_tag(origin: &str) -> &'static str {
+    if origin == "manual" {
+        "手动"
+    } else if origin.starts_with("rescue:") {
+        "补平"
+    } else if origin.starts_with("strategy:") {
+        "策略"
+    } else {
+        "系统"
+    }
+}
+
 fn live_of(deps: &ExecDeps, account_id: &str) -> Option<crate::core::types::AccountLive> {
     deps.sync.get_live(account_id)
 }
@@ -274,7 +286,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     if aligned_price != price_dec || aligned_qty != qty_dec {
         log(
             deps,
-            "info",
+            "debug",
             format!(
                 "[对齐] {} {} {}：价 {} → {}，量 {} → {}",
                 deps.bus.account_tag_with_exchange(&intent.account_id, &exchange_id),
@@ -335,7 +347,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     }
     impl Drop for OrderPinGuard {
         fn drop(&mut self) {
-            self.streams.release_all_for(&self.owner);
+            self.streams.release_all_for(&self.owner, "临时下单结束");
         }
     }
     let stream_key = (exchange_id.clone(), symbol.clone());
@@ -440,7 +452,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         deps,
                         "info",
                         format!(
-                            "{transport} {} {} [已挂单] {} {} @ {}（{}）",
+                            "{transport} [{}] {} {} [已挂单] {} {} @ {}（{}）",
+                            origin_tag(&intent.origin),
                             deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                             info.symbol,
                             if info.side == "buy" {
@@ -598,7 +611,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             deps,
                             "info",
                             format!(
-                                "{transport} {} {} [已受理] {} {} @ {}（{}，待对账）",
+                                "{transport} [{}] {} {} [已受理] {} {} @ {}（{}，待对账）",
+                                origin_tag(&intent.origin),
                                 deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                                 info.symbol,
                                 if info.side == "buy" { "买入" } else { "卖出" },
@@ -611,9 +625,9 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     if let Err(err) = info.transition(other, now_ts) {
                         log(
                             deps,
-                            "warn",
+                            "debug",
                             format!(
-                                "{transport} {} {} 订单状态迁移被拒（{}）：{err}",
+                                "{transport} {} {} 忽略过期状态回推（{}）：{err}",
                                 deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                                 info.symbol,
                                 crate::core::util::short_id(&info.client_order_id)
@@ -643,7 +657,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} [结果未知] {}，立即对账（{}）",
+                    "{transport} [{}] {} {} [结果未知] {}，立即对账（{}）",
+                    origin_tag(&intent.origin),
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     crate::core::util::sanitize_error(&msg),
@@ -666,7 +681,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} [被拒] {} {}：{msg}",
+                    "{transport} [{}] {} {} [被拒] {} {}：{msg}",
+                    origin_tag(&intent.origin),
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     if info.side == "buy" { "买入" } else { "卖出" },
@@ -1288,7 +1304,7 @@ pub async fn cancel_order(
         }
         Err(VenueError::NotConnected) => {
             let msg = "账户未连接，无法撤单".to_string();
-            log(deps, "warn", format!("[REST] {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
+            log(deps, "warn", format!("{transport} {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
             Err(msg)
         }
     }

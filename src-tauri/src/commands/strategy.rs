@@ -29,15 +29,15 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     });
     futures_util::future::join_all(drain_futs).await;
     // 3. Concurrently cancel all open `strategy:*` orders (O(1*RTT) emergency stop).
-    cancel_strategy_open_orders(state.inner(), None).await;
+    let canceled = cancel_strategy_open_orders(state.inner(), None).await;
     // 4. Release pinned market streams only after rounds drained and orders canceled.
     for id in &ids {
-        state.streams.release_all_for(&format!("strategy:{id}"));
+        state.streams.release_all_for(&format!("strategy:{id}"), "全部停止策略");
     }
     state.bus.log(
         "warn",
         "策略",
-        format!("已全部停止策略（共停用 {count} 个），并撤销在途策略委托"),
+        format!("[全部停止] 共停用 {count} 个策略，撤销在途委托 {canceled} 笔"),
     );
     Ok(count)
 }
@@ -62,6 +62,7 @@ pub fn save_strategy(
             .ok()
             .and_then(|list| list.into_iter().find(|s| s.id == id))
     });
+    let is_update = prev.is_some();
     let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
     if let Some(old) = prev {
         let changed = old.mode != res.instance.mode
@@ -72,7 +73,7 @@ pub fn save_strategy(
         if changed {
             state
                 .streams
-                .release_all_for(&format!("strategy:{}", res.instance.id));
+                .release_all_for(&format!("strategy:{}", res.instance.id), "策略配置变更");
             if let Ok(mut ex) = state.dust_exempt.lock() {
                 ex.remove(&res.instance.id);
             }
@@ -85,6 +86,17 @@ pub fn save_strategy(
         pools.remove(&res.instance.id);
     }
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    let msg = if is_update {
+        format!("[策略更新] {}", res.instance.display_tag())
+    } else {
+        format!(
+            "[策略新建] {}（{}，{}）",
+            res.instance.display_tag(),
+            if res.instance.mode == "auto" { "自动" } else { "手动" },
+            if res.instance.enabled { "已启用" } else { "未启用" }
+        )
+    };
+    state.bus.log("info", "策略", msg);
     Ok(res)
 }
 
@@ -102,12 +114,20 @@ pub async fn set_strategy_enabled(
     if !enabled {
         let lock = crate::strategy::runtime::strategy_round_lock(&id);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
-        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+        let canceled =
+            cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
         {
             state.bus.log("warn", "策略", w);
         }
-        state.streams.release_all_for(&format!("strategy:{id}"));
+        state.streams.release_all_for(&format!("strategy:{id}"), "策略已停用");
+        state.bus.log(
+            "info",
+            "策略",
+            format!("[策略停用] {}（撤销在途委托 {canceled} 笔）", inst.display_tag()),
+        );
+    } else {
+        state.bus.log("info", "策略", format!("[策略启用] {}", inst.display_tag()));
     }
     Ok(inst)
 }

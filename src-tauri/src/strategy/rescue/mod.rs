@@ -360,7 +360,7 @@ pub async fn reconcile_pair_immediately(
             "warn",
             "策略",
             format!(
-                "[对账中] 策略 {} 立即查仓未获双边完整快照（按 NaN 防误平），已交由后台统一核对与敞口巡检持续跟进",
+                "[对账中] 策略 {} 双边持仓快照不完整，已跳过本次补平防误判，交由后台持续核对",
                 inst.display_tag()
             ),
         );
@@ -398,8 +398,10 @@ pub async fn reconcile_pair_immediately(
             "info",
             "策略",
             format!(
-                "[对账完成] 策略 {} 双腿持仓已对齐（A={net_a} / B={net_b}）",
-                inst.display_tag()
+                "[对账完成] 策略 {} 双腿持仓已对齐（A={} / B={}）",
+                inst.display_tag(),
+                crate::core::util::fmt_num(net_a),
+                crate::core::util::fmt_num(net_b)
             ),
         );
         return;
@@ -883,7 +885,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
                     "warn",
                     "策略",
                     format!(
-                        "[敞口补平] 策略 {} 本地异常（A={}, B={}），{reason}，按 NaN 中止平仓并阻断新开仓",
+                        "[敞口补平] 策略 {} 本地异常（A={}, B={}），{reason}，暂中止平仓防误判并阻断新开仓",
                         inst.display_tag(),
                         crate::core::util::fmt_num(net_a),
                         crate::core::util::fmt_num(net_b)

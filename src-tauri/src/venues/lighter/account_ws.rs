@@ -287,7 +287,7 @@ impl LighterAdapter {
             _ => {
                 if v.get("error").is_some() {
                     self.log(
-                        "warn",
+                        "error",
                         format!("[私有 WS] {} 报错：{}", self.account_tag(), v["error"]),
                     );
                 }
@@ -336,7 +336,7 @@ impl LighterAdapter {
                 let apply_ms = recv.elapsed().as_millis();
                 drop(st);
                 self.log(
-                    "info",
+                    "debug",
                     format!(
                         "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
                         self.account_tag()

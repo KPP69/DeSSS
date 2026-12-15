@@ -1,24 +1,43 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
+import { Button, Icon, SegmentedControl, SelectDropdown, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
 import {
   CONSOLE_HEIGHT_KEY,
   MAX_CONSOLE_HEIGHT,
   MIN_CONSOLE_HEIGHT,
+  errorCount,
+  filterConsoleLogs,
   useConsoleStore,
   warnCount,
+  type ConsoleLevelFilter,
 } from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
+
+const SOURCE_OPTIONS = [
+  { value: "all", label: "全部模块" },
+  { value: "策略", label: "策略" },
+  { value: "委托", label: "委托" },
+  { value: "账户", label: "账户" },
+  { value: "行情", label: "行情" },
+  { value: "系统", label: "系统" },
+];
+
+function levelLabel(level: string): string {
+  if (level === "error") return "错误";
+  if (level === "warn") return "警告";
+  if (level === "debug") return "调试";
+  return "信息";
+}
 
 function levelDot(level: string): string {
   if (level === "error") return "bg-ds-down";
   if (level === "warn") return "bg-ds-warn";
-  return "bg-ds-text-3";
+  if (level === "debug") return "bg-ds-text-3";
+  return "bg-ds-info";
 }
 
 function formatLine(log: LogEntry): string {
-  const tag = log.level === "error" ? "错误" : log.level === "warn" ? "警告" : "信息";
-  return `${fmtClock(log.ts)} [${tag}] ${log.source}: ${log.message}`;
+  return `${fmtClock(log.ts)} [${levelLabel(log.level)}] ${log.source}: ${log.message}`;
 }
 
 function Row({ log }: { log: LogEntry }) {
@@ -34,15 +53,33 @@ function Row({ log }: { log: LogEntry }) {
     }
   };
 
+  const rowBg =
+    log.level === "error"
+      ? "bg-ds-down/10 hover:bg-ds-down/15"
+      : log.level === "warn"
+        ? "bg-ds-warn/8 hover:bg-ds-warn/12"
+        : "hover:bg-ds-hover/60";
+  const lvlCls =
+    log.level === "error"
+      ? "text-ds-down font-medium"
+      : log.level === "warn"
+        ? "text-ds-warn font-medium"
+        : log.level === "debug"
+          ? "text-ds-text-3"
+          : "text-ds-text-2";
+  const msgCls = log.level === "debug" ? "text-ds-text-3" : "text-ds-text-1";
+
   return (
-    <div className="group flex items-baseline gap-2 px-3 py-1.5 text-xs leading-snug border-b border-ds-line/50 hover:bg-ds-hover/60">
-      <span className="num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
-      <span className="shrink-0 w-11 flex items-center gap-1.5 text-ds-text-2">
-        <span className={`inline-block w-1.5 h-1.5 rounded-full ${levelDot(log.level)}`} />
-        {log.level === "error" ? "错误" : log.level === "warn" ? "警告" : "信息"}
+    <div
+      className={`group flex items-baseline gap-2 px-3 py-1.5 text-xs leading-snug border-b border-ds-line/50 ${rowBg}`}
+    >
+      <span className="font-mono num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
+      <span className={`shrink-0 w-11 flex items-center gap-1.5 ${lvlCls}`}>
+        <span className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${levelDot(log.level)}`} />
+        {levelLabel(log.level)}
       </span>
-      <span className="shrink-0 text-ds-text-2">{log.source}</span>
-      <span className="text-ds-text-1 break-words min-w-0 flex-1">{log.message}</span>
+      <span className="shrink-0 w-10 text-ds-text-2">{log.source}</span>
+      <span className={`${msgCls} break-words min-w-0 flex-1`}>{log.message}</span>
       <UnstyledButton
         onClick={() => void copyRow()}
         title="复制此行"
@@ -59,6 +96,10 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const logs = useConsoleStore((s) => s.logs);
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
+  const sourceFilter = useConsoleStore((s) => s.sourceFilter);
+  const setSourceFilter = useConsoleStore((s) => s.setSourceFilter);
+  const showDebug = useConsoleStore((s) => s.showDebug);
+  const setShowDebug = useConsoleStore((s) => s.setShowDebug);
   const clear = useConsoleStore((s) => s.clear);
   const height = useConsoleStore((s) => s.consoleHeight);
   const setHeight = useConsoleStore((s) => s.setConsoleHeight);
@@ -94,12 +135,12 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   };
 
   const shown = useMemo(
-    () =>
-      filter === "warn" ? logs.filter((l) => l.level === "warn" || l.level === "error") : logs,
-    [logs, filter],
+    () => filterConsoleLogs(logs, { filter, sourceFilter, showDebug }),
+    [logs, filter, sourceFilter, showDebug],
   );
 
   const warnings = warnCount(logs);
+  const errors = errorCount(logs);
 
   const copyAll = async () => {
     if (shown.length === 0) return;
@@ -111,6 +152,17 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       // ignore
     }
   };
+
+  const emptyText =
+    logs.length === 0
+      ? "暂无日志 — 连接账户后这里会显示后台运行日志"
+      : filter === "error"
+        ? "当前筛选条件下暂无错误日志"
+        : filter === "warn"
+          ? "当前筛选条件下暂无异常日志"
+          : sourceFilter !== "all"
+            ? `「${sourceFilter}」模块暂无匹配日志`
+            : "当前筛选条件下暂无日志（可开启「调试」查看底层连接日志）";
 
   return (
     <div
@@ -129,12 +181,32 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           ariaLabel="日志过滤"
           options={[
             { value: "all", label: "全部" },
-            { value: "warn", label: warnings > 0 ? `警告 (${warnings})` : "警告" },
+            { value: "warn", label: warnings > 0 ? `异常 (${warnings})` : "异常" },
+            { value: "error", label: errors > 0 ? `错误 (${errors})` : "错误" },
           ]}
           value={filter}
-          onChange={(v) => setFilter(v as "all" | "warn")}
+          onChange={(v) => setFilter(v as ConsoleLevelFilter)}
         />
+        <div className="w-28 shrink-0">
+          <SelectDropdown
+            options={SOURCE_OPTIONS}
+            value={sourceFilter}
+            onChange={setSourceFilter}
+            placeholder="全部模块"
+          />
+        </div>
         <div className="flex-1" />
+        <Button
+          variant={showDebug ? "secondary" : "ghost"}
+          size="sm"
+          onClick={() => setShowDebug(!showDebug)}
+          title={showDebug ? "隐藏底层调试日志" : "显示底层连接与对齐调试日志"}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {showDebug && <span className="inline-block w-1.5 h-1.5 rounded-full bg-ds-accent" />}
+            <span className={showDebug ? "text-ds-accent" : undefined}>调试</span>
+          </span>
+        </Button>
         <Button variant="ghost" size="sm" onClick={() => void copyAll()} disabled={shown.length === 0}>
           <span className="inline-flex items-center gap-1">
             <Icon name="copy" size={12} />
@@ -150,11 +222,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       </div>
       <div className="flex-1 overflow-y-auto bg-ds-bg-2/40">
         {shown.length === 0 ? (
-          <div className="px-4 py-4 text-xs text-ds-text-3">
-            {filter === "warn"
-              ? "暂无警告日志"
-              : "暂无日志 — 连接账户后这里会显示后台运行日志"}
-          </div>
+          <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>
         ) : (
           shown.map((l, i) => <Row key={`${l.ts}-${i}`} log={l} />)
         )}
