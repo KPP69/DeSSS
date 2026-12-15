@@ -1,10 +1,10 @@
-<p align="center">
+<div align="center">
   <img src="./docs/assets/logo.svg" alt="DeUn" width="84" height="84" />
-</p>
+  <h3>DeUn</h3>
+  <p>便携式桌面策略交易终端</p>
+</div>
 
-<h1 align="center">DeUn</h1>
-
-<p align="center">便携式桌面策略交易终端</p>
+<br />
 
 ## 界面功能
 
@@ -15,6 +15,8 @@
 - **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
 - **数据**：本地标的目录手动搜索、六所实时盘口（33ms 合并）与资金费率对比、锁定排序防跳行。
 - **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
+
+<br />
 
 ## 交易所
 
@@ -29,6 +31,8 @@
 | Arcus | `arcus` | 私有 WS | 1h · 60/分 |
 | Ondo Perps | `ondoperps` | REST 写 | 1h · 60/分 |
 
+<br />
+
 ## 策略
 
 内置双腿跨所**价差均值回归（`spread`）**引擎（完整算法与参数见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)）：
@@ -36,6 +40,8 @@
 - **24h 标定与自动选标**：支持手动标的与自动标的池（上限 200），按 24h 中位数中线、扣费 `p90` 净上下轨与 2h vs 24h 防中枢漂移闸门筛选，50/50 综合排序命中锁标直至平清解锁。
 - **深度执行与 50% 对侧轨平仓**：L1 快筛 → 持续确认 → 多档深度乘法扣费 → 实际吃单边际价设 IOC 保护价；开/加仓按 100% 轨道，平仓固定瞄准 50% 对侧轨。
 - **兜底闭环与安全底线**：跨步长尘仓全平、5 步粉尘兜底闭环、60s 滑动下单预算与 429/保证金冷却；手动平仓与异常补平均绝不自动停用策略。
+
+<br />
 
 ## 技术架构
 
@@ -57,6 +63,8 @@ DeUn/
 
 `deun.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
 
+<br />
+
 ## 快速开始
 
 ```bash
@@ -72,6 +80,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
 推送非 `main` 分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
+
+<br />
 
 ## 文档索引
 
