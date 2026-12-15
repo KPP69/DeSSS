@@ -133,14 +133,17 @@ pub struct LighterAdapter {
     /// expires (same as Arcus).
     cool_down: crate::venues::common::CoolDown,
     /// Per-symbol order precision, from /api/v1/orderBookDetails
-    /// (session cache; decimals are static).
-    precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
+    /// (session cache; decimals are static; prewarmed asynchronously on connect).
+    pub(crate) precision: Arc<Mutex<HashMap<String, Arc<MarketPrecision>>>>,
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
+    /// Bounded map of Lighter 48-bit `client_order_index -> DeUn cloid` (capped at 512)
+    /// so private WS `account_all_orders` frames correlate back to tracked orders at 0ms.
+    pub(crate) client_index_to_cloid: Mutex<HashMap<i64, String>>,
     /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
     pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
     /// Outbound WS RPC hub for `jsonapi/sendtx`.
@@ -189,9 +192,10 @@ impl LighterAdapter {
             wake: Arc::new(tokio::sync::Notify::new()),
             orders,
             cool_down: crate::venues::common::CoolDown::new(),
-            precision: Mutex::new(HashMap::new()),
+            precision: Arc::new(Mutex::new(HashMap::new())),
             write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),
+            client_index_to_cloid: Mutex::new(HashMap::new()),
             ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
                 account_ws::LIGHTER_DEGRADED_AFTER,
                 account_ws::LIGHTER_SILENCE_DISCONNECT,

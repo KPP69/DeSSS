@@ -383,6 +383,51 @@ where
     Ok(row)
 }
 
+async fn await_arcus_cancel_settle<'a>(
+    orders: &crate::store::orders::OrderStore,
+    cloid: Option<&str>,
+    notify: Option<&'a tokio::sync::Notify>,
+    mut wake: Option<&mut std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>>,
+    max_wait: Duration,
+) {
+    let Some(c) = cloid else {
+        tokio::time::sleep(max_wait).await;
+        return;
+    };
+    if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+        return;
+    }
+    let Some(notify) = notify else {
+        tokio::time::sleep(max_wait).await;
+        return;
+    };
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let woke = if let Some(w) = wake.as_mut() {
+            let res = tokio::time::timeout(remaining, w.as_mut()).await.is_ok();
+            if res {
+                w.set(notify.notified());
+                w.as_mut().enable();
+            }
+            res
+        } else {
+            tokio::time::timeout(remaining, notify.notified())
+                .await
+                .is_ok()
+        };
+        if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+            return;
+        }
+        if !woke {
+            break;
+        }
+    }
+}
+
 impl ArcusAdapter {
     /// The market row for `symbol` (Stale-While-Revalidate, 60s TTL):
     /// returns cached specs immediately with 0 blocking REST even past TTL,
@@ -756,6 +801,18 @@ impl ArcusAdapter {
                 CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
             }
         };
+        let tracked_cloid = self
+            .orders
+            .get(order_id)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+            .map(|o| o.client_order_id);
+        let ws_notify = tracked_cloid.as_deref().map(|c| self.orders.notifier_for(c));
+        let mut ws_wake = ws_notify.as_ref().map(|n| {
+            let mut f = Box::pin(n.notified());
+            f.as_mut().enable();
+            f
+        });
+
         let market = self.market_row(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
@@ -788,8 +845,16 @@ impl ArcusAdapter {
                     .await?;
             }
         }
-        // Arcus cancel may return 202 (async); brief settle so immediate reconcile sees Canceled.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Arcus cancel may return 202 (async); wake at 0ms when private WS pushes
+        // terminal state, capping fallback wait at 250ms when WS has not arrived.
+        await_arcus_cancel_settle(
+            &self.orders,
+            tracked_cloid.as_deref(),
+            ws_notify.as_deref(),
+            ws_wake.as_mut(),
+            Duration::from_millis(250),
+        )
+        .await;
         Ok(())
     }
 
@@ -1621,6 +1686,78 @@ mod tests {
         assert!((updated.mark_price - 61000.0).abs() < 1e-6);
         assert!(fetched_at.elapsed() < Duration::from_secs(5));
         assert!(refreshing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn arcus_cancel_ws_early_exit_wakes_under_20ms() {
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let cloid = "0x11223344556677889900aabbccddeeff".to_string();
+        orders.insert(OrderInfo {
+            order_id: "0123456789abcdef".into(),
+            client_order_id: cloid.clone(),
+            exchange_id: "arcus".into(),
+            account_id: "acc-arcus-1".into(),
+            symbol: "BTC-USD".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(60000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "strategy:s1".into(),
+            created_at: 1,
+            updated_at: 1,
+        });
+        let notify = orders.notifier_for(&cloid);
+        let mut wake = Box::pin(notify.notified());
+        wake.as_mut().enable();
+
+        let orders_bg = std::sync::Arc::clone(&orders);
+        let cloid_bg = cloid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            orders_bg.apply_query(&OrderInfo {
+                order_id: "0123456789abcdef".into(),
+                client_order_id: cloid_bg,
+                exchange_id: "arcus".into(),
+                account_id: "acc-arcus-1".into(),
+                symbol: "BTC-USD".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                status: OrderStatus::Canceled,
+                price: Some(60000.0),
+                quantity: 0.1,
+                filled_quantity: 0.0,
+                remaining_quantity: 0.0,
+                average_fill_price: None,
+                trigger_px: None,
+                tpsl: None,
+                error: None,
+                origin: "strategy:s1".into(),
+                created_at: 1,
+                updated_at: 2,
+            });
+        });
+
+        let t0 = Instant::now();
+        await_arcus_cancel_settle(
+            &orders,
+            Some(&cloid),
+            Some(notify.as_ref()),
+            Some(&mut wake),
+            Duration::from_millis(250),
+        )
+        .await;
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 20,
+            "expected <20ms WS early-exit on Arcus cancel, got {elapsed_ms}ms"
+        );
     }
 
     mod prop_tests {
