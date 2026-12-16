@@ -271,36 +271,42 @@ pub async fn execute_rotation_open(
                 let filled_maker = maker_info.filled_quantity.max(0.0);
                 if filled_maker > 0.0 {
                     // Immediately hedge the exact filled quantity via IOC on the opposite leg.
+                    // If the taker book is temporarily invalid, pass Err into finalize_pair_open
+                    // so reconcile_pair_immediately / orphan rescue handles the filled maker leg
+                    // rather than returning early via `?` and leaving it naked.
                     let latest_taker_book = deps
                         .exec
                         .bus
                         .get_book(&taker_leg.exchange_id, &taker_leg.symbol)
                         .map(|b| (*b).clone())
                         .unwrap_or_else(|| taker_book.clone());
-                    let hedge_px = ioc_price(
+                    let taker_res = match ioc_price(
                         &latest_taker_book,
                         taker_side,
                         params.hedge_slippage_bps,
-                    )
-                    .ok_or_else(|| "对冲腿盘口无效，无法计算 IOC 价格".to_string())?;
-                    let taker_res = execution::place_order(
-                        &deps.exec,
-                        PlaceIntent {
-                            account_id: taker_leg.account_id.clone(),
-                            symbol: taker_leg.symbol.clone(),
-                            side: taker_side.to_string(),
-                            order_type: "ioc".to_string(),
-                            quantity: filled_maker,
-                            price: hedge_px,
-                            reduce_only: false,
-                            trigger_px: None,
-                            tpsl: None,
-                            is_market: None,
-                            trigger_is_market: None,
-                            origin: origin.clone(),
-                        },
-                    )
-                    .await;
+                    ) {
+                        Some(hedge_px) => {
+                            execution::place_order(
+                                &deps.exec,
+                                PlaceIntent {
+                                    account_id: taker_leg.account_id.clone(),
+                                    symbol: taker_leg.symbol.clone(),
+                                    side: taker_side.to_string(),
+                                    order_type: "ioc".to_string(),
+                                    quantity: filled_maker,
+                                    price: hedge_px,
+                                    reduce_only: false,
+                                    trigger_px: None,
+                                    tpsl: None,
+                                    is_market: None,
+                                    trigger_is_market: None,
+                                    origin: origin.clone(),
+                                },
+                            )
+                            .await
+                        }
+                        None => Err("对冲腿盘口无效，无法计算 IOC 价格".to_string()),
+                    };
 
                     let (ra, rb) = if maker_is_a {
                         (Ok(maker_info.clone()), taker_res)
@@ -312,6 +318,12 @@ pub async fn execute_rotation_open(
                         ra, rb, true,
                     )
                     .await;
+                }
+
+                // Never fall back to concurrent IOC if Maker cancel has not confirmed a terminal status,
+                // otherwise a late Maker fill + IOC fallback can double-open the Maker leg.
+                if !maker_info.status.is_terminal() {
+                    return Err("Maker 撤单未确认终态，放弃回退 IOC 以防重复开仓".to_string());
                 }
 
                 // 0 fill after Maker cancel: verify current books still satisfy round-trip cost before IOC fallback.

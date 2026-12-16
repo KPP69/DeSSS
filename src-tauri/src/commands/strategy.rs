@@ -140,15 +140,30 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let canceled = if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
+    let lock = crate::strategy::runtime::strategy_round_lock(&id);
+    let _round_guard = if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
         crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-        let lock = crate::strategy::runtime::strategy_round_lock(&id);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
-        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
+        match tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return Err("策略当前有在途执行轮次，已先停用，请稍后重试删除".to_string());
+            }
+        }
+    } else {
+        None
+    };
+    let canceled = if _round_guard.is_some() {
+        cancel_strategy_open_orders_with_triggers(
+            state.inner(),
+            Some(&format!("strategy:{id}")),
+            true,
+        )
+        .await
     } else {
         0
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
+    drop(_round_guard);
     let _ = crate::strategy::rotation::state::delete_state(&state.db, &id);
     crate::strategy::runtime::remove_strategy_round_lock(&id);
     if let Ok(mut st) = state.strategy_stats.lock() {
@@ -329,13 +344,26 @@ pub(crate) async fn cancel_open_orders_for_origin(
     deps: &crate::execution::ExecDeps,
     exact_origin: Option<&str>,
 ) -> usize {
+    // Disabling a strategy preserves offline SL/TP trigger orders (`trigger_px.is_some()`)
+    // so existing positions remain protected while the strategy is paused.
+    cancel_open_orders_for_origin_with_triggers(deps, exact_origin, false).await
+}
+
+pub(crate) async fn cancel_open_orders_for_origin_with_triggers(
+    deps: &crate::execution::ExecDeps,
+    exact_origin: Option<&str>,
+    include_triggers: bool,
+) -> usize {
     let cancel_futs: Vec<_> = deps
         .orders
         .list_open()
         .into_iter()
-        .filter(|o| match exact_origin {
-            Some(orig) => o.origin == orig,
-            None => o.origin.starts_with("strategy:"),
+        .filter(|o| {
+            let origin_match = match exact_origin {
+                Some(orig) => o.origin == orig,
+                None => o.origin.starts_with("strategy:"),
+            };
+            origin_match && (include_triggers || o.trigger_px.is_none())
         })
         .map(|o| {
             let deps = deps.clone();
@@ -368,6 +396,21 @@ pub(crate) async fn cancel_strategy_open_orders(
         bus: state.bus.clone(),
     };
     cancel_open_orders_for_origin(&deps, exact_origin).await
+}
+
+pub(crate) async fn cancel_strategy_open_orders_with_triggers(
+    state: &Arc<AppState>,
+    exact_origin: Option<&str>,
+    include_triggers: bool,
+) -> usize {
+    let deps = crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    };
+    cancel_open_orders_for_origin_with_triggers(&deps, exact_origin, include_triggers).await
 }
 
 

@@ -53,7 +53,7 @@ fn align_leg_sl_tp(
             return None;
         }
         if let Some(liq) = liq_px {
-            if liq.is_finite() && liq > 0.0 && liq < mark && sl <= liq {
+            if liq.is_finite() && liq > 0.0 && (liq >= mark || sl <= liq) {
                 return None;
             }
         }
@@ -79,7 +79,7 @@ fn align_leg_sl_tp(
             return None;
         }
         if let Some(liq) = liq_px {
-            if liq.is_finite() && liq > mark && sl >= liq {
+            if liq.is_finite() && (liq <= mark || sl >= liq) {
                 return None;
             }
         }
@@ -275,5 +275,48 @@ mod tests {
                 prop_assert!(mark_b < plan.leg_b_tp_px);
             }
         }
+    }
+
+    #[test]
+    fn breached_liq_returns_none_and_half_pct_boundary_matches_validate() {
+        // Breached long (liq >= mark) and breached short (liq <= mark) MUST return None.
+        assert!(plan_paired_protection(
+            HedgeDirection::LongAShortB,
+            100.0,
+            100.0,
+            0.01,
+            0.01,
+            Some(100.0),
+            Some(120.0),
+            10.0,
+        ).is_none());
+        assert!(plan_paired_protection(
+            HedgeDirection::LongAShortB,
+            100.0,
+            100.0,
+            0.01,
+            0.01,
+            Some(80.0),
+            Some(99.5),
+            10.0,
+        ).is_none());
+        // min_liq_pct == 0.5 is rejected by both RotationParams::validate() and plan_paired_protection().
+        assert!(plan_paired_protection(
+            HedgeDirection::LongAShortB,
+            1000.0,
+            1000.0,
+            0.01,
+            0.01,
+            Some(995.0),
+            Some(1005.0),
+            0.5,
+        ).is_none());
+        let mut p = crate::strategy::rotation::RotationParams {
+            min_liq_distance_pct: 0.5,
+            ..Default::default()
+        };
+        assert!(p.validate().is_err());
+        p.min_liq_distance_pct = 0.6;
+        assert!(p.validate().is_ok());
     }
 }

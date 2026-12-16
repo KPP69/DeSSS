@@ -114,9 +114,17 @@ fn evaluate_candidate(
     let quote_age_ms = if c.quote_ts_ms > 0 {
         (now_ms - c.quote_ts_ms).max(0)
     } else {
-        0
+        i64::MAX
     };
-    if c.quote_ts_ms > 0 && quote_age_ms > MAX_QUOTE_AGE_MS {
+    if c.quote_ts_ms <= 0 {
+        gates.push(GateCheck {
+            key: "quote_fresh".to_string(),
+            label: "行情时效".to_string(),
+            status: GateStatus::Fail,
+            detail: "暂无实时盘口".to_string(),
+        });
+        hard_fail_reason.get_or_insert_with(|| "暂无实时盘口".to_string());
+    } else if quote_age_ms > MAX_QUOTE_AGE_MS {
         gates.push(GateCheck {
             key: "quote_fresh".to_string(),
             label: "行情时效".to_string(),
@@ -376,7 +384,7 @@ pub fn backtest_24h_rotation(
     fee_bps_a: f64,
     fee_bps_b: f64,
 ) -> Backtest24hSummary {
-    let valid: Vec<&BacktestSample> = samples
+    let mut valid: Vec<&BacktestSample> = samples
         .iter()
         .filter(|s| {
             s.mid_a.is_finite()
@@ -387,6 +395,7 @@ pub fn backtest_24h_rotation(
                 && s.funding_1h_b.is_finite()
         })
         .collect();
+    valid.sort_by_key(|s| s.ts_ms);
 
     if valid.len() < 2 {
         return Backtest24hSummary {
@@ -522,14 +531,17 @@ pub fn backtest_24h_rotation(
         if let Some(p) = pos {
             let net_unr = unr_spread + unr_funding - 2.0 * one_way_fee_bps;
             let tp_hit = should_take_profit(net_unr, tp_threshold_bps);
-            let neg_exit = match p.negative_since_ms {
-                Some(since) => {
-                    let elapsed_h = ((s.ts_ms - since).max(0) as f64) / 3_600_000.0;
-                    params.exit_negative_funding_hours <= 0.0
-                        || elapsed_h >= params.exit_negative_funding_hours
-                }
-                None => false,
-            };
+            let neg_exit = matches!(
+                super::funding::evaluate_funding_exit(
+                    p.direction,
+                    s.funding_1h_a,
+                    s.funding_1h_b,
+                    p.negative_since_ms,
+                    s.ts_ms,
+                    params.exit_negative_funding_hours,
+                ),
+                super::funding::FundingExitDecision::ExitNegativeFunding { .. }
+            );
             if tp_hit || neg_exit {
                 pending = Some(PendingAction::Exit {
                     ready_ts_ms: s.ts_ms + SIGNAL_FILL_DELAY_MS,
@@ -736,5 +748,33 @@ mod tests {
             let ranked_rev = score_and_rank_pool(&reversed, &params, 101_000);
             prop_assert_eq!(ranked, ranked_rev);
         }
+    }
+
+    #[test]
+    fn missing_quote_ts_fails_freshness_and_unsorted_backtest_matches_sorted() {
+        let params = RotationParams::default();
+        let mut c = mk_candidate("ETH", 0.0005, 0.0, Some(5.0), Some(15.0), 60.0);
+        c.quote_ts_ms = 0;
+        let ranked = score_and_rank_pool(&[c], &params, 100_000);
+        assert_eq!(ranked[0].tier, PoolTier::Filtered);
+        assert!(ranked[0].gates.iter().any(|g| g.key == "quote_fresh" && g.status == GateStatus::Fail));
+
+        let sorted: Vec<BacktestSample> = (0..40)
+            .map(|i| BacktestSample {
+                ts_ms: 1_000_000 + i * 60_000,
+                mid_a: 100.0 + (i % 3) as f64 * 0.01,
+                mid_b: 100.0,
+                funding_1h_a: -0.0002,
+                funding_1h_b: 0.0002,
+            })
+            .collect();
+        let mut reversed = sorted.clone();
+        reversed.reverse();
+        let a = backtest_24h_rotation(&sorted, &params, 1.0, 1.0);
+        let b = backtest_24h_rotation(&reversed, &params, 1.0, 1.0);
+        assert!(a.eligible);
+        assert_eq!(a.eligible, b.eligible);
+        assert_eq!(a.trades, b.trades);
+        assert!((a.net_pnl_bps - b.net_pnl_bps).abs() < 1e-9);
     }
 }

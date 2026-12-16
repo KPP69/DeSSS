@@ -192,8 +192,8 @@ impl RotationParams {
         if self.max_round_trip_cost_bps <= 0.0 {
             return Err("最大往返成本必须大于 0 bps".to_string());
         }
-        if self.min_liq_distance_pct < 0.5 || self.min_liq_distance_pct > 50.0 {
-            return Err("最小安全强平距离必须在 0.5% 到 50% 之间".to_string());
+        if self.min_liq_distance_pct <= 0.5 || self.min_liq_distance_pct > 50.0 {
+            return Err("最小安全强平距离必须大于 0.5% 且不超过 50%".to_string());
         }
         if self.basis_favor_bps < 0.0 {
             return Err("入场基差优势不能为负数".to_string());
@@ -210,11 +210,11 @@ impl RotationParams {
         if self.cooldown_sec < 0.0 {
             return Err("平仓冷却时间不能为负数".to_string());
         }
-        if self.leg_slippage_bps <= 0.0 {
-            return Err("主腿滑点保护必须大于 0 bps".to_string());
+        if self.leg_slippage_bps <= 0.0 || self.leg_slippage_bps >= 10_000.0 {
+            return Err("主腿滑点保护必须在 (0, 10000) bps 之间".to_string());
         }
-        if self.hedge_slippage_bps <= 0.0 {
-            return Err("对冲腿滑点保护必须大于 0 bps".to_string());
+        if self.hedge_slippage_bps <= 0.0 || self.hedge_slippage_bps >= 10_000.0 {
+            return Err("对冲腿滑点保护必须在 (0, 10000) bps 之间".to_string());
         }
         Ok(())
     }

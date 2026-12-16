@@ -44,6 +44,7 @@ pub fn book_vwap_for_qty(book: &OrderBook, side: &str, qty: f64) -> Option<f64> 
         "sell" => &book.bids,
         _ => return None,
     };
+    let qty_eps = (qty * 1e-9).clamp(1e-15, QTY_EPS);
     let mut remaining = qty;
     let mut total_notional = 0.0;
     for lvl in levels {
@@ -58,11 +59,11 @@ pub fn book_vwap_for_qty(book: &OrderBook, side: &str, qty: f64) -> Option<f64> 
         let take = remaining.min(sz);
         total_notional += take * px;
         remaining -= take;
-        if remaining <= QTY_EPS {
+        if remaining <= qty_eps {
             break;
         }
     }
-    if remaining > QTY_EPS {
+    if remaining > qty_eps {
         return None;
     }
     let vwap = total_notional / qty;
@@ -176,12 +177,18 @@ pub fn position_liq_distance_pct(
 
     if let Some(liq) = pos.liquidation_px {
         if liq.is_finite() && liq > 0.0 {
-            if is_long && liq < pos.mark_price {
+            if is_long {
+                if liq >= pos.mark_price {
+                    return Some(0.0);
+                }
                 let pct = (pos.mark_price - liq) / pos.mark_price * 100.0;
                 if pct.is_finite() {
                     return Some(pct);
                 }
-            } else if is_short && liq > pos.mark_price {
+            } else if is_short {
+                if liq <= pos.mark_price {
+                    return Some(0.0);
+                }
                 let pct = (liq - pos.mark_price) / pos.mark_price * 100.0;
                 if pct.is_finite() {
                     return Some(pct);
@@ -401,7 +408,7 @@ pub fn size_for_safety_and_depth(input: &SizingInput<'_>) -> Option<SizedPlan> {
 
     let mut lo = lo_steps;
     let mut hi = hi_steps;
-    for _ in 0..16 {
+    for _ in 0..64 {
         if hi <= lo + 1 {
             break;
         }
@@ -562,5 +569,36 @@ mod tests {
             prop_assert!(sell2 <= sell1 + 1e-9);
             prop_assert!(book_vwap_for_qty(&book, "buy", total * 1.05).is_none());
         }
+    }
+
+    #[test]
+    fn breached_liq_distance_returns_zero_and_tiny_qty_requires_depth() {
+        let breached_long = LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 90.0,
+            unrealized_pnl: -10.0,
+            liquidation_px: Some(92.0),
+            margin_used_usd: Some(5.0),
+            is_isolated: Some(true),
+        };
+        assert_eq!(
+            position_liq_distance_pct(&breached_long, Some(1000.0), Some(0.02), Some(20.0), 0.0, 0.0),
+            Some(0.0)
+        );
+        let breached_short = LivePosition {
+            side: "short".into(),
+            liquidation_px: Some(88.0),
+            ..breached_long
+        };
+        assert_eq!(
+            position_liq_distance_pct(&breached_short, Some(1000.0), Some(0.02), Some(20.0), 0.0, 0.0),
+            Some(0.0)
+        );
+        // Tiny qty below 1e-12 must still require non-zero book depth.
+        let empty_asks = mk_book(&[(99.0, 1.0)], &[(101.0, 0.0)]);
+        assert!(book_vwap_for_qty(&empty_asks, "buy", 1e-13).is_none());
     }
 }

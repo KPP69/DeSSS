@@ -893,6 +893,14 @@ pub async fn close_strategy_positions_with_rounds(
     let upnl_a = pnl_of(&live_a, &leg_a.symbol);
     let upnl_b = pnl_of(&live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
+    if inst.kind == "rotation" {
+        let _ = crate::commands::strategy::cancel_open_orders_for_origin_with_triggers(
+            exec,
+            Some(&origin),
+            true,
+        )
+        .await;
+    }
 
     let fut_a = async {
         if open_a {
@@ -953,17 +961,23 @@ pub async fn close_strategy_positions_with_rounds(
     if let Some(res) = ra {
         match res {
             Ok(info) => {
-                closed_legs += 1;
-                let px = info.average_fill_price.or(info.price).unwrap_or(mark_a);
-                exit_px_a = px;
-                let qty = if info.filled_quantity > 0.0 {
-                    info.filled_quantity
+                if info.filled_quantity <= 0.0
+                    && info.status != crate::core::types::OrderStatus::Filled
+                {
+                    errors.push(format!("A 腿（{}）平仓未成交", leg_a.symbol));
                 } else {
-                    net_a.abs()
-                };
-                notional_usd += qty * px;
-                exit_fee_usd += qty * px * fee_rate_a;
-                realized_pnl += upnl_a;
+                    closed_legs += 1;
+                    let px = info.average_fill_price.or(info.price).unwrap_or(mark_a);
+                    exit_px_a = px;
+                    let qty = if info.filled_quantity > 0.0 {
+                        info.filled_quantity
+                    } else {
+                        net_a.abs()
+                    };
+                    notional_usd += qty * px;
+                    exit_fee_usd += qty * px * fee_rate_a;
+                    realized_pnl += upnl_a;
+                }
             }
             Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
         }
@@ -971,25 +985,36 @@ pub async fn close_strategy_positions_with_rounds(
     if let Some(res) = rb {
         match res {
             Ok(info) => {
-                closed_legs += 1;
-                let px = info.average_fill_price.or(info.price).unwrap_or(mark_b);
-                exit_px_b = px;
-                let qty = if info.filled_quantity > 0.0 {
-                    info.filled_quantity
+                if info.filled_quantity <= 0.0
+                    && info.status != crate::core::types::OrderStatus::Filled
+                {
+                    errors.push(format!("B 腿（{}）平仓未成交", leg_b.symbol));
                 } else {
-                    net_b.abs()
-                };
-                notional_usd += qty * px;
-                exit_fee_usd += qty * px * fee_rate_b;
-                realized_pnl += upnl_b;
+                    closed_legs += 1;
+                    let px = info.average_fill_price.or(info.price).unwrap_or(mark_b);
+                    exit_px_b = px;
+                    let qty = if info.filled_quantity > 0.0 {
+                        info.filled_quantity
+                    } else {
+                        net_b.abs()
+                    };
+                    notional_usd += qty * px;
+                    exit_fee_usd += qty * px * fee_rate_b;
+                    realized_pnl += upnl_b;
+                }
             }
             Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
         }
     }
 
-    if inst.mode == "auto" && errors.is_empty() && inst.active_symbol.is_some() {
-        let _ = update_active_symbol(db, strategy_id, None, None, None);
-        invalidate_strategy_cache(db);
+    if errors.is_empty() {
+        if inst.mode == "auto" && inst.active_symbol.is_some() {
+            let _ = update_active_symbol(db, strategy_id, None, None, None);
+            invalidate_strategy_cache(db);
+        }
+        if inst.kind == "rotation" {
+            let _ = crate::strategy::rotation::state::delete_state(db, strategy_id);
+        }
     }
 
     if !errors.is_empty() {

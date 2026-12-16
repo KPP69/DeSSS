@@ -39,7 +39,7 @@ use super::timing::{
 };
 use super::{HedgeDirection, RotationParams};
 
-use crate::strategy::guard::{live_of, net_qty, spec_for};
+use crate::strategy::guard::{fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for};
 use crate::strategy::rescue::{self, RescuePolicy};
 use crate::strategy::round_tracker::{record_round_close, record_round_open};
 use crate::strategy::runtime::{
@@ -730,6 +730,12 @@ pub(crate) async fn run_tick_with_maker_wait(
         return;
     }
 
+    if has_inflight_order(&deps.exec, &inst.id) || fresh_unresolved(&deps.exec, &inst.id, now).is_some() {
+        set_status_phase(deps, &inst.id, "paused");
+        set_status_note(deps, &inst.id, Some("存在在途或待确认委托，暂缓本轮轮换".to_string()));
+        return;
+    }
+
     // =========================================================================
     // Step A: Holding check & orphan/imbalance rescue
     // =========================================================================
@@ -897,24 +903,42 @@ pub(crate) async fn run_tick_with_maker_wait(
                 });
 
                 if !state.has_recorded_protection() {
-                    if let Some(ref plan) = target_plan {
-                        place_paired_protection(
-                            deps,
-                            &active_inst,
-                            &mut state,
-                            direction,
-                            net_a.abs().min(net_b.abs()),
-                            plan,
-                            now,
-                        )
-                        .await;
-                        let _ = save_state(&deps.db, &inst.id, &state);
+                    let retry_ready = state
+                        .last_protect_verify_ms
+                        .is_none_or(|t| now.saturating_sub(t) >= 30_000);
+                    if retry_ready {
+                        if let Some(ref plan) = target_plan {
+                            place_paired_protection(
+                                deps,
+                                &active_inst,
+                                &mut state,
+                                direction,
+                                net_a.abs().min(net_b.abs()),
+                                plan,
+                                now,
+                            )
+                            .await;
+                            if !state.has_recorded_protection() {
+                                state.last_protect_verify_ms = Some(now);
+                            }
+                            let _ = save_state(&deps.db, &inst.id, &state);
+                        }
                     }
                 } else {
                     let opened_at = state.opened_at_ms.unwrap_or(now);
+                    let partial_missing = state.protection_oids_a.len() < 2
+                        || state.protection_oids_b.len() < 2;
+                    let verify_interval = if partial_missing {
+                        15_000
+                    } else {
+                        PROTECT_VERIFY_INTERVAL_MS
+                    };
                     let need_verify = match state.last_protect_verify_ms {
-                        None => now.saturating_sub(opened_at) >= PROTECT_FIRST_VERIFY_MS,
-                        Some(last_v) => now.saturating_sub(last_v) >= PROTECT_VERIFY_INTERVAL_MS,
+                        None => {
+                            partial_missing
+                                || now.saturating_sub(opened_at) >= PROTECT_FIRST_VERIFY_MS
+                        }
+                        Some(last_v) => now.saturating_sub(last_v) >= verify_interval,
                     };
                     if need_verify {
                         let open_a =
@@ -1016,7 +1040,8 @@ pub(crate) async fn run_tick_with_maker_wait(
 
             // 2c) Liquidation safety corridor emergency
             if exit_reason.is_none() {
-                let emergency_floor = (params.min_liq_distance_pct * 0.6).max(1.5);
+                let emergency_floor = (params.min_liq_distance_pct * 0.6)
+                    .clamp(0.3, params.min_liq_distance_pct * 0.85);
                 if let Some(ml) = min_liq_pct {
                     if ml < emergency_floor {
                         exit_reason = Some("rotation_liq_guard");
@@ -1029,6 +1054,17 @@ pub(crate) async fn run_tick_with_maker_wait(
 
             if let Some(reason_code) = exit_reason {
                 if inst.record_only {
+                    return;
+                }
+                if reason_code != "rotation_liq_guard"
+                    && state.is_price_band_paused(&base_sym, now)
+                {
+                    set_status_phase(deps, &inst.id, "paused");
+                    set_status_note(
+                        deps,
+                        &inst.id,
+                        Some(format!("{base_sym} 盘后价带冷却中，暂缓平仓")),
+                    );
                     return;
                 }
                 execute_rotation_close(
@@ -1070,10 +1106,20 @@ pub(crate) async fn run_tick_with_maker_wait(
     // Step C: Flat-state stale protection cleanup, cooldown, scan & entry
     // =========================================================================
     if !inst.record_only {
-        let stale_a = has_any_trigger_orders(deps, &inst.leg_a.account_id, "").await;
-        let stale_b = has_any_trigger_orders(deps, &inst.leg_b.account_id, "").await;
-        let has_remote_triggers = stale_a.as_ref().is_ok_and(|v| !v.is_empty())
-            || stale_b.as_ref().is_ok_and(|v| !v.is_empty());
+        let should_poll_remote = state.has_recorded_protection()
+            || state
+                .last_protect_verify_ms
+                .is_none_or(|t| now.saturating_sub(t) >= 30_000);
+        let has_remote_triggers = if should_poll_remote {
+            let stale_a = has_any_trigger_orders(deps, &inst.leg_a.account_id, "").await;
+            let stale_b = has_any_trigger_orders(deps, &inst.leg_b.account_id, "").await;
+            state.last_protect_verify_ms = Some(now);
+            let _ = save_state(&deps.db, &inst.id, &state);
+            stale_a.as_ref().is_ok_and(|v| !v.is_empty())
+                || stale_b.as_ref().is_ok_and(|v| !v.is_empty())
+        } else {
+            false
+        };
 
         if state.has_recorded_protection() || has_remote_triggers {
             let sym_a_hint = state.symbol_a.clone();
@@ -1537,7 +1583,7 @@ async fn execute_rotation_close(
                     reopen_mark * (1.0 - slip / 10_000.0)
                 }
             });
-        let _ = execution::place_order(
+        let reopen_res = execution::place_order(
             &deps.exec,
             PlaceIntent {
                 account_id: reopen_leg.account_id.clone(),
@@ -1557,16 +1603,38 @@ async fn execute_rotation_close(
         .await;
         state.pause_price_band(base_sym, now);
         let _ = save_state(&deps.db, &active_inst.id, state);
-        log(
-            deps,
-            "warn",
-            format!(
-                "[盘后价带] 策略 {} 平仓 {} 触发盘后价格带限制，已立即按原方向回补 {} 恢复对冲，并暂停该标的 30 分钟",
-                active_inst.display_tag(),
-                base_sym,
-                crate::core::util::fmt_num(reopen_qty),
-            ),
-        );
+        match reopen_res {
+            Ok(info) if info.filled_quantity > 0.0 => {
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "[盘后价带] 策略 {} 平仓 {} 触发盘后价格带限制，已立即按原方向回补 {} 恢复对冲，并暂停该标的 30 分钟",
+                        active_inst.display_tag(),
+                        base_sym,
+                        crate::core::util::fmt_num(info.filled_quantity),
+                    ),
+                );
+            }
+            other => {
+                set_status_phase(deps, &active_inst.id, "paused");
+                set_status_note(
+                    deps,
+                    &active_inst.id,
+                    Some(format!("{base_sym} 盘后价带回补未成交，请人工核对敞口")),
+                );
+                log(
+                    deps,
+                    "error",
+                    format!(
+                        "[盘后价带] 策略 {} 平仓 {} 触发盘后价格带限制，原方向回补失败（{:?}），已暂停该标的 30 分钟，请核对单腿敞口",
+                        active_inst.display_tag(),
+                        base_sym,
+                        other.err(),
+                    ),
+                );
+            }
+        }
         return;
     }
 
@@ -1608,6 +1676,21 @@ async fn execute_rotation_close(
         .await;
     }
 
+    if fill_a <= 0.0 && fill_b <= 0.0 {
+        log(
+            deps,
+            "warn",
+            format!(
+                "[平仓] 策略 {} 平仓 {} 双腿均未成交（A={:?} / B={:?}），保留持仓等待下轮重试",
+                active_inst.display_tag(),
+                base_sym,
+                ra.as_ref().err(),
+                rb.as_ref().err(),
+            ),
+        );
+        return;
+    }
+
     let exit_px_a = ra
         .as_ref()
         .ok()
@@ -1618,7 +1701,7 @@ async fn execute_rotation_close(
         .ok()
         .and_then(|i| i.average_fill_price.or(i.price))
         .unwrap_or(mark_b);
-    let closed_qty = fill_a.max(fill_b).max(qty);
+    let closed_qty = fill_a.max(fill_b);
 
     record_round_close(
         deps,
