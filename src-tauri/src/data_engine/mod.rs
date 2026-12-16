@@ -166,7 +166,8 @@ fn spawn_order_history_writer(
                         pending_err = Some(e);
                     }
                 }
-                let batch_err = pending_err.take();
+                let has_flush = batch.iter().any(|c| matches!(c, OrderWriteCmd::Flush(_)));
+                let batch_err = if has_flush { pending_err.take() } else { None };
                 for cmd in batch.drain(..) {
                     if let OrderWriteCmd::Flush(ack) = cmd {
                         let res = match &batch_err {
@@ -697,6 +698,38 @@ mod writer_tx_tests {
                 res2
             );
         }
+
+        // Cross-batch test: failed write batch WITHOUT Flush must retain `pending_err`
+        // so a subsequent standalone `flush_order_history()` still observes `Err`, and
+        // once `trade_fills` is restored, a clean write + Flush returns `Ok(())`.
+        db.save_order_history(&order);
+        db.save_trade_fills(&order.client_order_id, true, std::slice::from_ref(&fill));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let delayed_flush = db.flush_order_history();
+        assert!(
+            delayed_flush.is_err(),
+            "subsequent Flush after a failed non-Flush batch must return Err, got {:?}",
+            delayed_flush
+        );
+
+        // Restore schema and verify normal write + Flush recovers to Ok(()).
+        db.lock()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS trade_fills(
+                    trade_id TEXT PRIMARY KEY,
+                    client_order_id TEXT NOT NULL,
+                    exchange_id TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .expect("recreate trade_fills");
+        db.save_order_history(&order);
+        db.save_trade_fills(&order.client_order_id, true, std::slice::from_ref(&fill));
+        assert!(
+            db.flush_order_history().is_ok(),
+            "Flush after schema recovery and clean write must return Ok(())"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
