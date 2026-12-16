@@ -13,6 +13,11 @@ const openModalStack: number[] = [];
 let nextModalId = 1;
 let savedBodyOverflow: string | null = null;
 
+/** Returns true whenever at least one Modal / ConfirmDialog is currently mounted open. */
+export function hasOpenModal(): boolean {
+  return openModalStack.length > 0;
+}
+
 /**
  * Portal-mounted Modal with LIFO Escape stack, full Tab/Shift+Tab Focus Trap,
  * `z-ds-modal`, `rounded-ds-md`, and `shadow-ds-modal`.

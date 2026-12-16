@@ -183,21 +183,51 @@ describe("Strategy form real validation property tests", () => {
     }
   });
 
-  it("validateRotationForm enforces minLiqDistancePct in [1, 95] and rejects same accountId", () => {
+  it("validateRotationForm matches backend RotationParams::validate() bounds for minLiqDistancePct and positive bps fields", () => {
     fc.assert(
       fc.property(fc.double({ min: -20, max: 150, noNaN: true }), (liqPct) => {
         const form = mkRotationForm();
         form.params.minLiqDistancePct = String(liqPct);
         const res = validateRotationForm(form);
-        if (liqPct >= 1 && liqPct <= 95) {
+        if (liqPct >= 0.5 && liqPct <= 50) {
           expect(res.ok).toBe(true);
         } else {
           expect(res.ok).toBe(false);
           if (!res.ok) expect(res.errors.minLiqDistancePct).toBeTruthy();
         }
       }),
-      { numRuns: 100 },
+      { numRuns: 150 },
     );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"maxRoundTripCostBps" | "legSlippageBps" | "hedgeSlippageBps">(
+          "maxRoundTripCostBps",
+          "legSlippageBps",
+          "hedgeSlippageBps",
+        ),
+        fc.double({ min: -50, max: 700, noNaN: true }),
+        (field, val) => {
+          const form = mkRotationForm();
+          form.params[field] = String(val);
+          const res = validateRotationForm(form);
+          if (val > 0 && val <= 500) {
+            expect(res.ok).toBe(true);
+          } else {
+            expect(res.ok).toBe(false);
+            if (!res.ok) expect(res.errors[field]).toBeTruthy();
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+
+    // Explicit boundary checks for 0 on strictly positive fields
+    for (const field of ["maxRoundTripCostBps", "legSlippageBps", "hedgeSlippageBps"] as const) {
+      const zeroForm = mkRotationForm();
+      zeroForm.params[field] = "0";
+      expect(validateRotationForm(zeroForm).ok).toBe(false);
+    }
 
     const sameAcc = validateRotationForm(
       mkRotationForm({

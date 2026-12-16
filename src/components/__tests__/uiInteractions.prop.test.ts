@@ -26,18 +26,22 @@ describe("UI component interaction invariants", () => {
     );
   });
 
-  it("prop_shortcuts_ignore_shift_and_alt: global shortcuts reject Shift/Alt and unmodified keys", () => {
+  it("prop_shortcuts_ignore_shift_alt_and_open_modal: global shortcuts reject Shift/Alt, unmodified keys, and any key while a Modal is open", () => {
     fc.assert(
       fc.property(
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
+        fc.boolean(),
         fc.constantFrom("1", "2", "3", "4", "5", "6", "`", "a", "k"),
         fc.constantFrom("Digit1", "Backquote", "KeyK"),
-        (ctrlKey, metaKey, altKey, shiftKey, key, code) => {
-          const res = matchGlobalShortcut({ ctrlKey, metaKey, altKey, shiftKey, key, code });
-          if (!(ctrlKey || metaKey) || altKey || shiftKey) {
+        (modalOpen, ctrlKey, metaKey, altKey, shiftKey, key, code) => {
+          const res = matchGlobalShortcut(
+            { ctrlKey, metaKey, altKey, shiftKey, key, code },
+            modalOpen,
+          );
+          if (modalOpen || !(ctrlKey || metaKey) || altKey || shiftKey) {
             expect(res).toBeNull();
           } else if (key >= "1" && key <= "5") {
             expect(res).toEqual({ kind: "page", index: Number(key) - 1 });
@@ -48,7 +52,7 @@ describe("UI component interaction invariants", () => {
           }
         },
       ),
-      { numRuns: 200 },
+      { numRuns: 250 },
     );
   });
 

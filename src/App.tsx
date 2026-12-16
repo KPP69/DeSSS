@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import AppShell from "./components/AppShell";
 import ErrorBoundary from "./components/ErrorBoundary";
+import { hasOpenModal } from "./components/ui/Modal";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
 import { useAppStore, type PageKey } from "./store/useAppStore";
@@ -28,7 +29,9 @@ export type GlobalShortcutMatch =
 
 export function matchGlobalShortcut(
   e: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">,
+  modalOpen = false,
 ): GlobalShortcutMatch {
+  if (modalOpen) return null;
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return null;
   if (e.key >= "1" && e.key <= "5") {
     return { kind: "page", index: Number(e.key) - 1 };
@@ -62,7 +65,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const m = matchGlobalShortcut(e);
+      const m = matchGlobalShortcut(e, hasOpenModal());
       if (!m) return;
       if (m.kind === "page" && PAGE_KEYS[m.index]) {
         e.preventDefault();

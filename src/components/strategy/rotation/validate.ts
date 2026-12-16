@@ -64,14 +64,17 @@ export function validateRotationForm(form: RotationFormValues): ValidationResult
   if (!errors.minFundingAprPct && parsed.minFundingAprPct > 5000) {
     errors.minFundingAprPct = "最低净年化费率不能超过 5000%。";
   }
-  if (!errors.maxRoundTripCostBps && parsed.maxRoundTripCostBps > 500) {
-    errors.maxRoundTripCostBps = "最大往返损耗不能超过 500 bps。";
+  if (
+    !errors.maxRoundTripCostBps &&
+    (parsed.maxRoundTripCostBps <= 0 || parsed.maxRoundTripCostBps > 500)
+  ) {
+    errors.maxRoundTripCostBps = "最大往返损耗必须大于 0 且不超过 500 bps。";
   }
   if (
     !errors.minLiqDistancePct &&
-    (parsed.minLiqDistancePct < 1 || parsed.minLiqDistancePct > 95)
+    (parsed.minLiqDistancePct < 0.5 || parsed.minLiqDistancePct > 50)
   ) {
-    errors.minLiqDistancePct = "最小强平距离必须在 1% 到 95% 之间。";
+    errors.minLiqDistancePct = "最小强平距离必须在 0.5% 到 50% 之间。";
   }
   if (!errors.basisFavorBps && parsed.basisFavorBps > 500) {
     errors.basisFavorBps = "基差择时优势不能超过 500 bps。";
@@ -88,11 +91,17 @@ export function validateRotationForm(form: RotationFormValues): ValidationResult
   if (!errors.cooldownSec && parsed.cooldownSec > 86400) {
     errors.cooldownSec = "轮换冷却时间不能超过 86400 秒。";
   }
-  if (!errors.legSlippageBps && parsed.legSlippageBps > 500) {
-    errors.legSlippageBps = "平仓滑点保护不能超过 500 bps。";
+  if (
+    !errors.legSlippageBps &&
+    (parsed.legSlippageBps <= 0 || parsed.legSlippageBps > 500)
+  ) {
+    errors.legSlippageBps = "平仓滑点保护必须大于 0 且不超过 500 bps。";
   }
-  if (!errors.hedgeSlippageBps && parsed.hedgeSlippageBps > 500) {
-    errors.hedgeSlippageBps = "补平滑点不能超过 500 bps。";
+  if (
+    !errors.hedgeSlippageBps &&
+    (parsed.hedgeSlippageBps <= 0 || parsed.hedgeSlippageBps > 500)
+  ) {
+    errors.hedgeSlippageBps = "补平滑点必须大于 0 且不超过 500 bps。";
   }
   if (
     !errors.maxConsecutiveFailures &&

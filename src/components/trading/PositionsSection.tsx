@@ -14,6 +14,7 @@ import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import type { OrderInfo, StrategyView } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
+import { KIND_LABEL } from "./StrategyRecordsSection";
 import {
   bookFresh,
   protectionFor,
@@ -26,9 +27,6 @@ import {
 const HEADERS = ["策略 / 交易所", "标的", "状态 / 方向", "数量", "价差 / 价格", "盈亏", "操作"];
 const COL_WIDTHS = ["15%", "13%", "14%", "13%", "20%", "12%", "13%"];
 
-const KIND_LABEL: Record<string, string> = {
-  spread: "均值回归",
-};
 
 type Group = {
   key: string;
