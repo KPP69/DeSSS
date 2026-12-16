@@ -23,41 +23,57 @@ function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues
 }
 
 describe("Strategy form real validation property tests", () => {
-  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in BOTH auto and manual modes", () => {
+  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in auto mode", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: -50, max: 350 }), (poolSize) => {
+        const base = mkForm({ mode: "auto" });
+        base.params.autoPoolSize = String(poolSize);
+        const res = validateSpreadForm(base, null, null, null);
+        if (poolSize >= 0 && poolSize <= 200) {
+          expect(res.ok).toBe(true);
+        } else {
+          expect(res.ok).toBe(false);
+          if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+        }
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("validateSpreadForm ignores arbitrary invalid autoPoolSize strings in manual mode and falls back to default", () => {
+    const ranked = [
+      {
+        baseSymbol: "NVDA",
+        symbolA: "NVDA-USD",
+        symbolB: "NVDA-USD.P",
+        spreadBps: 1,
+        maxLeverageA: 10,
+        maxLeverageB: 10,
+        maxLeverage: 10,
+        priceA: 130,
+        priceB: 130,
+        volume24hUsd: 1_000_000,
+      },
+    ];
     fc.assert(
       fc.property(
-        fc.constantFrom<"auto" | "manual">("auto", "manual"),
-        fc.integer({ min: -50, max: 350 }),
-        (mode, poolSize) => {
+        fc.oneof(
+          fc.string({ minLength: 1, maxLength: 16 }),
+          fc.integer({ min: -500, max: -1 }).map(String),
+          fc.integer({ min: 201, max: 9999 }).map(String),
+          fc.constantFrom("abc", "NaN", "Infinity", "12.5", "-0.1", "99999"),
+        ),
+        (badPoolSize) => {
           const base = mkForm({
-            mode,
-            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: mode === "manual" ? "NVDA" : "" },
-            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: mode === "manual" ? "NVDA" : "" },
+            mode: "manual",
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
           });
-          base.params.autoPoolSize = String(poolSize);
-          const ranked =
-            mode === "manual"
-              ? [
-                  {
-                    baseSymbol: "NVDA",
-                    symbolA: "NVDA-USD",
-                    symbolB: "NVDA-USD.P",
-                    spreadBps: 1,
-                    maxLeverageA: 10,
-                    maxLeverageB: 10,
-                    maxLeverage: 10,
-                    priceA: 130,
-                    priceB: 130,
-                    volume24hUsd: 1_000_000,
-                  },
-                ]
-              : null;
+          base.params.autoPoolSize = badPoolSize;
           const res = validateSpreadForm(base, ranked, null, null);
-          if (poolSize >= 0 && poolSize <= 200) {
-            expect(res.ok).toBe(true);
-          } else {
-            expect(res.ok).toBe(false);
-            if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+          expect(res.ok).toBe(true);
+          if (res.ok) {
+            expect(res.input.params.autoPoolSize).toBe(DEFAULT_PARAMS.autoPoolSize ?? 200);
           }
         },
       ),

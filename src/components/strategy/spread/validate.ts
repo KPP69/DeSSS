@@ -111,10 +111,14 @@ export function validateSpreadForm(
     autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 4,
   };
 
-  const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalDefaults) as Record<
+  const activeKeys = isAuto ? PARAM_KEYS : PARAM_KEYS.filter((k) => k !== "autoPoolSize");
+  const parsed = parseNumbers(form.params, activeKeys, errors, optionalDefaults) as Record<
     keyof SpreadParams,
     number
   >;
+  if (!isAuto) {
+    parsed.autoPoolSize = optionalDefaults.autoPoolSize;
+  }
   // Strategy 1 (both manual & auto) calibrates midline and upper/lower bands
   // automatically from 24h history gated by `autoMinUpperBps`/`autoMinLowerBps`.
   parsed.midlineBps = 0;
@@ -146,6 +150,7 @@ export function validateSpreadForm(
     errors.maxPriceDiffBps = "最大价差保护不能为负数。";
   }
   if (
+    isAuto &&
     parsed.autoPoolSize !== undefined &&
     (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
   ) {
