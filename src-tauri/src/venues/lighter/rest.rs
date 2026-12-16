@@ -283,11 +283,9 @@ impl LighterAdapter {
             Ok(mut snap) => {
                 // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
                 // cleared positions on intentional close), skip flash-0 stickiness.
-                let live_is_empty = self
-                    .live
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                let live_is_empty = crate::core::util::read_recover(&self.live)
+                    .get(&self.account_id)
+                    .map(|l| l.positions.is_empty())
                     .unwrap_or(false);
                 {
                     let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());

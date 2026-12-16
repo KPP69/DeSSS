@@ -375,22 +375,41 @@ fn build_position_tpsl_order_entry(
 }
 
 fn parse_batch_tpsl_first_response(v: &Value) -> VenueResult<&Value> {
-    let first = v
-        .get("responses")
-        .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
-        .or_else(|| v.get("orders").and_then(|o| o.as_array()).and_then(|a| a.first()))
-        .unwrap_or(v);
+    let first = if let Some(arr) = v.get("responses").and_then(|r| r.as_array()) {
+        arr.first()
+            .ok_or_else(|| map_order_error(reqwest::StatusCode::BAD_REQUEST, &v.to_string()))?
+    } else if let Some(arr) = v.get("orders").and_then(|o| o.as_array()) {
+        arr.first()
+            .ok_or_else(|| map_order_error(reqwest::StatusCode::BAD_REQUEST, &v.to_string()))?
+    } else {
+        v
+    };
     if first.get("success").and_then(|b| b.as_bool()) == Some(false) {
-        let msg = first
-            .get("error")
-            .or_else(|| first.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Arcus 保护单被拒");
-        return Err(map_order_error(reqwest::StatusCode::BAD_REQUEST, msg));
+        return Err(map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &first.to_string(),
+        ));
     }
-    if let Some(err) = first.get("error").and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
-        return Err(map_order_error(reqwest::StatusCode::BAD_REQUEST, err));
+    if first
+        .get("error")
+        .and_then(|e| e.as_str())
+        .is_some_and(|e| !e.is_empty())
+    {
+        return Err(map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &first.to_string(),
+        ));
+    }
+    if let Some(st) = first.get("status").and_then(|s| s.as_str()) {
+        if matches!(
+            st.to_ascii_uppercase().as_str(),
+            "REJECTED" | "ERROR" | "FAILED" | "MARGIN_CANCELED"
+        ) {
+            return Err(map_order_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                &first.to_string(),
+            ));
+        }
     }
     Ok(first)
 }
@@ -1009,26 +1028,33 @@ impl ArcusAdapter {
         }
     }
 
-    /// GET /v1/openOrders (address only): merges active open orders with
-    /// `status=UNTRIGGERED` position TPSL protection orders, deduplicated by `orderId`.
-    pub(crate) async fn open_orders_arcus(&self) -> VenueResult<Vec<Order>> {
-        self.check_cool()?;
+    async fn fetch_open_order_values(&self) -> VenueResult<Vec<Value>> {
         let active_path = format!("/v1/openOrders?address={}&accountIndex=0", self.address);
         let untriggered_path = format!(
             "/v1/openOrders?address={}&accountIndex=0&status=UNTRIGGERED",
             self.address
         );
-        let (active_res, untriggered_res) =
-            tokio::join!(self.unsigned_get(&active_path), self.unsigned_get(&untriggered_path));
+        let (active_res, untriggered_res) = tokio::join!(
+            self.unsigned_get(&active_path),
+            self.unsigned_get(&untriggered_path)
+        );
         let active_arr = active_res?["orders"].as_array().cloned().unwrap_or_default();
         let untriggered_arr = match untriggered_res {
             Ok(v) => v["orders"].as_array().cloned().unwrap_or_default(),
-            Err(e) => {
-                tracing::debug!("[arcus] untriggered openOrders query skipped: {e}");
+            Err(VenueError::Rejected { msg, .. }) => {
+                tracing::debug!("[arcus] untriggered openOrders rejected; treating as empty: {msg}");
                 Vec::new()
             }
+            Err(e) => return Err(e),
         };
-        let merged = merge_arcus_open_order_values(active_arr, untriggered_arr);
+        Ok(merge_arcus_open_order_values(active_arr, untriggered_arr))
+    }
+
+    /// GET /v1/openOrders (address only): merges active open orders with
+    /// `status=UNTRIGGERED` position TPSL protection orders, deduplicated by `orderId`.
+    pub(crate) async fn open_orders_arcus(&self) -> VenueResult<Vec<Order>> {
+        self.check_cool()?;
+        let merged = self.fetch_open_order_values().await?;
         Ok(merged
             .iter()
             .map(|o| Order::from(&self.parse_order_object(o)))
@@ -1129,26 +1155,20 @@ impl ArcusAdapter {
         }
 
         // UnknownOutcome recovery: order_id is not yet cached locally, so probe
-        // Arcus over the network before ever reporting UNKNOWN_OID.
+        // Arcus active + UNTRIGGERED openOrders before ever reporting UNKNOWN_OID.
         self.check_cool()?;
-        let open_v = self
-            .unsigned_get(&format!(
-                "/v1/openOrders?address={}&accountIndex=0",
-                self.address
-            ))
-            .await?;
-        if let Some(arr) = open_v["orders"].as_array() {
-            if let Some(row) = arr.iter().find(|o| {
-                o["clientId"]
-                    .as_str()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
-            }) {
-                let mut parsed = self.parse_order_object(row);
-                if parsed.client_order_id.is_empty() {
-                    parsed.client_order_id = cloid.to_string();
-                }
-                return Ok(parsed);
+        let open_rows = self.fetch_open_order_values().await?;
+        if let Some(row) = open_rows.iter().find(|o| {
+            let inner = o.get("order").unwrap_or(o);
+            inner["clientId"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+        }) {
+            let mut parsed = self.parse_order_object(row);
+            if parsed.client_order_id.is_empty() {
+                parsed.client_order_id = cloid.to_string();
             }
+            return Ok(parsed);
         }
 
         let mut fills_url = format!(
@@ -1877,6 +1897,29 @@ mod tests {
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
+
+        #[test]
+        fn batch_tpsl_first_response_rejects_empty_and_child_error_statuses() {
+            let empty = json!({"responses": []});
+            assert!(parse_batch_tpsl_first_response(&empty).is_err());
+
+            let rejected = json!({
+                "responses": [{
+                    "status": "REJECTED",
+                    "message": "FILL_WILL_EXCEED_TRADING_BOUND"
+                }]
+            });
+            let err = parse_batch_tpsl_first_response(&rejected).unwrap_err();
+            assert!(matches!(err, VenueError::Rejected { .. }), "got {err:?}");
+
+            let margin_canceled = json!({
+                "responses": [{
+                    "status": "MARGIN_CANCELED",
+                    "orderId": "abc"
+                }]
+            });
+            assert!(parse_batch_tpsl_first_response(&margin_canceled).is_err());
+        }
 
         proptest! {
             #[test]

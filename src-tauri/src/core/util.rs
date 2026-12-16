@@ -17,6 +17,30 @@ pub fn live_status(rest_ok: bool, has_error: bool) -> &'static str {
     }
 }
 
+/// Acquire a `std::sync::Mutex`, recovering inner data if a prior holder panicked.
+pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| {
+        tracing::warn!("mutex poisoned; recovering");
+        e.into_inner()
+    })
+}
+
+/// Acquire a `std::sync::RwLock` read guard, recovering inner data if poisoned.
+pub(crate) fn read_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| {
+        tracing::warn!("rwlock read poisoned; recovering");
+        e.into_inner()
+    })
+}
+
+/// Acquire a `std::sync::RwLock` write guard, recovering inner data if poisoned.
+pub(crate) fn write_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| {
+        tracing::warn!("rwlock write poisoned; recovering");
+        e.into_inner()
+    })
+}
+
 /// Current time in milliseconds since the Unix epoch.
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

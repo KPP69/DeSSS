@@ -139,17 +139,13 @@ impl OrderStore {
                 .clone()
         };
         // Drop `order_notifiers` before reading `self.orders` (never nest locks).
-        let already_terminal = self
-            .orders
-            .read()
-            .ok()
-            .and_then(|m| m.get(cloid).map(|o| o.status.is_terminal()))
+        let already_terminal = crate::core::util::read_recover(&self.orders)
+            .get(cloid)
+            .map(|o| o.status.is_terminal())
             .unwrap_or(false);
         if already_terminal {
-            if let Ok(mut m) = self.order_notifiers.lock() {
-                if let Some(n) = m.remove(cloid) {
-                    n.notify_waiters();
-                }
+            if let Some(n) = crate::core::util::lock_recover(&self.order_notifiers).remove(cloid) {
+                n.notify_waiters();
             }
             notify.notify_waiters();
         }
@@ -337,8 +333,8 @@ impl OrderStore {
     }
 
     pub fn insert(&self, info: OrderInfo) {
-        let mut updated = false;
-        if let Ok(mut m) = self.orders.write() {
+        let updated = {
+            let mut m = crate::core::util::write_recover(&self.orders);
             let was_terminal = m
                 .get(&info.client_order_id)
                 .map(|existing| existing.status.is_terminal())
@@ -349,9 +345,11 @@ impl OrderStore {
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
                 m.insert(info.client_order_id.clone(), info.clone());
-                updated = true;
+                true
+            } else {
+                false
             }
-        }
+        };
         if updated {
             self.after_order_change(&info);
         }
@@ -371,11 +369,9 @@ impl OrderStore {
         if oid.is_empty() {
             return None;
         }
-        if let Some(cloid) = self
-            .oid_to_cloid
-            .read()
-            .ok()
-            .and_then(|idx| idx.get(&(account_id.to_string(), oid.to_string())).cloned())
+        if let Some(cloid) = crate::core::util::read_recover(&self.oid_to_cloid)
+            .get(&(account_id.to_string(), oid.to_string()))
+            .cloned()
         {
             if let Some(order) = self.get(&cloid) {
                 if order.account_id == account_id {
@@ -383,9 +379,7 @@ impl OrderStore {
                 }
             }
         }
-        self.orders
-            .read()
-            .ok()?
+        crate::core::util::read_recover(&self.orders)
             .values()
             .find(|o| o.account_id == account_id && !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
@@ -396,22 +390,19 @@ impl OrderStore {
     /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection
     /// orders (`trigger_px.is_some()`) and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
-        self.orders
-            .read()
-            .map(|m| {
-                m.values().any(|o| {
-                    o.origin == origin
-                        && o.trigger_px.is_none()
-                        && matches!(
-                            o.status,
-                            OrderStatus::Pending
-                                | OrderStatus::Submitted
-                                | OrderStatus::Open
-                                | OrderStatus::PartiallyFilled
-                        )
-                })
+        crate::core::util::read_recover(&self.orders)
+            .values()
+            .any(|o| {
+                o.origin == origin
+                    && o.trigger_px.is_none()
+                    && matches!(
+                        o.status,
+                        OrderStatus::Pending
+                            | OrderStatus::Submitted
+                            | OrderStatus::Open
+                            | OrderStatus::PartiallyFilled
+                    )
             })
-            .unwrap_or(false)
     }
 
     /// Zero-clone hot-path check for the first fresh `Unresolved` order of
@@ -491,9 +482,7 @@ impl OrderStore {
         if let Some(db) = &self.db {
             db.save_trade_fills(cloid, replace_local, &fills);
         }
-        if let Ok(mut m) = self.fills.write() {
-            m.insert(cloid.to_string(), fills);
-        }
+        crate::core::util::write_recover(&self.fills).insert(cloid.to_string(), fills);
     }
 
     /// Record a synthetic fill from a synchronous `place_order` / `query_order`
@@ -504,16 +493,16 @@ impl OrderStore {
         if fill.quantity <= 0.0 {
             return;
         }
-        let mut stored = false;
-        if let Ok(mut m) = self.fills.write() {
+        let stored = {
+            let mut m = crate::core::util::write_recover(&self.fills);
             let entry = m.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
             }
             entry.clear();
             entry.push(fill.clone());
-            stored = true;
-        }
+            true
+        };
         if stored {
             if let Some(db) = &self.db {
                 db.save_trade_fills(cloid, true, &[fill]);
@@ -542,7 +531,8 @@ impl OrderStore {
         let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let mut added = Vec::new();
         let mut real_vwap: Option<f64> = None;
-        if let Ok(mut m) = self.fills.write() {
+        {
+            let mut m = crate::core::util::write_recover(&self.fills);
             let entry = m.entry(cloid.to_string()).or_default();
             if has_real {
                 entry.retain(|e| !e.trade_id.starts_with("local:"));
@@ -563,14 +553,12 @@ impl OrderStore {
             }
         }
         if let Some(vwap) = real_vwap {
-            let updated = if let Ok(mut orders) = self.orders.write() {
-                orders.get_mut(cloid).map(|o| {
+            let updated = crate::core::util::write_recover(&self.orders)
+                .get_mut(cloid)
+                .map(|o| {
                     o.average_fill_price = Some(vwap);
                     o.clone()
-                })
-            } else {
-                None
-            };
+                });
             if let Some(order) = updated {
                 if let Some(db) = &self.db {
                     db.save_order_history(&order);
@@ -700,9 +688,7 @@ impl OrderStore {
         qty: f64,
         price: f64,
     ) -> Option<String> {
-        self.orders
-            .read()
-            .ok()?
+        crate::core::util::read_recover(&self.orders)
             .values()
             .find(|o| {
                 o.status == OrderStatus::Unresolved
@@ -719,29 +705,23 @@ impl OrderStore {
     /// the running total. Only an explicit `unknownOid` reaches
     /// here — transport / HTTP / parse failures never call it.
     pub fn unknown_oid_strike(&self, cloid: &str, now_ms: i64) -> u32 {
-        if let Ok(mut m) = self.unresolved_attempts.lock() {
-            let e = m.entry(cloid.to_string()).or_insert((0, 0));
-            e.0 += 1;
-            e.1 = now_ms;
-            e.0
-        } else {
-            0
-        }
+        let mut m = crate::core::util::lock_recover(&self.unresolved_attempts);
+        let e = m.entry(cloid.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = now_ms;
+        e.0
     }
 
     /// Forget the strike entry when an order leaves Unresolved (F4).
     pub fn clear_unknown_oid(&self, cloid: &str) {
-        if let Ok(mut m) = self.unresolved_attempts.lock() {
-            m.remove(cloid);
-        }
+        crate::core::util::lock_recover(&self.unresolved_attempts).remove(cloid);
     }
 
     /// Drop strike entries not updated for over 10 minutes (F4):
     /// the table must not grow with runtime.
     pub fn prune_unknown_oid_strikes(&self, now_ms: i64) {
-        if let Ok(mut m) = self.unresolved_attempts.lock() {
-            m.retain(|_, (_, ts)| now_ms - *ts <= 600_000);
-        }
+        crate::core::util::lock_recover(&self.unresolved_attempts)
+            .retain(|_, (_, ts)| now_ms - *ts <= 600_000);
     }
 
     /// Apply an authoritative query result to the stored record
@@ -749,7 +729,8 @@ impl OrderStore {
     /// the store has no such order (placed outside this app) it is
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
-        let (result, changed) = if let Ok(mut m) = self.orders.write() {
+        let (result, changed) = {
+            let mut m = crate::core::util::write_recover(&self.orders);
             if let Some(stored) = m.get_mut(&queried.client_order_id) {
                 // C5: terminal state is immutable — never overwrite a terminal record.
                 if stored.status.is_terminal() {
@@ -809,8 +790,6 @@ impl OrderStore {
                 m.insert(queried.client_order_id.clone(), queried.clone());
                 (queried.clone(), true)
             }
-        } else {
-            (queried.clone(), false)
         };
         if changed {
             self.after_order_change(&result);

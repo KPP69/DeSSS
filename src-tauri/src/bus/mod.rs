@@ -68,7 +68,8 @@ impl EventBus {
         if let AppEvent::Book(b) = e {
             // P8: wrap once in Arc and avoid String allocations on cache hits.
             let arc_book = Arc::new(b);
-            if let Ok(mut m) = self.latest_books.write() {
+            {
+                let mut m = crate::core::util::write_recover(&self.latest_books);
                 if let Some(by_sym) = m.get_mut(&arc_book.adapter_id) {
                     if let Some(slot) = by_sym.get_mut(&arc_book.symbol) {
                         *slot = Arc::clone(&arc_book);
@@ -81,7 +82,8 @@ impl EventBus {
                     m.insert(arc_book.adapter_id.clone(), by_sym);
                 }
             }
-            if let Ok(n) = self.book_notifiers.read() {
+            {
+                let n = crate::core::util::read_recover(&self.book_notifiers);
                 if let Some(notify) = n
                     .get(&arc_book.adapter_id)
                     .and_then(|s| s.get(&arc_book.symbol))
@@ -89,7 +91,8 @@ impl EventBus {
                     notify.notify_waiters();
                 }
             }
-            if let Ok(en) = self.exchange_notifiers.read() {
+            {
+                let en = crate::core::util::read_recover(&self.exchange_notifiers);
                 if let Some(notify) = en.get(&arc_book.adapter_id) {
                     notify.notify_waiters();
                 }
@@ -158,12 +161,14 @@ impl EventBus {
     /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
     /// resubscribe so stale/corrupted books are never served to execution).
     pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
-        if let Ok(mut m) = self.latest_books.write() {
+        {
+            let mut m = crate::core::util::write_recover(&self.latest_books);
             if let Some(by_sym) = m.get_mut(adapter_id) {
                 by_sym.remove(symbol);
             }
         }
-        if let Ok(mut n_map) = self.book_notifiers.write() {
+        {
+            let mut n_map = crate::core::util::write_recover(&self.book_notifiers);
             if let Some(by_sym) = n_map.get_mut(adapter_id) {
                 if by_sym
                     .get(symbol)
@@ -181,10 +186,12 @@ impl EventBus {
     /// C9: Clear every cached orderbook for an exchange (used on public WS
     /// disconnect so strategies and `place_order` cannot trade on a dead book).
     pub fn clear_exchange_books(&self, adapter_id: &str) {
-        if let Ok(mut m) = self.latest_books.write() {
+        {
+            let mut m = crate::core::util::write_recover(&self.latest_books);
             m.remove(adapter_id);
         }
-        if let Ok(mut n_map) = self.book_notifiers.write() {
+        {
+            let mut n_map = crate::core::util::write_recover(&self.book_notifiers);
             if let Some(by_sym) = n_map.get_mut(adapter_id) {
                 by_sym.retain(|_, n| Arc::strong_count(n) > 1);
                 if by_sym.is_empty() {

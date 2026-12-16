@@ -331,9 +331,8 @@ impl DataEngine {
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking background writer thread (never stalls order hot paths).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
-        if let Ok(tx) = self.order_writer.lock() {
-            let _ = tx.send(OrderWriteCmd::Save(Box::new(o.clone())));
-        }
+        let tx = crate::core::util::lock_recover(&self.order_writer);
+        let _ = tx.send(OrderWriteCmd::Save(Box::new(o.clone())));
     }
 
     /// Persist trade fills asynchronously via the shared background writer.
@@ -346,13 +345,12 @@ impl DataEngine {
         if fills.is_empty() {
             return;
         }
-        if let Ok(tx) = self.order_writer.lock() {
-            let _ = tx.send(OrderWriteCmd::SaveFills {
-                cloid: cloid.to_string(),
-                replace_local,
-                fills: fills.to_vec(),
-            });
-        }
+        let tx = crate::core::util::lock_recover(&self.order_writer);
+        let _ = tx.send(OrderWriteCmd::SaveFills {
+            cloid: cloid.to_string(),
+            replace_local,
+            fills: fills.to_vec(),
+        });
     }
 
     /// Hydrate recent trade fills from SQLite (newest first).

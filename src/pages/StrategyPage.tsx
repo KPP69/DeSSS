@@ -65,6 +65,9 @@ export default function StrategyPage() {
     }
   };
 
+  const handleAnalyzeRef = useRef(handleAnalyze);
+  handleAnalyzeRef.current = handleAnalyze;
+
   const register = useShellActions((x) => x.register);
   const unregister = useShellActions((x) => x.unregister);
   const hasEnabled = s.instances.some((i) => i.enabled);
@@ -128,7 +131,7 @@ export default function StrategyPage() {
               <Button
                 variant="secondary"
                 size="md"
-                onClick={() => void handleAnalyze(analyzeInstance)}
+                onClick={() => void handleAnalyzeRef.current(analyzeInstance)}
                 loading={s.analyzingId === analyzeInstance.id}
               >
                 刷新分析

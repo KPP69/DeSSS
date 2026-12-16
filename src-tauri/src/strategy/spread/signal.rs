@@ -243,10 +243,12 @@ fn min_rem_qty_decimal(min: Decimal, px: Decimal, lcm: Decimal) -> Decimal {
     if min <= Decimal::ZERO || px <= Decimal::ZERO || lcm <= Decimal::ZERO {
         return Decimal::ZERO;
     }
-    let need = min.checked_div(px).unwrap_or(Decimal::ZERO);
+    let Some(need) = min.checked_div(px) else {
+        return Decimal::MAX;
+    };
     let mut aligned = align_up(need, lcm);
-    if aligned * px < min {
-        aligned += lcm;
+    if aligned.checked_mul(px).is_some_and(|n| n < min) {
+        aligned = aligned.checked_add(lcm).unwrap_or(Decimal::MAX);
     }
     aligned
 }
@@ -1299,6 +1301,15 @@ mod tests {
             "leg B limit must use L1 marginal price 90000, got {}",
             intents[1].price
         );
+    }
+
+    #[test]
+    fn min_rem_qty_decimal_never_panics_on_extreme_overflow() {
+        let huge = Decimal::MAX;
+        let tiny_px = Decimal::new(1, 28);
+        let lcm = Decimal::new(1, 0);
+        assert_eq!(min_rem_qty_decimal(huge, tiny_px, lcm), Decimal::MAX);
+        assert_eq!(min_rem_qty_decimal(Decimal::ZERO, tiny_px, lcm), Decimal::ZERO);
     }
 
     proptest::proptest! {

@@ -518,11 +518,9 @@ impl HyperliquidAdapter {
         let started = Instant::now();
         match self.fetch_account_state_with_force(force).await {
             Ok(mut snap) => {
-                let live_is_empty = self
-                    .live
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
+                let live_is_empty = crate::core::util::read_recover(&self.live)
+                    .get(&self.account_id)
+                    .map(|l| l.positions.is_empty())
                     .unwrap_or(false);
                 let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut streak = self

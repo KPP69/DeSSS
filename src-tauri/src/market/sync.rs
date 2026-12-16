@@ -51,29 +51,24 @@ impl SyncManager {
     }
 
     pub fn cached_leverage(&self, account_id: &str, symbol: &str) -> Option<u32> {
-        self.leverage_cache
-            .read()
-            .ok()?
+        crate::core::util::read_recover(&self.leverage_cache)
             .get(&(account_id.to_string(), symbol.to_string()))
             .copied()
     }
 
     pub fn set_cached_leverage(&self, account_id: &str, symbol: &str, leverage: u32) {
-        if let Ok(mut m) = self.leverage_cache.write() {
-            m.insert((account_id.to_string(), symbol.to_string()), leverage);
-        }
+        crate::core::util::write_recover(&self.leverage_cache)
+            .insert((account_id.to_string(), symbol.to_string()), leverage);
     }
 
     pub fn invalidate_leverage_symbol(&self, account_id: &str, symbol: &str) {
-        if let Ok(mut m) = self.leverage_cache.write() {
-            m.remove(&(account_id.to_string(), symbol.to_string()));
-        }
+        crate::core::util::write_recover(&self.leverage_cache)
+            .remove(&(account_id.to_string(), symbol.to_string()));
     }
 
     pub fn invalidate_leverage_account(&self, account_id: &str) {
-        if let Ok(mut m) = self.leverage_cache.write() {
-            m.retain(|(acc, _), _| acc != account_id);
-        }
+        crate::core::util::write_recover(&self.leverage_cache)
+            .retain(|(acc, _), _| acc != account_id);
     }
 
     pub fn reconcile_state(&self) -> Arc<ReconcileState> {
@@ -81,10 +76,9 @@ impl SyncManager {
     }
 
     pub fn adapter(&self, account_id: &str) -> Option<Arc<dyn ExchangeAdapter>> {
-        self.running
-            .lock()
-            .ok()
-            .and_then(|m| m.get(account_id).cloned())
+        crate::core::util::lock_recover(&self.running)
+            .get(account_id)
+            .cloned()
     }
 
     /// Record a fill for an account: starts its 5s reconciliation
@@ -224,73 +218,52 @@ impl SyncManager {
 
     /// B6: O(1) lookup of one account's live snapshot without cloning all accounts.
     pub fn get_live(&self, account_id: &str) -> Option<AccountLive> {
-        self.live
-            .read()
-            .ok()
-            .and_then(|m| m.get(account_id).cloned())
+        crate::core::util::read_recover(&self.live)
+            .get(account_id)
+            .cloned()
     }
 
     pub fn is_running(&self, account_id: &str) -> bool {
-        self.running
-            .lock()
-            .map(|m| m.contains_key(account_id))
-            .unwrap_or(false)
+        crate::core::util::lock_recover(&self.running).contains_key(account_id)
     }
 
     /// (account_id, exchange_id) of every connected account, for the
     /// periodic open-orders sync (the background task in `lib.rs`
     /// filters it to the order-capable exchanges).
     pub fn connected_accounts(&self) -> Vec<(String, String)> {
-        self.running
-            .lock()
-            .map(|m| {
-                m.iter()
-                    .map(|(id, a)| (id.clone(), a.id().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        crate::core::util::lock_recover(&self.running)
+            .iter()
+            .map(|(id, a)| (id.clone(), a.id().to_string()))
+            .collect()
     }
 
     pub fn insert(&self, account_id: String, adapter: Arc<dyn ExchangeAdapter>) {
         self.invalidate_leverage_account(&account_id);
-        if let Ok(mut m) = self.running.lock() {
-            m.insert(account_id, adapter);
-        }
+        crate::core::util::lock_recover(&self.running).insert(account_id, adapter);
     }
 
     pub fn remove(&self, account_id: &str) -> Option<Arc<dyn ExchangeAdapter>> {
         self.invalidate_leverage_account(account_id);
-        self.running
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(account_id))
+        crate::core::util::lock_recover(&self.running).remove(account_id)
     }
 
     /// Register the spawned run loop for an account (called right after
     /// the spawn, so a delete landing at any later point can abort it).
     pub fn register_task(&self, account_id: String, handle: tauri::async_runtime::JoinHandle<()>) {
-        if let Ok(mut m) = self.tasks.lock() {
-            m.insert(account_id, handle);
-        }
+        crate::core::util::lock_recover(&self.tasks).insert(account_id, handle);
     }
 
     /// Abort the run loop for an account, if one is registered, and drop
     /// its handle: after this returns no task holds the adapter anymore.
     pub fn abort_task(&self, account_id: &str) {
-        let handle = self
-            .tasks
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(account_id));
+        let handle = crate::core::util::lock_recover(&self.tasks).remove(account_id);
         if let Some(h) = handle {
             h.abort();
         }
     }
 
     pub fn remove_live(&self, account_id: &str) {
-        if let Ok(mut m) = self.live.write() {
-            m.remove(account_id);
-        }
+        crate::core::util::write_recover(&self.live).remove(account_id);
     }
 }
 

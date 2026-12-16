@@ -275,12 +275,11 @@ pub async fn analyze_auto_pool(
         let cap = inst.params.effective_auto_pool_size();
         // Prefer the strategy's live runtime recording pool when active so
         // the analysis table matches the exact symbols being recorded/evaluated.
-        let runtime_bases: Option<Vec<String>> = state
-            .auto_pools
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&inst.id).cloned())
-            .filter(|v| !v.is_empty());
+        let runtime_bases: Option<Vec<String>> =
+            crate::core::util::lock_recover(&state.auto_pools)
+                .get(&inst.id)
+                .cloned()
+                .filter(|v| !v.is_empty());
         let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
             let by_base: std::collections::HashMap<&str, &crate::market::catalog::CommonSymbolRank> =
                 ranked.iter().map(|c| (c.base_symbol.as_str(), c)).collect();

@@ -53,32 +53,27 @@ fn is_dust_exempt(
     excess: f64,
     heavy_step: f64,
 ) -> bool {
-    deps.dust_exempt
-        .lock()
-        .ok()
-        .and_then(|m| m.get(inst_id).cloned())
+    crate::core::util::lock_recover(&deps.dust_exempt)
+        .get(inst_id)
+        .cloned()
         .is_some_and(|(ex_sym, ex_amt)| {
             ex_sym == symbol && excess <= ex_amt + 0.5 * heavy_step.max(1e-9)
         })
 }
 
 fn clear_dust_exempt(deps: &RunnerDeps, inst_id: &str) {
-    if let Ok(mut m) = deps.dust_exempt.lock() {
-        m.remove(inst_id);
-    }
+    crate::core::util::lock_recover(&deps.dust_exempt).remove(inst_id);
 }
 
 fn record_dust_exempt(deps: &RunnerDeps, inst_id: &str, symbol: &str, excess: f64) {
-    if let Ok(mut m) = deps.dust_exempt.lock() {
-        m.insert(inst_id.to_string(), (symbol.to_string(), excess));
-    }
+    crate::core::util::lock_recover(&deps.dust_exempt)
+        .insert(inst_id.to_string(), (symbol.to_string(), excess));
 }
 
 fn is_bump_tried(deps: &RunnerDeps, inst_id: &str, symbol: &str) -> bool {
-    deps.dust_bump_tried
-        .lock()
-        .ok()
-        .and_then(|m| m.get(inst_id).cloned())
+    crate::core::util::lock_recover(&deps.dust_bump_tried)
+        .get(inst_id)
+        .cloned()
         .is_some_and(|s| s == symbol)
 }
 
@@ -415,7 +410,7 @@ pub async fn reconcile_pair_immediately(
         return;
     };
 
-    let recovered = execute_anomaly_rescue(
+    let outcome = execute_anomaly_rescue(
         deps,
         inst,
         leg_a,
@@ -434,7 +429,7 @@ pub async fn reconcile_pair_immediately(
         "立即对账发现",
     )
     .await;
-    if !recovered {
+    if !outcome.recovered {
         tracing::warn!(
             strategy = %inst.display_tag(),
             net_a,
@@ -561,6 +556,13 @@ pub(crate) async fn settle_terminal_imbalance(
     out
 }
 
+struct AnomalyRescueOutcome {
+    /// Whether the caller's strategy tick should pause/skip normal trading this round.
+    block_tick: bool,
+    /// Whether the anomaly was fully recovered (or safely exempted as holding-period dust).
+    recovered: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_anomaly_rescue(
     deps: &RunnerDeps,
@@ -579,7 +581,7 @@ async fn execute_anomaly_rescue(
     policy: RescuePolicy,
     record_close_now: Option<i64>,
     context_tag: &str,
-) -> bool {
+) -> AnomalyRescueOutcome {
     let origin = format!("strategy:{}", inst.id);
     let wake_both = || {
         adapter_a.wake_sync();
@@ -626,6 +628,7 @@ async fn execute_anomaly_rescue(
                     record_naked(&info);
                     wake_both();
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(naked_qty.abs())));
+                    AnomalyRescueOutcome { block_tick: true, recovered: true }
                 }
                 Err(e) if execution::is_min_notional_rejection(&e) => {
                     if mark_bump_tried(deps, &inst.id, &naked_leg.symbol) {
@@ -648,6 +651,7 @@ async fn execute_anomaly_rescue(
                                 record_naked(&info);
                                 wake_both();
                                 rlog("warn", format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
+                                return AnomalyRescueOutcome { block_tick: true, recovered: true };
                             }
                             Err(e2) => {
                                 adapter_a.wake_sync();
@@ -656,10 +660,12 @@ async fn execute_anomaly_rescue(
                             }
                         }
                     }
+                    AnomalyRescueOutcome { block_tick: true, recovered: false }
                 }
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}）本次平仓失败：{e}，下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
+                    AnomalyRescueOutcome { block_tick: true, recovered: false }
                 }
             }
         }
@@ -677,7 +683,7 @@ async fn execute_anomaly_rescue(
                 heavy_step
             };
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, exempt_step) {
-                return false;
+                return AnomalyRescueOutcome { block_tick: false, recovered: true };
             }
             let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             let step1_res = if heavy_step > 0.0 && excess < heavy_step {
@@ -699,6 +705,7 @@ async fn execute_anomaly_rescue(
                     clear_dust_exempt(deps, &inst.id);
                     wake_both();
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), heavy_leg.symbol, crate::core::util::fmt_num(excess)));
+                    AnomalyRescueOutcome { block_tick: true, recovered: true }
                 }
                 Err(e) if e == "sub_step_imbalance" || execution::is_min_notional_rejection(&e) => {
                     let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
@@ -710,11 +717,15 @@ async fn execute_anomaly_rescue(
                         adapter_a.wake_sync();
                         adapter_b.wake_sync();
                     }
-                    return retry_next;
+                    AnomalyRescueOutcome {
+                        block_tick: retry_next,
+                        recovered: !retry_next,
+                    }
                 }
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(excess)));
+                    AnomalyRescueOutcome { block_tick: true, recovered: false }
                 }
             }
         }
@@ -735,16 +746,17 @@ async fn execute_anomaly_rescue(
                         record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
                     }
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
+                    AnomalyRescueOutcome { block_tick: true, recovered: true }
                 }
                 _ => {
                     let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
+                    AnomalyRescueOutcome { block_tick: true, recovered: false }
                 }
             }
         }
     }
-    true
 }
 
 /// Built-in holding-period 敞口补平: detects a naked single leg, imbalanced
@@ -976,6 +988,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
         "经交易所 REST 权威复核确认",
     )
     .await
+    .block_tick
 }
 
 

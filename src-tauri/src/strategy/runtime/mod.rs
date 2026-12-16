@@ -716,13 +716,9 @@ pub(crate) async fn top_up_isolated_legs_after_open(
         if !adapter.is_isolated_symbol(&leg.symbol).await {
             continue;
         }
-        let Some(avail_usd) = deps
-            .exec
-            .sync
-            .live_map()
-            .read()
-            .ok()
-            .and_then(|m| m.get(&leg.account_id).and_then(|s| s.available_usd))
+        let Some(avail_usd) = crate::core::util::read_recover(&deps.exec.sync.live_map())
+            .get(&leg.account_id)
+            .and_then(|s| s.available_usd)
         else {
             continue;
         };

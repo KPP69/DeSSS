@@ -617,11 +617,9 @@ impl RealtimeEngine {
             })
             .get(key)
             .copied()?;
-        let alive_ts = self
-            .exchange_alive
-            .read()
-            .ok()
-            .and_then(|m| m.get(&key.0).map(|a| a.load(Ordering::Relaxed)))
+        let alive_ts = crate::core::util::read_recover(&self.exchange_alive)
+            .get(&key.0)
+            .map(|a| a.load(Ordering::Relaxed))
             .unwrap_or(0);
         Some(book_ts.max(alive_ts))
     }

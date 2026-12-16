@@ -79,7 +79,7 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml \
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-推送非 `main` 分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
+推送任意分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建（同分支旧运行自动去重，`main` 分支不取消）。
 
 <br />
 

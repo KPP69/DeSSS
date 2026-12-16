@@ -344,78 +344,123 @@ fn static_architecture_gates_hold() {
                 }
             }
         }
-        // Gate A: forbid lock-poisoning `.lock().ok()` / `.read().ok()` / `.write().ok()` in production code.
-        for (idx, line) in prod.lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            assert!(
-                !t.contains(".lock().ok()")
-                    && !t.contains(".read().ok()")
-                    && !t.contains(".write().ok()"),
-                "lock-poisoning silent `.ok()` forbidden in production {rel}:{}: {t}",
-                idx + 1
-            );
-        }
-        // Gate B: forbid `let _ =` swallowing critical persistence calls.
-        for (idx, line) in prod.lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            if t.starts_with("let _ =")
-                && (t.contains("save_strategy_record")
-                    || t.contains("set_setting")
-                    || t.contains("execute_batch(\"BEGIN")
-                    || t.contains("execute_batch(\"COMMIT"))
-            {
-                panic!(
-                    "critical persistence error swallowed via `let _ =` in production {rel}:{}: {t}",
-                    idx + 1
-                );
-            }
-        }
-        // Gate C: forbid immediate guard drop `let _ = tokio::time::timeout(..., lock.lock())`.
-        for (idx, line) in prod.lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            assert!(
-                !(t.contains("let _ =") && t.contains("tokio::time::timeout") && t.contains(".lock()")),
-                "lock-and-drop race `let _ = tokio::time::timeout(..., lock.lock())` forbidden in {rel}:{}: {t}",
-                idx + 1
-            );
-        }
-        // Real repo-wide log-source closed-set check aligned with ConsoleDrawer SOURCE_OPTIONS
-        // (supports both single-line and multi-line `.log("level", "source", ...)` calls).
-        const ALLOWED_LOG_SOURCES: &[&str] = &["账户", "策略", "行情", "委托", "系统"];
+        // Strip `//` line comments outside string literals so multiline-normalized gates
+        // cannot be bypassed by rustfmt wrapping or trailing comments.
         let no_line_comments: String = prod
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|line| {
+                let mut in_str = false;
+                let mut escaped = false;
+                let bytes = line.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        return &line[..i];
+                    }
+                    i += 1;
+                }
+                line
+            })
             .collect::<Vec<_>>()
             .join("\n");
+        let compact_ws: String = no_line_comments
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        // Gate A: forbid lock-poisoning `.lock().ok()` / `.read().ok()` / `.write().ok()`
+        // across both single-line and rustfmt-wrapped multi-line chains.
+        for pat in [".lock().ok()", ".read().ok()", ".write().ok()"] {
+            assert!(
+                !compact_ws.contains(pat),
+                "lock-poisoning silent `{pat}` forbidden in production {rel}"
+            );
+        }
+
+        // Gate B & C: statement-level scan (multiline-proof) for `let _ = ...;`
+        let mut stmt_cursor = no_line_comments.as_str();
+        while let Some(pos) = stmt_cursor.find("let _ =") {
+            let rest = &stmt_cursor[pos..];
+            let stmt_end = rest.find(';').unwrap_or(rest.len());
+            let stmt = &rest[..stmt_end];
+            stmt_cursor = &rest[7..];
+            if stmt.contains("save_strategy_record")
+                || stmt.contains("set_setting")
+                || stmt.contains("execute_batch(\"BEGIN")
+                || stmt.contains("execute_batch(\"COMMIT")
+            {
+                panic!(
+                    "critical persistence error swallowed via `let _ =` in production {rel}: {}",
+                    stmt.trim()
+                );
+            }
+            assert!(
+                !(stmt.contains("tokio::time::timeout") && stmt.contains(".lock()")),
+                "lock-and-drop race `let _ = tokio::time::timeout(..., lock.lock())` forbidden in {rel}: {}",
+                stmt.trim()
+            );
+        }
+
+        // Real repo-wide log-source closed-set check aligned with ConsoleDrawer SOURCE_OPTIONS
+        // (supports both single-line/multi-line calls and literal or variable `level` args).
+        const ALLOWED_LOG_SOURCES: &[&str] = &["账户", "策略", "行情", "委托", "系统"];
         let mut cursor = no_line_comments.as_str();
         while let Some(pos) = cursor.find(".log(") {
             let after_open = &cursor[pos + 5..];
             cursor = after_open;
-            let rest = after_open.trim_start();
-            if let Some(after_q1) = rest.strip_prefix('"') {
-                if let Some(end_q1) = after_q1.find('"') {
-                    let after_lvl = after_q1[end_q1 + 1..].trim_start();
-                    if let Some(after_comma) = after_lvl.strip_prefix(',') {
-                        let after_comma = after_comma.trim_start();
-                        if let Some(after_q2) = after_comma.strip_prefix('"') {
-                            if let Some(end_q2) = after_q2.find('"') {
-                                let src_lit = &after_q2[..end_q2];
-                                checked_log_calls += 1;
-                                assert!(
-                                    ALLOWED_LOG_SOURCES.contains(&src_lit),
-                                    "log source `{src_lit}` outside closed set {ALLOWED_LOG_SOURCES:?} in {rel}"
-                                );
-                            }
+            // Find the first top-level comma separating arg1 (level) and arg2 (source).
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut comma_idx = None;
+            for (i, ch) in after_open.char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        if depth == 0 {
+                            break;
                         }
+                        depth -= 1;
+                    }
+                    ',' if depth == 0 => {
+                        comma_idx = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ci) = comma_idx {
+                let after_comma = after_open[ci + 1..].trim_start();
+                if let Some(after_q2) = after_comma.strip_prefix('"') {
+                    if let Some(end_q2) = after_q2.find('"') {
+                        let src_lit = &after_q2[..end_q2];
+                        checked_log_calls += 1;
+                        assert!(
+                            ALLOWED_LOG_SOURCES.contains(&src_lit),
+                            "log source `{src_lit}` outside closed set {ALLOWED_LOG_SOURCES:?} in {rel}"
+                        );
                     }
                 }
             }

@@ -194,45 +194,78 @@ describe("Frontend repo-wide static & design gates", () => {
     }
   });
 
-  it("static_datatable_left_aligned_gate: DataTable, pages/, and SpreadStrategyEditor never use text-right or justify-end", () => {
+  it("static_datatable_left_aligned_gate: DataTable, all <DataTable> consumers, pages/, and SpreadStrategyEditor never use text-right or justify-end", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
-    const pagesDir: string = join(srcRoot, "pages");
-    const targets = [
-      join(srcRoot, "components/ui/DataTable.tsx"),
-      join(srcRoot, "components/strategy/spread/SpreadStrategyEditor.tsx"),
-      ...readdirSync(pagesDir, { withFileTypes: true })
-        .filter((e: { isFile: () => boolean; name: string }) => e.isFile() && e.name.endsWith(".tsx"))
-        .map((e: { name: string }) => join(pagesDir, e.name)),
-    ];
-    for (const file of targets) {
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    let checked = 0;
+    for (const file of walk(srcRoot)) {
       const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/")) continue;
       const text: string = readFileSync(file, "utf8");
+      const isTarget =
+        rel === "components/ui/DataTable.tsx" ||
+        rel === "components/strategy/spread/SpreadStrategyEditor.tsx" ||
+        rel.startsWith("pages/") ||
+        text.includes("<DataTable");
+      if (!isTarget) continue;
+      checked += 1;
       expect(text, `text-right forbidden in ${rel}`).not.toMatch(/\btext-right\b/);
       expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
     }
+    expect(checked).toBeGreaterThanOrEqual(8);
   });
 
-  it("static_topbar_button_size_gate: AppShell topbar and page-registered topbar Buttons never use size=\"sm\"", () => {
+  it("static_topbar_button_size_gate: AppShell topbar and page-registered topbar Buttons/RefreshButtons never use size=\"sm\"", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const appShell: string = readFileSync(join(srcRoot, "components/AppShell.tsx"), "utf8");
-    for (const m of appShell.matchAll(/<Button\b(?:=>|[^>])*>/g)) {
-      expect(m[0], `AppShell topbar <Button> must not use size="sm": ${m[0]}`).not.toMatch(
+    for (const m of appShell.matchAll(/<(?:Button|RefreshButton)\b(?:=>|[^>])*>/g)) {
+      expect(m[0], `AppShell topbar button must not use size="sm": ${m[0]}`).not.toMatch(
         /\bsize="sm"/,
       );
     }
+    const extractRegisterBlocks = (src: string): string[] => {
+      const blocks: string[] = [];
+      const startRe = /register\(\s*"[^"]+"\s*,\s*\{/g;
+      for (const m of src.matchAll(startRe)) {
+        let i = (m.index ?? 0) + m[0].indexOf("(");
+        let depth = 0;
+        for (; i < src.length; i++) {
+          const ch = src[i];
+          if (ch === "(") depth += 1;
+          else if (ch === ")") {
+            depth -= 1;
+            if (depth === 0) {
+              blocks.push(src.slice(m.index ?? 0, i + 1));
+              break;
+            }
+          }
+        }
+      }
+      return blocks;
+    };
     const pagesDir: string = join(srcRoot, "pages");
+    let checkedBlocks = 0;
     for (const entry of readdirSync(pagesDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".tsx")) continue;
       const text: string = readFileSync(join(pagesDir, entry.name), "utf8");
-      for (const reg of text.matchAll(/register\(\s*"[^"]+"\s*,\s*\{[\s\S]*?\}\s*\);/g)) {
-        for (const btn of reg[0].matchAll(/<Button\b(?:=>|[^>])*>/g)) {
+      for (const block of extractRegisterBlocks(text)) {
+        checkedBlocks += 1;
+        for (const btn of block.matchAll(/<(?:Button|RefreshButton)\b(?:=>|[^>])*>/g)) {
           expect(
             btn[0],
-            `topbar registered <Button> in pages/${entry.name} must not use size="sm": ${btn[0]}`,
+            `topbar registered button in pages/${entry.name} must not use size="sm": ${btn[0]}`,
           ).not.toMatch(/\bsize="sm"/);
         }
       }
     }
+    expect(checkedBlocks).toBeGreaterThanOrEqual(4);
   });
 
   it("static_retry_button_variant_gate: all 重试 Buttons must declare variant=\"secondary\" (never primary or omitted)", () => {
