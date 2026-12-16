@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
+import {
+  DEFAULT_PARAMS,
+  DEFAULT_ROTATION_PARAMS,
+  ROTATION_NUMERIC_KEYS,
+  type RotationFormValues,
+  type StrategyFormValues,
+} from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
+import { validateRotationForm } from "../../components/strategy/rotation/validate";
 import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
 function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
@@ -16,6 +23,23 @@ function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues
     legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "" },
     legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "" },
     params: baseParams as StrategyFormValues["params"],
+    enabled: false,
+    recordOnly: false,
+    ...overrides,
+  };
+}
+
+function mkRotationForm(overrides: Partial<RotationFormValues> = {}): RotationFormValues {
+  const baseParams: Record<string, string> = {};
+  for (const k of ROTATION_NUMERIC_KEYS) {
+    baseParams[k] = String(DEFAULT_ROTATION_PARAMS[k]);
+  }
+  return {
+    id: "r-1",
+    legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+    legB: { exchangeId: "entropy", accountId: "acc-b", symbol: "" },
+    params: baseParams as RotationFormValues["params"],
+    autoProtectEnabled: DEFAULT_ROTATION_PARAMS.autoProtectEnabled,
     enabled: false,
     recordOnly: false,
     ...overrides,
@@ -145,17 +169,68 @@ describe("Strategy form real validation property tests", () => {
     );
   });
 
-  it("useStrategyUiStore supports pick -> edit -> backToList and persists initialDraftSnap", () => {
+  it("validateRotationForm accepts defaults and emits kind=rotation, mode=auto, leverageA/B=0", () => {
+    const res = validateRotationForm(mkRotationForm());
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.input.kind).toBe("rotation");
+      expect(res.input.mode).toBe("auto");
+      expect(res.input.legA.symbol).toBe("");
+      expect(res.input.legB.symbol).toBe("");
+      expect(res.input.rotationParams?.leverageA).toBe(0);
+      expect(res.input.rotationParams?.leverageB).toBe(0);
+      expect(res.input.rotationParams?.autoProtectEnabled).toBe(true);
+    }
+  });
+
+  it("validateRotationForm enforces minLiqDistancePct in [1, 95] and rejects same accountId", () => {
+    fc.assert(
+      fc.property(fc.double({ min: -20, max: 150, noNaN: true }), (liqPct) => {
+        const form = mkRotationForm();
+        form.params.minLiqDistancePct = String(liqPct);
+        const res = validateRotationForm(form);
+        if (liqPct >= 1 && liqPct <= 95) {
+          expect(res.ok).toBe(true);
+        } else {
+          expect(res.ok).toBe(false);
+          if (!res.ok) expect(res.errors.minLiqDistancePct).toBeTruthy();
+        }
+      }),
+      { numRuns: 100 },
+    );
+
+    const sameAcc = validateRotationForm(
+      mkRotationForm({
+        legA: { exchangeId: "hyperliquid", accountId: "dup-1", symbol: "" },
+        legB: { exchangeId: "entropy", accountId: "dup-1", symbol: "" },
+      }),
+    );
+    expect(sameAcc.ok).toBe(false);
+  });
+
+  it("useStrategyUiStore supports pick -> edit (spread & rotation) -> backToList and persists dirty snapshots", () => {
     const store = useStrategyUiStore.getState();
     store.openPick();
     expect(useStrategyUiStore.getState().view).toBe("pick");
-    store.openNew("hyperliquid", "entropy");
+
+    store.openNew("spread", "hyperliquid", "entropy");
     expect(useStrategyUiStore.getState().view).toBe("edit");
+    expect(useStrategyUiStore.getState().editingKind).toBe("spread");
     const snap0 = useStrategyUiStore.getState().initialDraftSnap;
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).toBe(snap0);
     useStrategyUiStore.getState().patchDraft({ symbol: "BTC" });
     expect(useStrategyUiStore.getState().initialDraftSnap).toBe(snap0);
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
+
+    store.openNew("rotation", "hyperliquid", "entropy");
+    expect(useStrategyUiStore.getState().view).toBe("edit");
+    expect(useStrategyUiStore.getState().editingKind).toBe("rotation");
+    const rotSnap0 = useStrategyUiStore.getState().initialRotationSnap;
+    expect(JSON.stringify(useStrategyUiStore.getState().rotationDraft)).toBe(rotSnap0);
+    useStrategyUiStore.getState().setRotationParam("minFundingAprPct", "25");
+    expect(useStrategyUiStore.getState().initialRotationSnap).toBe(rotSnap0);
+    expect(JSON.stringify(useStrategyUiStore.getState().rotationDraft)).not.toBe(rotSnap0);
+
     useStrategyUiStore.getState().backToList();
     expect(useStrategyUiStore.getState().view).toBe("list");
   });

@@ -1,7 +1,16 @@
 import React, { useMemo, useState } from "react";
-import { Button, Icon } from "../ui";
-import { fmtNum1 } from "../../lib/format";
-import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
+import { Badge, Button, Icon, SegmentedControl } from "../ui";
+import { fmtNum1, fmtUsd } from "../../lib/format";
+import { displaySymbol } from "../../lib/symbol";
+import type {
+  AutoPoolAnalysis,
+  AutoPoolEntry,
+  GateCheck,
+  PremiumAnalysis,
+  RankedCandidate,
+  RotationPoolAnalysis,
+  TriggerTier,
+} from "../../lib/types";
 import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 
 type AnalyzePanelProps = {
@@ -12,12 +21,14 @@ type AnalyzePanelProps = {
 };
 
 function AnalyzeHeader({
+  title = "24h 标定分析",
   legs,
   subtitle,
   onBack,
   onRefresh,
   refreshing,
 }: {
+  title?: string;
   legs: string;
   subtitle?: React.ReactNode;
   onBack: () => void;
@@ -27,7 +38,7 @@ function AnalyzeHeader({
   return (
     <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
+        <div className="text-base font-semibold text-ds-text-1">{title}</div>
         <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
           {legs}
         </span>
@@ -499,8 +510,421 @@ function ManualSingleView({
   );
 }
 
-/** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
+
+function rotationDirectionLabel(dir: RankedCandidate["direction"]): string {
+  if (dir === "long_a_short_b") return "多A空B";
+  if (dir === "short_a_long_b") return "空A多B";
+  return "—";
+}
+
+function rotationTierBadge(tier: RankedCandidate["tier"]) {
+  if (tier === "tradable") {
+    return (
+      <Badge variant="tag" tone="up">
+        可交易
+      </Badge>
+    );
+  }
+  if (tier === "watchlist") {
+    return (
+      <Badge variant="tag" tone="warn">
+        观察中
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="tag" tone="neutral">
+      已过滤
+    </Badge>
+  );
+}
+
+function GateCheckRow({ gate }: { gate: GateCheck }) {
+  const icon =
+    gate.status === "pass" ? (
+      <Icon name="check" size={14} className="text-ds-up" />
+    ) : gate.status === "warn" ? (
+      <Icon name="alert-circle" size={14} className="text-ds-warn" />
+    ) : (
+      <Icon name="close" size={14} className="text-ds-down" />
+    );
+  const statusLabel =
+    gate.status === "pass" ? "通过" : gate.status === "warn" ? "提醒" : "未通过";
+  const statusTone =
+    gate.status === "pass"
+      ? "text-ds-up"
+      : gate.status === "warn"
+        ? "text-ds-warn"
+        : "text-ds-down";
+
+  return (
+    <div className="rounded-ds-sm border border-ds-line/80 bg-ds-panel px-2.5 py-2 flex items-start gap-2 min-w-0">
+      <span className="mt-0.5">{icon}</span>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-ds-text-1 truncate">{gate.label}</span>
+          <span className={`text-[11px] font-medium shrink-0 ${statusTone}`}>{statusLabel}</span>
+        </div>
+        <div className="text-xs text-ds-text-2 mt-0.5 leading-snug break-words">{gate.detail}</div>
+      </div>
+    </div>
+  );
+}
+
+function RotationPoolView({
+  legs,
+  pool,
+  onBack,
+  onRefresh,
+  refreshing,
+}: {
+  legs: string;
+  pool: RotationPoolAnalysis;
+  onBack: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+}) {
+  const [tierFilter, setTierFilter] = useState<"all" | "tradable" | "watchlist" | "filtered">("all");
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+
+  const filtered = useMemo(() => {
+    if (tierFilter === "all") return pool.candidates;
+    return pool.candidates.filter((c) => c.tier === tierFilter);
+  }, [pool.candidates, tierFilter]);
+
+  const topTradable = useMemo(
+    () => pool.candidates.find((c) => c.tier === "tradable") ?? null,
+    [pool.candidates],
+  );
+
+  return (
+    <div className="h-full flex flex-col min-h-0 gap-2.5">
+      <AnalyzeHeader
+        title="费率轮换全池排行"
+        legs={legs}
+        onBack={onBack}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+        subtitle={
+          pool.activeSymbol ? (
+            <span className="text-xs text-ds-text-2">
+              当前锁定：<span className="num font-semibold text-ds-accent">{displaySymbol(pool.activeSymbol)}</span>
+            </span>
+          ) : (
+            <span className="text-xs text-ds-text-3">空仓择优待命</span>
+          )
+        }
+      />
+
+      {pool.periodAnomaly && (
+        <div className="shrink-0 flex items-center gap-2 rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
+          <Icon name="alert-circle" size={16} />
+          <span>检测到双边费率周期异常，已暂停自动开仓</span>
+        </div>
+      )}
+
+      <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <KpiTile label="共同标的总数">
+          <span className="num text-base font-semibold text-ds-text-1">{pool.totalCommon}</span>
+          <span className="text-xs text-ds-text-3 truncate">两所实时扫描</span>
+        </KpiTile>
+
+        <KpiTile label="可交易 / 观察中 / 已过滤">
+          <span className="num text-base font-semibold text-ds-up">{pool.tradableCount}</span>
+          <span className="num text-xs text-ds-text-3">
+            / <span className="text-ds-warn font-medium">{pool.watchlistCount}</span> /{" "}
+            <span>{pool.filteredCount}</span>
+          </span>
+        </KpiTile>
+
+        <KpiTile label="当前锁定标的">
+          {pool.activeSymbol ? (
+            <span className="num text-base font-semibold text-ds-accent truncate">
+              {displaySymbol(pool.activeSymbol)}
+            </span>
+          ) : (
+            <span className="text-base font-semibold text-ds-text-2 truncate">空仓待命</span>
+          )}
+        </KpiTile>
+
+        <KpiTile label="当前榜首可交易">
+          {topTradable ? (
+            <>
+              <span className="num text-base font-semibold text-ds-text-1 shrink-0">
+                {topTradable.baseSymbol}
+              </span>
+              <span className="num text-xs text-ds-up truncate">
+                {fmtNum1(topTradable.netFundingAprPct, true)}% 年化
+              </span>
+            </>
+          ) : (
+            <span className="text-base font-semibold text-ds-text-2 truncate">暂无达标标的</span>
+          )}
+        </KpiTile>
+      </div>
+
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl
+          ariaLabel="按档位筛选"
+          value={tierFilter}
+          onChange={(v) => setTierFilter(v as "all" | "tradable" | "watchlist" | "filtered")}
+          options={[
+            { value: "all", label: `全部 (${pool.candidates.length})` },
+            { value: "tradable", label: `可交易 (${pool.tradableCount})` },
+            { value: "watchlist", label: `观察中 (${pool.watchlistCount})` },
+            { value: "filtered", label: `已过滤 (${pool.filteredCount})` },
+          ]}
+        />
+        <span className="text-xs text-ds-text-3">
+          点击任意行展开 6 项门禁明细与 24 小时实盘回测
+        </span>
+      </div>
+
+      <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
+              <tr className="text-ds-text-3 border-b border-ds-line">
+                <th className="py-2.5 px-3 font-medium">标的</th>
+                <th className="py-2.5 px-3 font-medium">对冲方向</th>
+                <th className="py-2.5 px-3 font-medium">净年化费率</th>
+                <th className="py-2.5 px-3 font-medium">往返损耗</th>
+                <th className="py-2.5 px-3 font-medium">24h 净预期</th>
+                <th className="py-2.5 px-3 font-medium">最小强平距离</th>
+                <th className="py-2.5 px-3 font-medium">建议仓位</th>
+                <th className="py-2.5 px-3 font-medium w-28">综合评分</th>
+                <th className="py-2.5 px-3 font-medium">24h 回测净收益</th>
+                <th className="py-2.5 px-3 font-medium">档位</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-10 text-center text-xs text-ds-text-3">
+                    当前档位下暂无候选标的
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((c, idx) => {
+                  const expanded = expandedSymbol === c.baseSymbol;
+                  const isLocked =
+                    pool.activeSymbol != null &&
+                    displaySymbol(pool.activeSymbol) === c.baseSymbol;
+                  const bt = c.backtest24h;
+                  const scorePct = Math.min(100, Math.max(0, c.score));
+                  const barCls =
+                    c.tier === "tradable"
+                      ? idx === 0
+                        ? "bg-ds-accent"
+                        : "bg-ds-up"
+                      : c.tier === "watchlist"
+                        ? "bg-ds-warn"
+                        : "bg-ds-line-strong";
+                  return (
+                    <React.Fragment key={c.baseSymbol}>
+                      <tr
+                        onClick={() => setExpandedSymbol(expanded ? null : c.baseSymbol)}
+                        className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ${
+                          expanded ? "bg-ds-hover" : ""
+                        } ${isLocked ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
+                      >
+                        <td className="py-2.5 px-3 font-semibold text-ds-text-1 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="num">{c.baseSymbol}</span>
+                            {isLocked && (
+                              <Badge variant="tag" tone="info">
+                                锁定
+                              </Badge>
+                            )}
+                            <Icon
+                              name={expanded ? "chevron-down" : "chevron-right"}
+                              size={12}
+                              className="text-ds-text-3"
+                            />
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-ds-text-2 whitespace-nowrap">
+                          {rotationDirectionLabel(c.direction)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 num font-medium whitespace-nowrap ${
+                            c.netFundingAprPct > 0 ? "text-ds-up" : "text-ds-text-2"
+                          }`}
+                        >
+                          {fmtNum1(c.netFundingAprPct, true)}%
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2 whitespace-nowrap">
+                          {c.roundTripCostBps != null ? `${fmtNum1(c.roundTripCostBps)} bps` : "—"}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 num font-medium whitespace-nowrap ${
+                            c.net24hEdgeBps > 0
+                              ? "text-ds-up"
+                              : c.net24hEdgeBps < 0
+                                ? "text-ds-down"
+                                : "text-ds-text-2"
+                          }`}
+                        >
+                          {fmtNum1(c.net24hEdgeBps, true)} bps
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2 whitespace-nowrap">
+                          {c.minLiqDistancePct != null ? `${fmtNum1(c.minLiqDistancePct)}%` : "—"}
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2 whitespace-nowrap">
+                          {c.sizedNotionalUsd != null ? fmtUsd(c.sizedNotionalUsd) : "—"}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
+                              <div
+                                className={`h-full rounded-full ${barCls}`}
+                                style={{ width: `${scorePct}%` }}
+                              />
+                            </div>
+                            <span className="num w-8 font-medium text-ds-text-1">
+                              {fmtNum1(c.score)}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 num whitespace-nowrap">
+                          {bt && bt.eligible ? (
+                            <span
+                              className={`font-medium ${
+                                bt.netPnlBps > 0
+                                  ? "text-ds-up"
+                                  : bt.netPnlBps < 0
+                                    ? "text-ds-down"
+                                    : "text-ds-text-2"
+                              }`}
+                            >
+                              {fmtNum1(bt.netPnlBps, true)} bps
+                            </span>
+                          ) : (
+                            <span className="text-ds-text-3">不足 30m</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {rotationTierBadge(c.tier)}
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr>
+                          <td colSpan={10} className="p-0">
+                            <div className="px-4 py-3 space-y-3 bg-ds-bg-2 border-t border-ds-line">
+                              {/* 6 gate checks */}
+                              <div>
+                                <div className="text-xs font-semibold text-ds-text-1 mb-2">
+                                  6 项开仓门禁检查
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                                  {c.gates.map((g) => (
+                                    <GateCheckRow key={g.key} gate={g} />
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* 24h backtest summary */}
+                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel px-3 py-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                                  <span className="text-xs font-semibold text-ds-text-1">
+                                    24 小时实盘回测明细
+                                  </span>
+                                  <span className="text-xs text-ds-text-3">
+                                    {bt ? bt.note : "历史采样不足 30 分钟，暂未生成回测结果"}
+                                  </span>
+                                </div>
+                                {bt && bt.eligible ? (
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs">
+                                    <div>
+                                      <div className="text-ds-text-3">有效时长</div>
+                                      <div className="num font-medium text-ds-text-1 mt-0.5">
+                                        {bt.durationMinutes} 分钟
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">交易次数</div>
+                                      <div className="num font-medium text-ds-text-1 mt-0.5">
+                                        {bt.trades} 次
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">费率收益</div>
+                                      <div className="num font-medium text-ds-up mt-0.5">
+                                        {fmtNum1(bt.fundingPnlBps, true)} bps
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">价差收益</div>
+                                      <div
+                                        className={`num font-medium mt-0.5 ${
+                                          bt.spreadPnlBps >= 0 ? "text-ds-up" : "text-ds-down"
+                                        }`}
+                                      >
+                                        {fmtNum1(bt.spreadPnlBps, true)} bps
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">手续费</div>
+                                      <div className="num font-medium text-ds-text-2 mt-0.5">
+                                        {fmtNum1(bt.feeBps)} bps
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">净收益</div>
+                                      <div
+                                        className={`num font-semibold mt-0.5 ${
+                                          bt.netPnlBps > 0
+                                            ? "text-ds-up"
+                                            : bt.netPnlBps < 0
+                                              ? "text-ds-down"
+                                              : "text-ds-text-1"
+                                        }`}
+                                      >
+                                        {fmtNum1(bt.netPnlBps, true)} bps
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-ds-text-3">最大回撤</div>
+                                      <div className="num font-medium text-ds-down mt-0.5">
+                                        {fmtNum1(bt.maxDrawdownBps)} bps
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="text-xs text-ds-text-3">
+                                    已记录 {bt?.durationMinutes ?? c.historyMinutes} 分钟（需满 30 分钟后才展示 24 小时回测收益与回撤；记录不足 30 分钟不影响达标标的实时开仓）。
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** In-page analysis view (Auto spread pool, Manual spread calibration, Rotation ranked pool). */
 export default function AnalyzePanel({ analysis, onBack, onRefresh, refreshing }: AnalyzePanelProps) {
+  if (analysis.mode === "rotation") {
+    return (
+      <RotationPoolView
+        legs={analysis.legs}
+        pool={analysis.pool}
+        onBack={onBack}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+      />
+    );
+  }
   if (analysis.mode === "auto") {
     return (
       <AutoPoolView

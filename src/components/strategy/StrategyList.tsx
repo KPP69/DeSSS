@@ -3,10 +3,16 @@ import { Badge, Button, ConfirmDialog, DataTable, Switch, Tooltip } from "../ui"
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtClock } from "../../lib/format";
-import type { AccountView, LegRef, StrategyView } from "../../lib/types";
+import {
+  DEFAULT_ROTATION_PARAMS,
+  type AccountView,
+  type LegRef,
+  type StrategyView,
+} from "../../lib/types";
 
 const KIND_NAMES: Record<string, string> = {
   spread: "均值回归",
+  rotation: "费率轮换",
 };
 const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 
@@ -138,25 +144,33 @@ export default function StrategyList({
         colWidths={[56, "19%", "18%", "29%", "10%", "18%"]}
         rows={instances.map((v) => {
           const pm = phaseMeta(v);
-          const isAuto = v.mode === "auto";
+          const isRotation = v.kind === "rotation";
+          const isAuto = isRotation || v.mode === "auto";
           const poolSize = v.params.autoPoolSize || 200;
-          const symbolLabel = isAuto
+          const symbolLabel = isRotation
             ? v.activeSymbol
               ? displaySymbol(v.activeSymbol)
-              : `${poolSize} 标的池`
-            : displaySymbol(v.legA.symbol);
+              : "全池自动轮换"
+            : isAuto
+              ? v.activeSymbol
+                ? displaySymbol(v.activeSymbol)
+                : `${poolSize} 标的池`
+              : displaySymbol(v.legA.symbol);
           const isLockedSymbol = !isAuto || Boolean(v.activeSymbol);
 
+          const rp = isRotation ? { ...DEFAULT_ROTATION_PARAMS, ...(v.rotationParams ?? {}) } : null;
+          const marginUsd = rp ? rp.marginPerLegUsd : v.params.marginPerLegUsd;
           const levText = isAuto
             ? "自动杠杆"
             : v.params.leverageA === v.params.leverageB
               ? `${v.params.leverageA}x`
               : `${v.params.leverageA}x/${v.params.leverageB}x`;
-          const ruleText =
-            !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
+          const ruleText = rp
+            ? `年化 ≥ ${rp.minFundingAprPct}% · 损耗 ≤ ${rp.maxRoundTripCostBps} bps`
+            : !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
               ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
               : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
-          const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
+          const fullParamText = `$${marginUsd} · ${levText} · ${ruleText}`;
 
           const dim = !v.enabled;
           const canAnalyze = isAuto
@@ -204,7 +218,7 @@ export default function StrategyList({
                   {kindName(v.kind)}
                 </span>
                 <Badge variant="tag" tone={isAuto ? "info" : "neutral"}>
-                  {isAuto ? "自动" : "手动"}
+                  {isRotation ? "轮换" : isAuto ? "自动" : "手动"}
                 </Badge>
                 <span
                   className={
@@ -226,7 +240,7 @@ export default function StrategyList({
               <Tooltip content={fullParamText}>
                 <div className={`truncate text-xs num ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
                   <span className={`font-medium ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
-                    ${v.params.marginPerLegUsd}
+                    ${marginUsd}
                   </span>
                   <span className="mx-1 text-ds-text-3">·</span>
                   <span className={isAuto || dim ? "" : "font-medium text-ds-text-1"}>
@@ -307,17 +321,18 @@ export default function StrategyList({
         message={
           pendingDelete && (
             <>
-              删除策略实例「
-              {pendingDelete.mode === "auto"
-                ? "自动选标的"
-                : `${displaySymbol(pendingDelete.legA.symbol)} ↔ ${displaySymbol(pendingDelete.legB.symbol)}`}
-              」？该操作不可撤销。
+              <div>将删除该策略实例并撤销策略挂出的活动委托；已有持仓不受影响，请在交易页处理。</div>
+              {pendingDelete.statusPhase === "holding" && (
+                <div className="mt-1.5 text-xs text-ds-warn">
+                  当前策略存在持仓，删除不会自动平仓，请前往交易页处理。
+                </div>
+              )}
             </>
           )
         }
         onConfirm={() => {
           if (pendingDelete) {
-            onDelete(pendingDelete);
+            void onDelete(pendingDelete);
             setPendingDelete(null);
           }
         }}

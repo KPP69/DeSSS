@@ -6,6 +6,7 @@ import type { StrategyRecord } from "../../lib/types";
 
 export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
+  rotation: "费率轮换",
 };
 
 export const REASON_LABEL: Record<string, string> = {
@@ -16,6 +17,9 @@ export const REASON_LABEL: Record<string, string> = {
   orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
+  rotation_take_profit: "费率止盈",
+  rotation_negative_funding: "负费率退出",
+  rotation_liq_guard: "强平走廊保护",
 };
 
 function fmtDuration(openedAt: number, closedAt: number): string {

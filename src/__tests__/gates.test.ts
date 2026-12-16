@@ -20,8 +20,11 @@ describe("Frontend repo-wide static & design gates", () => {
       "orphan_flatten",
       "manual",
       "manual_strategy_close",
+      "rotation_take_profit",
+      "rotation_negative_funding",
+      "rotation_liq_guard",
     ];
-    const knownKinds = ["spread"];
+    const knownKinds = ["spread", "rotation"];
     fc.assert(
       fc.property(
         fc.constantFrom("manual", "external", "strategy:abcdef123456"),

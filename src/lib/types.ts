@@ -324,6 +324,53 @@ export type RotationParams = {
   autoProtectEnabled: boolean;
 };
 
+export type RotationNumericKey = Exclude<keyof RotationParams, "autoProtectEnabled">;
+
+export const DEFAULT_ROTATION_PARAMS: RotationParams = {
+  marginPerLegUsd: 100,
+  leverageA: 0,
+  leverageB: 0,
+  feeBpsA: 0,
+  feeBpsB: 0,
+  minFundingAprPct: 15,
+  maxRoundTripCostBps: 4,
+  minLiqDistancePct: 3,
+  basisFavorBps: 2,
+  maxBasisWaitMin: 30,
+  takeProfitBps: 0,
+  exitNegativeFundingHours: 1,
+  cooldownSec: 60,
+  legSlippageBps: 20,
+  hedgeSlippageBps: 15,
+  maxConsecutiveFailures: 5,
+  autoProtectEnabled: true,
+};
+
+export const ROTATION_NUMERIC_KEYS: readonly RotationNumericKey[] = [
+  "marginPerLegUsd",
+  "minFundingAprPct",
+  "maxRoundTripCostBps",
+  "minLiqDistancePct",
+  "basisFavorBps",
+  "maxBasisWaitMin",
+  "takeProfitBps",
+  "exitNegativeFundingHours",
+  "cooldownSec",
+  "legSlippageBps",
+  "hedgeSlippageBps",
+  "maxConsecutiveFailures",
+];
+
+export type RotationFormValues = {
+  id: string | null;
+  legA: LegForm;
+  legB: LegForm;
+  params: Record<RotationNumericKey, string>;
+  autoProtectEnabled: boolean;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
 export type GateCheck = {
   key: string;
   label: string;

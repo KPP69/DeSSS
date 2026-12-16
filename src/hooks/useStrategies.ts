@@ -4,11 +4,14 @@ import type {
   AutoPoolAnalysis,
   CommonSymbolRank,
   PremiumAnalysis,
+  RotationFormValues,
+  RotationPoolAnalysis,
   SaveOutcome,
   StrategyFormValues,
   StrategyView,
 } from "../lib/types";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
+import { validateRotationForm } from "../components/strategy/rotation/validate";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { useAccountStore } from "../store/useAccountStore";
@@ -86,6 +89,24 @@ export function useStrategies() {
     }
   };
 
+  const saveRotation = async (form: RotationFormValues): Promise<SaveOutcome> => {
+    const validated = validateRotationForm(form);
+    if (!validated.ok) {
+      return { ok: false, errors: validated.errors };
+    }
+    setSaving(true);
+    try {
+      const res = await api.saveStrategy(validated.input);
+      list.refresh();
+      return { ok: true, warning: res.warning };
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const toggle = async (v: StrategyView, next: boolean) => {
     if (togglingId) return;
@@ -129,11 +150,16 @@ export function useStrategies() {
   ): Promise<
     | { mode: "auto"; pool: AutoPoolAnalysis }
     | { mode: "manual"; result: PremiumAnalysis }
+    | { mode: "rotation"; pool: RotationPoolAnalysis }
     | null
   > => {
     if (analyzingId) return null;
     setAnalyzingId(v.id);
     try {
+      if (v.kind === "rotation") {
+        const pool = await api.analyzeRotationPool(v.id);
+        return { mode: "rotation", pool };
+      }
       if (v.mode === "auto") {
         const pool = await api.analyzeAutoPool(v.id);
         return { mode: "auto", pool };
@@ -169,6 +195,7 @@ export function useStrategies() {
     loadRankedSymbols,
     resetSymbols,
     save,
+    saveRotation,
     saving,
     toggle,
     togglingId,
