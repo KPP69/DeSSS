@@ -166,10 +166,11 @@ fn spawn_order_history_writer(
                         pending_err = Some(e);
                     }
                 }
+                let batch_err = pending_err.take();
                 for cmd in batch.drain(..) {
                     if let OrderWriteCmd::Flush(ack) = cmd {
-                        let res = match pending_err.take() {
-                            Some(e) => Err(e),
+                        let res = match &batch_err {
+                            Some(e) => Err(e.clone()),
                             None => Ok(()),
                         };
                         let _ = ack.send(res);
@@ -636,7 +637,7 @@ mod writer_tx_tests {
         };
 
         db.save_order_history(&order);
-        db.save_trade_fills(&order.client_order_id, true, &[fill]);
+        db.save_trade_fills(&order.client_order_id, true, std::slice::from_ref(&fill));
 
         let flush_res = db.flush_order_history();
         assert!(
@@ -654,6 +655,48 @@ mod writer_tx_tests {
             )
             .expect("count order_history");
         assert_eq!(count, 0, "failed batch must roll back order_history atomically");
+
+        // Deterministic same-batch dual-Flush test: hold an exclusive lock briefly
+        // while queuing a barrier write so the writer thread drains
+        // `[Save, SaveFills, Flush1, Flush2]` in one single batch, then verify BOTH
+        // Flush callers receive `Err` (never `Ok(())` on the second Flush).
+        {
+            let guard = db.lock();
+            guard.execute_batch("BEGIN EXCLUSIVE").expect("begin exclusive");
+            // Barrier write occupies the writer thread inside busy_timeout.
+            db.save_order_history(&order);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let (tx1, rx1) = std::sync::mpsc::sync_channel(1);
+            let (tx2, rx2) = std::sync::mpsc::sync_channel(1);
+            {
+                let w = db.order_writer.lock().expect("writer lock");
+                let _ = w.send(OrderWriteCmd::Save(Box::new(order.clone())));
+                let _ = w.send(OrderWriteCmd::SaveFills {
+                    cloid: order.client_order_id.clone(),
+                    replace_local: true,
+                    fills: vec![fill.clone()],
+                });
+                let _ = w.send(OrderWriteCmd::Flush(tx1));
+                let _ = w.send(OrderWriteCmd::Flush(tx2));
+            }
+
+            guard.execute_batch("ROLLBACK").expect("rollback exclusive");
+            drop(guard);
+
+            let res1 = rx1
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("flush 1 recv");
+            let res2 = rx2
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("flush 2 recv");
+            assert!(res1.is_err(), "first Flush in failed batch must return Err");
+            assert!(
+                res2.is_err(),
+                "second Flush in same failed batch must ALSO return Err, got {:?}",
+                res2
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

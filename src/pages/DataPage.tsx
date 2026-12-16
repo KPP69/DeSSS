@@ -274,6 +274,15 @@ function marketRowNodes({
   });
 }
 
+/** Pure visibility predicate for the top-bar Reset button on DataPage. */
+export function shouldShowDataReset(
+  query: string,
+  submittedQuery: string,
+  searched: boolean,
+): boolean {
+  return Boolean(query.trim() || submittedQuery || searched);
+}
+
 export default function DataPage() {
   const search = useMarketSearch();
   const { schemas } = useVenueSchemas();
@@ -367,14 +376,11 @@ export default function DataPage() {
       left: (
         <>
           <RefreshButton onClick={onRefresh} loading={refreshing} />
-          <Button
-            variant="secondary"
-            size="md"
-            disabled={!query.trim() && !submittedQuery && !searched}
-            onClick={clearSearch}
-          >
-            重置
-          </Button>
+          {shouldShowDataReset(query, submittedQuery, searched) && (
+            <Button variant="secondary" size="md" onClick={clearSearch}>
+              重置
+            </Button>
+          )}
         </>
       ),
     });

@@ -194,11 +194,12 @@ describe("Frontend repo-wide static & design gates", () => {
     }
   });
 
-  it("static_datatable_left_aligned_gate: DataTable and pages/ never use text-right or justify-end", () => {
+  it("static_datatable_left_aligned_gate: DataTable, pages/, and SpreadStrategyEditor never use text-right or justify-end", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const pagesDir: string = join(srcRoot, "pages");
     const targets = [
       join(srcRoot, "components/ui/DataTable.tsx"),
+      join(srcRoot, "components/strategy/spread/SpreadStrategyEditor.tsx"),
       ...readdirSync(pagesDir, { withFileTypes: true })
         .filter((e: { isFile: () => boolean; name: string }) => e.isFile() && e.name.endsWith(".tsx"))
         .map((e: { name: string }) => join(pagesDir, e.name)),
@@ -209,5 +210,56 @@ describe("Frontend repo-wide static & design gates", () => {
       expect(text, `text-right forbidden in ${rel}`).not.toMatch(/\btext-right\b/);
       expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
     }
+  });
+
+  it("static_topbar_button_size_gate: AppShell topbar and page-registered topbar Buttons never use size=\"sm\"", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const appShell: string = readFileSync(join(srcRoot, "components/AppShell.tsx"), "utf8");
+    for (const m of appShell.matchAll(/<Button\b(?:=>|[^>])*>/g)) {
+      expect(m[0], `AppShell topbar <Button> must not use size="sm": ${m[0]}`).not.toMatch(
+        /\bsize="sm"/,
+      );
+    }
+    const pagesDir: string = join(srcRoot, "pages");
+    for (const entry of readdirSync(pagesDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".tsx")) continue;
+      const text: string = readFileSync(join(pagesDir, entry.name), "utf8");
+      for (const reg of text.matchAll(/register\(\s*"[^"]+"\s*,\s*\{[\s\S]*?\}\s*\);/g)) {
+        for (const btn of reg[0].matchAll(/<Button\b(?:=>|[^>])*>/g)) {
+          expect(
+            btn[0],
+            `topbar registered <Button> in pages/${entry.name} must not use size="sm": ${btn[0]}`,
+          ).not.toMatch(/\bsize="sm"/);
+        }
+      }
+    }
+  });
+
+  it("static_retry_button_variant_gate: all 重试 Buttons must declare variant=\"secondary\" (never primary or omitted)", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    let checked = 0;
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/")) continue;
+      const text: string = readFileSync(file, "utf8");
+      for (const m of text.matchAll(/<Button\b((?:=>|[^>])*)>([\s\S]*?)<\/Button>/g)) {
+        if (m[2].trim() === "重试") {
+          checked += 1;
+          expect(
+            m[1],
+            `重试 Button in ${rel} must explicitly declare variant="secondary"`,
+          ).toMatch(/\bvariant="secondary"/);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThanOrEqual(7);
   });
 });

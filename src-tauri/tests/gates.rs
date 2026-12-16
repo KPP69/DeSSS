@@ -231,6 +231,7 @@ fn static_architecture_gates_hold() {
         "not enough margin",
     ];
     let mut checked_close_fns = 0usize;
+    let mut checked_log_calls = 0usize;
 
     for path in &files {
         let rel = path
@@ -394,8 +395,7 @@ fn static_architecture_gates_hold() {
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
-            .join("
-");
+            .join("\n");
         let mut cursor = no_line_comments.as_str();
         while let Some(pos) = cursor.find(".log(") {
             let after_open = &cursor[pos + 5..];
@@ -409,6 +409,7 @@ fn static_architecture_gates_hold() {
                         if let Some(after_q2) = after_comma.strip_prefix('"') {
                             if let Some(end_q2) = after_q2.find('"') {
                                 let src_lit = &after_q2[..end_q2];
+                                checked_log_calls += 1;
                                 assert!(
                                     ALLOWED_LOG_SOURCES.contains(&src_lit),
                                     "log source `{src_lit}` outside closed set {ALLOWED_LOG_SOURCES:?} in {rel}"
@@ -439,6 +440,10 @@ fn static_architecture_gates_hold() {
     assert!(
         checked_close_fns >= 1,
         "expected at least one `close_strategy_positions*` function in strategy/runtime/mod.rs"
+    );
+    assert!(
+        checked_log_calls >= 30,
+        "expected >= 30 `.log(...)` literal calls checked repo-wide, got {checked_log_calls}"
     );
 
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");

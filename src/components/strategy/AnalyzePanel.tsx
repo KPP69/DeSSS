@@ -1,28 +1,19 @@
 import React, { useMemo, useState } from "react";
-import { Button, Icon } from "../ui";
+import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
 import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
 
 type AnalyzePanelProps = {
   analysis: AnalyzeTarget;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 };
 
 function AnalyzeHeader({
   legs,
   subtitle,
-  onBack,
-  onRefresh,
-  refreshing,
 }: {
   legs: string;
   subtitle?: React.ReactNode;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 }) {
   return (
     <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
@@ -32,16 +23,6 @@ function AnalyzeHeader({
           {legs}
         </span>
         {subtitle}
-      </div>
-      <div className="flex items-center gap-2">
-        {onRefresh && (
-          <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
-            刷新分析
-          </Button>
-        )}
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
       </div>
     </div>
   );
@@ -175,15 +156,9 @@ function TierMatrix({
 function AutoPoolView({
   legs,
   pool,
-  onBack,
-  onRefresh,
-  refreshing,
 }: {
   legs: string;
   pool: AutoPoolAnalysis;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 }) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
@@ -193,9 +168,6 @@ function AutoPoolView({
     <div className="h-full flex flex-col min-h-0 gap-2.5">
       <AnalyzeHeader
         legs={legs}
-        onBack={onBack}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
         subtitle={
           <span className="text-xs num text-ds-text-3">
             参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
@@ -423,20 +395,14 @@ function AutoPoolView({
 function ManualSingleView({
   legs,
   result,
-  onBack,
-  onRefresh,
-  refreshing,
 }: {
   legs: string;
   result: PremiumAnalysis;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 }) {
   const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
     <div className="max-h-full overflow-y-auto space-y-3">
-      <AnalyzeHeader legs={legs} onBack={onBack} onRefresh={onRefresh} refreshing={refreshing} />
+      <AnalyzeHeader legs={legs} />
 
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4 text-[13px]">
         <KpiTile label="24h 建议中线">
@@ -491,34 +457,15 @@ function ManualSingleView({
         <span className="text-xs text-ds-text-3">
           价差均值回归按近 24h 录制数据自动标定中线与上下轨，无需手动填入。
         </span>
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
       </div>
     </div>
   );
 }
 
 /** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
-export default function AnalyzePanel({ analysis, onBack, onRefresh, refreshing }: AnalyzePanelProps) {
+export default function AnalyzePanel({ analysis }: AnalyzePanelProps) {
   if (analysis.mode === "auto") {
-    return (
-      <AutoPoolView
-        legs={analysis.legs}
-        pool={analysis.pool}
-        onBack={onBack}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
-      />
-    );
+    return <AutoPoolView legs={analysis.legs} pool={analysis.pool} />;
   }
-  return (
-    <ManualSingleView
-      legs={analysis.legs}
-      result={analysis.result}
-      onBack={onBack}
-      onRefresh={onRefresh}
-      refreshing={refreshing}
-    />
-  );
+  return <ManualSingleView legs={analysis.legs} result={analysis.result} />;
 }

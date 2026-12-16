@@ -25,6 +25,7 @@ export default function SpreadStrategyEditor({
   instances = [],
   onSaved,
   onCancel,
+  registerBack,
   onAnalyze,
   analyzing = false,
   tradable,
@@ -169,6 +170,12 @@ export default function SpreadStrategyEditor({
 
   useEffect(() => pushEscape(() => requestCancelRef.current()), []);
 
+  useEffect(() => {
+    if (!registerBack) return;
+    registerBack(() => requestCancelRef.current());
+    return () => registerBack(null);
+  }, [registerBack]);
+
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
@@ -190,9 +197,6 @@ export default function SpreadStrategyEditor({
             }}
           />
         </div>
-        <Button variant="secondary" size="sm" onClick={requestCancel}>
-          返回列表
-        </Button>
       </div>
 
       <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4">
@@ -354,6 +358,58 @@ export default function SpreadStrategyEditor({
               />
             )}
           </div>
+
+          <div className="rounded-ds-sm bg-ds-bg-2/40 p-3 space-y-2.5">
+            <div className={GROUP_HEADER_CLS}>风控与启停</div>
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
+              <EditorField
+                label="冷却时间"
+                unit="秒"
+                hint={
+                  draft.mode === "auto"
+                    ? "标的连 3 次未成交或补平后冷却，0 关闭"
+                    : "连 3 次未成交或补平后冷却，0 关闭"
+                }
+                value={draft.params.cooldownSec ?? ""}
+                onChange={(v) => setParam("cooldownSec", v)}
+                placeholder="默认 10"
+                error={fieldErrors.cooldownSec}
+              />
+              <EditorField
+                label="连续失败停用"
+                unit="次"
+                hint="连续下单失败达此次数自动停用，0 为关闭"
+                value={draft.params.maxConsecutiveFailures ?? ""}
+                onChange={(v) => setParam("maxConsecutiveFailures", v)}
+                placeholder="默认 3"
+                error={fieldErrors.maxConsecutiveFailures}
+                integerOnly
+              />
+            </div>
+            <div className="border-t border-ds-line/60 pt-2.5 grid grid-cols-2 gap-3">
+              <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-ds-text-1 truncate">演练</div>
+                  <div className="text-xs text-ds-text-3 truncate">只录不下单</div>
+                </div>
+                <Switch
+                  checked={draft.recordOnly}
+                  onChange={(v) => patchDraft({ recordOnly: v })}
+                  label="演练"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-ds-text-1 truncate">保存后启用</div>
+                </div>
+                <Switch
+                  checked={draft.enabled}
+                  onChange={(v) => patchDraft({ enabled: v })}
+                  label="保存后启用"
+                />
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Right column: 3 lightweight parameter groups */}
@@ -456,7 +512,7 @@ export default function SpreadStrategyEditor({
           </div>
 
           <div className="rounded-ds-sm bg-ds-bg-2/40 p-3">
-            <div className={GROUP_HEADER_CLS}>滑点与风控</div>
+            <div className={GROUP_HEADER_CLS}>滑点保护</div>
             <div className="grid grid-cols-2 gap-x-2.5 gap-y-2">
               <EditorField
                 label="滑点保护"
@@ -476,53 +532,6 @@ export default function SpreadStrategyEditor({
                 placeholder="默认 20"
                 error={fieldErrors.hedgeSlippageBps}
               />
-              <EditorField
-                label="冷却时间"
-                unit="秒"
-                hint={
-                  draft.mode === "auto"
-                    ? "标的连 3 次未成交或补平后冷却，0 关闭"
-                    : "连 3 次未成交或补平后冷却，0 关闭"
-                }
-                value={draft.params.cooldownSec ?? ""}
-                onChange={(v) => setParam("cooldownSec", v)}
-                placeholder="默认 10"
-                error={fieldErrors.cooldownSec}
-              />
-              <EditorField
-                label="连续失败停用"
-                unit="次"
-                hint="连续下单失败达此次数自动停用，0 为关闭"
-                value={draft.params.maxConsecutiveFailures ?? ""}
-                onChange={(v) => setParam("maxConsecutiveFailures", v)}
-                placeholder="默认 3"
-                error={fieldErrors.maxConsecutiveFailures}
-                integerOnly
-              />
-            </div>
-          </div>
-
-          <div className="border-t border-ds-line pt-2.5 grid grid-cols-2 gap-3">
-            <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-ds-text-1 truncate">演练</div>
-                <div className="text-xs text-ds-text-3 truncate">只录不下单</div>
-              </div>
-              <Switch
-                checked={draft.recordOnly}
-                onChange={(v) => patchDraft({ recordOnly: v })}
-                label="演练"
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2 rounded-ds-sm bg-ds-bg-2/60 px-2.5 py-2">
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-ds-text-1 truncate">保存后启用</div>
-              </div>
-              <Switch
-                checked={draft.enabled}
-                onChange={(v) => patchDraft({ enabled: v })}
-                label="保存后启用"
-              />
             </div>
           </div>
 
@@ -536,12 +545,12 @@ export default function SpreadStrategyEditor({
 
       </div>
 
-      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex items-center justify-end gap-2">
-        <Button variant="secondary" onClick={requestCancel} disabled={saving}>
-          取消
-        </Button>
+      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex items-center justify-start gap-2">
         <Button onClick={() => void handleSave()} loading={saving}>
           保存
+        </Button>
+        <Button variant="secondary" onClick={requestCancel} disabled={saving}>
+          取消
         </Button>
       </div>
       <ConfirmDialog

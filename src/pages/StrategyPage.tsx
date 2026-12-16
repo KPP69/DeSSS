@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
@@ -30,6 +30,7 @@ export default function StrategyPage() {
   const backToList = useStrategyUiStore((x) => x.backToList);
 
   const [confirmDisableAll, setConfirmDisableAll] = useState(false);
+  const editBackRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (view !== "pick") return;
@@ -69,39 +70,88 @@ export default function StrategyPage() {
   const hasEnabled = s.instances.some((i) => i.enabled);
 
   useLayoutEffect(() => {
-    if (view !== "list") {
-      unregister("strategy");
-      return;
+    if (view === "list") {
+      register("strategy", {
+        left: (
+          <>
+            <Button
+              onClick={() => {
+                s.resetSymbols();
+                openPick();
+              }}
+            >
+              新建策略
+            </Button>
+            <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
+          </>
+        ),
+        right:
+          hasEnabled || s.disablingAll ? (
+            <Button
+              variant="danger"
+              disabled={!hasEnabled || s.disablingAll}
+              loading={s.disablingAll}
+              onClick={() => setConfirmDisableAll(true)}
+            >
+              全部停止
+            </Button>
+          ) : undefined,
+      });
+    } else if (view === "pick") {
+      register("strategy", {
+        left: (
+          <Button variant="secondary" size="md" onClick={backToList}>
+            返回列表
+          </Button>
+        ),
+      });
+    } else if (view === "edit") {
+      register("strategy", {
+        left: (
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={() => (editBackRef.current ? editBackRef.current() : backToList())}
+          >
+            返回列表
+          </Button>
+        ),
+      });
+    } else if (view === "analyze") {
+      register("strategy", {
+        left: (
+          <>
+            <Button variant="secondary" size="md" onClick={backToList}>
+              返回列表
+            </Button>
+            {analyzeInstance && (
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={() => void handleAnalyze(analyzeInstance)}
+                loading={s.analyzingId === analyzeInstance.id}
+              >
+                刷新分析
+              </Button>
+            )}
+          </>
+        ),
+      });
     }
-    register("strategy", {
-      left: (
-        <>
-          <Button
-            onClick={() => {
-              s.resetSymbols();
-              openPick();
-            }}
-          >
-            新建策略
-          </Button>
-          <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
-        </>
-      ),
-      right:
-        hasEnabled || s.disablingAll ? (
-          <Button
-            variant="danger"
-            disabled={!hasEnabled || s.disablingAll}
-            loading={s.disablingAll}
-            onClick={() => setConfirmDisableAll(true)}
-          >
-            全部停止
-          </Button>
-        ) : undefined,
-    });
     return () => unregister("strategy");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, view, hasEnabled, s.disablingAll, s.listLoading, openPick]);
+  }, [
+    register,
+    unregister,
+    view,
+    hasEnabled,
+    s.disablingAll,
+    s.listLoading,
+    s.analyzingId,
+    analyzeInstance,
+    openPick,
+    backToList,
+  ]);
 
   return (
     <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>
@@ -129,9 +179,6 @@ export default function StrategyPage() {
         <div>
           <div className="flex items-center justify-between pb-3 mb-4 border-b border-ds-line">
             <div className="text-base font-semibold text-ds-text-1">选择策略类型</div>
-            <Button variant="secondary" size="sm" onClick={backToList}>
-              返回列表
-            </Button>
           </div>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {STRATEGY_CARDS.map((card) => (
@@ -162,6 +209,9 @@ export default function StrategyPage() {
           instances={s.instances}
           onSaved={backToList}
           onCancel={backToList}
+          registerBack={(fn) => {
+            editBackRef.current = fn;
+          }}
           onAnalyze={(v) => void handleAnalyze(v)}
           analyzing={editingInstance != null && s.analyzingId === editingInstance.id}
           tradable={s.tradable}
@@ -175,14 +225,7 @@ export default function StrategyPage() {
         />
       )}
 
-      {view === "analyze" && analyzeTarget && (
-        <AnalyzePanel
-          analysis={analyzeTarget}
-          onBack={backToList}
-          onRefresh={analyzeInstance ? () => void handleAnalyze(analyzeInstance) : undefined}
-          refreshing={analyzeInstance != null && s.analyzingId === analyzeInstance.id}
-        />
-      )}
+      {view === "analyze" && analyzeTarget && <AnalyzePanel analysis={analyzeTarget} />}
 
       <ConfirmDialog
         open={confirmDisableAll}

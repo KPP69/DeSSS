@@ -54,7 +54,7 @@ export default function AppShell({
             )}
             <Button
               variant="secondary"
-              size="sm"
+              size="md"
               onClick={() => setConsoleOpen(!consoleOpen)}
               title="切换控制台 (Ctrl/Cmd + `)"
               className="relative"

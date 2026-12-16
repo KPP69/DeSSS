@@ -13,7 +13,6 @@ export default function StatCard({
   sub,
   tone = "default",
   compact = false,
-  change,
 }: {
   title: string;
   value: string;
@@ -21,8 +20,6 @@ export default function StatCard({
   tone?: Tone;
   /** Compact variant: tighter padding and smaller text (account overview). */
   compact?: boolean;
-  /** Optional change line, e.g. "+2.4% 今日" — colored up / down. */
-  change?: { text: string; tone: "up" | "down" };
 }) {
   const valueColor =
     tone === "profit" ? "text-ds-up" : tone === "loss" ? "text-ds-down" : "text-ds-text-1";
@@ -46,11 +43,6 @@ export default function StatCard({
       >
         {value}
       </div>
-      {change && (
-        <div className={`num text-xs mt-1 ${change.tone === "up" ? "text-ds-up" : "text-ds-down"}`}>
-          {change.text}
-        </div>
-      )}
       {sub && <div className="text-xs text-ds-text-3 mt-1">{sub}</div>}
     </div>
   );

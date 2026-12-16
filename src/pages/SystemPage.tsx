@@ -11,6 +11,11 @@ import { useVenueStore } from "../store/useVenueStore";
 
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
 
+/** Pure dirty predicate for the local proxy input vs. persisted config. */
+export function isProxyDirty(input: string, configured: string | null | undefined): boolean {
+  return input.trim() !== (configured ?? "").trim();
+}
+
 export default function SystemPage() {
   const proxy = useInvoke(() => api.getProxy(), []);
   const catalog = useInvoke(() => api.getCatalogStatus(), []);
@@ -72,7 +77,11 @@ export default function SystemPage() {
               placeholder="http://127.0.0.1:7897"
             />
           </div>
-          <Button onClick={() => void save()} loading={saving}>
+          <Button
+            onClick={() => void save()}
+            loading={saving}
+            disabled={!proxy.data || !isProxyDirty(input, proxy.data.custom) || saving}
+          >
             保存
           </Button>
         </div>

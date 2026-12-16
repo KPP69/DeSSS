@@ -15,6 +15,7 @@ export type StrategyEditorProps = {
   instances?: StrategyView[];
   onSaved: () => void;
   onCancel: () => void;
+  registerBack?: (fn: (() => void) | null) => void;
   onAnalyze?: (v: StrategyView) => void;
   analyzing?: boolean;
   tradable: VenueSchema[];
