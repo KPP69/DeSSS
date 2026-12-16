@@ -146,17 +146,10 @@ pub fn apply_cum_fill_deduped(
     fill_ts: Instant,
 ) {
     let delta = orders.note_applied_cum_fill(account_id, order_key, cum_qty);
-    if delta > 0.0 {
-        if let Ok(oid_num) = order_key.parse::<u64>() {
-            orders.note_applied_fill(account_id, oid_num, delta, 0);
-        }
-        if orders.fill_fresh(account_id, fill_ts) {
-            if let Some(sync_mgr) = sync {
-                if let Some(live) =
-                    sync_mgr.apply_fill(account_id, symbol, side, delta, fill_price)
-                {
-                    bus.publish(AppEvent::AccountLive(live));
-                }
+    if delta > 0.0 && orders.fill_fresh(account_id, fill_ts) {
+        if let Some(sync_mgr) = sync {
+            if let Some(live) = sync_mgr.apply_fill(account_id, symbol, side, delta, fill_price) {
+                bus.publish(AppEvent::AccountLive(live));
             }
         }
     }
@@ -608,22 +601,23 @@ pub async fn reconcile_unresolved_for_adapter(
             }
             Ok(_) => {}
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
-                if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
-                    let mut failed = record.clone();
-                    failed.transition(OrderStatus::Failed, now).ok();
-                    failed.error = Some("多次查询仍无此单，请人工核对".to_string());
-                    orders.insert(failed);
-                    orders.clear_unknown_oid(&record.client_order_id);
-                    log_reconcile(
-                        bus,
-                        "warn",
-                        format!(
-                            "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
-                            bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                            record.symbol,
-                            crate::core::util::short_id(&record.client_order_id),
-                        ),
-                    );
+                if orders.unknown_oid_strike(&record.client_order_id, now) >= 5
+                    && orders.fail_if_unresolved(
+                        &record.client_order_id,
+                        "多次查询仍无此单，请人工核对".to_string(),
+                        now,
+                    )
+                {
+                        log_reconcile(
+                            bus,
+                            "warn",
+                            format!(
+                                "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
+                                bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
+                                record.symbol,
+                                crate::core::util::short_id(&record.client_order_id),
+                            ),
+                        );
                 }
             }
             Err(_) => {}
@@ -723,29 +717,39 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
             continue;
         }
         if woken {
+            // Re-check grace even after rate-limit sleep so a new fill arriving
+            // during `wait` is never overwritten by a stale `poll_account(true)`.
             loop {
                 let grace_ms = reconcile.grace_remaining_ms(account_id);
-                if grace_ms <= 0 {
-                    break;
+                if grace_ms > 0 {
+                    let sleep_dur = Duration::from_millis(grace_ms as u64 + 5);
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                        _ = stop.notified() => return,
+                    }
+                    if !running.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    continue;
                 }
-                let sleep_dur = Duration::from_millis(grace_ms as u64 + 5);
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_dur) => {}
-                    _ = stop.notified() => return,
+                let wait = last_poll
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .and_then(|t| poll_interval.checked_sub(t.elapsed()));
+                if let Some(d) = wait {
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = stop.notified() => return,
+                    }
+                    if !running.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    // A fill may have landed during the rate-limit sleep; loop back to re-check grace.
+                    if reconcile.grace_remaining_ms(account_id) > 0 {
+                        continue;
+                    }
                 }
-                if !running.load(Ordering::SeqCst) {
-                    return;
-                }
-            }
-            let wait = last_poll
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .and_then(|t| poll_interval.checked_sub(t.elapsed()));
-            if let Some(d) = wait {
-                tokio::select! {
-                    _ = tokio::time::sleep(d) => {}
-                    _ = stop.notified() => return,
-                }
+                break;
             }
             tokio::select! {
                 biased;

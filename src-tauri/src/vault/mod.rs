@@ -111,8 +111,10 @@ fn zeroize_bytes(buf: &mut [u8]) {
 /// rename, so a crash mid-write can never corrupt the previous good file and
 /// `vault.key` / `vault.enc` never share the same temp filename.
 fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = std::path::PathBuf::from(tmp_os);
     let write_res: VaultResult<()> = (|| {
         let mut f = create_tmp_file(&tmp)?;
@@ -127,6 +129,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }

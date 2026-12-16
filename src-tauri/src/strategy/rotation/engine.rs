@@ -615,6 +615,9 @@ async fn place_paired_protection(
     let mut ok_count = 0usize;
     if let Ok(infos) = pair_a {
         for info in infos {
+            if matches!(info.status, crate::core::types::OrderStatus::Rejected | crate::core::types::OrderStatus::Failed) {
+                continue;
+            }
             let oid = if !info.order_id.is_empty() {
                 info.order_id
             } else {
@@ -626,6 +629,9 @@ async fn place_paired_protection(
     }
     if let Ok(infos) = pair_b {
         for info in infos {
+            if matches!(info.status, crate::core::types::OrderStatus::Rejected | crate::core::types::OrderStatus::Failed) {
+                continue;
+            }
             let oid = if !info.order_id.is_empty() {
                 info.order_id
             } else {

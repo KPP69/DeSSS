@@ -349,11 +349,15 @@ fn parse_arcus_tpsl(v: &Value) -> Option<String> {
     }
 }
 
-/// Extract child responses from a `/v1/batchPlaceOrders` payload, preferring
-/// `responses` (live Arcus shape) with fallback to `orders`. Returns
-/// `Err(VenueError::Rejected)` if any child response carries `status`
-/// `"ERROR"` / `"REJECTED"` or a non-empty `error` / `rejectionReason`.
-pub(crate) fn parse_batch_tpsl_responses(v: &Value, expected: usize) -> VenueResult<Vec<Value>> {
+/// Extract per-leg child outcomes from a `/v1/batchPlaceOrders` payload,
+/// preferring `responses` (live Arcus shape) with fallback to `orders`.
+/// Each leg is parsed independently so a partial rejection never discards a
+/// live sibling order, and short arrays emit `Err(VenueError::UnknownOutcome)`
+/// for missing legs instead of fabricating a phantom order from `&v`.
+pub(crate) fn parse_batch_tpsl_responses(
+    v: &Value,
+    expected: usize,
+) -> VenueResult<Vec<VenueResult<Value>>> {
     let arr_opt = v
         .get("responses")
         .and_then(|r| r.as_array())
@@ -370,12 +374,21 @@ pub(crate) fn parse_batch_tpsl_responses(v: &Value, expected: usize) -> VenueRes
             "Arcus 批量止盈止损响应缺少 responses 数组".to_string(),
         ));
     };
-    for item in &items {
+    let mut out = Vec::with_capacity(expected);
+    for idx in 0..expected {
+        let Some(item) = items.get(idx) else {
+            out.push(Err(VenueError::UnknownOutcome(
+                "Arcus 批量止盈止损响应条目不足".to_string(),
+            )));
+            continue;
+        };
         let status = item["status"].as_str().unwrap_or("");
         let rej = item["rejectionReason"].as_str().unwrap_or("").trim();
         let err = item["error"].as_str().unwrap_or("").trim();
         if status.eq_ignore_ascii_case("ERROR")
             || status.eq_ignore_ascii_case("REJECTED")
+            || status.eq_ignore_ascii_case("MARGIN_CANCELED")
+            || status.eq_ignore_ascii_case("TPSL_CANCELED")
             || !rej.is_empty()
             || !err.is_empty()
         {
@@ -386,10 +399,12 @@ pub(crate) fn parse_batch_tpsl_responses(v: &Value, expected: usize) -> VenueRes
             } else {
                 status.to_string()
             };
-            return Err(VenueError::rejected(msg));
+            out.push(Err(VenueError::rejected(msg)));
+        } else {
+            out.push(Ok(item.clone()));
         }
     }
-    Ok(items)
+    Ok(out)
 }
 
 /// Merge primary `/v1/openOrders` and `status=UNTRIGGERED` lists, deduplicating
@@ -724,7 +739,7 @@ impl ArcusAdapter {
     pub(crate) async fn place_position_tpsl_batch_arcus(
         &self,
         reqs: &[OrderRequest],
-    ) -> VenueResult<Vec<Order>> {
+    ) -> VenueResult<Vec<VenueResult<Order>>> {
         self.check_cool()?;
         if reqs.is_empty() || reqs.len() > 2 {
             return Err(VenueError::rejected(
@@ -752,12 +767,19 @@ impl ArcusAdapter {
         let items = parse_batch_tpsl_responses(&v, reqs.len())?;
         let mut out = Vec::with_capacity(reqs.len());
         for (idx, req) in reqs.iter().enumerate() {
-            let item = items.get(idx).unwrap_or(&v);
-            let (rounded, trigger_px, tpsl_short) = meta[idx];
-            let mut info = self.parse_place_response(item, req, rounded, ts);
-            info.trigger_px = Some(trigger_px);
-            info.tpsl = Some(tpsl_short.to_string());
-            out.push(Order::from(&info));
+            match items.get(idx) {
+                Some(Ok(item)) => {
+                    let (rounded, trigger_px, tpsl_short) = meta[idx];
+                    let mut info = self.parse_place_response(item, req, rounded, ts);
+                    info.trigger_px = Some(trigger_px);
+                    info.tpsl = Some(tpsl_short.to_string());
+                    out.push(Ok(Order::from(&info)));
+                }
+                Some(Err(e)) => out.push(Err(e.clone())),
+                None => out.push(Err(VenueError::UnknownOutcome(
+                    "Arcus 批量止盈止损响应条目不足".to_string(),
+                ))),
+            }
         }
         Ok(out)
     }
@@ -782,10 +804,10 @@ impl ArcusAdapter {
         }
         if req.trigger_px.is_some() {
             let mut orders = self.place_position_tpsl_batch_arcus(&[req]).await?;
-            return orders
-                .drain(..)
-                .next()
-                .ok_or_else(|| VenueError::UnknownOutcome("Arcus 触发单响应为空".to_string()));
+            return match orders.drain(..).next() {
+                Some(res) => res,
+                None => Err(VenueError::UnknownOutcome("Arcus 触发单响应为空".to_string())),
+            };
         }
         let (tif, order_type, time_in_force) = match req.order_type.as_str() {
             "limit" => (0i64, "LIMIT", "GTT"),
@@ -1219,24 +1241,29 @@ impl ArcusAdapter {
         // UnknownOutcome recovery: order_id is not yet cached locally, so probe
         // Arcus over the network before ever reporting UNKNOWN_OID.
         self.check_cool()?;
-        let open_v = self
-            .unsigned_get(&format!(
-                "/v1/openOrders?address={}&accountIndex=0",
-                self.address
-            ))
-            .await?;
-        if let Some(arr) = open_v["orders"].as_array() {
-            if let Some(row) = arr.iter().find(|o| {
-                o["clientId"]
-                    .as_str()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
-            }) {
-                let mut parsed = self.parse_order_object(row);
-                if parsed.client_order_id.is_empty() {
-                    parsed.client_order_id = cloid.to_string();
-                }
-                return Ok(parsed);
+        let url_open = format!("/v1/openOrders?address={}&accountIndex=0", self.address);
+        let url_untrig = format!(
+            "/v1/openOrders?address={}&accountIndex=0&status=UNTRIGGERED",
+            self.address
+        );
+        let (open_v, untrig_v) = tokio::try_join!(
+            self.unsigned_get(&url_open),
+            self.unsigned_get(&url_untrig),
+        )?;
+        let open_arr = open_v["orders"].as_array().cloned().unwrap_or_default();
+        let untrig_arr = untrig_v["orders"].as_array().cloned().unwrap_or_default();
+        let merged = merge_open_order_lists(&open_arr, &untrig_arr);
+        if let Some(row) = merged.iter().find(|o| {
+            let inner = o.get("order").unwrap_or(o);
+            inner["clientId"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(cloid))
+        }) {
+            let mut parsed = self.parse_order_object(row);
+            if parsed.client_order_id.is_empty() {
+                parsed.client_order_id = cloid.to_string();
             }
+            return Ok(parsed);
         }
 
         let mut fills_url = format!(
@@ -1792,28 +1819,47 @@ mod tests {
         });
         let parsed = parse_batch_tpsl_responses(&ok_v, 2).expect("ok responses");
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0]["orderId"], "sl-1");
+        assert_eq!(parsed[0].as_ref().unwrap()["orderId"], "sl-1");
 
         let fallback_v = serde_json::json!({
             "orders": [{"orderId": "ord-1", "status": "UNTRIGGERED"}]
         });
         assert_eq!(parse_batch_tpsl_responses(&fallback_v, 1).unwrap().len(), 1);
 
+        // Partial rejection preserves live leg 0 and returns Rejected only on leg 1.
         let err_v = serde_json::json!({
             "responses": [
                 {"orderId": "sl-1", "status": "UNTRIGGERED"},
                 {"status": "REJECTED", "rejectionReason": "INVALID_STOP_PRICE"}
             ]
         });
-        let err = parse_batch_tpsl_responses(&err_v, 2).unwrap_err();
+        let partial = parse_batch_tpsl_responses(&err_v, 2).expect("per-leg vector");
+        assert_eq!(partial[0].as_ref().unwrap()["orderId"], "sl-1");
+        let err = partial[1].as_ref().unwrap_err();
         assert!(matches!(err, VenueError::Rejected { .. }));
         assert!(err.to_string().contains("INVALID_STOP_PRICE"));
 
+        // Short array emits UnknownOutcome for missing leg 1 instead of falling back to outer JSON.
+        let short_v = serde_json::json!({
+            "responses": [{"orderId": "sl-1", "status": "UNTRIGGERED"}]
+        });
+        let short = parse_batch_tpsl_responses(&short_v, 2).expect("short per-leg vector");
+        assert!(short[0].is_ok());
+        assert!(matches!(short[1], Err(VenueError::UnknownOutcome(_))));
+
+        // ERROR and MARGIN_CANCELED child statuses map to per-leg Rejected.
         let err_v2 = serde_json::json!({
             "responses": [{"status": "ERROR", "error": "position not found"}]
         });
         assert!(matches!(
-            parse_batch_tpsl_responses(&err_v2, 1),
+            parse_batch_tpsl_responses(&err_v2, 1).unwrap()[0],
+            Err(VenueError::Rejected { .. })
+        ));
+        let err_v3 = serde_json::json!({
+            "responses": [{"status": "MARGIN_CANCELED"}]
+        });
+        assert!(matches!(
+            parse_batch_tpsl_responses(&err_v3, 1).unwrap()[0],
             Err(VenueError::Rejected { .. })
         ));
     }

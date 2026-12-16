@@ -55,11 +55,15 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
                 let _ = std::fs::create_dir_all(parent);
             }
             let body = serde_json::json!({ "url": u });
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&body).unwrap_or_default(),
-            )
-            .map_err(|e| format!("写入 proxy.json 失败：{e}"))?;
+            let content = serde_json::to_string_pretty(&body).unwrap_or_default();
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, content)
+                .map_err(|e| format!("写入 proxy.json 临时文件失败：{e}"))?;
+            std::fs::rename(&tmp, &path)
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("原子替换 proxy.json 失败：{e}")
+                })?;
         }
         None => {
             let _ = std::fs::remove_file(&path);

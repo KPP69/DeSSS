@@ -216,9 +216,15 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
             pnl += upnl;
             let liquidation_px = opt_f64_from(&p["liquidationPx"]).filter(|&v| v > 0.0);
             let margin_used_usd = opt_f64_from(&p["marginUsed"]).filter(|&v| v >= 0.0);
-            let is_isolated = p["leverage"]["type"]
-                .as_str()
-                .map(|s| s.eq_ignore_ascii_case("isolated"));
+            let is_isolated = p["leverage"]["type"].as_str().and_then(|s| {
+                if s.eq_ignore_ascii_case("isolated") {
+                    Some(true)
+                } else if s.eq_ignore_ascii_case("cross") {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
             positions.push(LivePosition {
                 symbol: p["coin"].as_str().unwrap_or("").to_string(),
                 side: if szi >= 0.0 {

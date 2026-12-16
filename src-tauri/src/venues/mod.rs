@@ -207,11 +207,10 @@ pub trait ExchangeAdapter: Send + Sync {
         &self,
         sl: OrderRequest,
         tp: OrderRequest,
-    ) -> VenueResult<Vec<Order>> {
-        let mut out = Vec::with_capacity(2);
-        out.push(self.place_order(sl).await?);
-        out.push(self.place_order(tp).await?);
-        Ok(out)
+    ) -> VenueResult<Vec<VenueResult<Order>>> {
+        let sl_res = self.place_order(sl).await;
+        let tp_res = self.place_order(tp).await;
+        Ok(vec![sl_res, tp_res])
     }
     /// Cancel one order. `order_id` is the exchange oid, or a cloid
     /// (`0x…`); `symbol` is needed to resolve the asset index.

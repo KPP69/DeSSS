@@ -25,7 +25,11 @@ pub(crate) fn parse_lighter_pos_risk(p: &Value) -> (Option<f64>, Option<f64>, Op
                 .as_str()
                 .and_then(|s| s.trim().parse::<i64>().ok())
         })
-        .map(|m| m == 1);
+        .and_then(|m| match m {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        });
     (liquidation_px, margin_used_usd, is_isolated)
 }
 use crate::venues::ExchangeAdapter;

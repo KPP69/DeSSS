@@ -51,7 +51,8 @@ fn spawn_order_history_writer(
     let _ = std::thread::Builder::new()
         .name("deun-order-history".into())
         .spawn(move || {
-            let Ok(conn) = Connection::open(&db_path) else {
+            let Ok(mut conn) = Connection::open(&db_path) else {
+                tracing::error!("[order_history] failed to open SQLite writer connection");
                 return;
             };
             let _ = conn.execute_batch(
@@ -73,81 +74,100 @@ fn spawn_order_history_writer(
                     .iter()
                     .any(|c| matches!(c, OrderWriteCmd::Save(_) | OrderWriteCmd::SaveFills { .. }));
                 if has_writes {
-                    let _ = conn.execute_batch("BEGIN IMMEDIATE");
-                    if let Ok(mut stmt) = conn.prepare_cached(
-                        "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(id) DO UPDATE SET
-                           account_id = excluded.account_id,
-                           exchange_id = excluded.exchange_id,
-                           symbol = excluded.symbol,
-                           updated_at = excluded.updated_at,
-                           payload_json = excluded.payload_json",
-                    ) {
-                        for cmd in &batch {
-                            if let OrderWriteCmd::Save(o) = cmd {
-                                if let Ok(payload) = serde_json::to_string(o.as_ref()) {
-                                    if let Err(e) = stmt.execute(params![
-                                        o.client_order_id,
-                                        o.account_id,
-                                        o.exchange_id,
-                                        o.symbol,
-                                        o.updated_at,
-                                        payload
-                                    ]) {
-                                        tracing::warn!(
-                                            "[order_history] async save failed for {}: {e}",
-                                            o.client_order_id
-                                        );
+                    match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                        Ok(tx) => {
+                            if let Ok(mut stmt) = tx.prepare_cached(
+                                "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                 ON CONFLICT(id) DO UPDATE SET
+                                   account_id = excluded.account_id,
+                                   exchange_id = excluded.exchange_id,
+                                   symbol = excluded.symbol,
+                                   updated_at = excluded.updated_at,
+                                   payload_json = excluded.payload_json",
+                            ) {
+                                for cmd in &batch {
+                                    if let OrderWriteCmd::Save(o) = cmd {
+                                        if let Ok(payload) = serde_json::to_string(o.as_ref()) {
+                                            if let Err(e) = stmt.execute(params![
+                                                o.client_order_id,
+                                                o.account_id,
+                                                o.exchange_id,
+                                                o.symbol,
+                                                o.updated_at,
+                                                payload
+                                            ]) {
+                                                tracing::warn!(
+                                                    "[order_history] async save failed for {}: {e}",
+                                                    o.client_order_id
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                    let mut del_local = conn
-                        .prepare_cached(
-                            "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
-                        )
-                        .ok();
-                    let mut ins_fill = conn
-                        .prepare_cached(
-                            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)
-                             ON CONFLICT(trade_id) DO UPDATE SET
-                               client_order_id = excluded.client_order_id,
-                               exchange_id = excluded.exchange_id,
-                               timestamp = excluded.timestamp,
-                               payload_json = excluded.payload_json",
-                        )
-                        .ok();
-                    for cmd in &batch {
-                        if let OrderWriteCmd::SaveFills {
-                            cloid,
-                            replace_local,
-                            fills,
-                        } = cmd
-                        {
-                            if *replace_local {
-                                if let Some(stmt) = del_local.as_mut() {
-                                    let _ = stmt.execute(params![cloid]);
-                                }
-                            }
-                            if let Some(stmt) = ins_fill.as_mut() {
-                                for f in fills {
-                                    if let Ok(payload) = serde_json::to_string(f) {
-                                        let _ = stmt.execute(params![
-                                            f.trade_id,
-                                            cloid,
-                                            f.exchange_id,
-                                            f.timestamp,
-                                            payload
-                                        ]);
+                            let mut del_local = tx
+                                .prepare_cached(
+                                    "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
+                                )
+                                .ok();
+                            let mut ins_fill = tx
+                                .prepare_cached(
+                                    "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+                                     VALUES (?1, ?2, ?3, ?4, ?5)
+                                     ON CONFLICT(trade_id) DO UPDATE SET
+                                       client_order_id = excluded.client_order_id,
+                                       exchange_id = excluded.exchange_id,
+                                       timestamp = excluded.timestamp,
+                                       payload_json = excluded.payload_json",
+                                )
+                                .ok();
+                            for cmd in &batch {
+                                if let OrderWriteCmd::SaveFills {
+                                    cloid,
+                                    replace_local,
+                                    fills,
+                                } = cmd
+                                {
+                                    if *replace_local {
+                                        if let Some(stmt) = del_local.as_mut() {
+                                            if let Err(e) = stmt.execute(params![cloid]) {
+                                                tracing::warn!(
+                                                    "[trade_fills] delete local failed for {cloid}: {e}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(stmt) = ins_fill.as_mut() {
+                                        for f in fills {
+                                            if let Ok(payload) = serde_json::to_string(f) {
+                                                if let Err(e) = stmt.execute(params![
+                                                    f.trade_id,
+                                                    cloid,
+                                                    f.exchange_id,
+                                                    f.timestamp,
+                                                    payload
+                                                ]) {
+                                                    tracing::warn!(
+                                                        "[trade_fills] insert failed for {}: {e}",
+                                                        f.trade_id
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            drop(del_local);
+                            drop(ins_fill);
+                            if let Err(e) = tx.commit() {
+                                tracing::warn!("[order_history] transaction commit failed: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("[order_history] BEGIN IMMEDIATE failed: {e}");
                         }
                     }
-                    let _ = conn.execute_batch("COMMIT");
                 }
                 for cmd in batch.drain(..) {
                     if let OrderWriteCmd::Flush(ack) = cmd {
@@ -371,7 +391,7 @@ impl DataEngine {
             .map(|tx| tx.send(OrderWriteCmd::Flush(ack_tx)).is_ok())
             .unwrap_or(false);
         if sent {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(7));
         }
     }
 

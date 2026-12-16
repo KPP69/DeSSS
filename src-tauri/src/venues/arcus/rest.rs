@@ -126,36 +126,49 @@ pub fn estimate_arcus_liquidation_px(
         return None;
     }
 
-    if pos.is_isolated == Some(true) {
-        let margin = pos
-            .margin_used_usd
-            .filter(|m| m.is_finite() && *m >= 0.0)?;
-        if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
-            return None;
-        }
-        let s = pos.qty;
-        if is_long {
-            let liq = (s * pos.entry_price - margin) / (s * (1.0 - mmf));
-            if liq.is_finite() && liq > 0.0 && liq < pos.mark_price {
-                Some(liq)
-            } else {
-                None
+    match pos.is_isolated {
+        None => return None,
+        Some(true) => {
+            let margin = pos
+                .margin_used_usd
+                .filter(|m| m.is_finite() && *m >= 0.0)?;
+            if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
+                return None;
             }
-        } else {
-            let liq = (margin + s * pos.entry_price) / (s * (1.0 + mmf));
-            if liq.is_finite() && liq > pos.mark_price {
-                Some(liq)
+            let s = pos.qty;
+            if is_long {
+                let liq = (s * pos.entry_price - margin) / (s * (1.0 - mmf));
+                if !liq.is_finite() || liq <= 0.0 {
+                    return None;
+                }
+                return Some(liq.min(pos.mark_price));
             } else {
-                None
+                let liq = (margin + s * pos.entry_price) / (s * (1.0 + mmf));
+                if !liq.is_finite() || liq <= 0.0 {
+                    return None;
+                }
+                return Some(liq.max(pos.mark_price));
             }
         }
-    } else {
+        Some(false) => {}
+    }
+    {
         let pos_notional = pos.qty * pos.mark_price;
         let mut skipped_self = false;
         let mut other_notional = 0.0;
         let mut other_mm = 0.0;
+        let mut isolated_locked_equity = 0.0;
         for other in all_positions {
             if other.is_isolated == Some(true) {
+                let iso_margin = other
+                    .margin_used_usd
+                    .filter(|m| m.is_finite() && *m >= 0.0)?;
+                let iso_upnl = if other.unrealized_pnl.is_finite() {
+                    other.unrealized_pnl
+                } else {
+                    0.0
+                };
+                isolated_locked_equity += (iso_margin + iso_upnl).max(0.0);
                 continue;
             }
             if !skipped_self
@@ -180,8 +193,9 @@ pub fn estimate_arcus_liquidation_px(
             other_notional += n;
             other_mm += n * m;
         }
+        let cross_equity = (account_equity - isolated_locked_equity).max(0.0);
         let x = cross_liquidation_distance(
-            account_equity,
+            cross_equity,
             pos_notional,
             mmf,
             other_notional,
@@ -722,7 +736,7 @@ impl ExchangeAdapter for ArcusAdapter {
         &self,
         sl: OrderRequest,
         tp: OrderRequest,
-    ) -> VenueResult<Vec<Order>> {
+    ) -> VenueResult<Vec<VenueResult<Order>>> {
         self.place_position_tpsl_batch_arcus(&[sl, tp]).await
     }
 
@@ -1015,20 +1029,76 @@ mod tests {
                     margin_used_usd: Some(margin),
                     is_isolated: Some(true),
                 };
-                if let Some(p_liq) = estimate_arcus_liquidation_px(&pos, mmf, margin, &[], |_| None) {
-                    if is_long {
-                        prop_assert!(p_liq < entry && p_liq > 0.0);
-                        let lhs = margin + qty * (p_liq - entry);
-                        let rhs = qty * p_liq * mmf;
-                        prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
-                    } else {
-                        prop_assert!(p_liq > entry);
-                        let lhs = margin + qty * (entry - p_liq);
-                        let rhs = qty * p_liq * mmf;
-                        prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
-                    }
+                let maint_req = qty * entry * mmf;
+                let p_liq = estimate_arcus_liquidation_px(&pos, mmf, margin, &[], |_| None)
+                    .expect("isolated liq must be Some for valid inputs");
+                if margin <= maint_req {
+                    prop_assert!((p_liq - entry).abs() <= 1e-12);
+                } else if is_long {
+                    prop_assert!(p_liq < entry && p_liq > 0.0);
+                    let lhs = margin + qty * (p_liq - entry);
+                    let rhs = qty * p_liq * mmf;
+                    prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
+                } else {
+                    prop_assert!(p_liq > entry);
+                    let lhs = margin + qty * (entry - p_liq);
+                    let rhs = qty * p_liq * mmf;
+                    prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
                 }
             }
         }
+    }
+
+    #[test]
+    fn estimate_arcus_liquidation_px_deducts_isolated_equity_and_clamps_breached() {
+        let iso_pos = LivePosition {
+            symbol: "ETH-USD".to_string(),
+            side: "long".to_string(),
+            qty: 1.0,
+            entry_price: 2000.0,
+            mark_price: 2000.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(8_000.0),
+            is_isolated: Some(true),
+        };
+        let cross_pos = LivePosition {
+            symbol: "BTC-USD".to_string(),
+            side: "long".to_string(),
+            qty: 1.0,
+            entry_price: 20_000.0,
+            mark_price: 20_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(1_000.0),
+            is_isolated: Some(false),
+        };
+        let all = vec![iso_pos.clone(), cross_pos.clone()];
+        // Account equity $10,000 minus $8,000 isolated = $2,000 cross equity -> liq ~$19,047.62 (NOT $11,428.57).
+        let liq = estimate_arcus_liquidation_px(&cross_pos, 0.05, 10_000.0, &all, |_| Some(0.05))
+            .expect("cross liq");
+        assert!(liq > 18_500.0 && liq < 19_500.0, "got {liq}");
+
+        // Unknown is_isolated: None must return None (never assume cross).
+        let mut unknown = cross_pos.clone();
+        unknown.is_isolated = None;
+        assert!(estimate_arcus_liquidation_px(&unknown, 0.05, 10_000.0, &all, |_| Some(0.05)).is_none());
+
+        // Breached isolated long clamps to mark_price (0% distance) instead of None.
+        let breached_iso = LivePosition {
+            symbol: "ETH-USD".to_string(),
+            side: "long".to_string(),
+            qty: 1.0,
+            entry_price: 2000.0,
+            mark_price: 1800.0,
+            unrealized_pnl: -200.0,
+            liquidation_px: None,
+            margin_used_usd: Some(100.0),
+            is_isolated: Some(true),
+        };
+        let breached_liq =
+            estimate_arcus_liquidation_px(&breached_iso, 0.05, 100.0, std::slice::from_ref(&breached_iso), |_| Some(0.05))
+                .expect("breached iso clamped");
+        assert!((breached_liq - 1800.0).abs() < 1e-9);
     }
 }

@@ -8,6 +8,7 @@ pub type VenueResult<T> = Result<T, VenueError>;
 /// decide "was it sent?" with [`VenueError::pre_send`], never by
 /// matching error text.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone)]
 pub enum VenueError {
     /// No live connection to the exchange.
     #[error("未连接")]

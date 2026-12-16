@@ -112,11 +112,9 @@ impl SyncManager {
         qty: f64,
         fill_price: f64,
     ) -> Option<AccountLive> {
-        self.reconcile.note_fill(account_id);
-        let Ok(mut live) = self.live.write() else {
+        if !qty.is_finite() || qty < 1e-12 {
             return None;
-        };
-        let entry = live.get_mut(account_id)?;
+        }
         // Signed net quantity: buys add, sells subtract.
         // C2: reject empty/unknown side instead of silently booking as sell.
         let signed = match side {
@@ -124,32 +122,47 @@ impl SyncManager {
             "sell" => -qty,
             _ => return None,
         };
-        if signed.abs() < 1e-12 {
+        let valid_px = fill_price.is_finite() && fill_price > 0.0;
+        let Ok(mut live) = self.live.write() else {
             return None;
-        }
+        };
+        let entry = live.get_mut(account_id)?;
+        // Only start the post-fill grace window after inputs and account are validated.
+        self.reconcile.note_fill(account_id);
         let idx = entry.positions.iter().position(|p| p.symbol == symbol);
         match idx {
             Some(i) => {
                 let p = entry.positions[i].clone();
                 let cur_signed = if p.side == "long" { p.qty } else { -p.qty };
                 let net = cur_signed + signed;
-                if net.abs() < 1e-12 {
+                if !net.is_finite() || net.abs() < 1e-12 {
                     entry.positions.remove(i);
                     return Some(entry.clone());
                 }
                 let new_side = if net > 0.0 { "long" } else { "short" };
                 let (new_entry, new_mark, new_pnl) =
                     if new_side == p.side && net.abs() > cur_signed.abs() {
-                        // Increased: volume-weighted average entry price.
+                        // Increased: volume-weighted average entry price (preserve prior if fill_price invalid).
                         let added = signed.abs();
-                        (
-                            (p.entry_price * cur_signed.abs() + fill_price * added) / net.abs(),
-                            p.mark_price,
-                            p.unrealized_pnl,
-                        )
+                        let denom = net.abs();
+                        let px = if valid_px {
+                            let w = p.entry_price * (cur_signed.abs() / denom)
+                                + fill_price * (added / denom);
+                            if w.is_finite() { w } else { p.entry_price }
+                        } else {
+                            p.entry_price
+                        };
+                        (px, p.mark_price, p.unrealized_pnl)
                     } else if new_side != p.side {
-                        // Flipped: the new side starts at the fill price.
-                        (fill_price, fill_price, 0.0)
+                        // Flipped: the new side starts at the fill price (or prior mark/entry if fill_price invalid).
+                        let px = if valid_px {
+                            fill_price
+                        } else if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                            p.mark_price
+                        } else {
+                            p.entry_price
+                        };
+                        (px, px, 0.0)
                     } else {
                         // Reduced: entry price unchanged.
                         (p.entry_price, p.mark_price, p.unrealized_pnl)
@@ -162,6 +175,7 @@ impl SyncManager {
                 pos.unrealized_pnl = new_pnl;
             }
             None => {
+                let px = if valid_px { fill_price } else { 0.0 };
                 entry.positions.push(LivePosition {
                     symbol: symbol.to_string(),
                     side: if signed > 0.0 {
@@ -170,8 +184,8 @@ impl SyncManager {
                         "short".to_string()
                     },
                     qty: signed.abs(),
-                    entry_price: fill_price,
-                    mark_price: fill_price,
+                    entry_price: px,
+                    mark_price: px,
                     unrealized_pnl: 0.0,
                     liquidation_px: None,
                     margin_used_usd: None,
@@ -502,5 +516,111 @@ mod tests {
         assert!(!m.reconcile.in_grace("acc-1"));
         m.note_fill("acc-1");
         assert!(m.reconcile.in_grace("acc-1"));
+    }
+
+    #[test]
+    fn apply_fill_rejects_nan_negative_and_zero_price_corruption() {
+        let mgr = SyncManager::new();
+        mgr.live_map().write().unwrap().insert(
+            "acc-1".to_string(),
+            AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                error: None,
+                equity_usd: 1000.0,
+                available_usd: Some(1000.0),
+                pnl_usd: Some(0.0),
+                currency: "USD".to_string(),
+                source: "test".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".to_string(),
+                    side: "long".to_string(),
+                    qty: 0.5,
+                    entry_price: 90_000.0,
+                    mark_price: 90_000.0,
+                    unrealized_pnl: 0.0,
+                    liquidation_px: None,
+                    margin_used_usd: None,
+                    is_isolated: None,
+                }],
+                latency_ms: Some(10),
+                degraded: false,
+                ts: 1,
+            },
+        );
+        // NaN, Inf, negative, zero qty, unknown side are pure no-ops and never start grace.
+        for &(side, qty) in &[
+            ("buy", f64::NAN),
+            ("sell", f64::INFINITY),
+            ("sell", -0.2),
+            ("buy", 0.0),
+            ("weird", 0.1),
+        ] {
+            assert!(mgr.apply_fill("acc-1", "BTC", side, qty, 90_000.0).is_none());
+            assert!(!mgr.reconcile_state().in_grace("acc-1"));
+        }
+        let pos = &mgr.get_live("acc-1").unwrap().positions[0];
+        assert_eq!(pos.side, "long");
+        assert!((pos.qty - 0.5).abs() < 1e-12);
+        assert!((pos.entry_price - 90_000.0).abs() < 1e-12);
+
+        // Zero fill_price preserves existing entry_price instead of diluting to 0.
+        let updated = mgr
+            .apply_fill("acc-1", "BTC", "buy", 0.5, 0.0)
+            .expect("valid qty");
+        let pos = &updated.positions[0];
+        assert!((pos.qty - 1.0).abs() < 1e-12);
+        assert!((pos.entry_price - 90_000.0).abs() < 1e-12);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_apply_fill_preserves_finite_positive_positions(
+            qty in proptest::num::f64::ANY,
+            px in proptest::num::f64::ANY,
+            is_buy in proptest::bool::ANY,
+        ) {
+            let mgr = SyncManager::new();
+            mgr.live_map().write().unwrap().insert(
+                "acc-1".to_string(),
+                AccountLive {
+                    account_id: "acc-1".to_string(),
+                    adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                    status: "connected".to_string(),
+                    error: None,
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USD".to_string(),
+                    source: "test".to_string(),
+                    positions: vec![LivePosition {
+                        symbol: "ETH".to_string(),
+                        side: "long".to_string(),
+                        qty: 1.0,
+                        entry_price: 2000.0,
+                        mark_price: 2000.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_px: None,
+                        margin_used_usd: None,
+                        is_isolated: None,
+                    }],
+                    latency_ms: Some(10),
+                    degraded: false,
+                    ts: 1,
+                },
+            );
+            let side = if is_buy { "buy" } else { "sell" };
+            let res = mgr.apply_fill("acc-1", "ETH", side, qty, px);
+            if !qty.is_finite() || qty < 1e-12 {
+                proptest::prop_assert!(res.is_none());
+            }
+            for p in &mgr.get_live("acc-1").unwrap().positions {
+                proptest::prop_assert!(p.qty.is_finite() && p.qty > 0.0);
+                proptest::prop_assert!(p.entry_price.is_finite());
+            }
+        }
     }
 }

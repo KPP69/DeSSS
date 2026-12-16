@@ -416,13 +416,22 @@ impl HyperliquidAdapter {
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
         for f in &fills {
             let oid = f.order_id.parse::<u64>().unwrap_or(0);
-            let fresh =
-                self.orders
-                    .note_applied_fill(&self.account_id, oid, f.quantity, f.timestamp);
-            if !replay && fresh && self.orders.fill_fresh(&self.account_id, now) {
+            let order_key = if !f.order_id.is_empty() {
+                f.order_id.as_str()
+            } else {
+                f.client_order_id.as_str()
+            };
+            let delta = self.orders.note_applied_ws_fill(
+                &self.account_id,
+                order_key,
+                oid,
+                f.quantity,
+                f.timestamp,
+            );
+            if !replay && delta > 0.0 && self.orders.fill_fresh(&self.account_id, now) {
                 if let Some(live) =
                     self.sync
-                        .apply_fill(&self.account_id, &f.symbol, &f.side, f.quantity, f.price)
+                        .apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
                 {
                     self.bus.publish(AppEvent::AccountLive(live));
                 }
