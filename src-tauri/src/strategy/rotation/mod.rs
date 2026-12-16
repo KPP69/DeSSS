@@ -8,10 +8,16 @@
 //! - `protect`: paired SL/TP protection planning and drift detection
 //! - `ranking`: 3-tier pool scoring/ranking and 24h anti-lookahead backtest
 
+pub mod engine;
 pub mod funding;
+pub mod maker;
 pub mod protect;
 pub mod ranking;
 pub mod risk;
+pub mod state;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod e2e_tests;
 pub mod timing;
 
 use serde::{Deserialize, Serialize};

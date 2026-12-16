@@ -269,10 +269,22 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
     let fees_a = db.cached_account_fees(&inst.leg_a.account_id);
     let fees_b = db.cached_account_fees(&inst.leg_b.account_id);
     if let Some((_, taker_pct)) = fees_a {
-        inst.params.fee_bps_a = taker_pct * 100.0;
+        let bps = taker_pct * 100.0;
+        inst.params.fee_bps_a = bps;
+        if inst.kind == "rotation" {
+            if let Some(ref mut rp) = inst.rotation_params {
+                rp.fee_bps_a = bps;
+            }
+        }
     }
     if let Some((_, taker_pct)) = fees_b {
-        inst.params.fee_bps_b = taker_pct * 100.0;
+        let bps = taker_pct * 100.0;
+        inst.params.fee_bps_b = bps;
+        if inst.kind == "rotation" {
+            if let Some(ref mut rp) = inst.rotation_params {
+                rp.fee_bps_b = bps;
+            }
+        }
     }
 }
 
@@ -343,7 +355,10 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     }
     let mut base = inst.clone();
     apply_account_fees(&deps.db, &mut base);
-    super::spread::run_tick(deps, &base, now, true).await;
+    match base.kind.as_str() {
+        "rotation" => super::rotation::engine::run_tick(deps, &base, now).await,
+        _ => super::spread::run_tick(deps, &base, now, true).await,
+    }
 }
 
 /// Per-strategy event-driven Actor (v4.0): wakes in `<1ms` on either leg's
@@ -505,7 +520,7 @@ pub async fn run(deps: RunnerDeps) {
         };
         let mut active_ids = HashSet::new();
         for inst in instances {
-            if !inst.enabled || inst.kind != "spread" {
+            if !inst.enabled || (inst.kind != "spread" && inst.kind != "rotation") {
                 continue;
             }
             active_ids.insert(inst.id.clone());
@@ -566,7 +581,7 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
     };
     let enabled: Vec<StrategyInstance> = instances
         .into_iter()
-        .filter(|s| s.enabled && s.kind == "spread")
+        .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "rotation"))
         .collect();
     join_all(enabled.into_iter().map(|inst| async move {
         let Some(_inflight) = deps.shutdown.enter() else {
@@ -574,7 +589,10 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         };
         let mut base = inst.clone();
         apply_account_fees(&deps.db, &mut base);
-        super::spread::run_tick(deps, &base, now, false).await;
+        match base.kind.as_str() {
+            "rotation" => super::rotation::engine::run_tick(deps, &base, now).await,
+            _ => super::spread::run_tick(deps, &base, now, false).await,
+        }
     }))
     .await;
 }

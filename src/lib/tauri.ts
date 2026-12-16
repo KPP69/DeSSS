@@ -24,6 +24,7 @@ import type {
   SaveStrategyResult,
   AutoPoolAnalysis,
   PremiumAnalysis,
+  RotationPoolAnalysis,
 } from "./types";
 
 const FIELD_NAMES: Record<string, string> = {
@@ -127,6 +128,8 @@ export const api = {
     invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
   analyzeAutoPool: (strategyId: string) =>
     invoke<AutoPoolAnalysis>("analyze_auto_pool", { strategyId }),
+  analyzeRotationPool: (strategyId: string) =>
+    invoke<RotationPoolAnalysis>("analyze_rotation_pool", { strategyId }),
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),

@@ -304,6 +304,79 @@ export const toNativeSymbol = (
   return display;
 };
 
+export type RotationParams = {
+  marginPerLegUsd: number;
+  leverageA: number;
+  leverageB: number;
+  feeBpsA: number;
+  feeBpsB: number;
+  minFundingAprPct: number;
+  maxRoundTripCostBps: number;
+  minLiqDistancePct: number;
+  basisFavorBps: number;
+  maxBasisWaitMin: number;
+  takeProfitBps: number;
+  exitNegativeFundingHours: number;
+  cooldownSec: number;
+  legSlippageBps: number;
+  hedgeSlippageBps: number;
+  maxConsecutiveFailures: number;
+  autoProtectEnabled: boolean;
+};
+
+export type GateCheck = {
+  key: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+};
+
+export type Backtest24hSummary = {
+  eligible: boolean;
+  durationMinutes: number;
+  sampleCount: number;
+  trades: number;
+  fundingPnlBps: number;
+  spreadPnlBps: number;
+  feeBps: number;
+  netPnlBps: number;
+  maxDrawdownBps: number;
+  note: string;
+};
+
+export type RankedCandidate = {
+  baseSymbol: string;
+  symbolA: string;
+  symbolB: string;
+  tier: "tradable" | "watchlist" | "filtered";
+  score: number;
+  direction: "long_a_short_b" | "short_a_long_b" | null;
+  netFundingAprPct: number;
+  netFundingBpsPerHour: number;
+  roundTripCostBps: number | null;
+  net24hEdgeBps: number;
+  minLiqDistancePct: number | null;
+  sizedQty: number | null;
+  sizedNotionalUsd: number | null;
+  historyMinutes: number;
+  gates: GateCheck[];
+  reason: string;
+  backtest24h?: Backtest24hSummary | null;
+};
+
+export type RotationPoolAnalysis = {
+  strategyId: string;
+  exchangeA: string;
+  exchangeB: string;
+  activeSymbol: string | null;
+  periodAnomaly: boolean;
+  totalCommon: number;
+  tradableCount: number;
+  watchlistCount: number;
+  filteredCount: number;
+  candidates: RankedCandidate[];
+};
+
 export type StrategyInstance = {
   id: string;
   kind: string;
@@ -312,6 +385,7 @@ export type StrategyInstance = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  rotationParams?: RotationParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;
@@ -334,6 +408,7 @@ export type SaveStrategyInput = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  rotationParams?: RotationParams | null;
   enabled: boolean;
   recordOnly: boolean;
 };

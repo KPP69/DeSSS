@@ -540,6 +540,7 @@ pub(crate) fn set_margin_params(
         leg_a: inst.leg_a,
         leg_b: inst.leg_b,
         params: inst.params,
+        rotation_params: None,
     };
     input.params.margin_per_leg_usd = margin;
     input.params.leverage_a = lev_a;
@@ -847,6 +848,7 @@ mod prop_tests {
                 symbol: sym_b.to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,

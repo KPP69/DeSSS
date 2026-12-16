@@ -309,6 +309,14 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Delete one key from the `settings` table (no-op if absent).
+    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+            .map_err(|e| format!("删除设置失败：{e}"))?;
+        Ok(())
+    }
+
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking background writer thread (never stalls order hot paths).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {

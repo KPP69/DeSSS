@@ -149,6 +149,35 @@ pub struct SpreadParams {
     pub close_only: bool,
 }
 
+impl Default for SpreadParams {
+    fn default() -> Self {
+        Self {
+            midline_bps: 0.0,
+            upper_bps: 10.0,
+            lower_bps: 10.0,
+            persist_sec: 0.3,
+            take_fraction: 0.5,
+            fee_bps_a: 0.0,
+            fee_bps_b: 0.0,
+            margin_per_leg_usd: 10.0,
+            leverage_a: 1.0,
+            leverage_b: 1.0,
+            order_slice_frac: default_order_slice_frac(),
+            max_consecutive_failures: default_max_failures(),
+            inventory_scale_bps: default_inventory_scale_bps(),
+            inventory_floor_frac: default_inventory_floor_frac(),
+            leg_slippage_bps: default_leg_slippage_bps(),
+            hedge_slippage_bps: default_hedge_slippage_bps(),
+            cooldown_sec: default_cooldown_sec(),
+            max_price_diff_bps: default_max_price_diff_bps(),
+            auto_pool_size: default_auto_pool_size(),
+            auto_min_upper_bps: default_auto_min_upper_bps(),
+            auto_min_lower_bps: default_auto_min_lower_bps(),
+            close_only: false,
+        }
+    }
+}
+
 impl SpreadParams {
     /// Strategy 1 (`spread`) effective single-order slice fraction in (0, 1], defaulting to 0.5.
     pub fn effective_order_slice_frac(&self) -> f64 {
@@ -248,7 +277,10 @@ pub struct StrategyInstance {
     pub active_symbol: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
+    #[serde(default)]
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     /// `#[serde(default)]` keeps old saved configs readable.
@@ -294,7 +326,10 @@ pub struct SaveStrategyInput {
     pub mode: String,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
+    #[serde(default)]
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     #[serde(default)]
@@ -339,7 +374,10 @@ pub struct StrategyView {
     pub active_symbol: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
+    #[serde(default)]
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     pub record_only: bool,
     pub created_at: i64,
@@ -568,7 +606,9 @@ pub fn save_strategy(
     sync: &SyncManager,
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
-    let mode = if input.mode.is_empty() {
+    let mode = if input.kind == "rotation" {
+        "auto".to_string()
+    } else if input.mode.is_empty() {
         "manual".to_string()
     } else {
         input.mode.clone()
@@ -577,12 +617,31 @@ pub fn save_strategy(
         return Err(format!("未知策略模式：{mode}（仅支持 manual 或 auto）"));
     }
     let mut params = input.params;
+    let mut rotation_params = input.rotation_params;
     if mode == "auto" {
         params.leverage_a = 0.0;
         params.leverage_b = 0.0;
     }
     match input.kind.as_str() {
-        "spread" => validate_params(&params, "spread", &mode)?,
+        "spread" => {
+            rotation_params = None;
+            validate_params(&params, "spread", &mode)?;
+        }
+        "rotation" => {
+            let mut rp = rotation_params.unwrap_or_default();
+            rp.leverage_a = 0.0;
+            rp.leverage_b = 0.0;
+            rp.validate()?;
+            // Mirror shared infrastructure fields into `params` so common runtime helpers work seamlessly.
+            params.margin_per_leg_usd = rp.margin_per_leg_usd;
+            params.leverage_a = 0.0;
+            params.leverage_b = 0.0;
+            params.max_consecutive_failures = rp.max_consecutive_failures;
+            params.hedge_slippage_bps = rp.hedge_slippage_bps;
+            params.leg_slippage_bps = rp.leg_slippage_bps;
+            params.cooldown_sec = rp.cooldown_sec;
+            rotation_params = Some(rp);
+        }
         other => return Err(format!("未知策略类型：{other}")),
     }
     if mode == "manual"
@@ -620,6 +679,7 @@ pub fn save_strategy(
         leg_a,
         leg_b,
         params,
+        rotation_params,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
@@ -674,7 +734,7 @@ pub fn residual_position_warn(
     let open_a = !crate::core::precision::is_flat(pos_a, step_a);
     let open_b = !crate::core::precision::is_flat(pos_b, step_b);
     if open_a || open_b {
-        let label = "价差回归";
+        let label = if inst.kind == "rotation" { "费率轮换" } else { "价差回归" };
         let sym = inst
             .active_symbol
             .as_deref()
@@ -902,6 +962,7 @@ pub fn list_strategy_views(
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
+                rotation_params: s.rotation_params.clone(),
                 enabled: s.enabled,
                 record_only: s.record_only,
                 created_at: s.created_at,
@@ -1103,6 +1164,7 @@ mod tests {
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1242,6 +1304,7 @@ mod tests {
                 symbol: "ZEC".to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1323,6 +1386,7 @@ mod prop_tests {
                 symbol: sym_b.to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled,
             record_only: false,
             created_at: 0,
@@ -1566,6 +1630,7 @@ mod prop_tests {
                     symbol: String::new(),
                 },
                 params: testkit::input().params,
+                rotation_params: None,
                 enabled: false,
                 record_only: false,
                 created_at: 1000 + i as i64,

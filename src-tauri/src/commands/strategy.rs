@@ -149,6 +149,7 @@ pub async fn delete_strategy(
         0
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
+    let _ = crate::strategy::rotation::state::delete_state(&state.db, &id);
     crate::strategy::runtime::remove_strategy_round_lock(&id);
     if let Ok(mut st) = state.strategy_stats.lock() {
         st.remove(&id);
@@ -367,4 +368,41 @@ pub(crate) async fn cancel_strategy_open_orders(
         bus: state.bus.clone(),
     };
     cancel_open_orders_for_origin(&deps, exact_origin).await
+}
+
+
+/// Full-pool funding-rate rotation ranking & 24h backtest analysis.
+#[tauri::command]
+pub async fn analyze_rotation_pool(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<crate::strategy::rotation::engine::RotationPoolAnalysis, String> {
+    let list = crate::strategy::load_strategies(&state.db)?;
+    let mut inst = list
+        .into_iter()
+        .find(|s| s.id == strategy_id)
+        .ok_or_else(|| format!("策略不存在：{strategy_id}"))?;
+    if inst.kind != "rotation" {
+        return Err("仅费率对冲轮换策略支持全池费率分析".to_string());
+    }
+    if let Some((_, taker_pct)) = state.db.cached_account_fees(&inst.leg_a.account_id) {
+        if let Some(ref mut rp) = inst.rotation_params {
+            rp.fee_bps_a = taker_pct * 100.0;
+        }
+    }
+    if let Some((_, taker_pct)) = state.db.cached_account_fees(&inst.leg_b.account_id) {
+        if let Some(ref mut rp) = inst.rotation_params {
+            rp.fee_bps_b = taker_pct * 100.0;
+        }
+    }
+    let now = crate::core::util::now_ms();
+    Ok(crate::strategy::rotation::engine::analyze_pool_for_strategy(
+        &state.db,
+        &state.catalog,
+        &state.bus,
+        &state.sync,
+        &inst,
+        now,
+        true,
+    ))
 }

@@ -60,6 +60,8 @@ pub struct RankedCandidate {
     pub history_minutes: f64,
     pub gates: Vec<GateCheck>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtest_24h: Option<Backtest24hSummary>,
 }
 
 /// Classify, score (`0..=100` finite), and stably rank all pool candidates.
@@ -298,6 +300,7 @@ fn evaluate_candidate(
         history_minutes: hist_min,
         gates,
         reason,
+        backtest_24h: None,
     }
 }
 

@@ -58,6 +58,10 @@ pub struct FakeStrategyAdapter {
     /// When true, `query_order_by_cloid` returns `unknownOid` for 0-fill IOC orders
     /// (reproducing Hyperliquid/Lighter behavior on canceled zero-fill IOCs).
     pub unknown_oid_on_zero_fill_query: std::sync::atomic::AtomicBool,
+    /// Optional per-account custom rejection error string (e.g. price-band error).
+    pub fail_reason_accounts: Mutex<HashMap<String, String>>,
+    /// Optional pre-seeded open orders returned by `get_open_orders` until canceled.
+    pub extra_open_orders: Mutex<Vec<Order>>,
 }
 
 impl FakeStrategyAdapter {
@@ -78,6 +82,8 @@ impl FakeStrategyAdapter {
             open_order_calls: std::sync::atomic::AtomicUsize::new(0),
             query_cloid_calls: std::sync::atomic::AtomicUsize::new(0),
             unknown_oid_on_zero_fill_query: std::sync::atomic::AtomicBool::new(false),
+            fail_reason_accounts: Mutex::new(HashMap::new()),
+            extra_open_orders: Mutex::new(Vec::new()),
         }
     }
 
@@ -122,7 +128,26 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(account_id);
-        Ok(self
+        let canceled_ids: HashSet<String> = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out: Vec<Order> = self
+            .extra_open_orders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|o| {
+                o.account_id == account_id
+                    && !canceled_ids.contains(&o.order_id)
+                    && !canceled_ids.contains(&o.client_order_id)
+            })
+            .cloned()
+            .collect();
+        out.extend(self
             .placed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -163,7 +188,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
                 filled_quantity: 0.0,
                 average_fill_price: None,
             })
-            .collect())
+            .filter(|o| !canceled_ids.contains(&o.order_id) && !canceled_ids.contains(&o.client_order_id)));
+        Ok(out)
     }
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
         // Record the attempt before the outcome: tests assert
@@ -172,6 +198,15 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(req.clone());
+        if let Some(reason) = self
+            .fail_reason_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.account_id)
+            .cloned()
+        {
+            return Err(VenueError::rejected(reason));
+        }
         if self
             .fail_accounts
             .lock()
@@ -464,6 +499,7 @@ pub fn input() -> SaveStrategyInput {
             symbol: "io:BTC".to_string(),
         },
         params: params(),
+        rotation_params: None,
         enabled: true,
         record_only: false,
     }

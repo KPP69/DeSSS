@@ -884,6 +884,19 @@ impl MarketCatalog {
             .map(|row| row.split().0)
     }
 
+    /// O(1) full `MarketInfo` lookup (including live `funding_1h` and `mark_px`).
+    pub fn get_market_info(&self, exchange_id: &str, symbol: &str) -> Option<MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        data.get(&(exchange_id.to_string(), symbol.to_string())).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn upsert_for_test(&self, info: MarketInfo) {
+        let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        data.insert((info.exchange_id.clone(), info.symbol.clone()), info);
+        self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// C9: O(1) latest catalog quote reference price (`mark_px -> mid_px -> index_px`).
     pub fn get_quote_px(&self, exchange_id: &str, symbol: &str) -> Option<f64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
