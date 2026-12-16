@@ -19,6 +19,7 @@ use crate::store::orders::OrderStore;
 pub mod guard;
 pub mod pool;
 pub mod rescue;
+pub mod rotation;
 pub mod round_tracker;
 pub mod runtime;
 #[cfg(test)]
