@@ -20,20 +20,25 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
     let count = ids.len();
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    // 2. Concurrently drain in-flight rounds with a strict 3s cap (never block emergency stop).
+    // 2. Concurrently acquire per-strategy round guards (3s cap) and HOLD them
+    //    across order cancellation and stream release to eliminate lock-drop races.
+    let bus = &state.bus;
     let drain_futs = ids.iter().map(|id| {
-        let lock = crate::strategy::runtime::strategy_round_lock(id);
-        async move {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
-        }
+        crate::strategy::runtime::acquire_strategy_round_lock(
+            id,
+            bus,
+            "全部停止",
+            std::time::Duration::from_secs(3),
+        )
     });
-    futures_util::future::join_all(drain_futs).await;
+    let _guards = futures_util::future::join_all(drain_futs).await;
     // 3. Concurrently cancel all open `strategy:*` orders (O(1*RTT) emergency stop).
     let canceled = cancel_strategy_open_orders(state.inner(), None).await;
-    // 4. Release pinned market streams only after rounds drained and orders canceled.
+    // 4. Release pinned market streams while still holding all round guards.
     for id in &ids {
         state.streams.release_all_for(&format!("strategy:{id}"), "全部停止策略");
     }
+    drop(_guards);
     state.bus.log(
         "warn",
         "策略",
@@ -112,8 +117,13 @@ pub async fn set_strategy_enabled(
     let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     if !enabled {
-        let lock = crate::strategy::runtime::strategy_round_lock(&id);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+        let _guard = crate::strategy::runtime::acquire_strategy_round_lock(
+            &id,
+            &state.bus,
+            "停用策略",
+            std::time::Duration::from_secs(3),
+        )
+        .await;
         let canceled =
             cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
         if let Some(w) = crate::strategy::residual_position_warn(&state.sync, &state.catalog, &inst)
@@ -121,6 +131,7 @@ pub async fn set_strategy_enabled(
             state.bus.log("warn", "策略", w);
         }
         state.streams.release_all_for(&format!("strategy:{id}"), "策略已停用");
+        drop(_guard);
         state.bus.log(
             "info",
             "策略",
@@ -140,16 +151,28 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let canceled = if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
+    let _guard = if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
         crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-        let lock = crate::strategy::runtime::strategy_round_lock(&id);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), lock.lock()).await;
+        Some(
+            crate::strategy::runtime::acquire_strategy_round_lock(
+                &id,
+                &state.bus,
+                "删除策略",
+                std::time::Duration::from_secs(3),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let canceled = if _guard.is_some() {
         cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
     } else {
         0
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
-    crate::strategy::runtime::remove_strategy_round_lock(&id);
+    drop(_guard);
+    let _ = crate::strategy::runtime::remove_strategy_round_lock(&id);
     if let Ok(mut st) = state.strategy_stats.lock() {
         st.remove(&id);
     }
@@ -367,4 +390,70 @@ pub(crate) async fn cancel_strategy_open_orders(
         bus: state.bus.clone(),
     };
     cancel_open_orders_for_origin(&deps, exact_origin).await
+}
+
+#[cfg(test)]
+mod lock_concurrency_tests {
+    use crate::bus::EventBus;
+    use crate::strategy::runtime::{
+        acquire_strategy_round_lock, remove_strategy_round_lock, strategy_round_lock,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn disable_or_delete_holds_guard_and_never_interleaves_inflight_round() {
+        let id = format!("test-lock-order-{}", uuid::Uuid::new_v4());
+        let bus = EventBus::default();
+        let inflight_done = Arc::new(AtomicBool::new(false));
+        let entered_cleanup_before_done = Arc::new(AtomicBool::new(false));
+
+        let lock = strategy_round_lock(&id);
+        let round_guard = lock.lock_owned().await;
+
+        let done_bg = Arc::clone(&inflight_done);
+        let worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            done_bg.store(true, Ordering::SeqCst);
+            drop(round_guard);
+        });
+
+        let guard = acquire_strategy_round_lock(&id, &bus, "停用策略", Duration::from_secs(2)).await;
+        assert!(guard.is_some(), "should acquire guard once in-flight round finishes");
+        if !inflight_done.load(Ordering::SeqCst) {
+            entered_cleanup_before_done.store(true, Ordering::SeqCst);
+        }
+        // While guard is held, another strong reference exists so remove_strategy_round_lock must refuse removal.
+        assert!(!remove_strategy_round_lock(&id));
+        drop(guard);
+        worker.await.unwrap();
+        assert!(!entered_cleanup_before_done.load(Ordering::SeqCst));
+        // Once all guards are dropped, remove_strategy_round_lock cleanly removes the map entry.
+        assert!(remove_strategy_round_lock(&id));
+    }
+
+    #[tokio::test]
+    async fn acquire_round_lock_timeout_emits_warn_log_and_keeps_lock_entry_while_held() {
+        let id = format!("test-lock-timeout-{}", uuid::Uuid::new_v4());
+        let bus = EventBus::default();
+        let lock = strategy_round_lock(&id);
+        let _inflight = lock.lock_owned().await;
+
+        let timed_out =
+            acquire_strategy_round_lock(&id, &bus, "删除策略", Duration::from_millis(30)).await;
+        assert!(timed_out.is_none());
+        let logs = bus.snapshot_logs();
+        assert!(
+            logs.iter()
+                .any(|l| l.level == "warn" && l.source == "策略" && l.message.contains(&id)),
+            "expected timeout warn log mentioning strategy id {id}, got: {logs:?}"
+        );
+        // Orphan-lock protection: must NOT remove map entry while `_inflight` is still alive.
+        assert!(!remove_strategy_round_lock(&id));
+        drop(_inflight);
+        assert!(remove_strategy_round_lock(&id));
+    }
 }

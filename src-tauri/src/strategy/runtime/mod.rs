@@ -66,13 +66,49 @@ pub fn strategy_round_lock(strategy_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Remove the per-strategy round lock entry when a strategy is deleted.
-pub fn remove_strategy_round_lock(strategy_id: &str) {
-    if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
-        if let Ok(mut map) = locks.lock() {
-            map.remove(strategy_id);
+/// Acquire the per-strategy round lock with a bounded timeout so callers
+/// hold the `OwnedMutexGuard` across their entire critical section. Logs a
+/// warning on `bus` if the timeout elapses instead of silently dropping the lock.
+pub async fn acquire_strategy_round_lock(
+    strategy_id: &str,
+    bus: &crate::bus::EventBus,
+    action: &str,
+    timeout: std::time::Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = strategy_round_lock(strategy_id);
+    match tokio::time::timeout(timeout, lock.lock_owned()).await {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），继续执行清理",
+                    timeout.as_secs()
+                ),
+            );
+            None
         }
     }
+}
+
+/// Remove the per-strategy round lock entry only when no other task holds a
+/// strong reference (`Arc::strong_count == 1`), preventing orphan-lock forks.
+pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
+    if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
+        let mut map = locks.lock().unwrap_or_else(|e| {
+            tracing::warn!("[strategy_round_locks] mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if let Some(arc) = map.get(strategy_id) {
+            if Arc::strong_count(arc) == 1 {
+                map.remove(strategy_id);
+                return true;
+            }
+            return false;
+        }
+    }
+    true
 }
 
 /// Invalidate the cached strategy list for `db` after any mutation
@@ -987,7 +1023,10 @@ pub async fn close_strategy_positions_with_rounds(
     }
 
     let open_round: Option<OpenRound> = open_rounds.and_then(|map| {
-        let mut guard = map.lock().ok()?;
+        let mut guard = map.lock().unwrap_or_else(|e| {
+            tracing::warn!("[open_rounds] mutex poisoned; recovering");
+            e.into_inner()
+        });
         let removed = guard.remove(strategy_id);
         if removed.is_some() {
             let snapshot = guard.clone();
@@ -1069,7 +1108,10 @@ pub async fn close_strategy_positions_with_rounds(
             return_pct,
             close_reason: "manual_strategy_close".to_string(),
         };
-        let _ = db.save_strategy_record(&rec);
+        if let Err(e) = db.save_strategy_record(&rec) {
+            tracing::error!("[strategy_record] failed to save manual close record for {}: {e}", inst.id);
+            exec.bus.log("error", "策略", format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()));
+        }
     }
 
     let summary = format!("已平仓 {closed_legs} 条腿");

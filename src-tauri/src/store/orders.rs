@@ -358,7 +358,11 @@ impl OrderStore {
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
-        self.orders.read().ok().and_then(|m| m.get(cloid).cloned())
+        let m = self.orders.read().unwrap_or_else(|e| {
+            tracing::warn!("OrderStore orders RwLock poisoned in get; recovering");
+            e.into_inner()
+        });
+        m.get(cloid).cloned()
     }
 
     /// Account-isolated O(1) lookup by `(account_id, order_id)` via
@@ -418,7 +422,10 @@ impl OrderStore {
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let guard = self.orders.read().ok()?;
+        let guard = self.orders.read().unwrap_or_else(|e| {
+            tracing::warn!("OrderStore orders RwLock poisoned in fresh_unresolved_for_origin; recovering");
+            e.into_inner()
+        });
         guard.values().find_map(|o| {
             let age = now - o.updated_at;
             (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
@@ -520,7 +527,10 @@ impl OrderStore {
     /// copy must never duplicate the record (Phase 3.3).
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
     pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
-        let m = self.fills.read().ok()?;
+        let m = self.fills.read().unwrap_or_else(|e| {
+            tracing::warn!("OrderStore fills RwLock poisoned in real_fill_vwap; recovering");
+            e.into_inner()
+        });
         let entry = m.get(cloid)?;
         vwap_of_real_fills(entry)
     }

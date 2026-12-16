@@ -608,7 +608,15 @@ impl RealtimeEngine {
     pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
         // P2 + C9: return `None` unless this specific symbol is currently primed
         // in `last_update`. Only primed symbols inherit the exchange socket heartbeat.
-        let book_ts = self.last_update.read().ok()?.get(key).copied()?;
+        let book_ts = self
+            .last_update
+            .read()
+            .unwrap_or_else(|e| {
+                tracing::warn!("StreamManager last_update RwLock poisoned; recovering");
+                e.into_inner()
+            })
+            .get(key)
+            .copied()?;
         let alive_ts = self
             .exchange_alive
             .read()

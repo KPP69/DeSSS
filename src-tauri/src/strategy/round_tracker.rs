@@ -44,7 +44,9 @@ pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
 /// Persist the current `open_rounds` map into SQLite `settings(key="open_rounds")`.
 pub fn persist_open_rounds(db: &DataEngine, rounds: &HashMap<String, OpenRound>) {
     if let Ok(raw) = serde_json::to_string(rounds) {
-        let _ = db.set_setting(OPEN_ROUNDS_KEY, &raw);
+        if let Err(e) = db.set_setting(OPEN_ROUNDS_KEY, &raw) {
+            tracing::error!("[round_tracker] persist_open_rounds failed: {e}");
+        }
     }
 }
 
@@ -267,7 +269,10 @@ pub(crate) fn record_round_close(
         return_pct,
         close_reason: close_reason.to_string(),
     };
-    let _ = deps.db.save_strategy_record(&rec);
+    if let Err(e) = deps.db.save_strategy_record(&rec) {
+        tracing::error!("[round_tracker] save_strategy_record failed for {}: {e}", inst.id);
+        deps.exec.bus.log("error", "策略", format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()));
+    }
 }
 
 #[cfg(test)]

@@ -640,7 +640,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             intent.order_type.as_str(),
                             "post_only" | "limit" | "trigger"
                         ) || intent.trigger_px.is_some();
-                        return Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await);
+                        return Ok(crate::reconcile::confirm_order_after_submit(adapter.as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, info, is_resting).await);
                     }
                     Ok(info)
                 }
@@ -669,7 +669,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 intent.order_type.as_str(),
                 "post_only" | "limit" | "trigger"
             ) || intent.trigger_px.is_some();
-            Ok(confirm_order_after_submit(deps, &adapter, info, is_resting).await)
+            Ok(crate::reconcile::confirm_order_after_submit(adapter.as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, info, is_resting).await)
         }
         Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
             // A definite exchange rejection.
@@ -1101,40 +1101,6 @@ pub async fn bump_and_flatten_leg(
     .await
 }
 
-/// Short active confirmation cadence after a non-terminal (`Submitted` /
-/// `Unresolved`) order placement — delegated to `crate::reconcile`.
-async fn confirm_order_after_submit(
-    deps: &ExecDeps,
-    adapter: &Arc<dyn ExchangeAdapter>,
-    initial: OrderInfo,
-    is_resting_order: bool,
-) -> OrderInfo {
-    crate::reconcile::confirm_order_after_submit(
-        adapter.as_ref(),
-        &deps.orders,
-        Some(deps.sync.as_ref()),
-        &deps.bus,
-        initial,
-        is_resting_order,
-    )
-    .await
-}
-
-async fn reconcile_order(
-    deps: &ExecDeps,
-    adapter: &Arc<dyn ExchangeAdapter>,
-    info: &OrderInfo,
-) -> OrderInfo {
-    crate::reconcile::reconcile_order(
-        adapter.as_ref(),
-        &deps.orders,
-        Some(deps.sync.as_ref()),
-        &deps.bus,
-        info,
-    )
-    .await
-}
-
 /// Cancel one order and wait for the result. `order_id` is the
 /// exchange oid (from the open-orders list) or a cloid. Returns the
 /// merged record: Canceled, Filled (the cancel lost the race),
@@ -1204,7 +1170,7 @@ pub async fn cancel_order(
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
             // The cancel was accepted, or its outcome is unknown:
             // either way the order's fate is decided by the query.
-            let mut updated = reconcile_order(deps, &adapter, &info).await;
+            let mut updated = crate::reconcile::reconcile_order(adapter.as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, &info).await;
             // Zombie Submitted cleanup: if a local Submitted order still cannot
             // be found on the exchange after cancel AND is absent from live open
             // orders (older than 15s), mark it Failed so it never sticks forever.
@@ -1265,7 +1231,7 @@ pub async fn cancel_order(
             // mean the order stayed unfilled. Query REST to resolve cancel-vs-fill
             // races before surfacing an error.
             if found_in_store {
-                let updated = reconcile_order(deps, &adapter, &info).await;
+                let updated = crate::reconcile::reconcile_order(adapter.as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, &info).await;
                 if updated.status.is_terminal() || updated.filled_quantity > 0.0 {
                     log(
                         deps,

@@ -339,7 +339,15 @@ pub async fn reconcile_pair_immediately(
         });
         async move {
             if let Some((acc, oid, sym)) = target {
-                let _ = execution::cancel_order(&deps.exec, &acc, &oid, &sym).await;
+                if let Err(e) = execution::cancel_order(&deps.exec, &acc, &oid, &sym).await {
+                    tracing::warn!(
+                        account = %acc,
+                        order_id = %oid,
+                        symbol = %sym,
+                        err = %e,
+                        "reconcile cancel_non_terminal failed"
+                    );
+                }
             }
         }
     };
@@ -407,7 +415,7 @@ pub async fn reconcile_pair_immediately(
         return;
     };
 
-    let _ = execute_anomaly_rescue(
+    let recovered = execute_anomaly_rescue(
         deps,
         inst,
         leg_a,
@@ -426,6 +434,14 @@ pub async fn reconcile_pair_immediately(
         "立即对账发现",
     )
     .await;
+    if !recovered {
+        tracing::warn!(
+            strategy = %inst.display_tag(),
+            net_a,
+            net_b,
+            "immediate reconcile anomaly rescue did not fully recover"
+        );
+    }
 }
 
 /// Result of immediate terminal-imbalance settlement on a dual-leg order pair.

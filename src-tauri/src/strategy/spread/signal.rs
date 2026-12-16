@@ -237,6 +237,20 @@ pub fn evaluate(
     evaluate_detailed(a, b, spec_a, spec_b, p, st, net_qty, now_ms).map(|d| d.intents)
 }
 
+/// Pure-`Decimal` minimum retained remainder quantity aligned up to `lcm` so
+/// `aligned * px >= min` holds without `f64` rounding fallback.
+fn min_rem_qty_decimal(min: Decimal, px: Decimal, lcm: Decimal) -> Decimal {
+    if min <= Decimal::ZERO || px <= Decimal::ZERO || lcm <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let need = min.checked_div(px).unwrap_or(Decimal::ZERO);
+    let mut aligned = align_up(need, lcm);
+    if aligned * px < min {
+        aligned += lcm;
+    }
+    aligned
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_detailed(
     a: &BookSnapshot,
@@ -439,14 +453,7 @@ pub fn evaluate_detailed(
             let min_rem_for = |min_opt: Option<f64>, px: f64| -> Decimal {
                 match min_opt {
                     Some(min) if min > 0.0 && px > 0.0 => {
-                        let need = to_decimal(min)
-                            .checked_div(to_decimal(px))
-                            .unwrap_or(Decimal::ZERO);
-                        let mut aligned = align_up(need, lcm);
-                        if aligned.to_f64().unwrap_or(0.0) * px < min {
-                            aligned += lcm;
-                        }
-                        aligned
+                        min_rem_qty_decimal(to_decimal(min), to_decimal(px), lcm)
                     }
                     _ => Decimal::ZERO,
                 }
@@ -1460,6 +1467,32 @@ mod tests {
             let mut st3 = SpreadState::default();
             let close_res = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st3, 0.5, 1000);
             proptest::prop_assert!(close_res.is_some(), "close_only must still allow closing");
+        }
+
+        #[test]
+        fn prop_min_rem_qty_decimal_satisfies_min_notional(
+            min_cents in 100u64..100_000u64,
+            px_cents in 1u64..10_000_000u64,
+            step_exp in 0u32..5u32,
+            step_mul in 1u64..10u64,
+        ) {
+            let min = Decimal::new(min_cents as i64, 2);
+            let px = Decimal::new(px_cents as i64, 2);
+            let lcm = Decimal::new(step_mul as i64, step_exp);
+            let rem = min_rem_qty_decimal(min, px, lcm);
+            proptest::prop_assert!(
+                rem * px >= min,
+                "aligned remainder {} * px {} < min {}",
+                rem, px, min
+            );
+            proptest::prop_assert_eq!(rem % lcm, Decimal::ZERO, "remainder not aligned to lcm");
+            if rem > lcm {
+                proptest::prop_assert!(
+                    (rem - lcm) * px < min,
+                    "remainder {} is larger than minimal aligned multiple for min {} / px {}",
+                    rem, min, px
+                );
+            }
         }
     }
 }

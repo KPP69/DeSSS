@@ -6,7 +6,7 @@ use proptest::prelude::*;
 proptest! {
     /// CE5 invariant: All 6 canonical exchange IDs map to capitalized display labels
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
-    /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
+    /// Chinese set `["账户", "策略", "行情", "委托", "系统"]` (aligned with ConsoleDrawer SOURCE_OPTIONS).
     #[test]
     fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
         let venues = deun_lib::venues::all();
@@ -339,6 +339,82 @@ fn static_architecture_gates_hold() {
                     }
                     if saw_open && depth <= 0 {
                         in_close_fn = false;
+                    }
+                }
+            }
+        }
+        // Gate A: forbid lock-poisoning `.lock().ok()` / `.read().ok()` / `.write().ok()` in production code.
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !t.contains(".lock().ok()")
+                    && !t.contains(".read().ok()")
+                    && !t.contains(".write().ok()"),
+                "lock-poisoning silent `.ok()` forbidden in production {rel}:{}: {t}",
+                idx + 1
+            );
+        }
+        // Gate B: forbid `let _ =` swallowing critical persistence calls.
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with("let _ =")
+                && (t.contains("save_strategy_record")
+                    || t.contains("set_setting")
+                    || t.contains("execute_batch(\"BEGIN")
+                    || t.contains("execute_batch(\"COMMIT"))
+            {
+                panic!(
+                    "critical persistence error swallowed via `let _ =` in production {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        // Gate C: forbid immediate guard drop `let _ = tokio::time::timeout(..., lock.lock())`.
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !(t.contains("let _ =") && t.contains("tokio::time::timeout") && t.contains(".lock()")),
+                "lock-and-drop race `let _ = tokio::time::timeout(..., lock.lock())` forbidden in {rel}:{}: {t}",
+                idx + 1
+            );
+        }
+        // Real repo-wide log-source closed-set check aligned with ConsoleDrawer SOURCE_OPTIONS
+        // (supports both single-line and multi-line `.log("level", "source", ...)` calls).
+        const ALLOWED_LOG_SOURCES: &[&str] = &["账户", "策略", "行情", "委托", "系统"];
+        let no_line_comments: String = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("
+");
+        let mut cursor = no_line_comments.as_str();
+        while let Some(pos) = cursor.find(".log(") {
+            let after_open = &cursor[pos + 5..];
+            cursor = after_open;
+            let rest = after_open.trim_start();
+            if let Some(after_q1) = rest.strip_prefix('"') {
+                if let Some(end_q1) = after_q1.find('"') {
+                    let after_lvl = after_q1[end_q1 + 1..].trim_start();
+                    if let Some(after_comma) = after_lvl.strip_prefix(',') {
+                        let after_comma = after_comma.trim_start();
+                        if let Some(after_q2) = after_comma.strip_prefix('"') {
+                            if let Some(end_q2) = after_q2.find('"') {
+                                let src_lit = &after_q2[..end_q2];
+                                assert!(
+                                    ALLOWED_LOG_SOURCES.contains(&src_lit),
+                                    "log source `{src_lit}` outside closed set {ALLOWED_LOG_SOURCES:?} in {rel}"
+                                );
+                            }
+                        }
                     }
                 }
             }

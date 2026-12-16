@@ -32,7 +32,7 @@ enum OrderWriteCmd {
         replace_local: bool,
         fills: Vec<crate::core::types::TradeInfo>,
     },
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
 }
 
 pub struct DataEngine {
@@ -44,22 +44,110 @@ pub struct DataEngine {
     pub(crate) account_fees_cache: Mutex<Option<std::collections::HashMap<String, (f64, f64)>>>,
 }
 
+fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启事务失败：{e}"))?;
+    {
+        let mut save_stmt = tx
+            .prepare_cached(
+                "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   account_id = excluded.account_id,
+                   exchange_id = excluded.exchange_id,
+                   symbol = excluded.symbol,
+                   updated_at = excluded.updated_at,
+                   payload_json = excluded.payload_json",
+            )
+            .map_err(|e| format!("预编译 order_history 写入失败：{e}"))?;
+        let mut del_local = tx
+            .prepare_cached(
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
+            )
+            .map_err(|e| format!("预编译 trade_fills 删除失败：{e}"))?;
+        let mut ins_fill = tx
+            .prepare_cached(
+                "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(trade_id) DO UPDATE SET
+                   client_order_id = excluded.client_order_id,
+                   exchange_id = excluded.exchange_id,
+                   timestamp = excluded.timestamp,
+                   payload_json = excluded.payload_json",
+            )
+            .map_err(|e| format!("预编译 trade_fills 写入失败：{e}"))?;
+
+        for cmd in batch {
+            match cmd {
+                OrderWriteCmd::Save(o) => {
+                    let payload = serde_json::to_string(o.as_ref())
+                        .map_err(|e| format!("序列化订单 {} 失败：{e}", o.client_order_id))?;
+                    save_stmt
+                        .execute(params![
+                            o.client_order_id,
+                            o.account_id,
+                            o.exchange_id,
+                            o.symbol,
+                            o.updated_at,
+                            payload
+                        ])
+                        .map_err(|e| format!("写入 order_history({}) 失败：{e}", o.client_order_id))?;
+                }
+                OrderWriteCmd::SaveFills {
+                    cloid,
+                    replace_local,
+                    fills,
+                } => {
+                    if *replace_local {
+                        del_local
+                            .execute(params![cloid])
+                            .map_err(|e| format!("清理本地成交({cloid})失败：{e}"))?;
+                    }
+                    for f in fills {
+                        let payload = serde_json::to_string(f)
+                            .map_err(|e| format!("序列化成交 {} 失败：{e}", f.trade_id))?;
+                        ins_fill
+                            .execute(params![
+                                f.trade_id,
+                                cloid,
+                                f.exchange_id,
+                                f.timestamp,
+                                payload
+                            ])
+                            .map_err(|e| format!("写入 trade_fills({}) 失败：{e}", f.trade_id))?;
+                    }
+                }
+                OrderWriteCmd::Flush(_) => {}
+            }
+        }
+    }
+    tx.commit().map_err(|e| format!("提交事务失败：{e}"))
+}
+
 fn spawn_order_history_writer(
     db_path: std::path::PathBuf,
 ) -> std::sync::mpsc::Sender<OrderWriteCmd> {
     let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
-    let _ = std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("deun-order-history".into())
         .spawn(move || {
-            let Ok(conn) = Connection::open(&db_path) else {
-                return;
+            let mut conn = match Connection::open(&db_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!("[order_history] failed to open writer db: {e}");
+                    return;
+                }
             };
-            let _ = conn.execute_batch(
+            if let Err(e) = conn.execute_batch(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA busy_timeout=5000;
                  PRAGMA synchronous=NORMAL;",
-            );
+            ) {
+                tracing::error!("[order_history] failed to configure writer pragmas: {e}");
+            }
             let mut batch: Vec<OrderWriteCmd> = Vec::with_capacity(32);
+            let mut pending_err: Option<String> = None;
             while let Ok(first) = rx.recv() {
                 batch.clear();
                 batch.push(first);
@@ -73,89 +161,25 @@ fn spawn_order_history_writer(
                     .iter()
                     .any(|c| matches!(c, OrderWriteCmd::Save(_) | OrderWriteCmd::SaveFills { .. }));
                 if has_writes {
-                    let _ = conn.execute_batch("BEGIN IMMEDIATE");
-                    if let Ok(mut stmt) = conn.prepare_cached(
-                        "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(id) DO UPDATE SET
-                           account_id = excluded.account_id,
-                           exchange_id = excluded.exchange_id,
-                           symbol = excluded.symbol,
-                           updated_at = excluded.updated_at,
-                           payload_json = excluded.payload_json",
-                    ) {
-                        for cmd in &batch {
-                            if let OrderWriteCmd::Save(o) = cmd {
-                                if let Ok(payload) = serde_json::to_string(o.as_ref()) {
-                                    if let Err(e) = stmt.execute(params![
-                                        o.client_order_id,
-                                        o.account_id,
-                                        o.exchange_id,
-                                        o.symbol,
-                                        o.updated_at,
-                                        payload
-                                    ]) {
-                                        tracing::warn!(
-                                            "[order_history] async save failed for {}: {e}",
-                                            o.client_order_id
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                    if let Err(e) = execute_order_write_batch(&mut conn, &batch) {
+                        tracing::error!("[order_history] async batch rolled back: {e}");
+                        pending_err = Some(e);
                     }
-                    let mut del_local = conn
-                        .prepare_cached(
-                            "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
-                        )
-                        .ok();
-                    let mut ins_fill = conn
-                        .prepare_cached(
-                            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)
-                             ON CONFLICT(trade_id) DO UPDATE SET
-                               client_order_id = excluded.client_order_id,
-                               exchange_id = excluded.exchange_id,
-                               timestamp = excluded.timestamp,
-                               payload_json = excluded.payload_json",
-                        )
-                        .ok();
-                    for cmd in &batch {
-                        if let OrderWriteCmd::SaveFills {
-                            cloid,
-                            replace_local,
-                            fills,
-                        } = cmd
-                        {
-                            if *replace_local {
-                                if let Some(stmt) = del_local.as_mut() {
-                                    let _ = stmt.execute(params![cloid]);
-                                }
-                            }
-                            if let Some(stmt) = ins_fill.as_mut() {
-                                for f in fills {
-                                    if let Ok(payload) = serde_json::to_string(f) {
-                                        let _ = stmt.execute(params![
-                                            f.trade_id,
-                                            cloid,
-                                            f.exchange_id,
-                                            f.timestamp,
-                                            payload
-                                        ]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = conn.execute_batch("COMMIT");
                 }
                 for cmd in batch.drain(..) {
                     if let OrderWriteCmd::Flush(ack) = cmd {
-                        let _ = ack.send(());
+                        let res = match pending_err.take() {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
+                        let _ = ack.send(res);
                     }
                 }
             }
-        });
+        })
+    {
+        tracing::error!("[order_history] failed to spawn writer thread: {e}");
+    }
     tx
 }
 
@@ -331,7 +355,9 @@ impl DataEngine {
 
     /// Hydrate recent trade fills from SQLite (newest first).
     pub fn load_trade_fills(&self, limit: usize) -> Vec<crate::core::types::TradeInfo> {
-        self.flush_order_history();
+        if let Err(e) = self.flush_order_history() {
+            tracing::error!("[order_history] pre-load flush failed: {e}");
+        }
         let conn = self.lock();
         let Ok(mut stmt) = conn.prepare(
             "SELECT payload_json FROM trade_fills ORDER BY timestamp DESC LIMIT ?1",
@@ -348,22 +374,42 @@ impl DataEngine {
 
     /// Wait until all queued `save_order_history` / `save_trade_fills` writes
     /// have landed in SQLite (H3: also invoked on graceful `RunEvent::Exit`).
-    pub fn flush_order_history(&self) {
+    /// Propagates writer/transaction errors instead of silently succeeding.
+    pub fn flush_order_history(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        let sent = self
+        let send_res = self
             .order_writer
             .lock()
-            .map(|tx| tx.send(OrderWriteCmd::Flush(ack_tx)).is_ok())
-            .unwrap_or(false);
-        if sent {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            .unwrap_or_else(|e| {
+                tracing::warn!("[order_writer] mutex poisoned; recovering");
+                e.into_inner()
+            })
+            .send(OrderWriteCmd::Flush(ack_tx));
+        if let Err(e) = send_res {
+            let msg = format!("异步订单写入通道已关闭：{e}");
+            tracing::error!("[order_history] {msg}");
+            return Err(msg);
+        }
+        match ack_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                tracing::error!("[order_history] flush reported write failure: {e}");
+                Err(e)
+            }
+            Err(e) => {
+                let msg = format!("等待订单落库 Flush 超时：{e}");
+                tracing::error!("[order_history] {msg}");
+                Err(msg)
+            }
         }
     }
 
     /// Load up to `limit` most recently updated order records from SQLite.
     /// Flushes any pending async writes first so reads are deterministic.
     pub fn load_order_history(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
-        self.flush_order_history();
+        if let Err(e) = self.flush_order_history() {
+            tracing::error!("[order_history] pre-load flush failed: {e}");
+        }
         let conn = self.lock();
         let Ok(mut stmt) = conn.prepare(
             "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",
@@ -527,5 +573,88 @@ mod prop_tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&paths.root);
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_tx_tests {
+    use super::*;
+    use crate::core::types::{OrderInfo, OrderStatus, TradeInfo};
+
+    #[test]
+    fn async_writer_rolls_back_atomically_and_flush_reports_err_on_fault() {
+        let dir = std::env::temp_dir().join(format!("deun-writer-fault-{}", uuid::Uuid::new_v4()));
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.join("data"),
+            db_path: dir.join("data").join("deun.db"),
+            log_dir: dir.join("data").join("logs"),
+            vault_key_path: dir.join("data").join("vault.key"),
+            vault_enc_path: dir.join("data").join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+
+        // Fault injection: drop `trade_fills` table so the second statement in the batch fails.
+        db.lock()
+            .execute_batch("DROP TABLE trade_fills;")
+            .expect("drop trade_fills");
+
+        let order = OrderInfo {
+            order_id: "oid-1".into(),
+            client_order_id: "cloid-rollback-1".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Filled,
+            price: Some(60000.0),
+            quantity: 0.1,
+            filled_quantity: 0.1,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(60000.0),
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        let fill = TradeInfo {
+            trade_id: "t-1".into(),
+            order_id: "oid-1".into(),
+            client_order_id: "cl-fail-1".into(),
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: 60000.0,
+            quantity: 0.1,
+            fee: Some(0.01),
+            fee_currency: Some("USD".into()),
+            timestamp: 1000,
+        };
+
+        db.save_order_history(&order);
+        db.save_trade_fills(&order.client_order_id, true, &[fill]);
+
+        let flush_res = db.flush_order_history();
+        assert!(
+            flush_res.is_err(),
+            "Flush MUST return Err when batch write fails, never false Ok"
+        );
+
+        // Atomic rollback verification: `order_history` must NOT contain the rolled-back row.
+        let count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM order_history WHERE id = ?1",
+                params![order.client_order_id],
+                |r| r.get(0),
+            )
+            .expect("count order_history");
+        assert_eq!(count, 0, "failed batch must roll back order_history atomically");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

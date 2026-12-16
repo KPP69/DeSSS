@@ -303,8 +303,12 @@ pub(crate) fn parse_all_market_rows(v: &Value) -> Vec<(String, MarketRow)> {
 /// `timeInForce` + trigger fields. FOK has no canonical kind — it reads as ioc.
 fn order_type_of(v: &Value) -> String {
     let raw_type = v["type"].as_str().unwrap_or("");
-    let trigger_px = f64_from(&v["triggerPrice"]);
+    let trigger_px = {
+        let tp = f64_from(&v["triggerPrice"]);
+        if tp > 0.0 { tp } else { f64_from(&v["stopPrice"]) }
+    };
     let has_trigger = trigger_px > 0.0
+        || v["tpslType"].as_str().is_some_and(|s| !s.is_empty())
         || v["triggerType"].as_str().is_some_and(|s| !s.is_empty())
         || matches!(
             raw_type,
@@ -322,8 +326,9 @@ fn order_type_of(v: &Value) -> String {
 }
 
 fn parse_arcus_tpsl(v: &Value) -> Option<String> {
-    let tt = v["triggerType"]
+    let tt = v["tpslType"]
         .as_str()
+        .or_else(|| v["triggerType"].as_str())
         .or_else(|| v["tpsl"].as_str())
         .or_else(|| v["type"].as_str())
         .unwrap_or("")
@@ -335,6 +340,82 @@ fn parse_arcus_tpsl(v: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_position_tpsl_order_entry(
+    market_id: u64,
+    side_str: &str,
+    order_type: &str,
+    rounded_dec: Decimal,
+    trigger_dec: Decimal,
+    tpsl: &str,
+    time_in_force: &str,
+    good_til_us: i64,
+    cloid: &str,
+) -> Value {
+    let tpsl_type = if tpsl == "tp" { "TAKE_PROFIT" } else { "STOP_LOSS" };
+    let mut order_obj = json!({
+        "marketId": market_id,
+        "orderSide": side_str,
+        "orderType": order_type,
+        "quantity": "0",
+        "price": format_decimal(rounded_dec),
+        "stopPrice": format_decimal(trigger_dec),
+        "tpslType": tpsl_type,
+        "isPositionTPSL": true,
+        "timeInForce": time_in_force,
+        "goodTilTime": good_til_us.to_string(),
+        "reduceOnly": true,
+    });
+    if cloid.starts_with("0x") || cloid.starts_with("0X") {
+        order_obj["clientId"] = json!(cloid.to_ascii_lowercase());
+    }
+    order_obj
+}
+
+fn parse_batch_tpsl_first_response(v: &Value) -> VenueResult<&Value> {
+    let first = v
+        .get("responses")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .or_else(|| v.get("orders").and_then(|o| o.as_array()).and_then(|a| a.first()))
+        .unwrap_or(v);
+    if first.get("success").and_then(|b| b.as_bool()) == Some(false) {
+        let msg = first
+            .get("error")
+            .or_else(|| first.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("Arcus 保护单被拒");
+        return Err(map_order_error(reqwest::StatusCode::BAD_REQUEST, msg));
+    }
+    if let Some(err) = first.get("error").and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
+        return Err(map_order_error(reqwest::StatusCode::BAD_REQUEST, err));
+    }
+    Ok(first)
+}
+
+fn merge_arcus_open_order_values(active: Vec<Value>, untriggered: Vec<Value>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out = Vec::with_capacity(active.len() + untriggered.len());
+    for item in active.into_iter().chain(untriggered) {
+        let inner = item.get("order").unwrap_or(&item);
+        let oid = id_str(&inner["orderId"]);
+        let key = if !oid.is_empty() {
+            format!("oid:{oid}")
+        } else {
+            let cid = inner["clientId"].as_str().unwrap_or("");
+            if !cid.is_empty() {
+                format!("cid:{cid}")
+            } else {
+                String::new()
+            }
+        };
+        if key.is_empty() || seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 async fn market_row_swr<F, Fut>(
@@ -488,6 +569,7 @@ impl ArcusAdapter {
     }
 
     /// The signed canonical payload for a `positionTpsl` batch place (`op = 4`).
+    /// Uses flat keys (`q = 0`, `r = 1`, `op = 4`) matching Arcus Scheme 1 without nested `os`.
     #[allow(clippy::too_many_arguments)]
     fn batch_tpsl_canonical(
         address: &str,
@@ -495,34 +577,28 @@ impl ArcusAdapter {
         side: i64,
         tif: i64,
         p: i64,
-        tp: i64,
-        q: i64,
-        tpsl: &str,
         cloid: &str,
         ts_ns: i64,
         good_til_us: i64,
     ) -> String {
-        let mut order_map = serde_json::Map::new();
-        if cloid.starts_with("0x") || cloid.starts_with("0X") {
-            order_map.insert("c".to_string(), json!(cloid.to_ascii_lowercase()));
-        }
-        order_map.insert("g".to_string(), json!(good_til_us * 1000));
-        order_map.insert("m".to_string(), json!(market_id));
-        order_map.insert("p".to_string(), json!(p));
-        order_map.insert("q".to_string(), json!(q));
-        order_map.insert("r".to_string(), json!(1));
-        order_map.insert("s".to_string(), json!(side));
-        order_map.insert("t".to_string(), json!(tif));
-        order_map.insert("tp".to_string(), json!(tp));
-        order_map.insert("tt".to_string(), json!(tpsl));
-        sign::canonical_json(&[
+        let mut pairs: Vec<(&str, Value)> = vec![
             ("ad", json!(address.to_lowercase())),
             ("ai", json!(0)),
             ("ct", json!(ts_ns)),
+            ("g", json!(good_til_us * 1000)),
+            ("m", json!(market_id)),
             ("op", json!(4)),
-            ("os", Value::Array(vec![Value::Object(order_map)])),
+            ("p", json!(p)),
+            ("q", json!(0)),
+            ("r", json!(1)),
+            ("s", json!(side)),
+            ("t", json!(tif)),
             ("v", json!(1)),
-        ])
+        ];
+        if cloid.starts_with("0x") || cloid.starts_with("0X") {
+            pairs.push(("c", json!(cloid.to_ascii_lowercase())));
+        }
+        sign::canonical_json(&pairs)
     }
 
     /// POST /v1/placeOrder (op 1): tick-rounded, exact ticks and
@@ -570,8 +646,7 @@ impl ArcusAdapter {
                 return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
             }
             let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let tp = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
+            let _ = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
             let (tif, order_type, time_in_force) = if is_market {
                 (2i64, "MARKET", "IOC")
             } else {
@@ -588,28 +663,21 @@ impl ArcusAdapter {
                     side,
                     tif,
                     p,
-                    tp,
-                    q,
-                    tpsl,
                     &cloid,
                     ts,
                     good_til,
                 );
-                let mut order_obj = json!({
-                    "marketId": market.market_id,
-                    "orderSide": side_str,
-                    "orderType": order_type,
-                    "quantity": format_decimal(to_decimal(req.quantity)),
-                    "price": format_decimal(rounded_dec),
-                    "triggerPrice": format_decimal(trigger_dec),
-                    "tpsl": tpsl,
-                    "timeInForce": time_in_force,
-                    "goodTilTime": good_til.to_string(),
-                    "reduceOnly": true,
-                });
-                if cloid.starts_with("0x") || cloid.starts_with("0X") {
-                    order_obj["clientId"] = json!(cloid.to_ascii_lowercase());
-                }
+                let order_obj = build_position_tpsl_order_entry(
+                    market.market_id,
+                    side_str,
+                    order_type,
+                    rounded_dec,
+                    trigger_dec,
+                    tpsl,
+                    time_in_force,
+                    good_til,
+                    &cloid,
+                );
                 let body = json!({
                     "address": self.address,
                     "accountIndex": 0,
@@ -624,11 +692,7 @@ impl ArcusAdapter {
                     .await?;
                 (ts, v)
             };
-            let first = v
-                .get("orders")
-                .and_then(|o| o.as_array())
-                .and_then(|a| a.first())
-                .unwrap_or(&v);
+            let first = parse_batch_tpsl_first_response(&v)?;
             let mut info = self.parse_place_response(first, &req, rounded, ts);
             info.trigger_px = Some(trigger_px);
             info.tpsl = Some(tpsl.to_string());
@@ -910,7 +974,12 @@ impl ArcusAdapter {
         };
         let trigger_px = {
             let tp = f64_from(&v["triggerPrice"]);
-            if tp > 0.0 { Some(tp) } else { None }
+            if tp > 0.0 {
+                Some(tp)
+            } else {
+                let sp = f64_from(&v["stopPrice"]);
+                if sp > 0.0 { Some(sp) } else { None }
+            }
         };
         let tpsl = parse_arcus_tpsl(v);
         OrderInfo {
@@ -940,17 +1009,27 @@ impl ArcusAdapter {
         }
     }
 
-    /// GET /v1/openOrders (address only): all symbols' open orders.
+    /// GET /v1/openOrders (address only): merges active open orders with
+    /// `status=UNTRIGGERED` position TPSL protection orders, deduplicated by `orderId`.
     pub(crate) async fn open_orders_arcus(&self) -> VenueResult<Vec<Order>> {
         self.check_cool()?;
-        let v = self
-            .unsigned_get(&format!(
-                "/v1/openOrders?address={}&accountIndex=0",
-                self.address
-            ))
-            .await?;
-        let arr = v["orders"].as_array().cloned().unwrap_or_default();
-        Ok(arr
+        let active_path = format!("/v1/openOrders?address={}&accountIndex=0", self.address);
+        let untriggered_path = format!(
+            "/v1/openOrders?address={}&accountIndex=0&status=UNTRIGGERED",
+            self.address
+        );
+        let (active_res, untriggered_res) =
+            tokio::join!(self.unsigned_get(&active_path), self.unsigned_get(&untriggered_path));
+        let active_arr = active_res?["orders"].as_array().cloned().unwrap_or_default();
+        let untriggered_arr = match untriggered_res {
+            Ok(v) => v["orders"].as_array().cloned().unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!("[arcus] untriggered openOrders query skipped: {e}");
+                Vec::new()
+            }
+        };
+        let merged = merge_arcus_open_order_values(active_arr, untriggered_arr);
+        Ok(merged
             .iter()
             .map(|o| Order::from(&self.parse_order_object(o)))
             .collect())
@@ -1544,24 +1623,59 @@ mod tests {
     }
 
     #[test]
-    fn batch_tpsl_canonical_op4_payload() {
+    fn batch_tpsl_canonical_op4_payload_flat_wire_and_untriggered_dedup() {
         let msg = ArcusAdapter::batch_tpsl_canonical(
             "0x1111111111111111111111111111111111111111",
             1,
             1,
             2,
             570000,
-            600000,
-            100000,
-            "sl",
-            "0xabc",
+            "0xABC",
             1795588490732000000,
             1799044490732000,
         );
         assert_eq!(
             msg,
-            r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"ct":1795588490732000000,"op":4,"os":[{"c":"0xabc","g":1799044490732000000,"m":1,"p":570000,"q":100000,"r":1,"s":1,"t":2,"tp":600000,"tt":"sl"}],"v":1}"#
+            r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"c":"0xabc","ct":1795588490732000000,"g":1799044490732000000,"m":1,"op":4,"p":570000,"q":0,"r":1,"s":1,"t":2,"v":1}"#
         );
+        assert!(!msg.contains("\"os\""));
+
+        let entry = build_position_tpsl_order_entry(
+            1,
+            "SELL",
+            "MARKET",
+            to_decimal(57000.0),
+            to_decimal(60000.0),
+            "sl",
+            "IOC",
+            1799044490732000,
+            "0xABC",
+        );
+        assert_eq!(entry["quantity"], "0");
+        assert_eq!(entry["tpslType"], "STOP_LOSS");
+        assert_eq!(entry["stopPrice"], "60000");
+        assert_eq!(entry["isPositionTPSL"], true);
+        assert!(entry.get("triggerPrice").is_none());
+        assert!(entry.get("tpsl").is_none());
+
+        let ok_resp = json!({"responses": [{"orderId": "ord-1", "status": "UNTRIGGERED"}]});
+        assert_eq!(parse_batch_tpsl_first_response(&ok_resp).unwrap()["orderId"], "ord-1");
+        let err_resp = json!({"responses": [{"success": false, "error": "invalid price"}]});
+        assert!(parse_batch_tpsl_first_response(&err_resp).is_err());
+
+        let a = adapter();
+        let active = vec![json!({"orderId": "o1", "marketDisplayName": "BTC-USD", "side": "BUY", "type": "LIMIT", "status": "OPEN", "price": "60000", "originalSize": "1"})];
+        let untriggered = vec![
+            json!({"orderId": "o1", "marketDisplayName": "BTC-USD", "side": "BUY", "type": "LIMIT", "status": "OPEN", "price": "60000", "originalSize": "1"}),
+            json!({"orderId": "o2", "marketDisplayName": "BTC-USD", "side": "SELL", "type": "MARKET", "status": "UNTRIGGERED", "stopPrice": "58000", "tpslType": "STOP_LOSS", "originalSize": "0"}),
+        ];
+        let merged = merge_arcus_open_order_values(active, untriggered);
+        assert_eq!(merged.len(), 2);
+        let parsed = a.parse_order_object(&merged[1]);
+        assert_eq!(parsed.order_id, "o2");
+        assert_eq!(parsed.order_type, "trigger");
+        assert_eq!(parsed.trigger_px, Some(58000.0));
+        assert_eq!(parsed.tpsl.as_deref(), Some("sl"));
     }
 
     #[tokio::test]
@@ -1777,6 +1891,85 @@ mod tests {
                 // Every BTC-USD tier tick (0.1, 0.2, 0.5, 1, 2, 5) is a multiple of base tick 0.1.
                 let ticks = to_ticks_decimal(aligned, 0.1);
                 prop_assert!(ticks.is_ok(), "aligned={aligned}, tick={tick}, err={ticks:?}");
+            }
+
+            #[test]
+            fn prop_arcus_op4_canonical_flat_keys_and_untriggered_dedup(
+                market_id in 1u64..10_000,
+                side in 0i64..=1,
+                tif in prop::sample::select(vec![0i64, 2]),
+                p in 1i64..10_000_000,
+                ts_ns in 1_700_000_000_000_000_000i64..1_900_000_000_000_000_000,
+                gtt_us in 1_700_000_000_000_000i64..1_900_000_000_000_000,
+                is_tp in any::<bool>(),
+                stop_px in 10.0f64..100_000.0,
+                dup_count in 1usize..5,
+            ) {
+                let msg = ArcusAdapter::batch_tpsl_canonical(
+                    "0xAaBbCcDdEeFf0011223344556677889900112233",
+                    market_id,
+                    side,
+                    tif,
+                    p,
+                    "0xDeAdBeEf",
+                    ts_ns,
+                    gtt_us,
+                );
+                let parsed: Value = serde_json::from_str(&msg).unwrap();
+                let obj = parsed.as_object().unwrap();
+                prop_assert!(obj.get("os").is_none());
+                prop_assert_eq!(obj.get("op").and_then(|v| v.as_i64()), Some(4));
+                prop_assert_eq!(obj.get("q").and_then(|v| v.as_i64()), Some(0));
+                prop_assert_eq!(obj.get("r").and_then(|v| v.as_i64()), Some(1));
+                prop_assert_eq!(obj.get("c").and_then(|v| v.as_str()), Some("0xdeadbeef"));
+                let keys: Vec<&String> = obj.keys().collect();
+                let mut sorted = keys.clone();
+                sorted.sort();
+                prop_assert_eq!(keys, sorted);
+
+                let tpsl_arg = if is_tp { "tp" } else { "sl" };
+                let entry = build_position_tpsl_order_entry(
+                    market_id,
+                    if side == 0 { "BUY" } else { "SELL" },
+                    if tif == 2 { "MARKET" } else { "LIMIT" },
+                    to_decimal(stop_px),
+                    to_decimal(stop_px),
+                    tpsl_arg,
+                    if tif == 2 { "IOC" } else { "GTT" },
+                    gtt_us,
+                    "0xDeAdBeEf",
+                );
+                prop_assert_eq!(entry["quantity"].as_str(), Some("0"));
+                prop_assert_eq!(entry["isPositionTPSL"].as_bool(), Some(true));
+                prop_assert_eq!(
+                    entry["tpslType"].as_str(),
+                    Some(if is_tp { "TAKE_PROFIT" } else { "STOP_LOSS" })
+                );
+
+                let active = (0..dup_count)
+                    .map(|i| json!({"orderId": format!("id-{i}"), "status": "OPEN"}))
+                    .collect::<Vec<_>>();
+                let untriggered = (0..dup_count)
+                    .map(|i| json!({
+                        "orderId": format!("id-{i}"),
+                        "status": "UNTRIGGERED",
+                        "stopPrice": format!("{stop_px:.2}"),
+                        "tpslType": if is_tp { "TAKE_PROFIT" } else { "STOP_LOSS" }
+                    }))
+                    .chain(std::iter::once(json!({
+                        "orderId": "only-untriggered",
+                        "status": "UNTRIGGERED",
+                        "stopPrice": format!("{stop_px:.2}"),
+                        "tpslType": if is_tp { "TAKE_PROFIT" } else { "STOP_LOSS" }
+                    })))
+                    .collect::<Vec<_>>();
+                let merged = merge_arcus_open_order_values(active, untriggered);
+                prop_assert_eq!(merged.len(), dup_count + 1);
+                let a = adapter();
+                let info = a.parse_order_object(merged.last().unwrap());
+                prop_assert_eq!(info.tpsl.as_deref(), Some(tpsl_arg));
+                prop_assert!(info.trigger_px.is_some_and(|x| x > 0.0));
+                prop_assert_eq!(info.order_type, "trigger");
             }
 
             #[test]

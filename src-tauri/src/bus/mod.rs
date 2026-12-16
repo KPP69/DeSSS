@@ -148,7 +148,10 @@ impl EventBus {
 
     /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
     pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
-        let m = self.latest_books.read().ok()?;
+        let m = self.latest_books.read().unwrap_or_else(|e| {
+            tracing::warn!("EventBus latest_books RwLock poisoned; recovering");
+            e.into_inner()
+        });
         m.get(adapter_id)?.get(symbol).cloned()
     }
 
