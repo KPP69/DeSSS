@@ -710,6 +710,317 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     }
 }
 
+
+/// Single-write-path paired `[SL, TP]` trigger-order submission.
+/// Validates and aligns both intents, registers both in `OrderStore`, and
+/// dispatches atomically via `adapter.place_tpsl_pair(sl_req, tp_req)` so
+/// venues such as Arcus submit `[STOP_LOSS, TAKE_PROFIT]` in one `positionTpsl`
+/// batch without overwriting the first leg.
+pub async fn place_tpsl_pair(
+    deps: &ExecDeps,
+    sl: PlaceIntent,
+    tp: PlaceIntent,
+) -> Result<Vec<OrderInfo>, String> {
+    if sl.account_id != tp.account_id {
+        return Err("成对保护单必须属于同一账户".to_string());
+    }
+    for (idx, intent) in [&sl, &tp].iter().enumerate() {
+        if intent.side != "buy" && intent.side != "sell" {
+            return Err("下单方向只能是 buy 或 sell".to_string());
+        }
+        let Some(tpx) = intent.trigger_px else {
+            return Err("成对保护单必须指定触发价 triggerPx".to_string());
+        };
+        if !tpx.is_finite() || tpx <= 0.0 {
+            return Err("触发价必须大于 0".to_string());
+        }
+        let expected_tpsl = if idx == 0 { "sl" } else { "tp" };
+        if intent.tpsl.as_deref() != Some(expected_tpsl) {
+            return Err(format!("成对保护单第 {} 笔必须指定 tpsl={expected_tpsl}", idx + 1));
+        }
+    }
+
+    let now = crate::core::util::now_ms();
+    let adapter = deps
+        .sync
+        .adapter(&sl.account_id)
+        .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
+    let exchange_id = adapter.id().to_string();
+
+    if !deps.catalog.has_rows_for(&exchange_id) {
+        log(
+            deps,
+            "info",
+            format!(
+                "[REST] {} 标的目录尚未加载，正在按需拉取…",
+                crate::core::util::exchange_label(&exchange_id)
+            ),
+        );
+        deps.catalog.ensure_exchange_loaded(&exchange_id).await;
+    }
+
+    let query = sl.symbol.trim();
+    let (symbol, tick_opt, step_opt) = if let Some(ins) = deps.catalog.get_exact(&exchange_id, query)
+    {
+        (ins.symbol, ins.tick_size, ins.step_size)
+    } else {
+        let row = deps
+            .catalog
+            .search(query, std::slice::from_ref(&exchange_id))
+            .into_iter()
+            .find(|r| r.symbol.eq_ignore_ascii_case(query))
+            .ok_or_else(|| {
+                format!(
+                    "{query} 不在 {} 的标的目录中",
+                    crate::core::util::exchange_label(&exchange_id)
+                )
+            })?;
+        (row.symbol, row.tick_size, row.step_size)
+    };
+    if !tp.symbol.trim().eq_ignore_ascii_case(query)
+        && !tp.symbol.trim().eq_ignore_ascii_case(&symbol)
+    {
+        return Err("成对保护单必须属于同一标的".to_string());
+    }
+    let tick = tick_opt
+        .map(to_decimal)
+        .filter(|t| *t > Decimal::ZERO)
+        .ok_or_else(|| format!("{symbol} 没有可用的 tick 数据，无法对齐价格"))?;
+    let step = step_opt
+        .map(to_decimal)
+        .filter(|s| *s > Decimal::ZERO)
+        .ok_or_else(|| format!("{symbol} 没有可用的 step 数据，无法对齐数量"))?;
+
+    let live = live_of(deps, &sl.account_id);
+    let connected = live
+        .as_ref()
+        .map(|st| st.status == "connected")
+        .unwrap_or(false);
+    if !connected {
+        return Err("账户未连接，无法下单".to_string());
+    }
+
+    let mut prepared: Vec<(OrderRequest, OrderInfo, PlaceIntent)> = Vec::with_capacity(2);
+    for intent in [sl, tp] {
+        let price_dec = to_decimal(intent.price);
+        let qty_dec = to_decimal(intent.quantity);
+        if price_dec <= Decimal::ZERO || qty_dec <= Decimal::ZERO {
+            return Err("价格和数量必须大于 0".to_string());
+        }
+        let trigger_is_market = intent.trigger_is_market.or(intent.is_market).unwrap_or(true);
+        let price_dec = if intent.tpsl.as_deref() == Some("sl") && trigger_is_market {
+            let bps = if intent.side == "sell" {
+                10_000 - SL_SLIPPAGE_BPS
+            } else {
+                10_000 + SL_SLIPPAGE_BPS
+            };
+            price_dec * Decimal::new(bps, 4)
+        } else {
+            price_dec
+        };
+        let aligned_price =
+            align_price_for_order_type(price_dec, tick, intent.side == "buy", &intent.order_type);
+        let aligned_trigger_px = intent
+            .trigger_px
+            .map(|tpx| align_price_for_side(to_decimal(tpx), tick, intent.side == "buy"));
+        let aligned_qty = align_down(qty_dec, step);
+        if aligned_qty <= Decimal::ZERO || !is_aligned(aligned_qty, step) {
+            return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
+        }
+        if aligned_price <= Decimal::ZERO || !is_aligned(aligned_price, tick) {
+            return Err(format!("价格 {aligned_price} 未按步长 {tick} 对齐"));
+        }
+        if let Some(dup) = deps.orders.has_unresolved_duplicate(
+            &intent.account_id,
+            &symbol,
+            &intent.side,
+            aligned_qty.to_f64().unwrap_or(0.0),
+            aligned_price.to_f64().unwrap_or(0.0),
+        ) {
+            return Err(format!(
+                "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
+                crate::core::util::short_id(&dup)
+            ));
+        }
+
+        let cloid = signing::generate_cloid();
+        let req = OrderRequest {
+            exchange_id: exchange_id.clone(),
+            account_id: intent.account_id.clone(),
+            symbol: symbol.clone(),
+            side: intent.side.clone(),
+            order_type: intent.order_type.clone(),
+            quantity: aligned_qty.to_f64().unwrap_or(0.0),
+            price: Some(aligned_price.to_f64().unwrap_or(0.0)),
+            client_order_id: Some(cloid.clone()),
+            reduce_only: true,
+            trigger_px: aligned_trigger_px.map(|d| d.to_f64().unwrap_or(0.0)),
+            tpsl: intent.tpsl.clone(),
+            is_market: intent.is_market,
+            trigger_is_market: Some(trigger_is_market),
+        };
+        let mut info = OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid,
+            exchange_id: exchange_id.clone(),
+            account_id: intent.account_id.clone(),
+            symbol: symbol.clone(),
+            side: intent.side.clone(),
+            order_type: intent.order_type.clone(),
+            status: OrderStatus::Pending,
+            price: Some(aligned_price.to_f64().unwrap_or(0.0)),
+            quantity: aligned_qty.to_f64().unwrap_or(0.0),
+            filled_quantity: 0.0,
+            remaining_quantity: aligned_qty.to_f64().unwrap_or(0.0),
+            average_fill_price: None,
+            error: None,
+            trigger_px: aligned_trigger_px.map(|d| d.to_f64().unwrap_or(0.0)),
+            tpsl: intent.tpsl.clone(),
+            origin: intent.origin.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        info.transition(OrderStatus::Submitted, now).ok();
+        prepared.push((req, info, intent));
+    }
+
+    for (_, info, _) in &prepared {
+        deps.orders.insert(info.clone());
+    }
+
+    let transport = write_transport_tag(&adapter);
+    let mut iter = prepared.into_iter();
+    let Some((sl_req, mut sl_info, sl_intent)) = iter.next() else {
+        return Err("成对保护单构造失败".to_string());
+    };
+    let Some((tp_req, mut tp_info, tp_intent)) = iter.next() else {
+        return Err("成对保护单构造失败".to_string());
+    };
+
+    match adapter.place_tpsl_pair(sl_req, tp_req).await {
+        Ok(orders) => {
+            let mut results = Vec::with_capacity(2);
+            let pairs = [
+                (orders.first(), &mut sl_info, &sl_intent),
+                (orders.get(1), &mut tp_info, &tp_intent),
+            ];
+            for (ord_opt, info, intent) in pairs {
+                let now_ts = crate::core::util::now_ms();
+                if let Some(order) = ord_opt {
+                    info.order_id = order.order_id.clone();
+                    match order.status {
+                        OrderStatus::Open => {
+                            info.transition(OrderStatus::Open, now_ts).ok();
+                            deps.orders.insert(info.clone());
+                            log(
+                                deps,
+                                "info",
+                                format!(
+                                    "{transport} [{}] {} {} [已挂保护单] {} {} @ 触发 {}（{}）",
+                                    origin_tag(&intent.origin),
+                                    deps.bus.account_tag_with_exchange(
+                                        &info.account_id,
+                                        &info.exchange_id
+                                    ),
+                                    info.symbol,
+                                    if info.side == "buy" { "买入" } else { "卖出" },
+                                    info.quantity,
+                                    info.trigger_px.unwrap_or(0.0),
+                                    crate::core::util::short_id(&info.order_id)
+                                ),
+                            );
+                            results.push(info.clone());
+                        }
+                        OrderStatus::Submitted => {
+                            deps.orders.insert(info.clone());
+                            let confirmed =
+                                confirm_order_after_submit(deps, &adapter, info.clone(), true)
+                                    .await;
+                            results.push(confirmed);
+                        }
+                        other => {
+                            info.transition(other, now_ts).ok();
+                            deps.orders.insert(info.clone());
+                            crate::reconcile::log_order_outcome(&deps.bus, transport, info);
+                            results.push(info.clone());
+                        }
+                    }
+                } else {
+                    info.transition(OrderStatus::Unresolved, now_ts).ok();
+                    info.error = Some("成对保护单响应条目不足".to_string());
+                    deps.orders.insert(info.clone());
+                    let confirmed =
+                        confirm_order_after_submit(deps, &adapter, info.clone(), true).await;
+                    results.push(confirmed);
+                }
+            }
+            Ok(results)
+        }
+        Err(VenueError::UnknownOutcome(msg)) | Err(VenueError::Transport(msg)) => {
+            let now_ts = crate::core::util::now_ms();
+            let mut results = Vec::with_capacity(2);
+            for (info, intent) in [(&mut sl_info, &sl_intent), (&mut tp_info, &tp_intent)] {
+                info.transition(OrderStatus::Unresolved, now_ts).ok();
+                info.error = Some(msg.clone());
+                deps.orders.insert(info.clone());
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "{transport} [{}] {} {} [保护单结果未知] {}，立即对账（{}）",
+                        origin_tag(&intent.origin),
+                        deps.bus
+                            .account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                        info.symbol,
+                        crate::core::util::sanitize_error(&msg),
+                        crate::core::util::short_id(&info.client_order_id)
+                    ),
+                );
+                results.push(confirm_order_after_submit(deps, &adapter, info.clone(), true).await);
+            }
+            Ok(results)
+        }
+        Err(VenueError::Rejected { msg, .. }) | Err(VenueError::RateLimited { msg, .. }) => {
+            let now_ts = crate::core::util::now_ms();
+            for info in [&mut sl_info, &mut tp_info] {
+                info.transition(OrderStatus::Rejected, now_ts).ok();
+                info.error = Some(msg.clone());
+                deps.orders.insert(info.clone());
+            }
+            log(
+                deps,
+                "warn",
+                format!(
+                    "{transport} [{}] {} {} [保护单被拒]：{msg}",
+                    origin_tag(&sl_intent.origin),
+                    deps.bus
+                        .account_tag_with_exchange(&sl_info.account_id, &sl_info.exchange_id),
+                    sl_info.symbol,
+                ),
+            );
+            Err(msg)
+        }
+        Err(e @ VenueError::Unsupported(_)) => {
+            let now_ts = crate::core::util::now_ms();
+            for info in [&mut sl_info, &mut tp_info] {
+                info.transition(OrderStatus::Rejected, now_ts).ok();
+                info.error = Some(e.to_string());
+                deps.orders.insert(info.clone());
+            }
+            Err(e.to_string())
+        }
+        Err(VenueError::NotConnected) => {
+            let now_ts = crate::core::util::now_ms();
+            for info in [&mut sl_info, &mut tp_info] {
+                info.transition(OrderStatus::Failed, now_ts).ok();
+                info.error = Some("账户未连接".to_string());
+                deps.orders.insert(info.clone());
+            }
+            Err("账户未连接，无法下单".to_string())
+        }
+    }
+}
+
 /// Single deduped fill-accounting entry point (delegated to `crate::reconcile`).
 #[allow(clippy::too_many_arguments)]
 fn apply_cum_fill_deduped(
@@ -2388,6 +2699,229 @@ mod tests {
             1,
             "ReduceOnlyNoPosition must abort ladder after first rejection without escalating"
         );
+    }
+
+    #[tokio::test]
+    async fn place_tpsl_pair_batches_sl_tp_via_arcus_shape_and_records_order_store() {
+        use crate::core::market::Instrument;
+        use crate::core::types::{AccountLive, Order};
+        use crate::core::util::now_ms;
+        use crate::reconcile::ReconcileState;
+        use crate::strategy::testkit;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PairBatchAdapter {
+            single_calls: AtomicUsize,
+            pair_calls: AtomicUsize,
+            captured_body: std::sync::Mutex<Option<String>>,
+            arcus: crate::venues::arcus::ArcusAdapter,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for PairBatchAdapter {
+            fn id(&self) -> &str {
+                "arcus"
+            }
+            fn name(&self) -> &str {
+                "Arcus"
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                Err(VenueError::rejected("must use place_tpsl_pair".to_string()))
+            }
+            async fn place_tpsl_pair(
+                &self,
+                sl: OrderRequest,
+                tp: OrderRequest,
+            ) -> VenueResult<Vec<Order>> {
+                self.pair_calls.fetch_add(1, Ordering::SeqCst);
+                let markets_json = serde_json::json!({
+                    "markets": [{
+                        "marketDisplayName": "ETH-USD",
+                        "marketId": 2,
+                        "markPrice": "2000.0",
+                        "tickTiers": [{"tick": "0.1"}],
+                        "tickSize": "0.1",
+                        "stepSize": "0.01",
+                        "atomicResolution": -6,
+                        "quantumConversionExponent": -6,
+                        "subticksPerTick": 100000
+                    }]
+                });
+                let market = crate::venues::arcus::order::parse_all_market_rows(&markets_json)
+                    .into_iter()
+                    .next()
+                    .expect("parse arcus market")
+                    .1;
+                let (body_str, _sig, _meta) = self.arcus.build_position_tpsl_batch_body(
+                    &market,
+                    &[sl.clone(), tp.clone()],
+                    1_700_000_000_000_000_000,
+                    1_703_456_000_000_000,
+                )?;
+                *self.captured_body.lock().unwrap() = Some(body_str);
+                let mk_ord = |req: &OrderRequest, oid: &str| Order {
+                    order_id: oid.to_string(),
+                    client_order_id: req.client_order_id.clone().unwrap_or_default(),
+                    exchange_id: "arcus".to_string(),
+                    account_id: req.account_id.clone(),
+                    symbol: req.symbol.clone(),
+                    side: req.side.clone(),
+                    order_type: req.order_type.clone(),
+                    status: OrderStatus::Open,
+                    price: req.price,
+                    quantity: req.quantity,
+                    filled_quantity: 0.0,
+                    average_fill_price: None,
+                    trigger_px: req.trigger_px,
+                    tpsl: req.tpsl.clone(),
+                    ts: 1_000,
+                };
+                Ok(vec![mk_ord(&sl, "arcus-sl-1"), mk_ord(&tp, "arcus-tp-1")])
+            }
+            async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> {
+                Ok(())
+            }
+        }
+
+        let now = now_ms();
+        let (db, _dir) = testkit::temp_db();
+        let bus = EventBus::new(16);
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let sync = Arc::new(SyncManager::new());
+        let arcus = crate::venues::arcus::ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus".to_string(),
+            Arc::new(
+                crate::venues::arcus::sign::ArcusSigner::from_seed(&[0x11; 32]).expect("signer"),
+            ),
+            bus.clone(),
+            sync.live_map(),
+            orders.clone(),
+            reconcile,
+        );
+        let adapter = Arc::new(PairBatchAdapter {
+            single_calls: AtomicUsize::new(0),
+            pair_calls: AtomicUsize::new(0),
+            captured_body: std::sync::Mutex::new(None),
+            arcus,
+        });
+        sync.insert("acc-arcus".to_string(), adapter.clone());
+        db.replace_instruments(
+            "arcus",
+            &[Instrument {
+                exchange_id: "arcus".to_string(),
+                symbol: "ETH-USD".to_string(),
+                tick_size: Some(0.1),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                maintenance_margin_fraction: Some(0.025),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDG".to_string(),
+                market_id: Some(2),
+                status: "trading".to_string(),
+                updated_at: now,
+            }],
+        )
+        .expect("seed catalog");
+        let catalog = Arc::new(MarketCatalog::with_db(bus.clone(), db.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
+        {
+            let map = sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                "acc-arcus".to_string(),
+                AccountLive {
+                    account_id: "acc-arcus".to_string(),
+                    adapter_id: "arcus".to_string(),
+                    wallet_key: None,
+                    status: "connected".to_string(),
+                    latency_ms: Some(20),
+                    equity_usd: 10_000.0,
+                    available_usd: Some(10_000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDG".to_string(),
+                    positions: vec![],
+                    error: None,
+                    source: "rest".to_string(),
+                    degraded: false,
+                    ts: now,
+                },
+            );
+        }
+        let deps = ExecDeps {
+            orders: orders.clone(),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+
+        let sl = PlaceIntent {
+            account_id: "acc-arcus".to_string(),
+            symbol: "ETH-USD".to_string(),
+            side: "sell".to_string(),
+            order_type: "trigger".to_string(),
+            quantity: 1.0,
+            price: 1900.0,
+            reduce_only: true,
+            trigger_px: Some(1900.0),
+            tpsl: Some("sl".to_string()),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            origin: "strategy:rot-1".to_string(),
+        };
+        let tp = PlaceIntent {
+            account_id: "acc-arcus".to_string(),
+            symbol: "ETH-USD".to_string(),
+            side: "sell".to_string(),
+            order_type: "trigger".to_string(),
+            quantity: 1.0,
+            price: 2100.0,
+            reduce_only: true,
+            trigger_px: Some(2100.0),
+            tpsl: Some("tp".to_string()),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            origin: "strategy:rot-1".to_string(),
+        };
+
+        let out = place_tpsl_pair(&deps, sl, tp).await.expect("place_tpsl_pair ok");
+        assert_eq!(out.len(), 2);
+        assert_eq!(adapter.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter.pair_calls.load(Ordering::SeqCst), 1);
+
+        let body_str = adapter.captured_body.lock().unwrap().clone().expect("batch body");
+        let parsed: serde_json::Value = serde_json::from_str(&body_str).expect("valid json");
+        assert_eq!(parsed["grouping"], "positionTpsl");
+        let arr = parsed["orders"].as_array().expect("orders array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["tpslType"], "STOP_LOSS");
+        assert_eq!(arr[1]["tpslType"], "TAKE_PROFIT");
+        assert_eq!(arr[0]["isPositionTPSL"], true);
+        assert_eq!(arr[1]["isPositionTPSL"], true);
+        assert_eq!(arr[0]["quantity"], "0");
+        assert_eq!(arr[1]["quantity"], "0");
+
+        let stored = orders.list_open();
+        assert_eq!(stored.len(), 2);
+        assert!(stored
+            .iter()
+            .any(|o| o.order_id == "arcus-sl-1" && o.tpsl.as_deref() == Some("sl")));
+        assert!(stored
+            .iter()
+            .any(|o| o.order_id == "arcus-tp-1" && o.tpsl.as_deref() == Some("tp")));
     }
 }
 

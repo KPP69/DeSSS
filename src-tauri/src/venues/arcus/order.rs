@@ -237,6 +237,8 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
 
 /// One market's order precision, from `GET /v1/markets?market=`.
 /// Cached on the adapter for the session (tiers are static).
+pub(crate) type TpslBatchBody = (String, String, Vec<(f64, f64, &'static str)>);
+
 #[derive(Debug, Clone)]
 pub(crate) struct MarketRow {
     pub market_id: u64,
@@ -687,6 +689,36 @@ impl ArcusAdapter {
         Ok((order_obj, sig, rounded, trigger_px, tpsl_short))
     }
 
+    /// Build the signed `/v1/batchPlaceOrders` (`grouping: "positionTpsl"`) JSON body
+    /// for 1 or 2 (`[STOP_LOSS, TAKE_PROFIT]`) protection orders on the same symbol.
+    pub(crate) fn build_position_tpsl_batch_body(
+        &self,
+        market: &MarketRow,
+        reqs: &[OrderRequest],
+        ts: i64,
+        good_til: i64,
+    ) -> VenueResult<TpslBatchBody> {
+        let mut order_objs = Vec::with_capacity(reqs.len());
+        let mut first_sig = String::new();
+        let mut meta = Vec::with_capacity(reqs.len());
+        for (idx, req) in reqs.iter().enumerate() {
+            let (obj, sig, rounded, trigger_px, tpsl_short) =
+                self.build_position_tpsl_order_entry(market, req, ts, good_til)?;
+            if idx == 0 {
+                first_sig = sig;
+            }
+            order_objs.push(obj);
+            meta.push((rounded, trigger_px, tpsl_short));
+        }
+        let body = json!({
+            "grouping": "positionTpsl",
+            "orders": order_objs,
+        });
+        let body_str = serde_json::to_string(&body)
+            .map_err(|e| VenueError::transport(format!("触发单请求构造失败：{e}")))?;
+        Ok((body_str, first_sig, meta))
+    }
+
     /// POST /v1/batchPlaceOrders with `grouping: "positionTpsl"`.
     /// Supports 1 or 2 (`[STOP_LOSS, TAKE_PROFIT]`) orders for the same symbol.
     pub(crate) async fn place_position_tpsl_batch_arcus(
@@ -710,24 +742,8 @@ impl ArcusAdapter {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
             let good_til = sign::good_til_us();
-            let mut order_objs = Vec::with_capacity(reqs.len());
-            let mut first_sig = String::new();
-            let mut meta = Vec::with_capacity(reqs.len());
-            for (idx, req) in reqs.iter().enumerate() {
-                let (obj, sig, rounded, trigger_px, tpsl_short) =
-                    self.build_position_tpsl_order_entry(&market, req, ts, good_til)?;
-                if idx == 0 {
-                    first_sig = sig;
-                }
-                order_objs.push(obj);
-                meta.push((rounded, trigger_px, tpsl_short));
-            }
-            let body = json!({
-                "grouping": "positionTpsl",
-                "orders": order_objs,
-            });
-            let body_str = serde_json::to_string(&body)
-                .map_err(|e| VenueError::transport(format!("触发单请求构造失败：{e}")))?;
+            let (body_str, first_sig, meta) =
+                self.build_position_tpsl_batch_body(&market, reqs, ts, good_til)?;
             let v = self
                 .signed_post_with_signature("/v1/batchPlaceOrders", &first_sig, &body_str, ts)
                 .await?;

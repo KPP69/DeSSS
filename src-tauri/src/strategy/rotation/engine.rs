@@ -573,8 +573,8 @@ async fn place_paired_protection(
         origin: origin.clone(),
     };
 
-    let (a_sl, a_tp, b_sl, b_tp) = tokio::join!(
-        execution::place_order(
+    let (pair_a, pair_b) = tokio::join!(
+        execution::place_tpsl_pair(
             &deps.exec,
             mk_trigger(
                 &inst.leg_a.account_id,
@@ -582,10 +582,7 @@ async fn place_paired_protection(
                 close_a,
                 plan.leg_a_sl_px,
                 "sl"
-            )
-        ),
-        execution::place_order(
-            &deps.exec,
+            ),
             mk_trigger(
                 &inst.leg_a.account_id,
                 &inst.leg_a.symbol,
@@ -594,7 +591,7 @@ async fn place_paired_protection(
                 "tp"
             )
         ),
-        execution::place_order(
+        execution::place_tpsl_pair(
             &deps.exec,
             mk_trigger(
                 &inst.leg_b.account_id,
@@ -602,10 +599,7 @@ async fn place_paired_protection(
                 close_b,
                 plan.leg_b_sl_px,
                 "sl"
-            )
-        ),
-        execution::place_order(
-            &deps.exec,
+            ),
             mk_trigger(
                 &inst.leg_b.account_id,
                 &inst.leg_b.symbol,
@@ -619,23 +613,27 @@ async fn place_paired_protection(
     let mut oids_a = Vec::new();
     let mut oids_b = Vec::new();
     let mut ok_count = 0usize;
-    for info in [a_sl, a_tp].into_iter().flatten() {
-        let oid = if !info.order_id.is_empty() {
-            info.order_id
-        } else {
-            info.client_order_id
-        };
-        oids_a.push(oid);
-        ok_count += 1;
+    if let Ok(infos) = pair_a {
+        for info in infos {
+            let oid = if !info.order_id.is_empty() {
+                info.order_id
+            } else {
+                info.client_order_id
+            };
+            oids_a.push(oid);
+            ok_count += 1;
+        }
     }
-    for info in [b_sl, b_tp].into_iter().flatten() {
-        let oid = if !info.order_id.is_empty() {
-            info.order_id
-        } else {
-            info.client_order_id
-        };
-        oids_b.push(oid);
-        ok_count += 1;
+    if let Ok(infos) = pair_b {
+        for info in infos {
+            let oid = if !info.order_id.is_empty() {
+                info.order_id
+            } else {
+                info.client_order_id
+            };
+            oids_b.push(oid);
+            ok_count += 1;
+        }
     }
 
     state.protection_oids_a = oids_a;

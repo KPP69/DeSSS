@@ -200,6 +200,19 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn disconnect(&self) -> VenueResult<()>;
     async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>>;
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order>;
+    /// Submit a paired `[SL, TP]` trigger-order batch for the same position.
+    /// Default: places SL then TP via `place_order`; venues with atomic
+    /// `positionTpsl` batching (e.g. Arcus) override with a single write.
+    async fn place_tpsl_pair(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<Vec<Order>> {
+        let mut out = Vec::with_capacity(2);
+        out.push(self.place_order(sl).await?);
+        out.push(self.place_order(tp).await?);
+        Ok(out)
+    }
     /// Cancel one order. `order_id` is the exchange oid, or a cloid
     /// (`0x…`); `symbol` is needed to resolve the asset index.
     /// `Ok(())` means the exchange confirmed the cancel. A definite

@@ -6,7 +6,7 @@ use proptest::prelude::*;
 proptest! {
     /// CE5 invariant: All 6 canonical exchange IDs map to capitalized display labels
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
-    /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
+    /// Chinese set `["账户", "策略", "行情", "委托", "系统"]`.
     #[test]
     fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
         let venues = deun_lib::venues::all();
@@ -385,4 +385,100 @@ fn static_architecture_gates_hold() {
             p.display()
         );
     }
+}
+
+/// Strategy isolation, rotation panic-freedom, and IPC wiring gate:
+/// 1) `strategy/spread/` and `strategy/rotation/` production code never bypasses `execution::`
+///    via `.place_order(`, `.cancel_order(`, or `.place_tpsl_pair(`.
+/// 2) `strategy/rotation/` production code never uses `.unwrap()`, `.expect(`, or `panic!(`.
+/// 3) `analyze_rotation_pool` is registered in `src-tauri/src/lib.rs` `generate_handler!`
+///    and wired in `src/lib/tauri.ts`.
+#[test]
+fn static_rotation_and_strategy_write_path_gates() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .expect("src-tauri parent is repo root");
+    let src_dir = manifest_dir.join("src");
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let mut checked_spread = 0usize;
+    let mut checked_rotation = 0usize;
+    for sub in ["strategy/spread", "strategy/rotation"] {
+        let mut files = Vec::new();
+        walk_rs(&src_dir.join(sub), &mut files);
+        files.sort();
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with("/tests.rs") || rel.contains("test") {
+                continue;
+            }
+            if sub.ends_with("spread") {
+                checked_spread += 1;
+            } else {
+                checked_rotation += 1;
+            }
+            let raw = fs::read_to_string(&path).expect("read strategy source");
+            let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains(".place_order(")
+                        && !t.contains(".cancel_order(")
+                        && !t.contains(".place_tpsl_pair("),
+                    "direct adapter write forbidden in {rel}:{}: {t}",
+                    idx + 1
+                );
+                if sub.ends_with("rotation") {
+                    assert!(
+                        !t.contains(".unwrap()")
+                            && !t.contains(".expect(")
+                            && !t.contains("panic!("),
+                        "panic-prone call forbidden in production {rel}:{}: {t}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked_spread >= 1, "expected strategy/spread/ production files");
+    assert!(checked_rotation >= 1, "expected strategy/rotation/ production files");
+
+    let lib_rs = fs::read_to_string(src_dir.join("lib.rs")).expect("read src-tauri/src/lib.rs");
+    let handler_idx = lib_rs
+        .find("generate_handler!")
+        .expect("generate_handler! present in lib.rs");
+    assert!(
+        lib_rs[handler_idx..].contains("analyze_rotation_pool"),
+        "analyze_rotation_pool must be registered in generate_handler! in src-tauri/src/lib.rs"
+    );
+
+    let tauri_ts = fs::read_to_string(repo_root.join("src/lib/tauri.ts"))
+        .expect("read src/lib/tauri.ts");
+    assert!(
+        tauri_ts.contains("analyze_rotation_pool"),
+        "analyze_rotation_pool IPC call must be wired in src/lib/tauri.ts"
+    );
 }

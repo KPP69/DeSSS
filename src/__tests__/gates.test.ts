@@ -213,4 +213,38 @@ describe("Frontend repo-wide static & design gates", () => {
       expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
     }
   });
+
+  it("static_editor_shell_and_input_redline_gate: universal editor shell, spin-arrow removal, zero focus ring on Input, and zero global circuit banner", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const inputTsx: string = readFileSync(join(srcRoot, "components/ui/Input.tsx"), "utf8");
+    expect(inputTsx, "Input.tsx must not use ds-focus-ring").not.toContain("ds-focus-ring");
+
+    const indexCss: string = readFileSync(join(srcRoot, "index.css"), "utf8");
+    expect(indexCss, "index.css must suppress webkit number spin buttons").toContain(
+      "::-webkit-inner-spin-button",
+    );
+    expect(indexCss, "index.css must set appearance: textfield for number inputs").toContain(
+      "appearance: textfield",
+    );
+
+    const editors = [
+      "components/strategy/spread/SpreadStrategyEditor.tsx",
+      "components/strategy/rotation/RotationStrategyEditor.tsx",
+    ];
+    for (const rel of editors) {
+      const text: string = readFileSync(join(srcRoot, rel), "utf8");
+      expect(text, `${rel} must use StrategyEditorShell`).toContain("StrategyEditorShell");
+      expect(text, `${rel} must use locked 4-col ParamRow`).toContain("ParamRow");
+      expect(text, `${rel} must not use collapsible <details> accordion`).not.toMatch(/<details/);
+      expect(text, `${rel} must not contain English trading jargon (ALO/IOC/MMF/VWAP)`).not.toMatch(
+        /\b(?:ALO|IOC|MMF|VWAP)\b/,
+      );
+    }
+
+    const strategyPage: string = readFileSync(join(srcRoot, "pages/StrategyPage.tsx"), "utf8");
+    expect(
+      strategyPage,
+      "StrategyPage.tsx must not render a global circuit-breaker banner",
+    ).not.toContain("通道熔断");
+  });
 });

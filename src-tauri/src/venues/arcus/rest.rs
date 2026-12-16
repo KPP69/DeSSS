@@ -718,6 +718,14 @@ impl ExchangeAdapter for ArcusAdapter {
         self.place_order_arcus(req).await
     }
 
+    async fn place_tpsl_pair(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<Vec<Order>> {
+        self.place_position_tpsl_batch_arcus(&[sl, tp]).await
+    }
+
     async fn cancel_order(
         &self,
         _account_id: &str,
