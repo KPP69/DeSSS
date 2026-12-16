@@ -1500,6 +1500,9 @@ mod prop_tests {
                         entry_price: 90000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 0.0,
+                        liquidation_px: None,
+                        margin_used_usd: None,
+                        is_isolated: None,
                     }]
                 }
             };

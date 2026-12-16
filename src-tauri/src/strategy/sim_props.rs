@@ -88,6 +88,7 @@ fn make_market_row(
         market_id: None,
         settlement_currency: "USDC".to_string(),
         max_leverage,
+        maintenance_margin_fraction: None,
         tick_size: Some(0.1),
         step_size: Some(0.001),
         min_notional: Some(10.0),

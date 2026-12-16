@@ -20,6 +20,7 @@ pub mod account_ws;
 pub mod catalog;
 pub mod order;
 pub mod rest;
+pub use rest::{cross_liquidation_distance, estimate_arcus_liquidation_px};
 pub mod sign;
 pub mod stream;
 

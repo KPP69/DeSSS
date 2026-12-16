@@ -58,7 +58,17 @@ export type PriceLevel = [number, number];
 
 export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[]; asks: PriceLevel[]; ts: number };
 
-export type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
+export type LivePosition = {
+  symbol: string;
+  side: string;
+  qty: number;
+  entryPrice: number;
+  markPrice: number;
+  unrealizedPnl: number;
+  liquidationPx?: number | null;
+  marginUsedUsd?: number | null;
+  isIsolated?: boolean | null;
+};
 
 /** One runtime log line pushed by the Rust backend for the console drawer. */
 export type LogEntry = {
@@ -108,6 +118,7 @@ export type MarketInfo = {
   baseSymbol: string;
   settlementCurrency: string;
   maxLeverage: number | null;
+  maintenanceMarginFraction?: number | null;
   tickSize: number | null;
   stepSize: number | null;
   minNotional: number | null;

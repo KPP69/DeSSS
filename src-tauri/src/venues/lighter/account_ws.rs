@@ -94,6 +94,8 @@ pub(crate) fn merge_ws_positions(
             entry
         };
         let upnl = f64_from(&p["unrealized_pnl"]);
+        let (liquidation_px, margin_used_usd, is_isolated) =
+            super::rest::parse_lighter_pos_risk(p);
         let next = LivePosition {
             symbol: symbol.clone(),
             side: if sign >= 0 {
@@ -105,6 +107,9 @@ pub(crate) fn merge_ws_positions(
             entry_price: entry,
             mark_price: mark,
             unrealized_pnl: upnl,
+            liquidation_px,
+            margin_used_usd,
+            is_isolated,
         };
         if let Some(slot) = existing.iter_mut().find(|pos| pos.symbol == symbol) {
             *slot = next;
@@ -187,6 +192,8 @@ pub(crate) fn parse_ws_positions(
         } else {
             pnl_known = false;
         }
+        let (liquidation_px, margin_used_usd, is_isolated) =
+            super::rest::parse_lighter_pos_risk(p);
         out.push(LivePosition {
             symbol,
             side: if sign >= 0 {
@@ -198,6 +205,9 @@ pub(crate) fn parse_ws_positions(
             entry_price: entry,
             mark_price: mark,
             unrealized_pnl: upnl,
+            liquidation_px,
+            margin_used_usd,
+            is_isolated,
         });
     }
     (out, pnl_known.then_some(pnl_sum))
@@ -614,6 +624,9 @@ mod tests {
             entry_price: 36.10,
             mark_price: 36.05,
             unrealized_pnl: 0.22,
+            liquidation_px: None,
+            margin_used_usd: None,
+            is_isolated: None,
         }];
         let sym_fn = |id: u64| match id {
             1 => "BTC".to_string(),

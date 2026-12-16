@@ -148,6 +148,10 @@ pub trait Venue: Send + Sync {
     fn order_rate_limit_per_min(&self) -> usize {
         60
     }
+    /// Maximum slippage cap (bps) used by the emergency rescue flatten ladder.
+    fn rescue_slippage_cap_bps(&self) -> f64 {
+        80.0
+    }
     /// Shared multiplexed public order-book WS `(StreamKind, url)` for this venue.
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         None
@@ -311,6 +315,13 @@ pub fn all() -> &'static [&'static dyn Venue] {
 }
 
 /// Lookup a registered venue by its exact `exchange_id`.
+/// Lookup a venue's emergency rescue slippage cap (bps) via the venue registry.
+pub fn rescue_slippage_cap_bps(exchange_id: &str) -> f64 {
+    by_id(exchange_id)
+        .map(|v| v.rescue_slippage_cap_bps())
+        .unwrap_or(80.0)
+}
+
 pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
     all().iter().copied().find(|v| v.id() == id)
 }

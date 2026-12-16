@@ -16,6 +16,7 @@ struct MarketSpec {
     step_size: Option<f64>,
     tick_size: Option<f64>,
     max_leverage: Option<f64>,
+    maintenance_margin_fraction: Option<f64>,
     trading: bool,
 }
 
@@ -52,12 +53,23 @@ fn parse_market_specs(v: &Value) -> Result<HashMap<String, MarketSpec>, String> 
             .and_then(|p| str_field(p, "quote"))
             .unwrap_or("USD")
             .to_string();
-        let max_leverage = item
+        let margin_bracket = item
             .get("marginInfo")
             .and_then(|m| m.as_array())
-            .and_then(|arr| arr.first())
+            .and_then(|arr| arr.first());
+        let max_leverage = margin_bracket
             .and_then(|b| num_field(b, "maxLeverage"))
             .or_else(|| num_field(item, "defaultLeverage"));
+        let maintenance_margin_fraction = margin_bracket
+            .and_then(|b| {
+                num_field(b, "maintenanceMarginFraction")
+                    .or_else(|| num_field(b, "maintenanceMarginRate"))
+            })
+            .or_else(|| {
+                num_field(item, "maintenanceMarginFraction")
+                    .or_else(|| num_field(item, "maintenanceMarginRate"))
+            })
+            .filter(|&f| f.is_finite() && f > 0.0 && f < 1.0);
         let trading = str_field(item, "tradingState")
             .map(|s| s.eq_ignore_ascii_case("TRADING"))
             .unwrap_or(true);
@@ -69,6 +81,7 @@ fn parse_market_specs(v: &Value) -> Result<HashMap<String, MarketSpec>, String> 
                 step_size: num_field(item, "baseIncrement"),
                 tick_size: num_field(item, "quoteIncrement"),
                 max_leverage,
+                maintenance_margin_fraction,
                 trading,
             },
         );
@@ -126,6 +139,7 @@ pub(crate) fn parse_ondoperps(
                 .map(|s| s.quote.clone())
                 .unwrap_or_else(|| "USD".to_string()),
             max_leverage: spec.and_then(|s| s.max_leverage),
+            maintenance_margin_fraction: spec.and_then(|s| s.maintenance_margin_fraction),
             tick_size: spec.and_then(|s| s.tick_size),
             step_size: spec.and_then(|s| s.step_size),
             min_notional: None,
@@ -306,5 +320,33 @@ mod tests {
             r#"{"success":true,"result":{"market":"BTC-USD.P","bids":[["95000.5","1.2"]],"asks":[["95001.0","0.8"]]}}"#,
         );
         assert_eq!(parse_depth_bbo(&v), (Some(95000.5), Some(95001.0)));
+    }
+
+
+    #[test]
+    fn parse_ondoperps_extracts_mmf_when_present() {
+        let markets = serde_json::json!({
+            "result": {
+                "perps": {
+                    "tradingPairs": [{
+                        "market": "NVDA-USD.P",
+                        "pair": {"base": "NVDA", "quote": "USD"},
+                        "baseIncrement": "0.01",
+                        "quoteIncrement": "0.01",
+                        "tradingState": "TRADING",
+                        "marginInfo": [{"maxLeverage": "10", "maintenanceMarginFraction": "0.05"}]
+                    }]
+                }
+            }
+        });
+        let contracts = serde_json::json!({
+            "result": [{
+                "market": "NVDA-USD.P",
+                "disabled": false,
+                "lastPrice": "130.0"
+            }]
+        });
+        let rows = parse_ondoperps(&markets, &contracts, 1_700_000_000_000).unwrap();
+        assert_eq!(rows[0].maintenance_margin_fraction, Some(0.05));
     }
 }

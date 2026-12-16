@@ -771,8 +771,14 @@ pub fn is_min_notional_rejection(err: &str) -> bool {
     )
 }
 
+/// Per-exchange slippage cap (bps) for the emergency rescue flatten ladder.
+/// Delegated to the venue registry so no hardcoded venue IDs live in `execution/`.
+pub(crate) fn rescue_slippage_cap_bps(exchange_id: &str) -> f64 {
+    crate::venues::rescue_slippage_cap_bps(exchange_id)
+}
+
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
-/// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
+/// ladder `[base.min(cap), (base+10).min(cap), (base+20).min(cap), cap]`. Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
 /// duplicating order polling in upper layers.
 #[allow(clippy::too_many_arguments)]
@@ -794,16 +800,17 @@ pub async fn flatten_leg_ladder(
         .and_then(|i| i.step_size)
         .filter(|s| *s > 0.0)
         .unwrap_or(0.0);
+    let cap = rescue_slippage_cap_bps(exchange_id);
     let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(80.0)
+        base_slippage_bps.min(cap)
     } else {
-        10.0
+        10.0f64.min(cap)
     };
     let ladder = [
-        base,
-        (base + 10.0).min(80.0),
-        (base + 20.0).min(80.0),
-        80.0,
+        base.min(cap),
+        (base + 10.0).min(cap),
+        (base + 20.0).min(cap),
+        cap,
     ];
     let mut remaining = excess;
     let mut total_filled = 0.0f64;
@@ -877,6 +884,12 @@ pub async fn flatten_leg_ladder(
             Err(e) => {
                 if is_min_notional_rejection(&e) {
                     return Err(e);
+                }
+                if crate::core::error::classify_order_error(&e)
+                    == crate::core::error::OrderErrorKind::ReduceOnlyNoPosition
+                {
+                    last_err = Some(e);
+                    break;
                 }
                 last_err = Some(e);
             }
@@ -1580,6 +1593,7 @@ mod tests {
                 step_size: Some(0.001),
                 min_notional: Some(10.0),
                 max_leverage: Some(40.0),
+                maintenance_margin_fraction: None,
                 funding_interval_h: Some(1.0),
                 settlement_currency: "USDC".to_string(),
                 market_id: None,
@@ -1614,6 +1628,9 @@ mod tests {
                         entry_price: 90000.0,
                         mark_price: 91000.0,
                         unrealized_pnl: 10.0,
+                        liquidation_px: None,
+                        margin_used_usd: None,
+                        is_isolated: None,
                     }],
                     source: "rest".to_string(),
                     degraded: false,
@@ -1805,6 +1822,7 @@ mod tests {
                 step_size: Some(0.001),
                 min_notional: Some(10.0),
                 max_leverage: Some(40.0),
+                maintenance_margin_fraction: None,
                 funding_interval_h: Some(1.0),
                 settlement_currency: "USDC".to_string(),
                 market_id: None,
@@ -2308,6 +2326,68 @@ mod tests {
         .await
         .expect("market SL places");
         assert_eq!(mkt.price, Some(58200.0)); // 60000 * 0.97
+    }
+
+    #[test]
+    fn rescue_slippage_cap_bps_matches_venue_registry() {
+        assert!((rescue_slippage_cap_bps("hyperliquid") - 150.0).abs() < 1e-9);
+        assert!((rescue_slippage_cap_bps("entropy") - 150.0).abs() < 1e-9);
+        assert!((rescue_slippage_cap_bps("lighter") - 80.0).abs() < 1e-9);
+        assert!((rescue_slippage_cap_bps("lighter_robinhood") - 80.0).abs() < 1e-9);
+        assert!((rescue_slippage_cap_bps("arcus") - 80.0).abs() < 1e-9);
+        assert!((rescue_slippage_cap_bps("ondoperps") - 80.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn flatten_leg_ladder_breaks_immediately_on_reduce_only_no_position() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::core::types::{Order, OrderRequest};
+        use crate::venues::ExchangeAdapter;
+
+        struct ReduceOnlyNoPosAdapter {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for ReduceOnlyNoPosAdapter {
+            fn id(&self) -> &str { "hyperliquid" }
+            fn name(&self) -> &str { "Hyperliquid" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(VenueError::rejected("Reduce only order would increase position."))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+        }
+
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let adapter = Arc::new(ReduceOnlyNoPosAdapter { calls: AtomicUsize::new(0) });
+        sync.insert("acc-1".to_string(), adapter.clone());
+        let deps = deps_for(Arc::new(OrderStore::new()), &sync, &catalog, &streams, &bus);
+        let res = flatten_leg_ladder(
+            &deps,
+            "acc-1",
+            "hyperliquid",
+            "BTC",
+            "buy",
+            0.1,
+            60000.0,
+            "rescue:test",
+            10.0,
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            adapter.calls.load(Ordering::SeqCst),
+            1,
+            "ReduceOnlyNoPosition must abort ladder after first rejection without escalating"
+        );
     }
 }
 

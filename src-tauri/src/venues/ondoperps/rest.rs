@@ -11,7 +11,7 @@ use super::order::map_read_error;
 use super::{OndoPerpsAdapter, Snapshot, ONDOPERPS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::f64_from;
+use crate::core::util::{f64_from, opt_f64_from};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -60,6 +60,19 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
             }
         }
     };
+    let liquidation_px = opt_f64_from(&p["liquidationPrice"]).filter(|&v| v > 0.0);
+    let margin_used_usd = opt_f64_from(&p["marginUsed"])
+        .or_else(|| opt_f64_from(&p["initialMargin"]))
+        .filter(|&v| v >= 0.0);
+    let is_isolated = p["marginMode"].as_str().and_then(|s| {
+        if s.eq_ignore_ascii_case("ISOLATED") {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("CROSS") {
+            Some(false)
+        } else {
+            None
+        }
+    });
     Some(LivePosition {
         symbol,
         side: side.to_string(),
@@ -67,6 +80,9 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         entry_price: f64_from(&p["averageEntryPrice"]),
         mark_price: f64_from(&p["markPrice"]),
         unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+        liquidation_px,
+        margin_used_usd,
+        is_isolated,
     })
 }
 
@@ -463,5 +479,25 @@ mod tests {
         assert_eq!(pos[0].entry_price, 225.0);
         assert_eq!(pos[0].mark_price, 227.5);
         assert_eq!(pos[0].unrealized_pnl, 25.0);
+    }
+
+
+    #[test]
+    fn parse_position_populates_risk_fields() {
+        let p = serde_json::json!({
+            "market": "NVDA-USD.P",
+            "direction": "SHORT",
+            "netQuantity": "-5",
+            "averageEntryPrice": "130",
+            "markPrice": "128",
+            "unrealizedPnl": "10",
+            "liquidationPrice": "155.5",
+            "marginUsed": "130.0",
+            "marginMode": "ISOLATED"
+        });
+        let pos = parse_position(&p).expect("pos");
+        assert_eq!(pos.liquidation_px, Some(155.5));
+        assert_eq!(pos.margin_used_usd, Some(130.0));
+        assert_eq!(pos.is_isolated, Some(true));
     }
 }

@@ -12,7 +12,7 @@ use super::order::map_order_error;
 use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{f64_from, now_ms, opt_f64_from};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -40,6 +40,18 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
     if size == 0.0 {
         return None;
     }
+    let margin_used_usd = opt_f64_from(&p["marginUsed"])
+        .or_else(|| opt_f64_from(&p["initialMargin"]))
+        .filter(|&v| v >= 0.0);
+    let is_isolated = p["marginMode"].as_str().and_then(|s| {
+        if s.eq_ignore_ascii_case("ISOLATED") {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("CROSS") {
+            Some(false)
+        } else {
+            None
+        }
+    });
     Some(LivePosition {
         symbol: p["marketDisplayName"].as_str().unwrap_or("").to_string(),
         side: parse_side(&p["side"], size).to_string(),
@@ -47,7 +59,150 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         entry_price: f64_from(&p["averageEntryPrice"]),
         mark_price: f64_from(&p["markPx"]),
         unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+        liquidation_px: None,
+        margin_used_usd,
+        is_isolated,
     })
+}
+
+/// Conservative worst-case fractional price move `x` until cross-margin
+/// liquidation when all cross positions move adversely simultaneously:
+/// `x = (equity - N*mmf - other_mm) / (N + other_notional + N*mmf + other_mm)`.
+/// Values `<= 0` clamp to `0.0`; non-finite or invalid inputs return `None`.
+pub fn cross_liquidation_distance(
+    equity: f64,
+    pos_notional: f64,
+    pos_mmf: f64,
+    other_notional: f64,
+    other_mm: f64,
+) -> Option<f64> {
+    if !equity.is_finite()
+        || !pos_notional.is_finite()
+        || !pos_mmf.is_finite()
+        || !other_notional.is_finite()
+        || !other_mm.is_finite()
+        || pos_notional <= 0.0
+        || pos_mmf <= 0.0
+        || pos_mmf >= 1.0
+        || other_notional < 0.0
+        || other_mm < 0.0
+    {
+        return None;
+    }
+    let pos_mm = pos_notional * pos_mmf;
+    let denom = pos_notional + other_notional + pos_mm + other_mm;
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+    let x = (equity - pos_mm - other_mm) / denom;
+    if !x.is_finite() {
+        return None;
+    }
+    Some(x.max(0.0))
+}
+
+/// Estimate an Arcus position's liquidation price when the API omits
+/// `liquidationPx`, handling both isolated and cross-margin positions.
+pub fn estimate_arcus_liquidation_px(
+    pos: &LivePosition,
+    mmf: f64,
+    account_equity: f64,
+    all_positions: &[LivePosition],
+    mmf_lookup: impl Fn(&str) -> Option<f64>,
+) -> Option<f64> {
+    if !pos.qty.is_finite()
+        || pos.qty <= 0.0
+        || !pos.mark_price.is_finite()
+        || pos.mark_price <= 0.0
+        || !mmf.is_finite()
+        || mmf <= 0.0
+        || mmf >= 1.0
+    {
+        return None;
+    }
+    let is_long = pos.side.eq_ignore_ascii_case("long");
+    let is_short = pos.side.eq_ignore_ascii_case("short");
+    if !is_long && !is_short {
+        return None;
+    }
+
+    if pos.is_isolated == Some(true) {
+        let margin = pos
+            .margin_used_usd
+            .filter(|m| m.is_finite() && *m >= 0.0)?;
+        if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
+            return None;
+        }
+        let s = pos.qty;
+        if is_long {
+            let liq = (s * pos.entry_price - margin) / (s * (1.0 - mmf));
+            if liq.is_finite() && liq > 0.0 && liq < pos.mark_price {
+                Some(liq)
+            } else {
+                None
+            }
+        } else {
+            let liq = (margin + s * pos.entry_price) / (s * (1.0 + mmf));
+            if liq.is_finite() && liq > pos.mark_price {
+                Some(liq)
+            } else {
+                None
+            }
+        }
+    } else {
+        let pos_notional = pos.qty * pos.mark_price;
+        let mut skipped_self = false;
+        let mut other_notional = 0.0;
+        let mut other_mm = 0.0;
+        for other in all_positions {
+            if other.is_isolated == Some(true) {
+                continue;
+            }
+            if !skipped_self
+                && other.symbol == pos.symbol
+                && other.side.eq_ignore_ascii_case(&pos.side)
+                && (other.qty - pos.qty).abs() <= 1e-12
+            {
+                skipped_self = true;
+                continue;
+            }
+            if !other.qty.is_finite()
+                || other.qty <= 0.0
+                || !other.mark_price.is_finite()
+                || other.mark_price <= 0.0
+            {
+                continue;
+            }
+            let n = other.qty * other.mark_price;
+            let m = mmf_lookup(&other.symbol)
+                .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+                .unwrap_or(mmf);
+            other_notional += n;
+            other_mm += n * m;
+        }
+        let x = cross_liquidation_distance(
+            account_equity,
+            pos_notional,
+            mmf,
+            other_notional,
+            other_mm,
+        )?;
+        if is_long {
+            let liq = pos.mark_price * (1.0 - x);
+            if liq.is_finite() && liq > 0.0 && liq <= pos.mark_price {
+                Some(liq)
+            } else {
+                None
+            }
+        } else {
+            let liq = pos.mark_price * (1.0 + x);
+            if liq.is_finite() && liq >= pos.mark_price {
+                Some(liq)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Parse a `/v1/account` payload into
@@ -201,15 +356,14 @@ impl ArcusAdapter {
     /// canonical message and the `X-Timestamp` header. A 429 or 5xx
     /// records the 2-minute cool-down but is still returned, so the
     /// caller maps it. Transport failures are `Err(String)`.
-    async fn signed_request(
+    async fn signed_request_with_signature(
         &self,
         method: reqwest::Method,
         path: &str,
-        canonical_msg: &str,
+        signature: &str,
         http_body: &str,
         ts_ns: i64,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
         let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
         let req = if method == reqwest::Method::POST {
             self.http().post(&url)
@@ -358,8 +512,26 @@ impl ArcusAdapter {
         http_body: &str,
         ts_ns: i64,
     ) -> VenueResult<Value> {
+        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+        self.signed_post_with_signature(path, &signature, http_body, ts_ns)
+            .await
+    }
+
+    pub(crate) async fn signed_post_with_signature(
+        &self,
+        path: &str,
+        signature: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> VenueResult<Value> {
         let (status, body) = self
-            .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
+            .signed_request_with_signature(
+                reqwest::Method::POST,
+                path,
+                signature,
+                http_body,
+                ts_ns,
+            )
             .await
             .map_err(VenueError::UnknownOutcome)?;
         if !status.is_success() {
@@ -691,5 +863,164 @@ mod tests {
         a.cool_down
             .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
         assert!(a.check_cool().is_ok());
+    }
+
+
+    #[test]
+    fn parse_position_populates_margin_and_mode_without_liq_px() {
+        let p = serde_json::json!({
+            "marketDisplayName": "BTC-USD",
+            "side": "LONG",
+            "size": "0.5",
+            "averageEntryPrice": "60000",
+            "markPx": "61000",
+            "unrealizedPnl": "500",
+            "marginUsed": "3000",
+            "marginMode": "ISOLATED"
+        });
+        let pos = parse_position(&p).expect("pos");
+        assert_eq!(pos.liquidation_px, None);
+        assert_eq!(pos.margin_used_usd, Some(3000.0));
+        assert_eq!(pos.is_isolated, Some(true));
+
+        let p_cross = serde_json::json!({
+            "marketDisplayName": "ETH-USD",
+            "side": "SHORT",
+            "size": "-2.0",
+            "averageEntryPrice": "3000",
+            "markPx": "2950",
+            "unrealizedPnl": "100",
+            "initialMargin": "600",
+            "marginMode": "CROSS"
+        });
+        let pos2 = parse_position(&p_cross).expect("pos2");
+        assert_eq!(pos2.liquidation_px, None);
+        assert_eq!(pos2.margin_used_usd, Some(600.0));
+        assert_eq!(pos2.is_isolated, Some(false));
+    }
+
+    #[test]
+    fn arcus_liquidation_estimation_isolated_and_cross() {
+        let iso_long = LivePosition {
+            symbol: "BTC-USD".into(),
+            side: "long".into(),
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(20.0),
+            is_isolated: Some(true),
+        };
+        let liq_l = estimate_arcus_liquidation_px(&iso_long, 0.05, 100.0, &[], |_| None).unwrap();
+        assert!((liq_l - 80.0 / 0.95).abs() < 1e-9);
+
+        let iso_short = LivePosition {
+            symbol: "BTC-USD".into(),
+            side: "short".into(),
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(20.0),
+            is_isolated: Some(true),
+        };
+        let liq_s = estimate_arcus_liquidation_px(&iso_short, 0.05, 100.0, &[], |_| None).unwrap();
+        assert!((liq_s - 120.0 / 1.05).abs() < 1e-9);
+
+        let cross_pos = LivePosition {
+            symbol: "BTC-USD".into(),
+            side: "long".into(),
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(10.0),
+            is_isolated: Some(false),
+        };
+        let other = LivePosition {
+            symbol: "ETH-USD".into(),
+            side: "short".into(),
+            qty: 1.0,
+            entry_price: 50.0,
+            mark_price: 50.0,
+            unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: Some(5.0),
+            is_isolated: Some(false),
+        };
+        let all = vec![cross_pos.clone(), other];
+        let liq_c = estimate_arcus_liquidation_px(&cross_pos, 0.05, 40.0, &all, |sym| {
+            if sym == "ETH-USD" { Some(0.04) } else { Some(0.05) }
+        })
+        .unwrap();
+        let expected_x = 33.0 / 157.0;
+        assert!((liq_c - 100.0 * (1.0 - expected_x)).abs() < 1e-9);
+        assert_eq!(cross_liquidation_distance(100.0, 100.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(cross_liquidation_distance(100.0, 100.0, 1.0, 0.0, 0.0), None);
+    }
+
+    mod liq_prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn prop_cross_liquidation_distance_monotonic_and_nonneg(
+                equity in 0.0f64..1_000_000.0f64,
+                extra_equity in 0.0f64..500_000.0f64,
+                notional in 10.0f64..500_000.0f64,
+                mmf in 0.005f64..0.25f64,
+                other_notional in 0.0f64..500_000.0f64,
+                other_mmf in 0.005f64..0.25f64,
+            ) {
+                let other_mm = other_notional * other_mmf;
+                let d1 = cross_liquidation_distance(equity, notional, mmf, other_notional, other_mm).unwrap();
+                let d_more_eq = cross_liquidation_distance(equity + extra_equity, notional, mmf, other_notional, other_mm).unwrap();
+                let d_no_other = cross_liquidation_distance(equity, notional, mmf, 0.0, 0.0).unwrap();
+                prop_assert!(d1.is_finite() && d1 >= 0.0);
+                prop_assert!(d_more_eq + 1e-12 >= d1);
+                prop_assert!(d_no_other + 1e-12 >= d1);
+            }
+
+            #[test]
+            fn prop_isolated_liquidation_satisfies_exact_margin_equation(
+                qty in 0.01f64..100.0f64,
+                entry in 1.0f64..100_000.0f64,
+                mmf in 0.005f64..0.2f64,
+                lev in 2.0f64..20.0f64,
+                is_long in any::<bool>(),
+            ) {
+                let margin = (qty * entry) / lev;
+                let pos = LivePosition {
+                    symbol: "BTC-USD".into(),
+                    side: if is_long { "long".into() } else { "short".into() },
+                    qty,
+                    entry_price: entry,
+                    mark_price: entry,
+                    unrealized_pnl: 0.0,
+                    liquidation_px: None,
+                    margin_used_usd: Some(margin),
+                    is_isolated: Some(true),
+                };
+                if let Some(p_liq) = estimate_arcus_liquidation_px(&pos, mmf, margin, &[], |_| None) {
+                    if is_long {
+                        prop_assert!(p_liq < entry && p_liq > 0.0);
+                        let lhs = margin + qty * (p_liq - entry);
+                        let rhs = qty * p_liq * mmf;
+                        prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
+                    } else {
+                        prop_assert!(p_liq > entry);
+                        let lhs = margin + qty * (entry - p_liq);
+                        let rhs = qty * p_liq * mmf;
+                        prop_assert!((lhs - rhs).abs() <= 1e-6 * (qty * entry).max(1.0));
+                    }
+                }
+            }
+        }
     }
 }

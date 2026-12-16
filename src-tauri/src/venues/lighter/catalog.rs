@@ -68,6 +68,11 @@ fn parse_lighter(
             .and_then(opt_f64)
             .filter(|f| *f > 0.0)
             .map(|f| 10000.0 / f);
+        let maintenance_margin_fraction = r
+            .get("maintenance_margin_fraction")
+            .and_then(opt_f64)
+            .map(|f| f / 10000.0)
+            .filter(|&f| f.is_finite() && f > 0.0 && f < 1.0);
         let mark_px = num_field(r, "mark_price");
         let funding_raw = funding_by_id.get(&mid).copied();
         // The funding-rates `rate` is an 8h-equivalent quote; the venue
@@ -81,6 +86,7 @@ fn parse_lighter(
             market_id: Some(mid),
             settlement_currency: settlement_currency.to_string(),
             max_leverage,
+            maintenance_margin_fraction,
             tick_size: Some(10f64.powi(-price_decimals as i32)),
             step_size: Some(10f64.powi(-size_decimals as i32)),
             min_notional: num_field(r, "min_quote_amount"),
@@ -285,5 +291,26 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn parse_lighter_maintenance_margin_fraction_from_bps() {
+        let details = serde_json::json!({
+            "order_book_details": [{
+                "symbol": "BTC",
+                "market_id": 1,
+                "market_type": "perp",
+                "status": "active",
+                "price_decimals": 1,
+                "size_decimals": 4,
+                "min_initial_margin_fraction": 200,
+                "maintenance_margin_fraction": 120
+            }]
+        });
+        let funding = serde_json::json!({"funding_rates": []});
+        let rows = parse_lighter(&details, &funding, "lighter", "USDC", 1_700_000_000_000).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].maintenance_margin_fraction.unwrap() - 0.012).abs() < 1e-12);
     }
 }

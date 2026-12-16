@@ -187,6 +187,7 @@ impl DataEngine {
                step_size REAL,
                min_notional REAL,
                max_leverage REAL,
+               maintenance_margin_fraction REAL,
                funding_interval_h REAL,
                settlement_currency TEXT NOT NULL DEFAULT '',
                market_id INTEGER,
@@ -243,6 +244,12 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
         )?;
+        // Idempotent migration for existing databases created before
+        // `maintenance_margin_fraction` was added to `instruments`.
+        let _ = conn.execute(
+            "ALTER TABLE instruments ADD COLUMN maintenance_margin_fraction REAL",
+            [],
+        );
         let order_writer = Mutex::new(spawn_order_history_writer(paths.db_path.clone()));
         Ok(Self {
             conn: Mutex::new(conn),
@@ -527,5 +534,66 @@ mod prop_tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&paths.root);
         }
+    }
+
+
+    #[test]
+    fn instruments_mmf_migration_and_round_trip() {
+        let root_dir = std::env::temp_dir().join(format!("deun-mmf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("app.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE instruments(
+                    exchange_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    tick_size REAL,
+                    step_size REAL,
+                    min_notional REAL,
+                    max_leverage REAL,
+                    funding_interval_h REAL,
+                    settlement_currency TEXT NOT NULL DEFAULT '',
+                    market_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'trading',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (exchange_id, symbol)
+                );",
+            )
+            .unwrap();
+        }
+        let data_dir = root_dir.clone();
+        let paths = PortablePaths {
+            db_path,
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root_dir.clone(),
+            data_dir,
+        };
+        paths.ensure_dirs().unwrap();
+        let db = DataEngine::open(paths.clone()).expect("open & migrate");
+        let ins = crate::core::market::Instrument {
+            exchange_id: "arcus".into(),
+            symbol: "BTC-USD".into(),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            maintenance_margin_fraction: Some(0.015),
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDG".into(),
+            market_id: Some(1),
+            status: "trading".into(),
+            updated_at: 1_700_000_000_000,
+        };
+        db.replace_instruments("arcus", std::slice::from_ref(&ins)).unwrap();
+        let loaded = db.load_instruments().unwrap();
+        assert_eq!(loaded, vec![ins]);
+        drop(db);
+        let db2 = DataEngine::open(paths.clone()).expect("reopen idempotent");
+        assert_eq!(db2.load_instruments().unwrap().len(), 1);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

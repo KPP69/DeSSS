@@ -95,7 +95,17 @@ pub enum OrderErrorKind {
     InsufficientMargin,
     MinNotional,
     SymbolRestricted,
+    ReduceOnlyNoPosition,
     Hard,
+}
+
+/// Whether the error message specifically indicates an exchange trading/price
+/// band violation (e.g. Arcus `FILL_WILL_EXCEED_TRADING_BOUND` or after-hours
+/// price band restriction). `classify_order_error` still classifies these as
+/// `OrderErrorKind::SymbolRestricted`.
+pub fn is_price_band_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("fill_will_exceed_trading_bound") || err.contains("盘后交易价格限制")
 }
 
 /// Classify an order error string from any supported venue (Hyperliquid,
@@ -155,6 +165,29 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || err.contains("盘后交易价格限制")
     {
         return OrderErrorKind::SymbolRestricted;
+    }
+    if lower.contains("reduce only order would increase position")
+        || lower.contains("reduce-only order would increase position")
+        || lower.contains("reduce_only_no_position")
+        || lower.contains("reduce_only_would_increase")
+        || lower.contains("reduce_only_rejected")
+        || lower.contains("no position to close")
+        || lower.contains("no open position")
+        || lower.contains("position is zero")
+        || lower.contains("would increase position")
+        || ((lower.contains("reduce only")
+            || lower.contains("reduce-only")
+            || lower.contains("reduce_only")
+            || lower.contains("reduceonly"))
+            && (lower.contains("no position")
+                || lower.contains("not found")
+                || lower.contains("increase")
+                || lower.contains("rejected")
+                || lower.contains("invalid")))
+        || err.contains("无持仓可平")
+        || err.contains("无可平持仓")
+    {
+        return OrderErrorKind::ReduceOnlyNoPosition;
     }
     OrderErrorKind::Hard
 }
@@ -229,6 +262,25 @@ mod tests {
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::SymbolRestricted, "case: {s}");
         }
+        // ReduceOnlyNoPosition across venues & local messages
+        for s in [
+            "Reduce only order would increase position.",
+            "Arcus: REDUCE_ONLY_NO_POSITION",
+            "Lighter: reduce_only_rejected (no position)",
+            "Ondo: no open position for reduce-only order",
+            "当前无持仓可平",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::ReduceOnlyNoPosition, "case: {s}");
+        }
+        // is_price_band_error matches specifically while classify_order_error remains SymbolRestricted
+        assert!(is_price_band_error("Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND"));
+        assert!(is_price_band_error("超出 Arcus 盘后交易价格限制"));
+        assert_eq!(
+            classify_order_error("FILL_WILL_EXCEED_TRADING_BOUND"),
+            OrderErrorKind::SymbolRestricted
+        );
+        assert!(!is_price_band_error("Open interest cap reached"));
+        assert!(!is_price_band_error("Invalid signature"));
         // Hard errors (must NOT be misclassified as transient or symbol-limited)
         for s in [
             "Invalid signature",
@@ -252,13 +304,14 @@ mod tests {
             fn prop_classify_order_error_deterministic_and_case_insensitive_ascii(
                 prefix in "[a-zA-Z0-9 _:.-]{0,16}",
                 suffix in "[a-zA-Z0-9 _:.-]{0,16}",
-                kind_idx in 0usize..5,
+                kind_idx in 0usize..6,
             ) {
                 let (token, expected) = match kind_idx {
                     0 => ("RATE_LIMIT", OrderErrorKind::RateLimited),
                     1 => ("Insufficient Margin", OrderErrorKind::InsufficientMargin),
                     2 => ("min_quote_amount", OrderErrorKind::MinNotional),
                     3 => ("FILL_WILL_EXCEED_TRADING_BOUND", OrderErrorKind::SymbolRestricted),
+                    4 => ("REDUCE_ONLY_NO_POSITION", OrderErrorKind::ReduceOnlyNoPosition),
                     _ => ("INVALID_SIGNATURE_XYZ", OrderErrorKind::Hard),
                 };
                 // Avoid accidental keyword collisions in random prefix/suffix
@@ -270,7 +323,7 @@ mod tests {
                 let got_upper = classify_order_error(&msg.to_ascii_uppercase());
                 prop_assert_eq!(got, got_lower);
                 prop_assert_eq!(got, got_upper);
-                if kind_idx < 4 {
+                if kind_idx < 5 {
                     prop_assert_eq!(got, expected);
                 }
             }

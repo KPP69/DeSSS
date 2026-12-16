@@ -522,6 +522,7 @@ pub fn seed_instrument(db: &DataEngine, exchange: &str, symbol: &str, now: i64) 
             step_size: Some(0.001),
             min_notional: Some(10.0),
             max_leverage: Some(40.0),
+            maintenance_margin_fraction: None,
             funding_interval_h: Some(1.0),
             settlement_currency: "USDC".to_string(),
             market_id: None,

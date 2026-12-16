@@ -37,6 +37,17 @@ pub(crate) fn f64_from(v: &serde_json::Value) -> f64 {
     }
 }
 
+/// Optional JSON number-or-numeric-string as finite `f64`.
+/// Returns `None` for missing, `null`, non-numeric, or non-finite values.
+pub(crate) fn opt_f64_from(v: &serde_json::Value) -> Option<f64> {
+    let raw = match v {
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        serde_json::Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    raw.is_finite().then_some(raw)
+}
+
 /// Human-readable exchange display name for console logs and UI, driven by
 /// the venue registry (`venues::all()`).
 pub fn exchange_label(exchange_id: &str) -> &str {

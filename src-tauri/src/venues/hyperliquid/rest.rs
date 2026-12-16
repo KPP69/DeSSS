@@ -46,7 +46,7 @@ use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
 use crate::core::types::{AccountLive, LivePosition};
-use crate::core::util::{f64_from, live_status, now_ms};
+use crate::core::util::{f64_from, live_status, now_ms, opt_f64_from};
 use crate::venues::ExchangeAdapter;
 
 /// One spot balance row from `spotClearinghouseState`.
@@ -120,6 +120,9 @@ pub(crate) fn merge_spot(
             entry_price: entry,
             mark_price: mid,
             unrealized_pnl: upnl,
+            liquidation_px: None,
+            margin_used_usd: None,
+            is_isolated: None,
         });
     }
     snap.pnl_usd += spot_pnl;
@@ -211,6 +214,11 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
             }
             let upnl = f64_from(&p["unrealizedPnl"]);
             pnl += upnl;
+            let liquidation_px = opt_f64_from(&p["liquidationPx"]).filter(|&v| v > 0.0);
+            let margin_used_usd = opt_f64_from(&p["marginUsed"]).filter(|&v| v >= 0.0);
+            let is_isolated = p["leverage"]["type"]
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("isolated"));
             positions.push(LivePosition {
                 symbol: p["coin"].as_str().unwrap_or("").to_string(),
                 side: if szi >= 0.0 {
@@ -222,6 +230,9 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
                 entry_price: f64_from(&p["entryPx"]),
                 mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
                 unrealized_pnl: upnl,
+                liquidation_px,
+                margin_used_usd,
+                is_isolated,
             });
         }
     }
@@ -642,6 +653,9 @@ mod tests {
                 entry_price: 58000.0,
                 mark_price: 58100.0,
                 unrealized_pnl: 10.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             }],
         };
         let io = Snapshot {
@@ -656,6 +670,9 @@ mod tests {
                 entry_price: 143.0,
                 mark_price: 140.0,
                 unrealized_pnl: 6.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             }],
         };
         let merged = merge_perp(main, io);
@@ -793,6 +810,9 @@ mod tests {
             entry_price: 90000.0,
             mark_price: 90000.0,
             unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: None,
+            is_isolated: None,
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
@@ -901,6 +921,9 @@ mod prop_tests {
                 entry_price: px,
                 mark_price: px,
                 unrealized_pnl: 0.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             }];
             let mut streak = 0u8;
             let mut snap = Snapshot::default();
@@ -913,5 +936,48 @@ mod prop_tests {
                 prop_assert_eq!(streak, 1);
             }
         }
+    }
+
+
+    #[test]
+    fn parse_clearinghouse_state_populates_position_risk_fields() {
+        let v = serde_json::json!({
+            "marginSummary": { "accountValue": "10000", "totalMarginUsed": "1200" },
+            "withdrawable": "8800",
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.1",
+                        "entryPx": "60000",
+                        "positionValue": "6100",
+                        "unrealizedPnl": "100",
+                        "liquidationPx": "51234.5",
+                        "marginUsed": "600",
+                        "leverage": { "type": "isolated", "value": 10 }
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "szi": "-2.0",
+                        "entryPx": "3000",
+                        "positionValue": "5900",
+                        "unrealizedPnl": "100",
+                        "liquidationPx": null,
+                        "marginUsed": "600",
+                        "leverage": { "type": "cross", "value": 10 }
+                    }
+                }
+            ]
+        });
+        let snap = super::parse_clearinghouse_state(&v);
+        assert_eq!(snap.positions.len(), 2);
+        assert_eq!(snap.positions[0].liquidation_px, Some(51234.5));
+        assert_eq!(snap.positions[0].margin_used_usd, Some(600.0));
+        assert_eq!(snap.positions[0].is_isolated, Some(true));
+        assert_eq!(snap.positions[1].liquidation_px, None);
+        assert_eq!(snap.positions[1].margin_used_usd, Some(600.0));
+        assert_eq!(snap.positions[1].is_isolated, Some(false));
     }
 }

@@ -36,6 +36,13 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             num_field(m, "initialMarginFraction")
         };
         let max_leverage = imf.filter(|f| *f > 0.0).map(|f| 1.0 / f);
+        let maintenance_margin_fraction = (if outside_rth {
+            num_field(m, "offHoursMaintenanceMarginFraction")
+                .or_else(|| num_field(m, "maintenanceMarginFraction"))
+        } else {
+            num_field(m, "maintenanceMarginFraction")
+        })
+        .filter(|&f| f.is_finite() && f > 0.0 && f < 1.0);
         let funding_raw = num_field(m, "fundingRate");
         let next_funding = m
             .get("nextFundingAt")
@@ -56,6 +63,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             market_id: None,
             settlement_currency: "USDG".to_string(),
             max_leverage,
+            maintenance_margin_fraction,
             // Arcus ticks are tiered (`tickTiers`); only the base tier is used here.
             tick_size: num_field(m, "tickSize"),
             step_size: num_field(m, "stepSize"),
@@ -160,5 +168,37 @@ mod tests {
         // Off-hours RWA uses offHoursInitialMarginFraction: 1/0.15.
         let amd = &rows[1];
         assert!((amd.max_leverage.unwrap() - 1.0 / 0.15).abs() < 1e-9);
+    }
+
+
+    #[test]
+    fn parse_arcus_maintenance_margin_fraction_rth_and_off_hours() {
+        let v = serde_json::json!({
+            "markets": [
+                {
+                    "status": "ONLINE",
+                    "type": "PERPETUAL",
+                    "marketDisplayName": "BTC-USD",
+                    "baseAsset": "BTC",
+                    "initialMarginFraction": "0.02",
+                    "maintenanceMarginFraction": "0.01",
+                    "isOutsideRth": false
+                },
+                {
+                    "status": "ONLINE",
+                    "type": "PERPETUAL",
+                    "marketDisplayName": "NVDA-USD",
+                    "baseAsset": "NVDA",
+                    "initialMarginFraction": "0.10",
+                    "offHoursInitialMarginFraction": "0.20",
+                    "maintenanceMarginFraction": "0.05",
+                    "offHoursMaintenanceMarginFraction": "0.10",
+                    "isOutsideRth": true
+                }
+            ]
+        });
+        let rows = parse_arcus(&v, 1_700_000_000_000).unwrap();
+        assert_eq!(rows[0].maintenance_margin_fraction, Some(0.01));
+        assert_eq!(rows[1].maintenance_margin_fraction, Some(0.10));
     }
 }

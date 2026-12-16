@@ -72,13 +72,19 @@ fn parse_hyperliquid(
             (Some(oi), Some(px)) => Some(oi * px),
             _ => None,
         };
+        let max_leverage = num_field(u, "maxLeverage");
+        let maintenance_margin_fraction = max_leverage
+            .filter(|&l| l.is_finite() && l > 0.0)
+            .map(|l| 1.0 / (2.0 * l))
+            .filter(|&f| f.is_finite() && f > 0.0 && f < 1.0);
         out.push(MarketInfo {
             exchange_id: exchange_id.to_string(),
             symbol: symbol.to_string(),
             base_symbol: normalize_base_symbol(symbol),
             market_id: None,
             settlement_currency: "USDC".to_string(),
-            max_leverage: num_field(u, "maxLeverage"),
+            max_leverage,
+            maintenance_margin_fraction,
             tick_size: tick,
             step_size: Some(10f64.powi(-sz_decimals as i32)),
             min_notional: Some(10.0),
@@ -237,5 +243,15 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!((rows[0].change_24h.unwrap() - (58033.0 / 57000.0 - 1.0)).abs() < 1e-12);
         assert_eq!(rows[0].quote_at, Some(1_795_622_400_000));
+    }
+
+
+    #[test]
+    fn parse_hyperliquid_derives_mmf_from_max_leverage() {
+        let v = json(
+            r#"[{"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50}]},[{"markPx":"60000.0","oraclePx":"60000.0","funding":"0.00001","openInterest":"100.0","dayNtlVlm":"1000.0"}]]"#,
+        );
+        let rows = parse_hyperliquid(&v, "hyperliquid", 1_795_622_400_000).unwrap();
+        assert!((rows[0].maintenance_margin_fraction.unwrap() - 0.01).abs() < 1e-12);
     }
 }

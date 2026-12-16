@@ -11,7 +11,23 @@ use serde_json::Value;
 use super::{LighterAdapter, LighterNetwork, Snapshot};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::f64_from;
+use crate::core::util::{f64_from, opt_f64_from};
+
+/// Extract Lighter position risk fields shared by REST and account WS payloads:
+/// `(liquidation_px, margin_used_usd, is_isolated)`.
+pub(crate) fn parse_lighter_pos_risk(p: &Value) -> (Option<f64>, Option<f64>, Option<bool>) {
+    let liquidation_px = opt_f64_from(&p["liquidation_price"]).filter(|&v| v > 0.0);
+    let margin_used_usd = opt_f64_from(&p["allocated_margin"]).filter(|&v| v >= 0.0);
+    let is_isolated = p["margin_mode"]
+        .as_i64()
+        .or_else(|| {
+            p["margin_mode"]
+                .as_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .map(|m| m == 1);
+    (liquidation_px, margin_used_usd, is_isolated)
+}
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1050);
@@ -249,6 +265,7 @@ impl LighterAdapter {
                 } else {
                     pnl_known = false;
                 }
+                let (liquidation_px, margin_used_usd, is_isolated) = parse_lighter_pos_risk(p);
                 positions.push(LivePosition {
                     symbol,
                     side: if sign >= 0 {
@@ -260,6 +277,9 @@ impl LighterAdapter {
                     entry_price: entry,
                     mark_price: mark,
                     unrealized_pnl: upnl,
+                    liquidation_px,
+                    margin_used_usd,
+                    is_isolated,
                 });
             }
         }
@@ -822,5 +842,46 @@ mod tests {
         let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
         assert_eq!(pnl, Some(0.0));
         assert!(positions.is_empty());
+    }
+
+
+    #[test]
+    fn parse_account_populates_position_risk_fields() {
+        let acc = serde_json::json!({
+            "total_asset_value": 1000.0,
+            "available_balance": 700.0,
+            "positions": [
+                {
+                    "symbol": "BTC",
+                    "sign": 1,
+                    "position": "0.05",
+                    "avg_entry_price": "60000",
+                    "position_value": "3050",
+                    "unrealized_pnl": "50",
+                    "liquidation_price": "52000.5",
+                    "allocated_margin": "300.25",
+                    "margin_mode": 1
+                },
+                {
+                    "symbol": "ETH",
+                    "sign": -1,
+                    "position": "1.0",
+                    "avg_entry_price": "3000",
+                    "position_value": "2950",
+                    "unrealized_pnl": "50",
+                    "liquidation_price": "0",
+                    "allocated_margin": "0",
+                    "margin_mode": 0
+                }
+            ]
+        });
+        let (_, _, _, positions) = test_adapter().parse_account(&acc);
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].liquidation_px, Some(52000.5));
+        assert_eq!(positions[0].margin_used_usd, Some(300.25));
+        assert_eq!(positions[0].is_isolated, Some(true));
+        assert_eq!(positions[1].liquidation_px, None);
+        assert_eq!(positions[1].margin_used_usd, Some(0.0));
+        assert_eq!(positions[1].is_isolated, Some(false));
     }
 }

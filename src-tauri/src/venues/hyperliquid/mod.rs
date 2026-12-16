@@ -248,6 +248,10 @@ impl Venue for HyperliquidVenue {
         120
     }
 
+    fn rescue_slippage_cap_bps(&self) -> f64 {
+        150.0
+    }
+
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         Some((
             crate::core::stream_kind::StreamKind::Hyperliquid,

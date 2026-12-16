@@ -459,6 +459,9 @@ mod tests {
                 entry_price: 220.0,
                 mark_price: 225.0,
                 unrealized_pnl: 50.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             },
             LivePosition {
                 symbol: "NVDA-USD.P".into(),
@@ -467,6 +470,9 @@ mod tests {
                 entry_price: 130.0,
                 mark_price: 128.0,
                 unrealized_pnl: 10.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             },
         ];
         // Update NVDA to 0 (closed) and add BTC; AAPL is omitted (incremental) and must survive.
@@ -512,6 +518,9 @@ mod tests {
                     entry_price: 200.0,
                     mark_price: 201.0,
                     unrealized_pnl: 1.0,
+                    liquidation_px: None,
+                    margin_used_usd: None,
+                    is_isolated: None,
                 },
                 LivePosition {
                     symbol: "NVDA-USD.P".into(),
@@ -520,6 +529,9 @@ mod tests {
                     entry_price: 130.0,
                     mark_price: 129.0,
                     unrealized_pnl: 1.0,
+                    liquidation_px: None,
+                    margin_used_usd: None,
+                    is_isolated: None,
                 },
             ];
             let snap_rows = vec![serde_json::json!({

@@ -477,6 +477,9 @@ pub(crate) fn set_position(deps: &RunnerDeps, account_id: &str, symbol: &str, si
             entry_price: 10000.0,
             mark_price: 10000.0,
             unrealized_pnl: 0.0,
+            liquidation_px: None,
+            margin_used_usd: None,
+            is_isolated: None,
         }];
     }
 }
@@ -509,6 +512,9 @@ pub(crate) fn set_position_pnl(
             entry_price,
             mark_price: entry_price,
             unrealized_pnl,
+            liquidation_px: None,
+            margin_used_usd: None,
+            is_isolated: None,
         });
     }
 }
@@ -754,6 +760,7 @@ pub(crate) fn auto_test_row(
         step_size: Some(0.01),
         min_notional,
         max_leverage: Some(5.0),
+        maintenance_margin_fraction: None,
         funding_interval_h: Some(1.0),
         settlement_currency: "USDC".to_string(),
         market_id: None,
@@ -864,6 +871,9 @@ mod prop_tests {
                 entry_price: entry_px,
                 mark_price: entry_px,
                 unrealized_pnl: 0.0,
+                liquidation_px: None,
+                margin_used_usd: None,
+                is_isolated: None,
             }],
             error: None,
             source: "ws".to_string(),
@@ -1005,6 +1015,9 @@ mod prop_tests {
                             entry_price: 90000.0,
                             mark_price: 90000.0,
                             unrealized_pnl: 0.0,
+                            liquidation_px: None,
+                            margin_used_usd: None,
+                            is_isolated: None,
                         }],
                         now,
                     ),
@@ -1117,6 +1130,9 @@ mod prop_tests {
                         entry_price: 89000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 100.0,
+                        liquidation_px: None,
+                        margin_used_usd: None,
+                        is_isolated: None,
                     }],
                     now,
                 ),
@@ -1133,6 +1149,9 @@ mod prop_tests {
                         entry_price: 90500.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 50.0,
+                        liquidation_px: None,
+                        margin_used_usd: None,
+                        is_isolated: None,
                     }],
                     now,
                 ),
@@ -1337,6 +1356,9 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         entry_price: 90000.0,
         mark_price: 90000.0,
         unrealized_pnl: 0.0,
+        liquidation_px: None,
+        margin_used_usd: None,
+        is_isolated: None,
     }]));
     *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![]));
 

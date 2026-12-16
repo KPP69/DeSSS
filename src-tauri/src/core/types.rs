@@ -415,6 +415,12 @@ pub struct LivePosition {
     pub entry_price: f64,
     pub mark_price: f64,
     pub unrealized_pnl: f64,
+    #[serde(default)]
+    pub liquidation_px: Option<f64>,
+    #[serde(default)]
+    pub margin_used_usd: Option<f64>,
+    #[serde(default)]
+    pub is_isolated: Option<bool>,
 }
 
 /// Live read-only state of one connected real account, pushed on every
