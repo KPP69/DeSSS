@@ -20,18 +20,26 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
     let count = ids.len();
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    // 2. Concurrently acquire per-strategy round guards (3s cap) and HOLD them
-    //    across order cancellation and stream release to eliminate lock-drop races.
-    let bus = &state.bus;
-    let drain_futs = ids.iter().map(|id| {
-        crate::strategy::runtime::acquire_strategy_round_lock(
-            id,
-            bus,
-            "全部停止",
-            std::time::Duration::from_secs(3),
-        )
-    });
-    let _guards = futures_util::future::join_all(drain_futs).await;
+    // 2. Acquire per-strategy round guards in deterministic sorted order under a
+    //    shared 3s deadline (prevents AB-BA livelock across concurrent disable_all calls)
+    //    and HOLD them across order cancellation and stream release.
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    sorted_ids.dedup();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut _guards = Vec::with_capacity(sorted_ids.len());
+    for id in &sorted_ids {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        _guards.push(
+            crate::strategy::runtime::acquire_strategy_round_lock(
+                id,
+                &state.bus,
+                "全部停止",
+                remaining,
+            )
+            .await,
+        );
+    }
     // 3. Concurrently cancel all open `strategy:*` orders (O(1*RTT) emergency stop).
     let canceled = cancel_strategy_open_orders(state.inner(), None).await;
     // 4. Release pinned market streams while still holding all round guards.
@@ -172,7 +180,15 @@ pub async fn delete_strategy(
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
     drop(_guard);
-    let _ = crate::strategy::runtime::remove_strategy_round_lock(&id);
+    if !crate::strategy::runtime::remove_strategy_round_lock(&id) {
+        let cleanup_id = id.clone();
+        tokio::spawn(async move {
+            let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
+            let _g = lock.lock_owned().await;
+            drop(_g);
+            let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
+        });
+    }
     if let Ok(mut st) = state.strategy_stats.lock() {
         st.remove(&id);
     }
@@ -409,15 +425,23 @@ mod lock_concurrency_tests {
         let bus = EventBus::default();
         let inflight_done = Arc::new(AtomicBool::new(false));
         let entered_cleanup_before_done = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
 
         let lock = strategy_round_lock(&id);
         let round_guard = lock.lock_owned().await;
 
         let done_bg = Arc::clone(&inflight_done);
+        let release_bg = Arc::clone(&release);
         let worker = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            release_bg.notified().await;
             done_bg.store(true, Ordering::SeqCst);
             drop(round_guard);
+        });
+
+        let release_trigger = Arc::clone(&release);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            release_trigger.notify_one();
         });
 
         let guard = acquire_strategy_round_lock(&id, &bus, "停用策略", Duration::from_secs(2)).await;

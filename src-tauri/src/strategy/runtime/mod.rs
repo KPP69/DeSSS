@@ -288,12 +288,11 @@ pub(crate) fn claimed_account_symbols(
             ]
         })
         .collect();
-    if let Ok(leases) = deps.auto_leases.lock() {
-        for (other_id, pair) in leases.iter() {
-            if other_id != self_id {
-                claimed.insert(pair[0].clone());
-                claimed.insert(pair[1].clone());
-            }
+    let leases = crate::core::util::lock_recover(&deps.auto_leases);
+    for (other_id, pair) in leases.iter() {
+        if other_id != self_id {
+            claimed.insert(pair[0].clone());
+            claimed.insert(pair[1].clone());
         }
     }
     claimed
@@ -890,7 +889,14 @@ pub async fn close_strategy_positions_with_rounds(
     let open_b = !is_flat(net_b, step_b);
     if !open_a && !open_b {
         if inst.mode == "auto" && inst.active_symbol.is_some() {
-            let _ = update_active_symbol(db, strategy_id, None, None, None);
+            if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+                tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+                exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
+                );
+            }
             invalidate_strategy_cache(db);
         }
         return Ok("当前无持仓需要平仓".to_string());
@@ -1002,7 +1008,14 @@ pub async fn close_strategy_positions_with_rounds(
     }
 
     if inst.mode == "auto" && errors.is_empty() && inst.active_symbol.is_some() {
-        let _ = update_active_symbol(db, strategy_id, None, None, None);
+        if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+            tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+            exec.bus.log(
+                "warn",
+                "策略",
+                format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
+            );
+        }
         invalidate_strategy_cache(db);
     }
 

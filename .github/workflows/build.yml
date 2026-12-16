@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.head_ref || github.ref_name }}
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -22,9 +22,8 @@ jobs:
         with: { workspaces: src-tauri }
       - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
-      - run: npm run build
       - name: Build portable exe (no installer)
-        run: npx tauri build --no-bundle
+        run: npx tauri build --no-bundle -- --locked
       - name: Stage portable folder
         shell: pwsh
         run: |

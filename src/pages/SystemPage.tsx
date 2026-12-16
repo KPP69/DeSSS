@@ -22,6 +22,7 @@ export default function SystemPage() {
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const [input, setInput] = useState("");
+  const [savedProxy, setSavedProxy] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
@@ -31,13 +32,18 @@ export default function SystemPage() {
   }, [loadAppInfo]);
 
   useEffect(() => {
-    if (proxy.data) setInput(proxy.data.custom ?? "");
+    if (proxy.data) {
+      setInput(proxy.data.custom ?? "");
+      setSavedProxy(proxy.data.custom ?? null);
+    }
   }, [proxy.data]);
 
   const save = async () => {
     setSaving(true);
     try {
-      await api.setProxy(input);
+      const updated = await api.setProxy(input);
+      setInput(updated.custom ?? "");
+      setSavedProxy(updated.custom ?? null);
       proxy.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -80,7 +86,12 @@ export default function SystemPage() {
           <Button
             onClick={() => void save()}
             loading={saving}
-            disabled={!proxy.data || !isProxyDirty(input, proxy.data.custom) || saving}
+            disabled={
+              !proxy.data ||
+              proxy.loading ||
+              !isProxyDirty(input, savedProxy !== undefined ? savedProxy : proxy.data.custom) ||
+              saving
+            }
           >
             保存
           </Button>

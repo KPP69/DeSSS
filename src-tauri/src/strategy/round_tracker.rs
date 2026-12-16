@@ -34,11 +34,21 @@ pub(crate) use crate::core::util::fmt_num;
 
 /// Load persisted open rounds from SQLite `settings(key="open_rounds")` on startup.
 pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
-    db.get_setting(OPEN_ROUNDS_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let raw = match db.get_setting(OPEN_ROUNDS_KEY) {
+        Ok(Some(v)) => v,
+        Ok(None) => return HashMap::new(),
+        Err(e) => {
+            tracing::error!("[round_tracker] load_open_rounds db read failed: {e}");
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::error!("[round_tracker] load_open_rounds json parse failed: {e}");
+            HashMap::new()
+        }
+    }
 }
 
 /// Persist the current `open_rounds` map into SQLite `settings(key="open_rounds")`.

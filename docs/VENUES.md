@@ -51,8 +51,8 @@
 ### 5. Arcus（`arcus`）
 
 - **源码**：`src-tauri/src/venues/arcus/`
-- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4`，`goodTilTime = now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock`（私有 WS 仅锁取时/签名/入队，不跨 RTT；REST 回退串行）。
-- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；HTTP `200` 返回 `REJECTED` / `ERROR` / `MARGIN_CANCELED` 强制判失败，HTTP `202` 映射 `Submitted`；撤单通过私有 WS `OrderStore::notifier_for` 0ms 早退（仅 WS 未推到时最多兜底 250ms）；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；市场规格采用 60s SWR 缓存（热路径零阻塞 REST）+ 连接时预热 `/v1/markets` 与预检 `/v1/time`（时钟偏差 >30s 告警）。
+- **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4` 扁平键 `q=0, r=1` 无嵌套 `os`，`goodTilTime = now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock`（私有 WS 仅锁取时/签名/入队，不跨 RTT；整仓 TPSL 走 REST `POST /v1/batchPlaceOrders` 及 REST 回退持锁串行）。
+- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；整仓保护单传 `isPositionTPSL: true` + `quantity: "0"` + `tpslType` + `stopPrice`，对子项与顶层 HTTP `200` 返回的 `REJECTED` / `ERROR` / `FAILED` / `MARGIN_CANCELED` 或空 `responses` 数组均强制判失败，HTTP `202` 映射 `Submitted`；`GET /v1/openOrders` 与 `cloid` 恢复查询均并发合并默认活动单与 `status=UNTRIGGERED` 未触发单并按 `orderId` / 小写 `clientId` 去重；撤单通过私有 WS `OrderStore::notifier_for` 0ms 早退（仅 WS 未推到时最多兜底 250ms）；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；市场规格采用 60s SWR 缓存（热路径零阻塞 REST）+ 连接时预热 `/v1/markets` 与预检 `/v1/time`（时钟偏差 >30s 告警）。
 
 ### 6. Ondo Perps（`ondoperps`）
 

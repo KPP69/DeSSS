@@ -308,8 +308,7 @@ fn order_type_of(v: &Value) -> String {
         if tp > 0.0 { tp } else { f64_from(&v["stopPrice"]) }
     };
     let has_trigger = trigger_px > 0.0
-        || v["tpslType"].as_str().is_some_and(|s| !s.is_empty())
-        || v["triggerType"].as_str().is_some_and(|s| !s.is_empty())
+        || parse_arcus_tpsl(v).is_some()
         || matches!(
             raw_type,
             "STOP" | "STOP_MARKET" | "TAKE_PROFIT" | "TAKE_PROFIT_MARKET" | "TPSL" | "TRIGGER"
@@ -326,11 +325,11 @@ fn order_type_of(v: &Value) -> String {
 }
 
 fn parse_arcus_tpsl(v: &Value) -> Option<String> {
-    let tt = v["tpslType"]
-        .as_str()
-        .or_else(|| v["triggerType"].as_str())
-        .or_else(|| v["tpsl"].as_str())
-        .or_else(|| v["type"].as_str())
+    let non_empty = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let tt = non_empty("tpslType")
+        .or_else(|| non_empty("triggerType"))
+        .or_else(|| non_empty("tpsl"))
+        .or_else(|| non_empty("type"))
         .unwrap_or("")
         .to_ascii_lowercase();
     if tt == "tp" || tt.contains("take_profit") || tt.contains("takeprofit") {
@@ -425,7 +424,7 @@ fn merge_arcus_open_order_values(active: Vec<Value>, untriggered: Vec<Value>) ->
         } else {
             let cid = inner["clientId"].as_str().unwrap_or("");
             if !cid.is_empty() {
-                format!("cid:{cid}")
+                format!("cid:{}", cid.to_ascii_lowercase())
             } else {
                 String::new()
             }
@@ -713,7 +712,7 @@ impl ArcusAdapter {
             };
             let first = parse_batch_tpsl_first_response(&v)?;
             let mut info = self.parse_place_response(first, &req, rounded, ts);
-            info.trigger_px = Some(trigger_px);
+            info.trigger_px = Some(trigger_dec.to_f64().unwrap_or(trigger_px));
             info.tpsl = Some(tpsl.to_string());
             return Ok(Order::from(&info));
         }
@@ -1892,6 +1891,21 @@ mod tests {
             elapsed_ms < 20,
             "expected <20ms WS early-exit on Arcus cancel, got {elapsed_ms}ms"
         );
+    }
+
+        #[test]
+    fn parse_arcus_tpsl_and_order_type_and_cid_dedup_handle_edge_cases() {
+        let v_empty_tt = json!({ "tpslType": "", "tpsl": "sl", "type": "MARKET" });
+        assert_eq!(parse_arcus_tpsl(&v_empty_tt).as_deref(), Some("sl"));
+        assert_eq!(order_type_of(&v_empty_tt), "trigger");
+
+        let v_none = json!({ "tpslType": "NONE", "type": "LIMIT", "timeInForce": "GTT" });
+        assert_eq!(parse_arcus_tpsl(&v_none), None);
+        assert_eq!(order_type_of(&v_none), "limit");
+
+        let active = vec![json!({ "orderId": "", "clientId": "0xAbCdEf" })];
+        let untriggered = vec![json!({ "orderId": "", "clientId": "0xabcdef" })];
+        assert_eq!(merge_arcus_open_order_values(active, untriggered).len(), 1);
     }
 
     mod prop_tests {

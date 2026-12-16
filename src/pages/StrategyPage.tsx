@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
@@ -33,9 +33,13 @@ export default function StrategyPage() {
   const editBackRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (view !== "pick") return;
+    if (view !== "pick" && view !== "analyze") return;
     return pushEscape(backToList);
   }, [view, backToList]);
+
+  const registerEditBack = useCallback((fn: (() => void) | null) => {
+    editBackRef.current = fn;
+  }, []);
 
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
@@ -212,9 +216,7 @@ export default function StrategyPage() {
           instances={s.instances}
           onSaved={backToList}
           onCancel={backToList}
-          registerBack={(fn) => {
-            editBackRef.current = fn;
-          }}
+          registerBack={registerEditBack}
           onAnalyze={(v) => void handleAnalyze(v)}
           analyzing={editingInstance != null && s.analyzingId === editingInstance.id}
           tradable={s.tradable}

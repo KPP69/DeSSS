@@ -283,14 +283,48 @@ describe("Frontend repo-wide static & design gates", () => {
       const rel = relative(srcRoot, file).replace(/\\/g, "/");
       if (rel.includes("__tests__/")) continue;
       const text: string = readFileSync(file, "utf8");
-      for (const m of text.matchAll(/<Button\b((?:=>|[^>])*)>([\s\S]*?)<\/Button>/g)) {
-        if (m[2].trim() === "重试") {
+      let pos = 0;
+      while (pos < text.length) {
+        const start = text.indexOf("<Button", pos);
+        if (start === -1) break;
+        const nextCh = text[start + 7] ?? "";
+        if (nextCh && !/[\s>/]/.test(nextCh)) {
+          pos = start + 7;
+          continue;
+        }
+        let i = start + 7;
+        let braceDepth = 0;
+        let inStr: string | null = null;
+        for (; i < text.length; i++) {
+          const ch = text[i];
+          if (inStr) {
+            if (ch === "\\") { i += 1; continue; }
+            if (ch === inStr) inStr = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+          if (ch === "{") braceDepth += 1;
+          else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+          else if (ch === ">" && braceDepth === 0) break;
+        }
+        if (i >= text.length) break;
+        const attrs = text.slice(start + 7, i);
+        if (attrs.trimEnd().endsWith("/")) {
+          pos = i + 1;
+          continue;
+        }
+        const closeIdx = text.indexOf("</Button>", i + 1);
+        if (closeIdx === -1) break;
+        const inner = text.slice(i + 1, closeIdx);
+        const plain = inner.replace(/<[^>]+>/g, "").trim();
+        if (plain === "重试") {
           checked += 1;
           expect(
-            m[1],
+            attrs,
             `重试 Button in ${rel} must explicitly declare variant="secondary"`,
           ).toMatch(/\bvariant="secondary"/);
         }
+        pos = closeIdx + 9;
       }
     }
     expect(checked).toBeGreaterThanOrEqual(7);

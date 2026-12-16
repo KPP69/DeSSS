@@ -42,6 +42,10 @@ pub struct DataEngine {
     /// persistence never stalls order execution hot paths.
     order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
     pub(crate) account_fees_cache: Mutex<Option<std::collections::HashMap<String, (f64, f64)>>>,
+    #[cfg(test)]
+    writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
+    #[cfg(test)]
+    writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
 }
 
 fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
@@ -127,6 +131,8 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
 
 fn spawn_order_history_writer(
     db_path: std::path::PathBuf,
+    #[cfg(test)] writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
+    #[cfg(test)] writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
 ) -> std::sync::mpsc::Sender<OrderWriteCmd> {
     let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
     if let Err(e) = std::thread::Builder::new()
@@ -157,6 +163,13 @@ fn spawn_order_history_writer(
                         Err(_) => break,
                     }
                 }
+                #[cfg(test)]
+                {
+                    let (lock, cvar) = &*writer_started;
+                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *n += 1;
+                    cvar.notify_all();
+                }
                 let has_writes = batch
                     .iter()
                     .any(|c| matches!(c, OrderWriteCmd::Save(_) | OrderWriteCmd::SaveFills { .. }));
@@ -166,16 +179,27 @@ fn spawn_order_history_writer(
                         pending_err = Some(e);
                     }
                 }
-                let has_flush = batch.iter().any(|c| matches!(c, OrderWriteCmd::Flush(_)));
-                let batch_err = if has_flush { pending_err.take() } else { None };
+                let mut delivered = false;
                 for cmd in batch.drain(..) {
                     if let OrderWriteCmd::Flush(ack) = cmd {
-                        let res = match &batch_err {
+                        let res = match &pending_err {
                             Some(e) => Err(e.clone()),
                             None => Ok(()),
                         };
-                        let _ = ack.send(res);
+                        if ack.send(res).is_ok() {
+                            delivered = true;
+                        }
                     }
+                }
+                if delivered {
+                    pending_err = None;
+                }
+                #[cfg(test)]
+                {
+                    let (lock, cvar) = &*writer_batches;
+                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *n += 1;
+                    cvar.notify_all();
                 }
             }
         })
@@ -269,12 +293,26 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
         )?;
-        let order_writer = Mutex::new(spawn_order_history_writer(paths.db_path.clone()));
+        #[cfg(test)]
+        let writer_started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        #[cfg(test)]
+        let writer_batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let order_writer = Mutex::new(spawn_order_history_writer(
+            paths.db_path.clone(),
+            #[cfg(test)]
+            std::sync::Arc::clone(&writer_started),
+            #[cfg(test)]
+            std::sync::Arc::clone(&writer_batches),
+        ));
         Ok(Self {
             conn: Mutex::new(conn),
             paths,
             order_writer,
             account_fees_cache: Mutex::new(None),
+            #[cfg(test)]
+            writer_started,
+            #[cfg(test)]
+            writer_batches,
         })
     }
 
@@ -390,7 +428,7 @@ impl DataEngine {
             tracing::error!("[order_history] {msg}");
             return Err(msg);
         }
-        match ack_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        match ack_rx.recv_timeout(std::time::Duration::from_secs(6)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 tracing::error!("[order_history] flush reported write failure: {e}");
@@ -660,11 +698,23 @@ mod writer_tx_tests {
         // `[Save, SaveFills, Flush1, Flush2]` in one single batch, then verify BOTH
         // Flush callers receive `Err` (never `Ok(())` on the second Flush).
         {
+            let wait_counter = |pair: &(Mutex<usize>, std::sync::Condvar), target: usize| {
+                let (lock, cvar) = pair;
+                let mut n = lock.lock().unwrap();
+                while *n < target {
+                    let (next, res) = cvar
+                        .wait_timeout(n, std::time::Duration::from_secs(5))
+                        .unwrap();
+                    n = next;
+                    assert!(!res.timed_out(), "timed out waiting for writer counter >= {target}");
+                }
+            };
+            let started_before = *db.writer_started.0.lock().unwrap();
             let guard = db.lock();
             guard.execute_batch("BEGIN EXCLUSIVE").expect("begin exclusive");
             // Barrier write occupies the writer thread inside busy_timeout.
             db.save_order_history(&order);
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            wait_counter(&db.writer_started, started_before + 1);
 
             let (tx1, rx1) = std::sync::mpsc::sync_channel(1);
             let (tx2, rx2) = std::sync::mpsc::sync_channel(1);
@@ -697,16 +747,43 @@ mod writer_tx_tests {
             );
         }
 
+        let wait_batches = |target: usize| {
+            let (lock, cvar) = &*db.writer_batches;
+            let mut n = lock.lock().unwrap();
+            while *n < target {
+                let (next, res) = cvar
+                    .wait_timeout(n, std::time::Duration::from_secs(5))
+                    .unwrap();
+                n = next;
+                assert!(!res.timed_out(), "timed out waiting for writer_batches >= {target}");
+            }
+        };
+
         // Cross-batch test: failed write batch WITHOUT Flush must retain `pending_err`
         // so a subsequent standalone `flush_order_history()` still observes `Err`, and
         // once `trade_fills` is restored, a clean write + Flush returns `Ok(())`.
+        let batches_before = *db.writer_batches.0.lock().unwrap();
         db.save_order_history(&order);
         db.save_trade_fills(&order.client_order_id, true, std::slice::from_ref(&fill));
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        wait_batches(batches_before + 1);
+
+        // A dropped/timed-out Flush receiver must NOT consume `pending_err`.
+        let batches_before_dropped = *db.writer_batches.0.lock().unwrap();
+        {
+            let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
+            drop(dropped_rx);
+            let _ = db
+                .order_writer
+                .lock()
+                .expect("writer lock")
+                .send(OrderWriteCmd::Flush(dropped_tx));
+        }
+        wait_batches(batches_before_dropped + 1);
+
         let delayed_flush = db.flush_order_history();
         assert!(
             delayed_flush.is_err(),
-            "subsequent Flush after a failed non-Flush batch must return Err, got {:?}",
+            "subsequent Flush after a failed non-Flush batch (and dropped Flush) must return Err, got {:?}",
             delayed_flush
         );
 

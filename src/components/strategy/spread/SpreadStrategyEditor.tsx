@@ -46,7 +46,7 @@ export default function SpreadStrategyEditor({
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formWarning, setFormWarning] = useState<string | null>(null);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [pendingDiscard, setPendingDiscard] = useState<"cancel" | "analyze" | null>(null);
   const formBodyRef = useRef<HTMLDivElement>(null);
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== initialDraftSnap,
@@ -150,7 +150,7 @@ export default function SpreadStrategyEditor({
 
   const requestCancel = useCallback(() => {
     if (saving) return;
-    if (isDirty) setConfirmDiscard(true);
+    if (isDirty) setPendingDiscard("cancel");
     else onCancel();
   }, [saving, isDirty, onCancel]);
 
@@ -192,7 +192,9 @@ export default function SpreadStrategyEditor({
               const nextMode = v as "manual" | "auto";
               patchDraft({
                 mode: nextMode,
-                ...(nextMode === "auto" ? { leverage: "" } : {}),
+                ...(nextMode === "auto"
+                  ? { leverage: "" }
+                  : { params: { ...draft.params, autoPoolSize: "" } }),
               });
             }}
           />
@@ -426,7 +428,7 @@ export default function SpreadStrategyEditor({
                     ? !instance.legA.exchangeId || !instance.legB.exchangeId
                     : !instance.legA.symbol || !instance.legB.symbol
                 }
-                onClick={() => onAnalyze(instance)}
+                onClick={() => (isDirty ? setPendingDiscard("analyze") : onAnalyze(instance))}
               >
                 24h 标定分析
               </Button>
@@ -554,15 +556,21 @@ export default function SpreadStrategyEditor({
         </Button>
       </div>
       <ConfirmDialog
-        open={confirmDiscard}
+        open={pendingDiscard !== null}
         title="放弃未保存的修改"
         confirmText="确认放弃"
         tone="primary"
-        message="当前策略参数有未保存的改动，返回列表将丢失这些修改。"
-        onCancel={() => setConfirmDiscard(false)}
+        message={
+          pendingDiscard === "analyze"
+            ? "当前策略参数有未保存的改动，进入标定分析将丢失这些修改。"
+            : "当前策略参数有未保存的改动，返回列表将丢失这些修改。"
+        }
+        onCancel={() => setPendingDiscard(null)}
         onConfirm={() => {
-          setConfirmDiscard(false);
-          onCancel();
+          const action = pendingDiscard;
+          setPendingDiscard(null);
+          if (action === "analyze" && instance && onAnalyze) onAnalyze(instance);
+          else onCancel();
         }}
       />
     </div>
