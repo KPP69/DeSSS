@@ -181,7 +181,7 @@ export default function SpreadStrategyEditor({
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
+      <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
         <div className="flex items-center gap-3">
           <div className="text-base font-semibold text-ds-text-1">价差均值回归</div>
           <SegmentedControl
@@ -343,8 +343,8 @@ export default function SpreadStrategyEditor({
                   label="选择标的"
                   badge={
                     instance?.activeSymbol
-                      ? `自动动态选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
-                      : "自动动态选标的"
+                      ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
+                      : "自动选标的"
                   }
                   tone="info"
                 />

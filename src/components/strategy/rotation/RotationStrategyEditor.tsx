@@ -177,12 +177,12 @@ export default function RotationStrategyEditor({
   };
 
   const lockedBadge = instance?.activeSymbol
-    ? `自动动态选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
-    : "自动动态选标的";
+    ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
+    : "自动选标的";
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
+      <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
         <div className="flex items-center gap-3">
           <div className="text-base font-semibold text-ds-text-1">费率对冲轮换</div>
         </div>
@@ -338,11 +338,11 @@ export default function RotationStrategyEditor({
           </div>
         </div>
 
-        {/* Bottom card: Strategy Params (5 rows, 4-column grid, zero collapsible sections) */}
+        {/* Bottom card: Strategy Params (5 rows, 4-column grid, grouped by lifecycle) */}
         <div className={`${SECTION_CARD_CLS} space-y-3`}>
           <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
 
-          {/* Row 1 */}
+          {/* Row 1: Selection & Entry Thresholds */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="标的池上限"
@@ -355,19 +355,22 @@ export default function RotationStrategyEditor({
               error={errors.autoPoolSize}
             />
             <EditorField
-              label="基差均值窗口"
-              unit="小时"
-              hint="计算开平仓基差中线的滚动窗口"
-              value={p("basisWindowHours")}
-              onChange={setP("basisWindowHours")}
-              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.basisWindowHours}`}
-              error={errors.basisWindowHours}
+              label="净年化门槛"
+              unit="%"
+              hint="扣减轮换手续费后的最低开仓年化"
+              value={p("minAprPct")}
+              onChange={setP("minAprPct")}
+              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.minAprPct}`}
+              error={errors.minAprPct}
             />
-            <ReadonlyBadgeField
-              label="安全防护"
-              hint="单腿孤儿回滚 + 价格边界暂停"
-              badge="安全防护内置"
-              tone="info"
+            <EditorField
+              label="深度成本上限"
+              unit="bps"
+              hint="双腿盘口来回冲击成本高于此值拦截"
+              value={p("depthCostCapBps")}
+              onChange={setP("depthCostCapBps")}
+              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.depthCostCapBps}`}
+              error={errors.depthCostCapBps}
             />
             <div className="flex flex-col justify-between">
               <div>
@@ -384,17 +387,8 @@ export default function RotationStrategyEditor({
             </div>
           </div>
 
-          {/* Row 2 */}
+          {/* Row 2: Rotation Cadence */}
           <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="净年化门槛"
-              unit="%"
-              hint="扣减轮换手续费后的最低开仓年化"
-              value={p("minAprPct")}
-              onChange={setP("minAprPct")}
-              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.minAprPct}`}
-              error={errors.minAprPct}
-            />
             <EditorField
               label="轮换周期下限"
               unit="分钟"
@@ -424,7 +418,7 @@ export default function RotationStrategyEditor({
             />
           </div>
 
-          {/* Row 3 */}
+          {/* Row 3: Liquidation Corridor & Protection */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="开仓走廊下限"
@@ -464,16 +458,16 @@ export default function RotationStrategyEditor({
             />
           </div>
 
-          {/* Row 4 */}
+          {/* Row 4: Basis Timing */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
-              label="深度成本上限"
-              unit="bps"
-              hint="双腿盘口来回冲击成本高于此值拦截"
-              value={p("depthCostCapBps")}
-              onChange={setP("depthCostCapBps")}
-              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.depthCostCapBps}`}
-              error={errors.depthCostCapBps}
+              label="基差均值窗口"
+              unit="小时"
+              hint="计算开平仓基差中线的滚动窗口"
+              value={p("basisWindowHours")}
+              onChange={setP("basisWindowHours")}
+              placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.basisWindowHours}`}
+              error={errors.basisWindowHours}
             />
             <EditorField
               label="开仓基差优势"
@@ -504,7 +498,7 @@ export default function RotationStrategyEditor({
             />
           </div>
 
-          {/* Row 5 */}
+          {/* Row 5: Execution & Take-Profit */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="Maker 超时"
