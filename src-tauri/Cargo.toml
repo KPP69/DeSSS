@@ -61,6 +61,10 @@ rcgen = "0.13"
 proptest = "1"
 rust_decimal = { version = "1", features = ["macros"] }
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

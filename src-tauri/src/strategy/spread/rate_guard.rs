@@ -20,23 +20,6 @@ pub fn exchange_order_limit(exchange_id: &str) -> usize {
         .unwrap_or(60)
 }
 
-use crate::core::error::{classify_order_error, OrderErrorKind};
-
-pub fn is_rate_limit_error(err: &str) -> bool {
-    matches!(classify_order_error(err), OrderErrorKind::RateLimited)
-}
-
-pub fn is_margin_error(err: &str) -> bool {
-    matches!(classify_order_error(err), OrderErrorKind::InsufficientMargin)
-}
-
-pub fn is_symbol_limit_error(err: &str) -> bool {
-    matches!(
-        classify_order_error(err),
-        OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
-    )
-}
-
 #[derive(Debug, Default)]
 pub struct SpreadGuard {
     /// Sliding 60s timestamps of orders sent per `exchange_id`.
@@ -251,12 +234,13 @@ mod tests {
 
     #[test]
     fn error_classifiers_detect_429_and_margin() {
-        assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
-        assert!(is_rate_limit_error("exchange rate_limit exceeded"));
-        assert!(is_margin_error("Insufficient margin to open position"));
-        assert!(is_margin_error("账户可用保证金不足"));
-        assert!(!is_rate_limit_error("invalid signature"));
-        assert!(!is_margin_error("invalid margin mode: cross not supported"));
+        use crate::core::error::{classify_order_error, OrderErrorKind};
+        assert_eq!(classify_order_error("HTTP 429 Too Many Requests"), OrderErrorKind::RateLimited);
+        assert_eq!(classify_order_error("exchange rate_limit exceeded"), OrderErrorKind::RateLimited);
+        assert_eq!(classify_order_error("Insufficient margin to open position"), OrderErrorKind::InsufficientMargin);
+        assert_eq!(classify_order_error("账户可用保证金不足"), OrderErrorKind::InsufficientMargin);
+        assert_ne!(classify_order_error("invalid signature"), OrderErrorKind::RateLimited);
+        assert_ne!(classify_order_error("invalid margin mode: cross not supported"), OrderErrorKind::InsufficientMargin);
     }
 }
 
@@ -265,10 +249,9 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{
-        exchange_order_limit, is_margin_error, is_symbol_limit_error, SpreadGuard,
-        ORDER_BUDGET_WINDOW_MS,
-    };
+    use crate::core::error::{classify_order_error, OrderErrorKind};
+
+    use super::{exchange_order_limit, SpreadGuard, ORDER_BUDGET_WINDOW_MS};
 
     proptest! {
         #[test]
@@ -346,8 +329,16 @@ mod prop_tests {
                 Just("余额不足"),
             ],
         ) {
-            prop_assert!(!is_margin_error(config_err), "config error misclassified: {config_err}");
-            prop_assert!(is_margin_error(shortfall_err), "real shortfall missed: {shortfall_err}");
+            prop_assert_ne!(
+                classify_order_error(config_err),
+                OrderErrorKind::InsufficientMargin,
+                "config error misclassified: {}", config_err
+            );
+            prop_assert_eq!(
+                classify_order_error(shortfall_err),
+                OrderErrorKind::InsufficientMargin,
+                "real shortfall missed: {}", shortfall_err
+            );
         }
 
         #[test]
@@ -381,8 +372,20 @@ mod prop_tests {
                 Just("AuthenticationError"),
             ],
         ) {
-            prop_assert!(is_symbol_limit_error(sym_err), "missed symbol limit: {sym_err}");
-            prop_assert!(!is_symbol_limit_error(hard_err), "misclassified hard err: {hard_err}");
+            prop_assert!(
+                matches!(
+                    classify_order_error(sym_err),
+                    OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
+                ),
+                "missed symbol limit: {sym_err}"
+            );
+            prop_assert!(
+                !matches!(
+                    classify_order_error(hard_err),
+                    OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
+                ),
+                "misclassified hard err: {hard_err}"
+            );
         }
     }
 }

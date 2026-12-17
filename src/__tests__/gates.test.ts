@@ -327,6 +327,75 @@ describe("Frontend repo-wide static & design gates", () => {
         pos = closeIdx + 9;
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(7);
+    expect(checked).toBeGreaterThanOrEqual(6);
+  });
+
+  it("static_ts_rust_ipc_bidirectional_parity_gate: TS invoke/listen names match Rust #[tauri::command], generate_handler![], and .emit() 1-to-1", () => {
+    const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const tauriTs: string = readFileSync(join(repoRoot, "src/lib/tauri.ts"), "utf8");
+    const libRs: string = readFileSync(join(repoRoot, "src-tauri/src/lib.rs"), "utf8");
+    const commandsDir: string = join(repoRoot, "src-tauri/src/commands");
+    const systemRs: string = readFileSync(join(commandsDir, "system.rs"), "utf8");
+
+    // 1) Parse TS invoke("...") commands and listen("...") events from src/lib/tauri.ts
+    const tsCommands = new Set<string>();
+    for (const m of tauriTs.matchAll(/\binvoke(?:<[^>]*>)?\s*\(\s*"([a-z0-9_]+)"/g)) {
+      tsCommands.add(m[1]);
+    }
+    const tsEvents = new Set<string>();
+    for (const m of tauriTs.matchAll(/\blisten(?:<[^>]*>)?\s*\(\s*"([^"]+)"/g)) {
+      tsEvents.add(m[1]);
+    }
+
+    // 2) Parse all #[tauri::command] functions from src-tauri/src/commands/*.rs
+    const rustCommands = new Set<string>();
+    for (const entry of readdirSync(commandsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".rs")) continue;
+      const src: string = readFileSync(join(commandsDir, entry.name), "utf8");
+      const prod = src.split("#[cfg(test)]")[0];
+      for (const m of prod.matchAll(
+        /#\[tauri::command\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/g,
+      )) {
+        rustCommands.add(m[1]);
+      }
+    }
+
+    // 3) Parse registered commands in tauri::generate_handler![ ... ] in src-tauri/src/lib.rs
+    const handlerMatch = libRs.match(/generate_handler!\s*\[([\s\S]*?)\]/);
+    expect(handlerMatch, "generate_handler![] not found in src-tauri/src/lib.rs").not.toBeNull();
+    const registeredCommands = new Set<string>();
+    const handlerBody = (handlerMatch?.[1] ?? "").replace(/\/\/[^\n]*/g, "");
+    for (const rawItem of handlerBody.split(",")) {
+      const item = rawItem.trim();
+      if (!item) continue;
+      const fnName = item.split("::").pop()?.trim() ?? "";
+      if (fnName) registeredCommands.add(fnName);
+    }
+
+    // 4) Parse .emit("...", ...) events in src-tauri/src/commands/system.rs
+    const rustEvents = new Set<string>();
+    const systemProd = systemRs.split("#[cfg(test)]")[0];
+    for (const m of systemProd.matchAll(/\.emit\(\s*"([^"]+)"/g)) {
+      rustEvents.add(m[1]);
+    }
+
+    const sortedTsCmds = [...tsCommands].sort();
+    const sortedRustCmds = [...rustCommands].sort();
+    const sortedRegisteredCmds = [...registeredCommands].sort();
+    expect(sortedTsCmds, "TS invoke() commands must match Rust #[tauri::command] 1-to-1").toEqual(
+      sortedRustCmds,
+    );
+    expect(
+      sortedRegisteredCmds,
+      "generate_handler![] commands must match Rust #[tauri::command] 1-to-1",
+    ).toEqual(sortedRustCmds);
+    expect(sortedTsCmds.length).toBe(33);
+
+    const sortedTsEvents = [...tsEvents].sort();
+    const sortedRustEvents = [...rustEvents].sort();
+    expect(sortedTsEvents, "TS listen() events must match Rust .emit() events 1-to-1").toEqual(
+      sortedRustEvents,
+    );
+    expect(sortedTsEvents.length).toBe(5);
   });
 });

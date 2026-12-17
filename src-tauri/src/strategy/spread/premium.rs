@@ -173,23 +173,21 @@ fn cache_push_minute(
 }
 
 fn cache_clear_db(db: &DataEngine) {
-    if let Ok(mut map) = midline_cache().write() {
-        map.retain(|(p, _), _| p != &db.paths.db_path);
-    }
+    crate::core::util::write_recover(midline_cache()).retain(|(p, _), _| p != &db.paths.db_path);
 }
 
 #[cfg(test)]
 pub(crate) fn invalidate_midline_cache(db: &DataEngine, pair_key: &str) {
-    if let Ok(mut map) = midline_cache().write() {
-        map.remove(&(db.paths.db_path.clone(), pair_key.to_string()));
-    }
+    crate::core::util::write_recover(midline_cache())
+        .remove(&(db.paths.db_path.clone(), pair_key.to_string()));
 }
 
 /// Ensure the per-`(db_path, pair_key)` RAM ring is hydrated for at least
 /// `window_ms` (one-time SQLite read on cold start, zero SQLite I/O thereafter).
 fn ensure_ring_hydrated(db: &DataEngine, pair_key: &str, window_ms: i64, now: i64) -> Option<()> {
     let key = (db.paths.db_path.clone(), pair_key.to_string());
-    if let Ok(map) = midline_cache().read() {
+    {
+        let map = crate::core::util::read_recover(midline_cache());
         if let Some(ring) = map.get(&key) {
             if ring.window_ms >= window_ms {
                 return Some(());
@@ -204,17 +202,15 @@ fn ensure_ring_hydrated(db: &DataEngine, pair_key: &str, window_ms: i64, now: i6
         .filter(|r| r.samples >= MIN_SAMPLES)
         .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
-    if let Ok(mut map) = midline_cache().write() {
-        map.insert(
-            key,
-            MidlineRing {
-                points,
-                window_ms: hydrate_window_ms,
-                cached_summary: None,
-                cached_profile: None,
-            },
-        );
-    }
+    crate::core::util::write_recover(midline_cache()).insert(
+        key,
+        MidlineRing {
+            points,
+            window_ms: hydrate_window_ms,
+            cached_summary: None,
+            cached_profile: None,
+        },
+    );
     Some(())
 }
 
@@ -233,7 +229,8 @@ fn cached_midline_summary(
     let key = (db.paths.db_path.clone(), pair_key.to_string());
 
     // Fast path: shared read lock, O(1), zero allocation, zero sorting.
-    if let Ok(map) = midline_cache().read() {
+    {
+        let map = crate::core::util::read_recover(midline_cache());
         if let Some(ring) = map.get(&key) {
             if let Some((c_min, c_win, mid, cnt)) = ring.cached_summary {
                 if c_min == cutoff_min && c_win == window_ms {
@@ -244,7 +241,8 @@ fn cached_midline_summary(
     }
 
     // Recompute once per minute bucket and cache on the ring.
-    if let Ok(mut map) = midline_cache().write() {
+    {
+        let mut map = crate::core::util::write_recover(midline_cache());
         if let Some(ring) = map.get_mut(&key) {
             let mut vals: Vec<f64> = ring
                 .points
@@ -629,7 +627,8 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
             };
         }
     }
-    if let Ok(mut map) = midline_cache().write() {
+    {
+        let mut map = crate::core::util::write_recover(midline_cache());
         for (pk, points) in grouped {
             map.insert(
                 (db.paths.db_path.clone(), pk),
@@ -1036,7 +1035,8 @@ pub fn rolling_profile_with_thresholds(
     ensure_ring_hydrated(db, pair_key, window_ms, now)?;
     let key = (db.paths.db_path.clone(), pair_key.to_string());
 
-    if let Ok(map) = midline_cache().read() {
+    {
+        let map = crate::core::util::read_recover(midline_cache());
         if let Some(ring) = map.get(&key) {
             if let Some((c_min, c_win, c_fees, c_upper, c_lower, prof)) = ring.cached_profile {
                 if c_min == cutoff_min
@@ -1055,7 +1055,8 @@ pub fn rolling_profile_with_thresholds(
         }
     }
 
-    if let Ok(mut map) = midline_cache().write() {
+    {
+        let mut map = crate::core::util::write_recover(midline_cache());
         if let Some(ring) = map.get_mut(&key) {
             let pts: Vec<(i64, f64, f64, f64)> = ring
                 .points

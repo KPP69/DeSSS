@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";

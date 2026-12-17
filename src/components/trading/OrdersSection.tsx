@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { Badge, Button, ConfirmDialog, DataTable, EmptyState, SymbolLabel, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";

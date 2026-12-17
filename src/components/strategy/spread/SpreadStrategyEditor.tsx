@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, ConfirmDialog, SegmentedControl, SelectDropdown, Switch } from "../../ui";
 import { pushEscape } from "../../../lib/escapeStack";
 import { fmtBps, fmtUsd } from "../../../lib/format";

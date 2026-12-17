@@ -1,0 +1,338 @@
+import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+import { parseQty } from "../trading/ProtectionModal";
+import {
+  bookFresh,
+  protectionFor,
+  tpslLabel,
+  type PositionRow,
+} from "../../hooks/useTradingData";
+import {
+  buildAccountPayload,
+  routeAccountFieldInput,
+  validateField,
+} from "../AccountModal";
+import { useAccountUiStore } from "../../store/useAccountUiStore";
+import type { OrderBook, OrderInfo, VenueSchemaField } from "../../lib/types";
+
+function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
+  return {
+    orderId: "ord-1",
+    clientOrderId: "cid-1",
+    exchangeId: "hyperliquid",
+    accountId: "acc-1",
+    symbol: "BTC",
+    side: "sell",
+    orderType: "trigger",
+    status: "open",
+    price: 100,
+    quantity: 1,
+    filledQuantity: 0,
+    remainingQuantity: 1,
+    averageFillPrice: null,
+    error: null,
+    triggerPx: 110,
+    tpsl: null,
+    origin: "manual",
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+function mkPosition(overrides: Partial<PositionRow> = {}): PositionRow {
+  return {
+    accountId: "acc-1",
+    adapterId: "hyperliquid",
+    symbol: "BTC",
+    side: "long",
+    qty: 2,
+    entryPrice: 100,
+    markPrice: 100,
+    unrealizedPnl: 0,
+    currency: "USD",
+    ...overrides,
+  };
+}
+
+describe("ProtectionModal & useTradingData pure helper property tests", () => {
+  it("parseQty defaults to maxQty on empty/whitespace, accepts (0, maxQty], and rejects <=0, >maxQty, or non-finite", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0.0001, max: 10_000, noNaN: true, noDefaultInfinity: true }),
+        fc.oneof(
+          fc.constant(""),
+          fc.constant("   "),
+          fc.double({ min: -100, max: 0, noNaN: true, noDefaultInfinity: true }).map(String),
+          fc.double({ min: 0.0001, max: 20_000, noNaN: true, noDefaultInfinity: true }).map(String),
+          fc.constantFrom("abc", "NaN", "Infinity", "-Infinity"),
+        ),
+        (maxQty, raw) => {
+          const res = parseQty(raw, maxQty);
+          if (raw.trim() === "") {
+            expect(res.err).toBeUndefined();
+            expect(res.val).toBe(maxQty);
+            return;
+          }
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n <= 0 || n > maxQty) {
+            expect(res.err).toBeTruthy();
+            expect(res.val).toBe(maxQty);
+          } else {
+            expect(res.err).toBeUndefined();
+            expect(res.val).toBe(n);
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("tpslLabel honors explicit tpsl, returns null without triggerPx, and derives tp/sl from markPrice otherwise", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("long", "short"),
+        fc.double({ min: 1, max: 100_000, noNaN: true, noDefaultInfinity: true }),
+        fc.option(fc.double({ min: 0.01, max: 200_000, noNaN: true, noDefaultInfinity: true }), { nil: null }),
+        fc.constantFrom<string | null>(null, "tp", "sl", "other"),
+        (side, markPrice, triggerPx, tpsl) => {
+          const order = mkOrder({ triggerPx, tpsl });
+          const label = tpslLabel(order, { side, markPrice });
+          if (tpsl === "tp" || tpsl === "sl") {
+            expect(label).toBe(tpsl);
+          } else if (triggerPx == null) {
+            expect(label).toBeNull();
+          } else {
+            const above = triggerPx > markPrice;
+            const expected = side === "long" ? (above ? "tp" : "sl") : above ? "sl" : "tp";
+            expect(label).toBe(expected);
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("protectionFor filters strictly by (accountId, symbol, triggerPx != null) and tallies tp/sl counts accurately", () => {
+    const orderArb = fc.record({
+      accountId: fc.constantFrom("acc-1", "acc-2"),
+      symbol: fc.constantFrom("BTC", "ETH"),
+      triggerPx: fc.option(fc.double({ min: 1, max: 200, noNaN: true, noDefaultInfinity: true }), { nil: null }),
+      tpsl: fc.constantFrom<string | null>(null, "tp", "sl"),
+    });
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom("long", "short"),
+        fc.double({ min: 10, max: 150, noNaN: true, noDefaultInfinity: true }),
+        fc.array(orderArb, { maxLength: 20 }),
+        (side, markPrice, specs) => {
+          const pos = mkPosition({ side, markPrice });
+          const open = specs.map((s, idx) =>
+            mkOrder({
+              orderId: `ord-${idx}`,
+              clientOrderId: `cid-${idx}`,
+              accountId: s.accountId,
+              symbol: s.symbol,
+              triggerPx: s.triggerPx,
+              tpsl: s.tpsl,
+            }),
+          );
+          const prot = protectionFor("acc-1", "BTC", open, pos);
+          for (const o of prot.orders) {
+            expect(o.accountId).toBe("acc-1");
+            expect(o.symbol).toBe("BTC");
+            expect(o.triggerPx).not.toBeNull();
+          }
+          expect(prot.tpCount + prot.slCount).toBe(prot.orders.length);
+          expect(prot.tp != null).toBe(prot.tpCount > 0);
+          expect(prot.sl != null).toBe(prot.slCount > 0);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("bookFresh returns true iff book is defined and age <= 10_000 ms", () => {
+    expect(bookFresh(undefined, 1_000_000)).toBe(false);
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 100_000, max: 10_000_000 }),
+        fc.integer({ min: -5_000, max: 30_000 }),
+        (now, ageMs) => {
+          const book: OrderBook = {
+            adapterId: "hyperliquid",
+            symbol: "BTC",
+            bids: [[100, 1]],
+            asks: [[101, 1]],
+            ts: now - ageMs,
+          };
+          expect(bookFresh(book, now)).toBe(ageMs <= 10_000);
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+});
+
+describe("AccountModal pure helpers & secret isolation property tests", () => {
+  const sampleFields: VenueSchemaField[] = [
+    { key: "apiKey", label: "API Key", kind: "text", required: true },
+    { key: "apiSecret", label: "API Secret", kind: "password", required: true },
+    { key: "accountIndex", label: "账户索引", kind: "number", required: true, min: 0, max: 255, forbidden: [1, 2] },
+  ];
+
+  it("validateField enforces required, integer, min/max, and forbidden bounds", () => {
+    const numField = sampleFields[2];
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.constant(""),
+          fc.constant("  "),
+          fc.integer({ min: -20, max: 300 }).map(String),
+          fc.double({ min: 0.1, max: 254.9, noNaN: true, noDefaultInfinity: true })
+            .filter((n) => !Number.isInteger(n))
+            .map(String),
+          fc.constantFrom("abc", "NaN", "Infinity"),
+        ),
+        (raw) => {
+          const err = validateField(numField, raw);
+          const trimmed = raw.trim();
+          const n = Number(trimmed);
+          const valid =
+            trimmed !== "" &&
+            Number.isFinite(n) &&
+            Number.isInteger(n) &&
+            n >= 0 &&
+            n <= 255 &&
+            n !== 1 &&
+            n !== 2;
+          expect(err === null).toBe(valid);
+        },
+      ),
+      { numRuns: 150 },
+    );
+
+    const optNum: VenueSchemaField = { ...numField, required: false };
+    expect(validateField(optNum, "")).toBeNull();
+    expect(validateField(optNum, "   ")).toBeNull();
+  });
+
+  it("buildAccountPayload enforces edit-mode all-or-nothing credentials and fee bounds [0, 10]", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.constantFrom("Main", "  Desk-1  "),
+        fc.double({ min: 0, max: 10, noNaN: true, noDefaultInfinity: true }).map((n) => n.toFixed(4)),
+        fc.double({ min: 0, max: 10, noNaN: true, noDefaultInfinity: true }).map((n) => n.toFixed(4)),
+        fc.constantFrom("", "key-abc"),
+        fc.constantFrom("", "sec-xyz"),
+        fc.constantFrom("", "5"),
+        (isEdit, label, makerFeePct, takerFeePct, apiKey, apiSecret, accountIndex) => {
+          const map: Record<string, string> = { apiKey, apiSecret, accountIndex };
+          const res = buildAccountPayload({
+            isEdit,
+            label,
+            makerFeePct,
+            takerFeePct,
+            fields: sampleFields,
+            getRawValue: (f) => map[f.key] ?? "",
+          });
+          const filledCount = [apiKey, apiSecret, accountIndex].filter((v) => v.trim() !== "").length;
+
+          if (isEdit && filledCount === 0) {
+            expect(res.ok).toBe(true);
+            if (res.ok) {
+              expect(res.credentials).toBeNull();
+              expect(res.label).toBe(label.trim());
+            }
+          } else if (filledCount === sampleFields.length) {
+            expect(res.ok).toBe(true);
+            if (res.ok) {
+              expect(res.credentials).toEqual({
+                apiKey: apiKey.trim(),
+                apiSecret: apiSecret.trim(),
+                accountIndex: Number(accountIndex),
+              });
+            }
+          } else {
+            expect(res.ok).toBe(false);
+            if (!res.ok) {
+              expect(Object.keys(res.fieldErrors).length).toBeGreaterThan(0);
+              if (isEdit) {
+                expect(res.formError).toBe("更新凭证时请填写完整。");
+              }
+            }
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("buildAccountPayload rejects out-of-range fees (< 0 or > 10)", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ min: -100, max: -0.001, noNaN: true, noDefaultInfinity: true }),
+          fc.double({ min: 10.001, max: 100, noNaN: true, noDefaultInfinity: true }),
+        ),
+        (badFee) => {
+          const res = buildAccountPayload({
+            isEdit: true,
+            label: "Acc",
+            makerFeePct: String(badFee),
+            takerFeePct: "0.02",
+            fields: sampleFields,
+            getRawValue: () => "",
+          });
+          expect(res.ok).toBe(false);
+          if (!res.ok) expect(res.fieldErrors.makerFeePct).toBeTruthy();
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
+
+  it("password fields are routed strictly to local state and never stored in useAccountUiStore", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            field: fc.constantFrom(...sampleFields),
+            value: fc.string({ minLength: 1, maxLength: 32 }),
+          }),
+          { minLength: 1, maxLength: 20 },
+        ),
+        (edits) => {
+          useAccountUiStore.getState().openAdd();
+          const localSecrets: Record<string, string> = {};
+          for (const { field, value } of edits) {
+            routeAccountFieldInput(
+              field,
+              value,
+              (k, v) => {
+                localSecrets[k] = v;
+              },
+              useAccountUiStore.getState().setFieldValue,
+            );
+          }
+          const storeValues = useAccountUiStore.getState().values;
+          expect(storeValues.apiSecret).toBeUndefined();
+          for (const f of sampleFields) {
+            if (f.kind === "password") {
+              expect(storeValues[f.key]).toBeUndefined();
+            }
+          }
+          const lastSecret = [...edits].reverse().find((e) => e.field.kind === "password");
+          if (lastSecret) {
+            expect(localSecrets[lastSecret.field.key]).toBe(lastSecret.value);
+          }
+          useAccountUiStore.getState().close();
+          expect(useAccountUiStore.getState().values).toEqual({});
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+});

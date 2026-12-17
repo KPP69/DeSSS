@@ -1,4 +1,4 @@
-//! Per-account real-exchange sync manager (phase 3).
+//! Per-account real-exchange sync manager.
 //!
 //! Owns the running adapters (one per connected account) and the latest
 //! live snapshot map the frontend reads through `list_account_live`.
@@ -24,10 +24,10 @@ pub struct SyncManager {
     /// synchronous: without it the run task would keep its adapter clone
     /// (and the credentials inside it) alive until the next poll tick.
     tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
-    /// Post-fill reconciliation grace (spec §3): shared with every
-    /// adapter so their poll loops skip writes inside the window.
+    /// Post-fill reconciliation grace shared with every adapter so
+    /// their poll loops skip writes inside the window.
     reconcile: Arc<ReconcileState>,
-    /// Cached `(account_id, symbol) -> leverage` (v4.0): eliminates 100-400ms
+    /// Cached `(account_id, symbol) -> leverage`: eliminates 100-400ms
     /// redundant `set_leverage` REST calls on every strategy signal. Cleared on
     /// account connect/disconnect or `set_leverage` failure.
     leverage_cache: RwLock<HashMap<(String, String), u32>>,
@@ -81,8 +81,7 @@ impl SyncManager {
             .cloned()
     }
 
-    /// Record a fill for an account: starts its 5s reconciliation
-    /// grace window (spec §3).
+    /// Record a fill for an account and start its 5s reconciliation grace window.
     pub fn note_fill(&self, account_id: &str) {
         self.reconcile.note_fill(account_id);
     }
@@ -93,11 +92,10 @@ impl SyncManager {
     /// estimate with confirmed positions. Equity / available are left
     /// to that snapshot — they need the exchange's margin math.
     ///
-    /// D10 reverses the Phase 3.3 §6 rule: the estimate ALWAYS runs —
-    /// the snapshot corrects within 5s, it does not gate. Double
-    /// counting is prevented by the store's applied-fill ledger
-    /// (`OrderStore::note_applied_fill`), not by skipping. Returns the
-    /// updated entry so callers can publish it at once (sub-second UI).
+    /// The local estimate always runs (the confirmed snapshot corrects within 5s,
+    /// never gates). Double counting is prevented by the store's applied-fill
+    /// ledger (`OrderStore::note_applied_fill`), not by skipping. Returns the
+    /// updated entry so callers can publish it immediately (sub-second UI).
     pub fn apply_fill(
         &self,
         account_id: &str,
@@ -112,7 +110,7 @@ impl SyncManager {
         };
         let entry = live.get_mut(account_id)?;
         // Signed net quantity: buys add, sells subtract.
-        // C2: reject empty/unknown side instead of silently booking as sell.
+        // Reject empty/unknown side instead of silently booking as sell.
         let signed = match side {
             "buy" => qty,
             "sell" => -qty,
@@ -216,7 +214,7 @@ impl SyncManager {
             .unwrap_or_default()
     }
 
-    /// B6: O(1) lookup of one account's live snapshot without cloning all accounts.
+    /// O(1) lookup of one account's live snapshot without cloning all accounts.
     pub fn get_live(&self, account_id: &str) -> Option<AccountLive> {
         crate::core::util::read_recover(&self.live)
             .get(account_id)
@@ -391,9 +389,7 @@ mod tests {
         assert_eq!(live.positions.len(), 2);
     }
 
-    /// Minimal stub adapter whose WS health is configurable, for the
-    /// Phase 3.3 §6 gate test. Everything else is unsupported — the
-    /// gate only ever calls `ws_healthy`.
+    /// Minimal stub adapter with configurable WS health for unit tests.
     struct WsStubAdapter {
         healthy: bool,
     }
@@ -437,11 +433,10 @@ mod tests {
         }
     }
 
-    /// D10 (reverses Phase 3.3 §6): the local fill estimate applies
-    /// even while the account WS is healthy — the snapshot is only a
-    /// 5s correction now, and the fill must show at once. The grace
-    /// window still starts, so the next REST poll does not overwrite
-    /// the fresh estimate.
+    /// The local fill estimate applies even while the account WS is healthy —
+    /// the confirmed snapshot corrects within 5s, and the fill must show at
+    /// once. The grace window still starts so the next REST poll does not
+    /// overwrite the fresh estimate.
     #[test]
     fn fill_estimate_applies_even_while_ws_healthy() {
         let m = manager_with_live();

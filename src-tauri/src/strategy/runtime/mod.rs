@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use futures_util::future::join_all;
 
 use crate::core::precision::is_flat;
 use crate::core::types::ShutdownBarrier;
@@ -116,22 +115,20 @@ pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
 /// `disable_all_strategies`, `disable_instance`, `update_active_symbol`)
 /// and wake the Supervisor immediately.
 pub fn invalidate_strategy_cache(db: &DataEngine) {
-    if let Ok(mut map) = strategy_cache().write() {
-        map.remove(&db.paths.db_path);
-    }
+    crate::core::util::write_recover(strategy_cache()).remove(&db.paths.db_path);
     notify_strategy_config_changed();
 }
 
 pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
-    if let Ok(map) = strategy_cache().read() {
+    {
+        let map = crate::core::util::read_recover(strategy_cache());
         if let Some(list) = map.get(&db.paths.db_path) {
             return Ok(list.clone());
         }
     }
     let list = load_strategies(db)?;
-    if let Ok(mut map) = strategy_cache().write() {
-        map.insert(db.paths.db_path.clone(), list.clone());
-    }
+    crate::core::util::write_recover(strategy_cache())
+        .insert(db.paths.db_path.clone(), list.clone());
     Ok(list)
 }
 
@@ -202,12 +199,8 @@ impl RunnerDeps {
 /// Clear both in-memory dust caches for `strategy_id` (called when both legs
 /// return flat or when the strategy is disabled / its actor exits).
 pub(crate) fn clear_dust_state(deps: &RunnerDeps, strategy_id: &str) {
-    if let Ok(mut m) = deps.dust_exempt.lock() {
-        m.remove(strategy_id);
-    }
-    if let Ok(mut m) = deps.dust_bump_tried.lock() {
-        m.remove(strategy_id);
-    }
+    crate::core::util::lock_recover(&deps.dust_exempt).remove(strategy_id);
+    crate::core::util::lock_recover(&deps.dust_bump_tried).remove(strategy_id);
 }
 
 pub(crate) struct AutoLeaseGuard {
@@ -585,33 +578,6 @@ pub async fn run(deps: RunnerDeps) {
     for (_, tx) in actors.drain() {
         let _ = tx.send(None);
     }
-}
-
-/// One deterministic round over all enabled strategy instances (used by tests).
-pub async fn run_round(deps: &RunnerDeps, now: i64) {
-    if deps.shutdown.is_stopping() {
-        return;
-    }
-    let instances = match cached_strategies(&deps.db) {
-        Ok(v) => v,
-        Err(e) => {
-            log(deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
-            return;
-        }
-    };
-    let enabled: Vec<StrategyInstance> = instances
-        .into_iter()
-        .filter(|s| s.enabled && s.kind == "spread")
-        .collect();
-    join_all(enabled.into_iter().map(|inst| async move {
-        let Some(_inflight) = deps.shutdown.enter() else {
-            return;
-        };
-        let mut base = inst.clone();
-        apply_account_fees(&deps.db, &mut base);
-        super::spread::run_tick(deps, &base, now, false).await;
-    }))
-    .await;
 }
 
 pub(crate) fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
@@ -1132,6 +1098,35 @@ pub async fn close_strategy_positions_with_rounds(
     Ok(summary)
 }
 
+
+/// One deterministic round over all enabled strategy instances (used by tests).
+#[cfg(test)]
+pub async fn run_round(deps: &RunnerDeps, now: i64) {
+    use futures_util::future::join_all;
+    if deps.shutdown.is_stopping() {
+        return;
+    }
+    let instances = match cached_strategies(&deps.db) {
+        Ok(v) => v,
+        Err(e) => {
+            log(deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
+            return;
+        }
+    };
+    let enabled: Vec<StrategyInstance> = instances
+        .into_iter()
+        .filter(|s| s.enabled && s.kind == "spread")
+        .collect();
+    join_all(enabled.into_iter().map(|inst| async move {
+        let Some(_inflight) = deps.shutdown.enter() else {
+            return;
+        };
+        let mut base = inst.clone();
+        apply_account_fees(&deps.db, &mut base);
+        super::spread::run_tick(deps, &base, now, false).await;
+    }))
+    .await;
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -948,7 +948,8 @@ impl MarketCatalog {
             exchange_b.to_string(),
             max_price_diff_bps.to_bits(),
         );
-        if let Ok(c) = self.rank_cache.lock() {
+        {
+            let c = crate::core::util::lock_recover(&self.rank_cache);
             if let Some((cached_ver, rows)) = c.get(&cache_key) {
                 if *cached_ver == ver {
                     return (**rows).clone();
@@ -1057,9 +1058,8 @@ impl MarketCatalog {
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
-        if let Ok(mut c) = self.rank_cache.lock() {
-            c.insert(cache_key, (ver, Arc::new(out.clone())));
-        }
+        crate::core::util::lock_recover(&self.rank_cache)
+            .insert(cache_key, (ver, Arc::new(out.clone())));
         out
     }
 }

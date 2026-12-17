@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
 import {
   useTradingData,

@@ -1,12 +1,11 @@
-//! One error type for every venue (v3 §2.1), with a kind.
+//! Unified venue error type with pre-send classification.
 //! Callers decide "was it sent?" with [`VenueError::pre_send`],
 //! never by matching error text.
 
 pub type VenueResult<T> = Result<T, VenueError>;
 
-/// One error type for every venue, with a kind (v3 §2.1). Callers
-/// decide "was it sent?" with [`VenueError::pre_send`], never by
-/// matching error text.
+/// Unified venue error type. Callers decide "was it sent?" with
+/// [`VenueError::pre_send`], never by matching error text.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum VenueError {
     /// No live connection to the exchange.
@@ -55,12 +54,10 @@ impl VenueError {
         }
     }
 
-    /// Transport failure (network, timeout, unreadable response).
     pub fn transport(msg: impl Into<String>) -> Self {
         Self::Transport(msg.into())
     }
 
-    /// Capability the venue does not implement yet.
     pub fn unsupported(op: &'static str) -> Self {
         Self::Unsupported(op)
     }

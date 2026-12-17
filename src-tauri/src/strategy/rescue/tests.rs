@@ -1,3 +1,4 @@
+use crate::core::types::OrderBook;
 use super::*;
 use crate::core::types::{AccountLive, LivePosition, PriceLevel};
 use crate::strategy::testkit::{self, FakeStrategyAdapter};
@@ -36,10 +37,10 @@ fn rescue_price_crosses_correct_side_with_slippage() {
         ts: 1000,
     };
     // Buying to close a short crosses the ask (+20 bps).
-    let buy_px = aggressive_rescue_price(Some(&book), "buy", 89000.0, 20.0);
+    let buy_px = crate::execution::aggressive_flatten_price(Some(&book), "buy", 89000.0, 20.0);
     assert!((buy_px - 90010.0 * 1.002).abs() < 1e-9, "{buy_px}");
     // Selling to close a long crosses the bid (-20 bps).
-    let sell_px = aggressive_rescue_price(Some(&book), "sell", 91000.0, 20.0);
+    let sell_px = crate::execution::aggressive_flatten_price(Some(&book), "sell", 91000.0, 20.0);
     assert!((sell_px - 90000.0 * 0.998).abs() < 1e-9, "{sell_px}");
 }
 

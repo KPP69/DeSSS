@@ -20,16 +20,7 @@
 
 ## 交易所
 
-6 家永续 DEX 均支持实盘下单、原生止盈止损触发单、账户 WS 实时推送与杠杆调整，核心差异如下（协议与防坑细节见 [`docs/VENUES.md`](./docs/VENUES.md)）：
-
-| 交易所 | ID | 交易写路径 | 费率周期 / 限频 |
-| --- | --- | --- | --- |
-| Hyperliquid | `hyperliquid` | 私有 WS | 1h · 120/分 |
-| Entropy (`io`) | `entropy` | 私有 WS（仅逐仓） | 1h · 120/分 |
-| Lighter | `lighter` | 私有 WS | 8h→1h · 30/分 |
-| RH Lighter | `lighter_robinhood` | 私有 WS | 8h→1h · 30/分 |
-| Arcus | `arcus` | 私有 WS | 1h · 60/分 |
-| Ondo Perps | `ondoperps` | REST 写 | 1h · 60/分 |
+内置 6 家永续 DEX（Hyperliquid、Entropy `io`、Lighter、RH Lighter、Arcus、Ondo Perps），均支持实盘下单、原生止盈止损触发单、账户私有 WS 实时推送与杠杆调整；写路径、费率周期、限频与协议防坑详见 [`docs/VENUES.md`](./docs/VENUES.md)。
 
 <br />
 
@@ -46,7 +37,7 @@
 ## 技术架构
 
 - **核心技术栈**：Tauri v2（Rust 后端 + React 18 / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）；TLS 统一使用纯 Rust `ring`，无 OpenSSL/外部 DLL 依赖。
-- **安全与一致性**：前端零直连外网（CSP 仅允许 `'self'`、`ipc:` 与 `http://ipc.localhost`）；全部写操作经 `execution/` 单一写路径与 `net::send_write`（绝不重试），超时交 `reconcile/` 统一对账；全景链路见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+- **安全与一致性**：前端零直连外网（CSP `connect-src` 仅允许 `'self'`、`ipc:` 与 `http://ipc.localhost`）；全部写操作经 `execution/` 单一写路径与 `net::send_write`（绝不重试），超时交 `reconcile/` 统一对账；全景链路见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 - **便携单目录持久化**：所有数据仅读写可执行文件同级 `./data`，不写入 `%APPDATA%` 或 `~/.config`：
 
 ```text
@@ -90,4 +81,6 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 系统全景地图、三大核心链路、存储边界与扩展入口 |
 | [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 能力、签名协议、统一对账与接入清单 |
 | [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 策略标定、防漂移、信号、深度核算、兜底闭环与参数表 |
-| [`AGENTS.md`](./AGENTS.md) | 开发者与 AI Agent 工程入口（CI 门禁、文档同步与 5 条核心红线） |
+| [`docs/TECH_DEBT.md`](./docs/TECH_DEBT.md) | 已知技术债台账（定位、根因与退出标准） |
+| [`docs/BASELINES.md`](./docs/BASELINES.md) | 实测性能/体积基线、验证命令与指令消融实验协议 |
+| [`AGENTS.md`](./AGENTS.md) | 开发者与 AI Agent 工程入口（CI 门禁、文档同步与 4 条核心工作原则） |

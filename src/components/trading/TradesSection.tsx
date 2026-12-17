@@ -1,4 +1,3 @@
-import React from "react";
 import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";

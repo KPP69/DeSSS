@@ -1276,23 +1276,6 @@ pub async fn cancel_order(
     }
 }
 
-/// Sync one account's open orders and unresolved orders with the exchange
-/// (delegated to the unified `crate::reconcile` center).
-pub async fn sync_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<OrderInfo>, String> {
-    let adapter = deps
-        .sync
-        .adapter(account_id)
-        .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
-    crate::reconcile::sync_open_orders_for_adapter(
-        adapter.as_ref(),
-        &deps.orders,
-        Some(deps.sync.as_ref()),
-        &deps.bus,
-        account_id,
-    )
-    .await
-}
-
 /// Live open orders from the in-memory `OrderStore` only: the unified
 /// `reconcile::run_account_reconcile_loop` owns exchange sync (20s healthy / ~5s degraded).
 pub async fn list_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<OrderInfo>, String> {
@@ -2121,7 +2104,7 @@ mod tests {
             catalog: catalog.clone(),
             bus: bus.clone(),
         };
-        let live = sync_open_orders(&deps, "acc-1").await.expect("sync");
+        let live = crate::reconcile::sync_open_orders_for_adapter(deps.sync.adapter("acc-1").unwrap().as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, "acc-1").await.expect("sync");
         // Live list: B + C + D, in exchange order.
         assert_eq!(live.len(), 3);
         assert_eq!(live[0].order_id, "2");
@@ -2167,10 +2150,10 @@ mod tests {
         sync.insert("acc-1".to_string(), fake.clone());
         let deps = deps_with(store.clone(), sync);
         for _ in 0..4 {
-            sync_open_orders(&deps, "acc-1").await.expect("sync");
+            crate::reconcile::sync_open_orders_for_adapter(deps.sync.adapter("acc-1").unwrap().as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, "acc-1").await.expect("sync");
             assert_eq!(store.get("0xaaa").unwrap().status, OrderStatus::Unresolved);
         }
-        sync_open_orders(&deps, "acc-1").await.expect("sync");
+        crate::reconcile::sync_open_orders_for_adapter(deps.sync.adapter("acc-1").unwrap().as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, "acc-1").await.expect("sync");
         let failed = store.get("0xaaa").unwrap();
         assert_eq!(failed.status, OrderStatus::Failed);
         assert_eq!(
@@ -2193,7 +2176,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert("0xccc".to_string(), record("0xccc", OrderStatus::Canceled));
-        sync_open_orders(&deps, "acc-1").await.expect("sync");
+        crate::reconcile::sync_open_orders_for_adapter(deps.sync.adapter("acc-1").unwrap().as_ref(), &deps.orders, Some(deps.sync.as_ref()), &deps.bus, "acc-1").await.expect("sync");
         assert_eq!(store.get("0xccc").unwrap().status, OrderStatus::Canceled);
     }
 

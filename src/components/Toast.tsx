@@ -1,4 +1,3 @@
-import React from "react";
 import { Icon, UnstyledButton } from "./ui";
 import { useConsoleStore } from "../store/useConsoleStore";
 import { useToastStore } from "../store/useToastStore";

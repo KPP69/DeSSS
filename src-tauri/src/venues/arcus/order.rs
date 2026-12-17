@@ -98,13 +98,6 @@ pub fn align_price_decimal(price: f64, tick: f64, is_buy: bool, is_taker: bool) 
     }
 }
 
-/// Directionally align a price to a multiple of `tick`, returning `f64`.
-pub fn round_to_tick_for_side(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> f64 {
-    align_price_decimal(price, tick, is_buy, is_taker)
-        .to_f64()
-        .unwrap_or(price)
-}
-
 /// Exact conversion `Decimal` price → integer ticks (order §5: the signed
 /// `p` is `price ÷ tickSize` with no remainder). Keeping `Decimal` through
 /// this conversion avoids `f64` round-trip drift after tier alignment.
@@ -120,13 +113,6 @@ pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
     ticks
         .to_i64()
         .ok_or_else(|| format!("tick 数超出范围：{p} / {tick_size}"))
-}
-
-/// Exact conversion `f64` price → integer ticks (order §5: the signed
-/// `p` is `price ÷ tickSize` with no remainder). Errors when the
-/// price is not an exact multiple of the tick.
-pub fn to_ticks(price: f64, tick_size: f64) -> Result<i64, String> {
-    to_ticks_decimal(to_decimal(price), tick_size)
 }
 
 /// Exact conversion size → integer quantums (`q` = size ÷
@@ -1354,29 +1340,29 @@ mod tests {
     }
 
     #[test]
-    fn round_to_tick_is_directional() {
+    fn align_price_decimal_is_directional() {
         // Maker / passive (limit, post_only): buys floor, sells ceil.
-        assert!((round_to_tick_for_side(60000.06, 0.1, true, false) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.04, 0.1, false, false) - 60000.1).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, true, false) - 1_500_000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.3, 0.5, false, false) - 1_500_000.5).abs() < 1e-9);
+        assert_eq!(align_price_decimal(60000.06, 0.1, true, false), to_decimal(60000.0));
+        assert_eq!(align_price_decimal(60000.04, 0.1, false, false), to_decimal(60000.1));
+        assert_eq!(align_price_decimal(1_500_000.3, 0.5, true, false), to_decimal(1_500_000.0));
+        assert_eq!(align_price_decimal(1_500_000.3, 0.5, false, false), to_decimal(1_500_000.5));
         // Taker (ioc, market): buys ceil, sells floor (crosses spread).
-        assert!((round_to_tick_for_side(60000.01, 0.1, true, true) - 60000.1).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.09, 0.1, false, true) - 60000.0).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.1, 0.5, true, true) - 1_500_000.5).abs() < 1e-9);
-        assert!((round_to_tick_for_side(1_500_000.4, 0.5, false, true) - 1_500_000.0).abs() < 1e-9);
+        assert_eq!(align_price_decimal(60000.01, 0.1, true, true), to_decimal(60000.1));
+        assert_eq!(align_price_decimal(60000.09, 0.1, false, true), to_decimal(60000.0));
+        assert_eq!(align_price_decimal(1_500_000.1, 0.5, true, true), to_decimal(1_500_000.5));
+        assert_eq!(align_price_decimal(1_500_000.4, 0.5, false, true), to_decimal(1_500_000.0));
         // Already a multiple: unchanged in all modes.
-        assert!((round_to_tick_for_side(60000.2, 0.2, true, false) - 60000.2).abs() < 1e-9);
-        assert!((round_to_tick_for_side(60000.2, 0.2, false, true) - 60000.2).abs() < 1e-9);
+        assert_eq!(align_price_decimal(60000.2, 0.2, true, false), to_decimal(60000.2));
+        assert_eq!(align_price_decimal(60000.2, 0.2, false, true), to_decimal(60000.2));
         // Decimal pipeline avoids f64 round-trip drift into to_ticks_decimal.
         let aligned = align_price_decimal(500_000.15, 0.2, true, true);
         assert_eq!(to_ticks_decimal(aligned, 0.1), Ok(5_000_002));
     }
 
     #[test]
-    fn to_ticks_and_quantums_require_exact_multiples() {
-        assert_eq!(to_ticks(60000.2, 0.1), Ok(600002));
-        assert!(to_ticks(60000.25, 0.1).is_err());
+    fn to_ticks_decimal_and_quantums_require_exact_multiples() {
+        assert_eq!(to_ticks_decimal(to_decimal(60000.2), 0.1), Ok(600002));
+        assert!(to_ticks_decimal(to_decimal(60000.25), 0.1).is_err());
         assert_eq!(to_quantums(0.001, 0.00000001), Ok(100000));
         assert!(to_quantums(0.0010000001, 0.00000001).is_err());
     }

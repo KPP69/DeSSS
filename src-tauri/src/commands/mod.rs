@@ -10,9 +10,8 @@
 //     so EVERY struct that crosses the boundary needs
 //     `#[serde(rename_all = "camelCase")]` — otherwise the frontend's
 //     camelCase payload fails with "missing field ...". Wire DTOs live
-//     in the module that owns them (`core::types`, `risk`,
-//     `data_engine::realtime`), NOT here, so their alignment tests run
-//     in the scratch crate (this file is not included there).
+//     in their owning modules (`core::types`, `data_engine::realtime`),
+//     NOT here, so serde alignment tests stay decoupled from Tauri commands.
 pub mod accounts;
 pub mod market;
 pub mod orders;

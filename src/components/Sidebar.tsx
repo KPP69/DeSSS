@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import { api } from "../lib/tauri";
 import type { StrategyView } from "../lib/types";

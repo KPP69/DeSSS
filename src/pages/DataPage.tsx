@@ -26,7 +26,7 @@ import { useVenueStore } from "../store/useVenueStore";
 
 const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
 
-export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
+function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
   const book = books[`${m.exchangeId}:${m.symbol}`];
   const bid = book?.bids[0]?.[0] ?? m.bidPx;

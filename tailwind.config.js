@@ -55,7 +55,6 @@ export default {
         "ds-pill": "var(--ds-radius-pill)",
       },
       boxShadow: {
-        card: "var(--ds-shadow-card)",
         "ds-card": "var(--ds-shadow-card)",
         "ds-popover": "var(--ds-shadow-popover)",
         "ds-modal": "var(--ds-shadow-modal)",

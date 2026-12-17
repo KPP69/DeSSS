@@ -1,4 +1,3 @@
-import React from "react";
 
 type Tone = "default" | "profit" | "loss";
 

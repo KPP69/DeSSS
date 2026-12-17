@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, OrderBook};
 use crate::execution::ExecDeps;
 
@@ -22,10 +21,6 @@ pub struct BookSnapshot {
 }
 
 impl BookSnapshot {
-    pub fn from_order_book(book: &OrderBook) -> Self {
-        Self::from_order_book_with_ts(book, book.ts)
-    }
-
     pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
         Self {
             bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
@@ -62,16 +57,6 @@ pub struct MarketSpec {
     pub min_notional: Option<f64>,
 }
 
-impl MarketSpec {
-    pub fn from_row(row: &MarketInfo) -> Option<Self> {
-        let step = row.step_size.filter(|s| *s > 0.0)?;
-        Some(Self {
-            tick_size: row.tick_size.unwrap_or(0.0),
-            step_size: step,
-            min_notional: row.min_notional,
-        })
-    }
-}
 
 /// A book older than this (when connection has no heartbeat) is stale (10s).
 pub const BOOK_STALE_MS: i64 = 10_000;

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Input, Skeleton } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";

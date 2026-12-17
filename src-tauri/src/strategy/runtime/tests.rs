@@ -372,10 +372,8 @@ async fn interval_rounds_stay_within_tolerance() {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        if let Ok(mut m) = live_map.write() {
-            for v in m.values_mut() {
-                v.ts = t;
-            }
+        for v in crate::core::util::write_recover(&live_map).values_mut() {
+            v.ts = t;
         }
         let cur = stats
             .lock()
@@ -1313,7 +1311,11 @@ async fn stage2_i3a_and_i2_zero_fill_ioc_unknown_oid_no_disable_and_zero_extra_i
 #[test]
 fn stage2_i3b_arcus_trading_bound_is_symbol_limit() {
     let err = "Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND";
-    let matched = crate::strategy::spread::rate_guard::is_symbol_limit_error(err);
+    let matched = matches!(
+        crate::core::error::classify_order_error(err),
+        crate::core::error::OrderErrorKind::MinNotional
+            | crate::core::error::OrderErrorKind::SymbolRestricted
+    );
     eprintln!("[BASELINE I3-B] is_symbol_limit_error({err:?}) = {matched}");
     assert!(
         matched,

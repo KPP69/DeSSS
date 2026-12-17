@@ -1,7 +1,7 @@
 # DeUn 永续合约 DEX 交易所文档
 
 > 对应源码：`src-tauri/src/venues/`。  
-> 全仓以 `Venue` trait 与 `VenueCapabilities` / `VenueSchema` 驱动能力判断，**严禁在业务代码中硬编码 `exchange_id`**。
+> 全仓以 `Venue` trait 与 `VenueCapabilities` / `VenueSchema` 驱动能力判断；零硬编码 `exchange_id`、单写路径与 `send_write` 约束由 `src-tauri/tests/gates.rs` 自动门禁守门。
 
 ## 一、6 家交易所总览
 
@@ -63,8 +63,8 @@
 
 ## 四、新增交易所 5 步清单
 
-1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`、`catalog.rs`、`stream.rs`、`rest.rs`、`order.rs`、`account_ws.rs`、`sign.rs`），实现 `Venue` 与 `ExchangeAdapter`（写路径走 `net::send_write`，精度与私有 WS 循环复用 `src-tauri/src/venues/common.rs`）。
+1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`、`catalog.rs`、`stream.rs`、`rest.rs`、`order.rs`、`account_ws.rs`、`sign.rs`；Lighter 链上交易编码另含 `tx.rs`），实现 `Venue` 与 `ExchangeAdapter`（精度与私有 WS 循环复用 `src-tauri/src/venues/common.rs`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态数组注册 1 行（前端表单、前缀与能力判断由 `VenueSchema` 自动驱动）。
-3. 若该所有特殊限频或公有 WS 路由，直接在 `Venue` trait 覆写 `order_rate_limit_per_min` 与 `mux_endpoint`（严禁在 `src-tauri/src/strategy/spread/rate_guard.rs` 或 `src-tauri/src/data_engine/realtime.rs` 硬编码 `exchange_id`）。
+3. 若该所有特殊限频或公有 WS 路由，直接在 `Venue` trait 覆写 `order_rate_limit_per_min` 与 `mux_endpoint`（由 `src-tauri/tests/gates.rs` 静态拦截业务层硬编码）。
 4. 补齐签名向量、盘口/账户解析与错误映射单元测试，通过 `cargo clippy --locked --all-targets -- -D warnings` 与 `cargo test --locked`。
 5. 同步更新 `docs/VENUES.md` 与 `README.md`。

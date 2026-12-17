@@ -1,4 +1,3 @@
-import React from "react";
 import { UnstyledButton } from "./ui";
 import { useThemeStore, type ThemeName } from "../store/useThemeStore";
 

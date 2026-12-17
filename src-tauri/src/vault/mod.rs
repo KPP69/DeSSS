@@ -107,6 +107,24 @@ fn zeroize_bytes(buf: &mut [u8]) {
     zeroize::Zeroize::zeroize(buf);
 }
 
+/// Recursively zeroize decrypted secret `String`s inside a `serde_json::Value`.
+pub(crate) fn zeroize_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => zeroize::Zeroize::zeroize(s),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                zeroize_json_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Write `bytes` to `path` via a distinct temp file (`<path>.tmp`) + atomic
 /// rename, so a crash mid-write can never corrupt the previous good file and
 /// `vault.key` / `vault.enc` never share the same temp filename.
@@ -164,6 +182,14 @@ pub struct VaultStore {
 impl Drop for VaultStore {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.key);
+        let map = match self.store.get_mut() {
+            Ok(m) => m,
+            Err(e) => e.into_inner(),
+        };
+        for val in map.values_mut() {
+            zeroize_json_value(val);
+        }
+        map.clear();
     }
 }
 
@@ -249,36 +275,51 @@ impl VaultStore {
         let mut map = self.lock();
         let old = map.insert(account_id.to_string(), credentials);
         if let Err(e) = self.persist_locked(&map) {
-            match old {
-                Some(v) => {
-                    map.insert(account_id.to_string(), v);
-                }
-                None => {
-                    map.remove(account_id);
-                }
+            let rejected = match old {
+                Some(v) => map.insert(account_id.to_string(), v),
+                None => map.remove(account_id),
+            };
+            if let Some(mut v) = rejected {
+                zeroize_json_value(&mut v);
             }
             return Err(e);
+        }
+        if let Some(mut prev) = old {
+            zeroize_json_value(&mut prev);
         }
         Ok(())
     }
 
     /// Remove the credentials for `account_id`, returning the previous value
-    /// (so callers can restore it if a later step fails). If persisting
+    /// (so callers can restore it if a later step fails; callers that discard
+    /// the returned value can wipe it with `zeroize_json_value`). If persisting
     /// fails, the in-memory change is rolled back.
     pub fn remove(&self, account_id: &str) -> VaultResult<Option<Value>> {
         let mut map = self.lock();
-        let old = map.remove(account_id);
-        if old.is_none() {
+        let Some((mut key_owned, old)) = map.remove_entry(account_id) else {
             return Ok(None);
-        }
+        };
         match self.persist_locked(&map) {
-            Ok(()) => Ok(old),
+            Ok(()) => {
+                zeroize::Zeroize::zeroize(&mut key_owned);
+                Ok(Some(old))
+            }
             Err(e) => {
-                if let Some(v) = old {
-                    map.insert(account_id.to_string(), v);
-                }
+                map.insert(key_owned, old);
                 Err(e)
             }
+        }
+    }
+
+    /// Remove and immediately zeroize the credentials for `account_id`.
+    /// Returns `Ok(true)` if an entry existed and was wiped.
+    pub fn remove_and_zeroize(&self, account_id: &str) -> VaultResult<bool> {
+        match self.remove(account_id)? {
+            Some(mut prev) => {
+                zeroize_json_value(&mut prev);
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 }
@@ -433,5 +474,28 @@ mod tests {
         assert!(paths.vault_key_path.starts_with(&paths.data_dir));
         assert!(paths.vault_enc_path.starts_with(&paths.data_dir));
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn zeroize_json_value_wipes_nested_secrets() {
+        let mut v = serde_json::json!({
+            "wallet_address": "0xabc123",
+            "agent_private_key": "0xsupersecretkey",
+            "nested": {
+                "api_secret": "top-secret-token",
+                "keys": ["k1-secret", "k2-secret", 42, true, null],
+                "count": 7
+            }
+        });
+        zeroize_json_value(&mut v);
+        assert_eq!(v["wallet_address"], Value::String(String::new()));
+        assert_eq!(v["agent_private_key"], Value::String(String::new()));
+        assert_eq!(v["nested"]["api_secret"], Value::String(String::new()));
+        assert_eq!(v["nested"]["keys"][0], Value::String(String::new()));
+        assert_eq!(v["nested"]["keys"][1], Value::String(String::new()));
+        assert_eq!(v["nested"]["keys"][2], serde_json::json!(42));
+        assert_eq!(v["nested"]["keys"][3], serde_json::json!(true));
+        assert_eq!(v["nested"]["keys"][4], Value::Null);
+        assert_eq!(v["nested"]["count"], serde_json::json!(7));
     }
 }

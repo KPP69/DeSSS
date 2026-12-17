@@ -380,12 +380,58 @@ fn static_architecture_gates_hold() {
             .collect();
 
         // Gate A: forbid lock-poisoning `.lock().ok()` / `.read().ok()` / `.write().ok()`
-        // across both single-line and rustfmt-wrapped multi-line chains.
+        // and `if let Ok(...) = *.lock()` / `.read()` / `.write()` across both single-line
+        // and rustfmt-wrapped multi-line chains (use lock_recover/read_recover/write_recover).
         for pat in [".lock().ok()", ".read().ok()", ".write().ok()"] {
             assert!(
                 !compact_ws.contains(pat),
                 "lock-poisoning silent `{pat}` forbidden in production {rel}"
             );
+        }
+        let mut if_cursor = compact_ws.as_str();
+        while let Some(pos) = if_cursor.find("ifletOk(") {
+            let after = &if_cursor[pos + "ifletOk(".len()..];
+            if_cursor = after;
+            let mut paren = 1i32;
+            let mut eq_idx = None;
+            for (i, ch) in after.char_indices() {
+                match ch {
+                    '(' => paren += 1,
+                    ')' => {
+                        paren -= 1;
+                        if paren == 0 {
+                            if after[i + 1..].starts_with('=') {
+                                eq_idx = Some(i + 2);
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = eq_idx {
+                let rest = &after[start..];
+                let mut depth = 0i32;
+                let mut end = rest.len();
+                for (i, ch) in rest.char_indices() {
+                    match ch {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        '{' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let scrutinee = &rest[..end];
+                for pat in [".lock()", ".read()", ".write()"] {
+                    assert!(
+                        !scrutinee.contains(pat),
+                        "lock-poisoning silent `if let Ok(...) = ...{pat}` forbidden in production {rel} (use lock_recover/read_recover/write_recover)"
+                    );
+                }
+            }
         }
 
         // Gate B & C: statement-level scan (multiline-proof) for `let _ = ...;`
@@ -511,4 +557,286 @@ fn static_architecture_gates_hold() {
             p.display()
         );
     }
+}
+
+/// Security gate: `src-tauri/capabilities/default.json` must NEVER grant wildcard `"path": "**"`.
+#[test]
+fn capabilities_default_forbids_wildcard_path() {
+    use std::fs;
+    use std::path::Path;
+
+    let cap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities/default.json");
+    let raw = fs::read_to_string(&cap_path).expect("read capabilities/default.json");
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !compact.contains("\"path\":\"**\""),
+        "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).expect("capabilities/default.json must be valid JSON");
+    fn check_no_wildcard_path(v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(p)) = map.get("path") {
+                    assert_ne!(
+                        p.trim(),
+                        "**",
+                        "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+                    );
+                }
+                for val in map.values() {
+                    check_no_wildcard_path(val);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    check_no_wildcard_path(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    check_no_wildcard_path(&json);
+}
+
+/// Security gate: `src-tauri/tauri.conf.json` CSP `connect-src` must strictly allow
+/// only `'self' ipc: http://ipc.localhost` (no wildcard `*` or external URLs).
+#[test]
+fn tauri_conf_csp_connect_src_is_strictly_local_ipc() {
+    use std::fs;
+    use std::path::Path;
+
+    let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).expect("tauri.conf.json must be valid JSON");
+    let csp = json
+        .pointer("/app/security/csp")
+        .and_then(|v| v.as_str())
+        .expect("app.security.csp must be a non-empty string in tauri.conf.json");
+
+    let connect_directives: Vec<&str> = csp
+        .split(';')
+        .map(str::trim)
+        .filter(|d| d.starts_with("connect-src ") || *d == "connect-src")
+        .collect();
+    assert_eq!(
+        connect_directives.len(),
+        1,
+        "expected exactly one `connect-src` directive in CSP, got: {connect_directives:?}"
+    );
+
+    let mut tokens: Vec<&str> = connect_directives[0].split_whitespace().skip(1).collect();
+    for tok in &tokens {
+        assert!(
+            !tok.contains('*'),
+            "wildcard token `{tok}` forbidden in CSP connect-src"
+        );
+    }
+    tokens.sort_unstable();
+    let expected = vec!["'self'", "http://ipc.localhost", "ipc:"];
+    assert_eq!(
+        tokens, expected,
+        "CSP `connect-src` must contain strictly `'self' ipc: http://ipc.localhost`, got: {tokens:?}"
+    );
+}
+
+/// Parity gate: Rust `SpreadParams` numeric defaults in `src-tauri/src/strategy/mod.rs`
+/// must match `DEFAULT_PARAMS` in `src/lib/types.ts`.
+#[test]
+fn spread_params_defaults_match_frontend_types() {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().expect("src-tauri parent is repo root");
+    let ts_src = fs::read_to_string(repo_root.join("src/lib/types.ts"))
+        .expect("read src/lib/types.ts");
+    let rs_src = fs::read_to_string(manifest_dir.join("src/strategy/mod.rs"))
+        .expect("read src-tauri/src/strategy/mod.rs");
+
+    // 1) Parse `export const DEFAULT_PARAMS: SpreadParams = { ... };` from `src/lib/types.ts`.
+    let marker = "export const DEFAULT_PARAMS: SpreadParams = {";
+    let start = ts_src
+        .find(marker)
+        .expect("DEFAULT_PARAMS block not found in src/lib/types.ts")
+        + marker.len();
+    let end = ts_src[start..]
+        .find("};")
+        .expect("closing `};` of DEFAULT_PARAMS not found in src/lib/types.ts");
+    let ts_block = &ts_src[start..start + end];
+
+    let mut ts_defaults: HashMap<String, f64> = HashMap::new();
+    for line in ts_block.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_str = v.trim().trim_end_matches(',');
+        if let Ok(num) = val_str.parse::<f64>() {
+            ts_defaults.insert(key.to_string(), num);
+        }
+    }
+    assert!(
+        ts_defaults.len() >= 21,
+        "expected >= 21 numeric fields in DEFAULT_PARAMS, parsed {}: {:?}",
+        ts_defaults.len(),
+        ts_defaults
+    );
+
+    // 2) Verify live Rust serde defaults on `SpreadParams` match `DEFAULT_PARAMS` in types.ts.
+    let rust_defaults: deun_lib::strategy::SpreadParams = serde_json::from_str(
+        r#"{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0.3,"takeFraction":0.5}"#,
+    )
+    .expect("deserialize minimal SpreadParams with Rust serde defaults");
+
+    let backend_pairs: &[(&str, f64)] = &[
+        ("feeBpsA", rust_defaults.fee_bps_a),
+        ("feeBpsB", rust_defaults.fee_bps_b),
+        ("orderSliceFrac", rust_defaults.order_slice_frac),
+        (
+            "maxConsecutiveFailures",
+            rust_defaults.max_consecutive_failures as f64,
+        ),
+        ("inventoryScaleBps", rust_defaults.inventory_scale_bps),
+        ("inventoryFloorFrac", rust_defaults.inventory_floor_frac),
+        ("legSlippageBps", rust_defaults.leg_slippage_bps),
+        ("hedgeSlippageBps", rust_defaults.hedge_slippage_bps),
+        ("cooldownSec", rust_defaults.cooldown_sec),
+        ("maxPriceDiffBps", rust_defaults.max_price_diff_bps),
+        ("autoPoolSize", rust_defaults.auto_pool_size as f64),
+        ("autoMinUpperBps", rust_defaults.auto_min_upper_bps),
+        ("autoMinLowerBps", rust_defaults.auto_min_lower_bps),
+    ];
+    for &(ts_key, rs_val) in backend_pairs {
+        let ts_val = ts_defaults
+            .get(ts_key)
+            .copied()
+            .unwrap_or_else(|| panic!("missing `{ts_key}` in DEFAULT_PARAMS (src/lib/types.ts)"));
+        assert!(
+            (ts_val - rs_val).abs() < 1e-9,
+            "SpreadParams default mismatch for `{ts_key}`: TS={ts_val} vs Rust={rs_val}"
+        );
+    }
+
+    // 3) Also parse literal `fn default_*()` numeric bodies directly from `strategy/mod.rs`.
+    let parse_rs_default_fn = |fn_name: &str| -> f64 {
+        let sig = format!("fn {fn_name}()");
+        let idx = rs_src
+            .find(&sig)
+            .unwrap_or_else(|| panic!("missing `{sig}` in src-tauri/src/strategy/mod.rs"));
+        let after = &rs_src[idx..];
+        let open = after.find('{').expect("fn body open brace") + 1;
+        let close = after[open..].find('}').expect("fn body close brace");
+        let body = after[open..open + close].trim();
+        body.parse::<f64>()
+            .unwrap_or_else(|e| panic!("failed to parse numeric body `{body}` of {fn_name}: {e}"))
+    };
+    for &(fn_name, ts_key) in &[
+        ("default_max_failures", "maxConsecutiveFailures"),
+        ("default_order_slice_frac", "orderSliceFrac"),
+        ("default_inventory_scale_bps", "inventoryScaleBps"),
+        ("default_inventory_floor_frac", "inventoryFloorFrac"),
+        ("default_leg_slippage_bps", "legSlippageBps"),
+        ("default_hedge_slippage_bps", "hedgeSlippageBps"),
+        ("default_cooldown_sec", "cooldownSec"),
+    ] {
+        let rs_lit = parse_rs_default_fn(fn_name);
+        let ts_val = ts_defaults[ts_key];
+        assert!(
+            (rs_lit - ts_val).abs() < 1e-9,
+            "strategy/mod.rs `{fn_name}` ({rs_lit}) != types.ts `DEFAULT_PARAMS.{ts_key}` ({ts_val})"
+        );
+    }
+
+    // 4) Ensure the full TS `DEFAULT_PARAMS` JSON object deserializes cleanly into `SpreadParams`.
+    let mut ts_obj = serde_json::Map::new();
+    for (k, &v) in &ts_defaults {
+        let jv = if v.fract() == 0.0
+            && v >= 0.0
+            && matches!(
+                k.as_str(),
+                "persistSec" | "cooldownSec" | "maxConsecutiveFailures" | "autoPoolSize"
+            )
+        {
+            serde_json::Value::from(v as u64)
+        } else {
+            serde_json::Value::from(v)
+        };
+        ts_obj.insert(k.clone(), jv);
+    }
+    let ts_json = serde_json::Value::Object(ts_obj);
+    let _: deun_lib::strategy::SpreadParams =
+        serde_json::from_value(ts_json).expect("TS DEFAULT_PARAMS must deserialize into SpreadParams");
+}
+
+/// IPC contract gate: every `#[derive(Serialize)]` / `#[derive(Deserialize)]` struct in
+/// `src-tauri/src/commands/` must carry `#[serde(rename_all = "camelCase")]`.
+#[test]
+fn commands_serde_structs_enforce_camel_case() {
+    use std::fs;
+    use std::path::Path;
+
+    let commands_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let mut entries: Vec<_> = fs::read_dir(&commands_dir)
+        .expect("read src-tauri/src/commands")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    entries.sort();
+
+    let mut checked_structs = 0usize;
+    for path in entries {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let raw = fs::read_to_string(&path).expect("read command source");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+
+        let mut attrs = String::new();
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with('#') {
+                attrs.push_str(t);
+                attrs.push('\n');
+                continue;
+            }
+            let is_struct = t.starts_with("pub struct ")
+                || t.starts_with("pub(crate) struct ")
+                || t.starts_with("struct ");
+            if is_struct {
+                let compact_attrs: String = attrs.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_serde_derive = attrs.lines().any(|a| {
+                    let c: String = a.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    c.starts_with("#[derive(")
+                        && (c.contains("Serialize") || c.contains("Deserialize"))
+                });
+                if has_serde_derive {
+                    checked_structs += 1;
+                    assert!(
+                        compact_attrs.contains("#[serde(")
+                            && compact_attrs.contains("rename_all=\"camelCase\""),
+                        "serde struct in commands/{file_name}:{} missing `#[serde(rename_all = \"camelCase\")]`: {t}",
+                        idx + 1
+                    );
+                }
+            }
+            attrs.clear();
+        }
+    }
+    assert!(
+        checked_structs >= 6,
+        "expected >= 6 serde structs checked in src-tauri/src/commands/, got {checked_structs}"
+    );
 }

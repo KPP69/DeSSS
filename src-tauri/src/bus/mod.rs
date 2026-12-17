@@ -115,15 +115,13 @@ impl EventBus {
 
     /// Per-`(adapter_id, symbol)` wakeup notifier for event-driven strategy actors (`<1ms`).
     pub fn book_notify(&self, adapter_id: &str, symbol: &str) -> Arc<Notify> {
-        if let Ok(r) = self.book_notifiers.read() {
+        {
+            let r = crate::core::util::read_recover(&self.book_notifiers);
             if let Some(n) = r.get(adapter_id).and_then(|s| s.get(symbol)) {
                 return Arc::clone(n);
             }
         }
-        let mut w = self
-            .book_notifiers
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut w = crate::core::util::write_recover(&self.book_notifiers);
         Arc::clone(
             w.entry(adapter_id.to_string())
                 .or_default()
@@ -134,15 +132,13 @@ impl EventBus {
 
     /// Per-exchange wakeup notifier for Auto-mode flat strategy actors (`<1ms`).
     pub fn exchange_book_notify(&self, adapter_id: &str) -> Arc<Notify> {
-        if let Ok(r) = self.exchange_notifiers.read() {
+        {
+            let r = crate::core::util::read_recover(&self.exchange_notifiers);
             if let Some(n) = r.get(adapter_id) {
                 return Arc::clone(n);
             }
         }
-        let mut w = self
-            .exchange_notifiers
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut w = crate::core::util::write_recover(&self.exchange_notifiers);
         Arc::clone(
             w.entry(adapter_id.to_string())
                 .or_insert_with(|| Arc::new(Notify::new())),
@@ -151,10 +147,7 @@ impl EventBus {
 
     /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
     pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
-        let m = self.latest_books.read().unwrap_or_else(|e| {
-            tracing::warn!("EventBus latest_books RwLock poisoned; recovering");
-            e.into_inner()
-        });
+        let m = crate::core::util::read_recover(&self.latest_books);
         m.get(adapter_id)?.get(symbol).cloned()
     }
 
@@ -203,33 +196,26 @@ impl EventBus {
 
     /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
     pub fn register_account_label(&self, account_id: &str, label: String) {
-        if let Ok(mut m) = self.account_labels.write() {
-            m.insert(account_id.to_string(), label);
-        }
+        crate::core::util::write_recover(&self.account_labels)
+            .insert(account_id.to_string(), label);
     }
 
     pub fn remove_account_label(&self, account_id: &str) {
-        if let Ok(mut m) = self.account_labels.write() {
-            m.remove(account_id);
-        }
+        crate::core::util::write_recover(&self.account_labels).remove(account_id);
     }
 
     /// Resolve a console-friendly account tag (registered `名称 · 交易所`, or `#前8位`).
     pub fn account_tag(&self, account_id: &str) -> String {
-        if let Ok(m) = self.account_labels.read() {
-            if let Some(label) = m.get(account_id) {
-                return label.clone();
-            }
+        if let Some(label) = crate::core::util::read_recover(&self.account_labels).get(account_id) {
+            return label.clone();
         }
         crate::core::util::short_id(account_id)
     }
 
     /// Resolve a console-friendly account tag with an exchange fallback when not registered.
     pub fn account_tag_with_exchange(&self, account_id: &str, exchange_id: &str) -> String {
-        if let Ok(m) = self.account_labels.read() {
-            if let Some(label) = m.get(account_id) {
-                return label.clone();
-            }
+        if let Some(label) = crate::core::util::read_recover(&self.account_labels).get(account_id) {
+            return label.clone();
         }
         format!(
             "{} · {}",
@@ -252,7 +238,8 @@ impl EventBus {
             message,
             ts: chrono::Utc::now().timestamp_millis(),
         };
-        if let Ok(mut logs) = self.recent_logs.lock() {
+        {
+            let mut logs = crate::core::util::lock_recover(&self.recent_logs);
             logs.push_back(line.clone());
             while logs.len() > MAX_RECENT_LOGS {
                 if let Some(pos) = logs.iter().position(|e| e.level == "debug") {
@@ -267,22 +254,19 @@ impl EventBus {
 
     /// Latest book per market, for the runtime snapshot after a refresh.
     pub fn snapshot_books(&self) -> Vec<OrderBook> {
-        self.latest_books
-            .read()
-            .map(|m| {
-                m.values()
-                    .flat_map(|by_sym| by_sym.values().map(|b| (**b).clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        crate::core::util::read_recover(&self.latest_books)
+            .values()
+            .flat_map(|by_sym| by_sym.values().map(|b| (**b).clone()))
+            .collect()
     }
 
     /// Recent log lines, newest first, for the runtime snapshot.
     pub fn snapshot_logs(&self) -> Vec<LogEntry> {
-        self.recent_logs
-            .lock()
-            .map(|logs| logs.iter().rev().cloned().collect())
-            .unwrap_or_default()
+        crate::core::util::lock_recover(&self.recent_logs)
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
     }
 }
 

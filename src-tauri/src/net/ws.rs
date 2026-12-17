@@ -80,15 +80,6 @@ where
     ws_send_with_timeout(sink, msg, WS_SEND_TIMEOUT).await
 }
 
-/// Close a WS sink with a hard timeout; if the peer is a blackhole, drop
-/// after `timeout` instead of hanging shutdown/reconnect.
-pub async fn ws_close_with_timeout<S, M, E>(sink: &mut S, timeout: Duration)
-where
-    S: Sink<M, Error = E> + Unpin,
-{
-    let _ = tokio::time::timeout(timeout, sink.close()).await;
-}
-
 /// Default 500ms bounded WS close helper.
 pub async fn ws_close_timeout(ws: &mut WsStream) {
     let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
@@ -201,15 +192,6 @@ pub async fn connect_ws_tagged(
             }
         }
     }
-}
-
-/// Convenience wrapper for public WS callers.
-pub async fn connect_ws(
-    url: &str,
-    timeout: Duration,
-    bus: &EventBus,
-) -> Result<(WsStream, Response), String> {
-    connect_ws_tagged(url, timeout, bus, "行情", "公共 WS").await
 }
 
 /// Dial with an explicit proxy (None = direct). Testable without env vars
@@ -352,24 +334,8 @@ async fn connect_via_proxy(
     Ok(reader)
 }
 
-/// One global ring CryptoProvider, initialized exactly once (OnceLock is
-/// the std::sync::Once-based one-time init): building it per dial is
-/// wasteful, and a process-default install would fail on the second call.
-static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
-    std::sync::OnceLock::new();
-
-#[allow(deprecated)]
-fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    CRYPTO_PROVIDER
-        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .clone()
-}
-
 fn tls_client_config() -> rustls::ClientConfig {
-    // Pick the crypto provider explicitly: with both `ring` and
-    // `aws-lc-rs` enabled (reqwest pulls the latter in), the plain
-    // `ClientConfig::builder()` cannot auto-detect one and panics.
-    let provider = crypto_provider();
+    let provider = super::crypto_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("tls versions")
@@ -548,7 +514,7 @@ mod tests {
         let key_der = certified.key_pair.serialize_der();
         set_test_tls_roots(vec![cert_der.clone()]);
 
-        let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        let server_config = rustls::ServerConfig::builder_with_provider(crate::net::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .expect("tls versions")
             .with_no_client_auth()
@@ -640,7 +606,7 @@ mod prop_tests {
 
     use futures_util::Sink;
 
-    use super::{remaining_budget, ws_close_with_timeout, ws_send_with_timeout};
+    use super::{remaining_budget, ws_send_with_timeout};
 
     #[tokio::test]
     async fn p7_07_ws_send_and_close_timeout_never_hang() {
@@ -678,9 +644,6 @@ mod prop_tests {
         assert!(err.contains("超时"), "unexpected error: {err}");
         assert!(t0.elapsed() < Duration::from_millis(300));
 
-        let t1 = Instant::now();
-        ws_close_with_timeout::<_, String, _>(&mut sink, Duration::from_millis(30)).await;
-        assert!(t1.elapsed() < Duration::from_millis(300));
 
         let expired = Instant::now() - Duration::from_millis(1);
         assert!(remaining_budget(expired, "TLS 握手").is_err());

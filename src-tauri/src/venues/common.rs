@@ -22,16 +22,6 @@ pub fn format_decimal(d: Decimal) -> String {
     n.to_string()
 }
 
-/// Format a finite `f64` via `Decimal::try_from`, rejecting `NaN` and
-/// infinities.
-pub fn format_f64_decimal(v: f64) -> Result<String, String> {
-    if !v.is_finite() {
-        return Err("数值必须为有限实数".to_string());
-    }
-    let d = Decimal::try_from(v).map_err(|e| format!("数值无法转换为十进制：{e}"))?;
-    Ok(format_decimal(d))
-}
-
 /// An id field that may be a JSON number or string on the wire (`orderId`,
 /// `order_index`, `tradeId`, `id`): render without quotes.
 pub(crate) fn id_str(v: &Value) -> String {
@@ -335,16 +325,6 @@ mod tests {
     }
 
     #[test]
-    fn format_f64_decimal_handles_normal_and_non_finite() {
-        assert_eq!(format_f64_decimal(90000.0).unwrap(), "90000");
-        assert_eq!(format_f64_decimal(-0.0).unwrap(), "0");
-        assert_eq!(format_f64_decimal(0.00001).unwrap(), "0.00001");
-        assert!(format_f64_decimal(f64::NAN).is_err());
-        assert!(format_f64_decimal(f64::INFINITY).is_err());
-        assert!(format_f64_decimal(f64::NEG_INFINITY).is_err());
-    }
-
-    #[test]
     fn account_ws_state_tracks_degraded_and_zombie_thresholds() {
         let mut st = AccountWsState::new(Duration::from_secs(10), Duration::from_secs(60));
         let t0 = Instant::now();
@@ -513,10 +493,9 @@ pub(crate) trait AccountWsLifecycle {
     }
 
     fn touch_live_ts(&self) {
-        if let Ok(mut map) = self.live_map_ref().write() {
-            if let Some(entry) = map.get_mut(self.ws_account_id()) {
-                entry.ts = crate::core::util::now_ms();
-            }
+        let mut map = crate::core::util::write_recover(self.live_map_ref());
+        if let Some(entry) = map.get_mut(self.ws_account_id()) {
+            entry.ts = crate::core::util::now_ms();
         }
     }
 }
@@ -583,9 +562,7 @@ pub(crate) fn publish_ws_or_rest_live(
         error,
         ts: crate::core::util::now_ms(),
     };
-    if let Ok(mut map) = live_map.write() {
-        map.insert(account_id.to_string(), live.clone());
-    }
+    crate::core::util::write_recover(live_map).insert(account_id.to_string(), live.clone());
     bus.publish(crate::bus::AppEvent::AccountLive(live));
 }
 

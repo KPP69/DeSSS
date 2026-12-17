@@ -1,4 +1,3 @@
-import React from "react";
 import { splitSymbol } from "../../lib/symbol";
 
 /**

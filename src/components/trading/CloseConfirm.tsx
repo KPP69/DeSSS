@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ConfirmDialog, Input, UnstyledButton } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";

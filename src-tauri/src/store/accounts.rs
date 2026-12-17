@@ -25,15 +25,14 @@ pub struct AccountRow {
 
 impl DataEngine {
     pub(crate) fn invalidate_account_fees_cache(&self) {
-        if let Ok(mut guard) = self.account_fees_cache.lock() {
-            *guard = None;
-        }
+        *crate::core::util::lock_recover(&self.account_fees_cache) = None;
     }
 
     /// Cached `(maker_fee_pct, taker_fee_pct)` lookup for hot-path strategy
     /// evaluation (avoids hitting SQLite on every orderbook tick).
     pub fn cached_account_fees(&self, account_id: &str) -> Option<(f64, f64)> {
-        if let Ok(guard) = self.account_fees_cache.lock() {
+        {
+            let guard = crate::core::util::lock_recover(&self.account_fees_cache);
             if let Some(map) = guard.as_ref() {
                 return map.get(account_id).copied();
             }
@@ -44,9 +43,7 @@ impl DataEngine {
             .map(|r| (r.id, (r.maker_fee_pct, r.taker_fee_pct)))
             .collect();
         let res = map.get(account_id).copied();
-        if let Ok(mut guard) = self.account_fees_cache.lock() {
-            *guard = Some(map);
-        }
+        *crate::core::util::lock_recover(&self.account_fees_cache) = Some(map);
         res
     }
 

@@ -5,7 +5,7 @@ import type { LogEntry } from "../lib/types";
 export const MAX_CONSOLE_LOGS = 500;
 
 export const CONSOLE_HEIGHT_KEY = "deun:console-height";
-export const DEFAULT_CONSOLE_HEIGHT = 260;
+const DEFAULT_CONSOLE_HEIGHT = 260;
 export const MIN_CONSOLE_HEIGHT = 160;
 export const MAX_CONSOLE_HEIGHT = 520;
 
@@ -30,7 +30,7 @@ function readInitialConsoleHeight(): number {
 
 export type ConsoleLevelFilter = "all" | "warn" | "error";
 
-export type ConsoleFilterOptions = {
+type ConsoleFilterOptions = {
   filter: ConsoleLevelFilter;
   sourceFilter: string;
   showDebug: boolean;
@@ -40,7 +40,7 @@ export type ConsoleFilterOptions = {
  * Trim newest-first logs to `max` entries, evicting the oldest `"debug"` entries
  * first so low-level telemetry never crowds out business/error logs.
  */
-export function trimLogsPreservingBusiness<T extends LogEntry>(
+function trimLogsPreservingBusiness<T extends LogEntry>(
   logs: T[],
   max: number = MAX_CONSOLE_LOGS,
 ): T[] {

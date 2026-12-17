@@ -46,21 +46,12 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
-use crate::net::ws::{WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
 use crate::venues::common::{
     run_private_ws_loop, PrivateWsHandler, PrivateWsPing, WsRpcHub,
 };
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
-
-/// Silence after which an account counts as degraded (Phase 3.3 §8).
-/// Measured with the monotonic clock (`Instant`), never wall-clock.
-pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
-
-/// Silence after which a half-open / zombie socket is actively closed and
-/// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
-pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
 /// Application-level JSON ping every 20s (`{"method":"ping"}`).
 const PING_INTERVAL: Duration = Duration::from_secs(20);

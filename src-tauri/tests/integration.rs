@@ -8,18 +8,23 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use ring::digest::{digest, SHA256};
 
-use deun_lib::bus::{AppEvent, EventBus};
+use deun_lib::bus::{AppEvent, EventBus, LogEntry};
+use deun_lib::commands::market::{CatalogStatus, VenueCatalogStatus};
+use deun_lib::commands::system::{AppInfo, ProxyState, RuntimeSnapshot};
 use deun_lib::core::types::{
-    AccountLive, LivePosition, OrderBook, OrderInfo, OrderStatus, PlaceOrderInput, PriceLevel,
-    TradeInfo,
+    AccountLive, LegRef, LivePosition, OrderBook, OrderInfo, OrderStatus, PlaceOrderInput,
+    PriceLevel, TradeInfo,
 };
-use deun_lib::data_engine::DataEngine;
+use deun_lib::data_engine::{DataEngine, StrategyRecord};
 use deun_lib::market::catalog::CommonSymbolRank;
 use deun_lib::market::sync::SyncManager;
 use deun_lib::portable::PortablePaths;
 use deun_lib::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 use deun_lib::store::orders::OrderStore;
+use deun_lib::strategy::spread::premium::{PremiumAnalysis, TriggerTier};
+use deun_lib::strategy::{SaveStrategyInput, SpreadParams, StrategyView};
 use deun_lib::vault::VaultStore;
+use deun_lib::venues::{venue_schemas, VenueCapabilities, VenueSchema, VenueSchemaField};
 
 fn temp_paths(tag: &str) -> PortablePaths {
     let root = std::env::temp_dir().join(format!(
@@ -191,7 +196,7 @@ proptest! {
         )
     ) {
         let store = OrderStore::new();
-        let mut seen_ids: HashSet<(String, String)> = HashSet::new();
+        let mut seen_fills: HashSet<(u64, u64, i64)> = HashSet::new();
         let mut max_cum: HashMap<String, f64> = HashMap::new();
         let mut sum_delta: HashMap<String, f64> = HashMap::new();
 
@@ -202,13 +207,15 @@ proptest! {
                     let s = sum_delta.get(oid).copied().unwrap_or(0.0);
                     prop_assert!((s - m).abs() < 1e-9, "sum={s} vs max={m}");
                 }
-                seen_ids.clear();
+                seen_fills.clear();
                 continue;
             }
             let oid = format!("oid-{ord_idx}");
-            let tid = format!("tid-{tid_idx}");
-            let expected_new = seen_ids.insert((oid.clone(), tid.clone()));
-            prop_assert_eq!(store.note_applied_fill_id("acc-1", &oid, &tid), expected_new);
+            let expected_new = seen_fills.insert((ord_idx as u64, cum_qty.to_bits(), tid_idx as i64));
+            prop_assert_eq!(
+                store.note_applied_fill("acc-1", ord_idx as u64, cum_qty, tid_idx as i64),
+                expected_new
+            );
 
             let delta = store.note_applied_cum_fill("acc-1", &oid, cum_qty);
             prop_assert!(delta >= 0.0);
@@ -311,6 +318,264 @@ proptest! {
         let rv = serde_json::to_value(&rank).unwrap();
         assert_no_snake_case_keys(&rv)?;
         let _: CommonSymbolRank = serde_json::from_value(rv).unwrap();
+    }
+
+    #[test]
+    fn p19b_extended_ipc_dtos_camel_case_roundtrip(
+        qty in 0.001f64..1000.0,
+        price in 1.0f64..200_000.0,
+        ts in 1_600_000_000_000i64..1_900_000_000_000i64,
+        enabled in any::<bool>(),
+        record_only in any::<bool>()
+    ) {
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+        let params = SpreadParams {
+            midline_bps: 0.0,
+            upper_bps: 10.0,
+            lower_bps: 10.0,
+            persist_sec: 0.3,
+            take_fraction: 0.5,
+            fee_bps_a: 0.0,
+            fee_bps_b: 0.0,
+            margin_per_leg_usd: 10.0,
+            leverage_a: 1.0,
+            leverage_b: 1.0,
+            order_slice_frac: 0.5,
+            max_consecutive_failures: 3,
+            inventory_scale_bps: 5.0,
+            inventory_floor_frac: 0.0,
+            leg_slippage_bps: 20.0,
+            hedge_slippage_bps: 20.0,
+            cooldown_sec: 10.0,
+            max_price_diff_bps: 500.0,
+            auto_pool_size: 200,
+            auto_min_upper_bps: 4.0,
+            auto_min_lower_bps: 4.0,
+            close_only: false,
+        };
+
+        // 1) SaveStrategyInput (Serialize + Deserialize roundtrip)
+        let save_input = SaveStrategyInput {
+            id: Some("strat-1".into()),
+            kind: "spread".into(),
+            mode: "manual".into(),
+            leg_a: leg_a.clone(),
+            leg_b: leg_b.clone(),
+            params: params.clone(),
+            enabled,
+            record_only,
+        };
+        let sv = serde_json::to_value(&save_input).unwrap();
+        assert_no_snake_case_keys(&sv)?;
+        let decoded_save: SaveStrategyInput = serde_json::from_value(sv).unwrap();
+        prop_assert_eq!(decoded_save.id, save_input.id);
+        prop_assert_eq!(decoded_save.record_only, record_only);
+
+        // 2) StrategyView (Serialize)
+        let view = StrategyView {
+            id: "strat-1".into(),
+            kind: "spread".into(),
+            mode: "auto".into(),
+            active_symbol: Some("BTC".into()),
+            leg_a,
+            leg_b,
+            params,
+            enabled,
+            record_only,
+            created_at: ts,
+            last_eval_ms: Some(ts + 100),
+            last_error: None,
+            status_phase: "monitoring".into(),
+            status_note: Some("ok".into()),
+            orders_placed: 4,
+        };
+        let vv = serde_json::to_value(&view).unwrap();
+        assert_no_snake_case_keys(&vv)?;
+        prop_assert!(vv.get("activeSymbol").is_some());
+        prop_assert!(vv.get("ordersPlaced").is_some());
+        prop_assert!(vv.get("statusPhase").is_some());
+
+        // 3) StrategyRecord (Serialize + Deserialize roundtrip)
+        let rec = StrategyRecord {
+            id: "rec-1".into(),
+            strategy_id: "strat-1".into(),
+            strategy_kind: "spread".into(),
+            symbol: "BTC".into(),
+            exchange_a: "hyperliquid".into(),
+            exchange_b: "lighter".into(),
+            opened_at: ts,
+            closed_at: ts + 60_000,
+            notional_usd: price * qty,
+            fee_usd: 0.25,
+            net_pnl_usd: 1.75,
+            return_pct: 0.12,
+            close_reason: "signal_close".into(),
+        };
+        let rv = serde_json::to_value(&rec).unwrap();
+        assert_no_snake_case_keys(&rv)?;
+        let decoded_rec: StrategyRecord = serde_json::from_value(rv).unwrap();
+        prop_assert_eq!(decoded_rec.strategy_id, rec.strategy_id);
+        prop_assert_eq!(decoded_rec.close_reason, rec.close_reason);
+
+        // 4) PremiumAnalysis (Serialize)
+        let premium = PremiumAnalysis {
+            minutes: 120,
+            samples: 7_200,
+            midline: 1.5,
+            upper: 10.0,
+            lower: 9.5,
+            trigger_per_day: vec![TriggerTier {
+                bandwidth: 6.0,
+                per_day: 24.0,
+                sell_per_day: 12.0,
+                buy_per_day: 12.0,
+            }],
+            warnings: vec![],
+        };
+        let pv = serde_json::to_value(&premium).unwrap();
+        assert_no_snake_case_keys(&pv)?;
+        prop_assert!(pv.get("triggerPerDay").is_some());
+
+        // 5) VenueSchema (Serialize — synthetic full optional fields + live registry)
+        let schema = VenueSchema {
+            id: "hyperliquid",
+            name: "Hyperliquid",
+            note: Some("main"),
+            symbol_prefix: Some("xyz:"),
+            capabilities: VenueCapabilities {
+                trading: true,
+                trigger_orders: true,
+                trigger_limit_orders: false,
+                account_ws: true,
+                set_leverage: true,
+                ws_trading: true,
+                isolated_margin_only: false,
+            },
+            fields: vec![VenueSchemaField {
+                key: "wallet_address",
+                label: "钱包地址",
+                kind: "text",
+                required: true,
+                min: Some(0),
+                max: Some(100),
+                forbidden: vec![0],
+                hint: Some("0x..."),
+            }],
+        };
+        let sch_v = serde_json::to_value(&schema).unwrap();
+        assert_no_snake_case_keys(&sch_v)?;
+        prop_assert!(sch_v.get("symbolPrefix").is_some());
+        let live_schemas_v = serde_json::to_value(venue_schemas()).unwrap();
+        assert_no_snake_case_keys(&live_schemas_v)?;
+
+        // 6) CatalogStatus (Serialize)
+        let catalog_status = CatalogStatus {
+            venues: vec![VenueCatalogStatus {
+                exchange_id: "hyperliquid".into(),
+                updated_at: Some(ts),
+                rows: 150,
+                error: None,
+            }],
+            log_dir: "/tmp/logs".into(),
+            data_dir: "/tmp/data".into(),
+        };
+        let csv = serde_json::to_value(&catalog_status).unwrap();
+        assert_no_snake_case_keys(&csv)?;
+        prop_assert!(csv.get("logDir").is_some());
+        prop_assert!(csv.get("dataDir").is_some());
+
+        // 7) RuntimeSnapshot (Serialize)
+        let snapshot = RuntimeSnapshot {
+            books: vec![OrderBook {
+                adapter_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(price, qty)],
+                asks: vec![PriceLevel(price + 1.0, qty)],
+                ts,
+            }],
+            live: vec![AccountLive {
+                account_id: "acc-a".into(),
+                adapter_id: "hyperliquid".into(),
+                wallet_key: Some("0xabc".into()),
+                status: "connected".into(),
+                latency_ms: Some(15),
+                equity_usd: 5_000.0,
+                available_usd: Some(4_000.0),
+                pnl_usd: Some(5.0),
+                currency: "USDC".into(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: "long".into(),
+                    qty,
+                    entry_price: price,
+                    mark_price: price,
+                    unrealized_pnl: 0.0,
+                }],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts,
+            }],
+            logs: vec![LogEntry {
+                level: "info".into(),
+                source: "系统".into(),
+                message: "ready".into(),
+                ts,
+            }],
+        };
+        let rsv = serde_json::to_value(&snapshot).unwrap();
+        assert_no_snake_case_keys(&rsv)?;
+
+        // 8) ProxyState (Serialize)
+        let proxy = ProxyState {
+            custom: Some("http://127.0.0.1:7897".into()),
+            effective: Some("http://127.0.0.1:7897".into()),
+        };
+        let pxv = serde_json::to_value(&proxy).unwrap();
+        assert_no_snake_case_keys(&pxv)?;
+
+        // 9) AppInfo (Serialize)
+        let app_info = AppInfo {
+            name: "DeUn".into(),
+            version: "0.1.0".into(),
+            data_dir: "/tmp/data".into(),
+            db_path: "/tmp/data/deun.db".into(),
+            portable: true,
+        };
+        let aiv = serde_json::to_value(&app_info).unwrap();
+        assert_no_snake_case_keys(&aiv)?;
+        prop_assert!(aiv.get("dataDir").is_some());
+        prop_assert!(aiv.get("dbPath").is_some());
+
+        // 10) TradeInfo (Serialize + Deserialize roundtrip)
+        let trade = TradeInfo {
+            trade_id: "tr-p19b".into(),
+            exchange_id: "hyperliquid".into(),
+            order_id: "oid-p19b".into(),
+            client_order_id: "cloid-p19b".into(),
+            account_id: "acc-a".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price,
+            quantity: qty,
+            fee: Some(0.05),
+            fee_currency: Some("USDC".into()),
+            timestamp: ts,
+        };
+        let tv = serde_json::to_value(&trade).unwrap();
+        assert_no_snake_case_keys(&tv)?;
+        let decoded_trade: TradeInfo = serde_json::from_value(tv).unwrap();
+        prop_assert_eq!(decoded_trade.trade_id, trade.trade_id);
+        prop_assert_eq!(decoded_trade.client_order_id, trade.client_order_id);
     }
 
     #[test]

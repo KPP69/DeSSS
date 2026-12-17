@@ -16,7 +16,7 @@ use std::time::Duration;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::core::precision::{is_flat, to_decimal};
-use crate::core::types::{OrderBook, OrderInfo};
+use crate::core::types::OrderInfo;
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps};
 
@@ -137,18 +137,6 @@ pub(crate) fn fallback_px_for(
         .map(|p| p.entry_price)
         .filter(|px| px.is_finite() && *px > 0.0)
         .unwrap_or(0.0)
-}
-
-/// Compute the aggressive crossing price for a rescue order:
-/// - Buying to close a short crosses the ask (`ask * (1 + bps)`).
-/// - Selling to close a long crosses the bid (`bid * (1 - bps)`).
-pub fn aggressive_rescue_price(
-    book: Option<&OrderBook>,
-    rescue_side: &str,
-    fallback_px: f64,
-    slippage_bps: f64,
-) -> f64 {
-    execution::aggressive_flatten_price(book, rescue_side, fallback_px, slippage_bps)
 }
 
 /// Flatten `excess` on `leg` via Layer 2's 4-step escalating `reduce_only` IOC ladder.

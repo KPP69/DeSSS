@@ -7,8 +7,8 @@ import { create } from "zustand";
  * error text, never a rewrite. At most 3 visible at once; further
  * pushes queue and are promoted (fresh 3s timer) as visible ones dismiss.
  */
-export type ToastKind = "error" | "warn";
-export type ToastItem = { id: number; kind: ToastKind; message: string };
+type ToastKind = "error" | "warn";
+type ToastItem = { id: number; kind: ToastKind; message: string };
 
 let nextId = 1;
 

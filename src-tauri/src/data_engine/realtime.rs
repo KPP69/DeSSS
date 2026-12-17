@@ -3,13 +3,13 @@
 //! Rules:
 //! - **Per-exchange multiplexing**: Each active `exchange_id` maintains at most
 //!   **one** TCP+TLS+WebSocket connection that dynamically sends `subscribe` /
-//!   `unsubscribe` frames as symbols enter or leave `ui ∪ pinned` (reducing
+//!   `unsubscribe` frames as symbols enter or leave `pinned` (reducing
 //!   connection count and reconnect storms by 90%+).
 //! - **No demand, no connection**: When the last symbol for an `exchange_id`
-//!   leaves `ui ∪ pinned`, that exchange's multiplexed task is aborted at once
+//!   leaves `pinned`, that exchange's multiplexed task is aborted at once
 //!   and no socket lingers.
-//! - **Single-lock atomic registry (`Mutex<StreamRegistry>`)**: `ui`,
-//!   owner-scoped `pinned`, and `mux` handles live under one lock, eliminating
+//! - **Single-lock atomic registry (`Mutex<StreamRegistry>`)**: owner-scoped
+//!   `pinned` keys and `mux` handles live under one lock, eliminating
 //!   cross-lock races (N6).
 //! - **Unified 20s keepalive**: Responds passively to Lighter / Arcus
 //!   `{"type":"ping"}` with `{"type":"pong"}`, handles `{"type":"shutdown"}`
@@ -91,23 +91,22 @@ pub struct StreamKeyInput {
     pub symbol: String,
 }
 
-/// Atomic registry holding UI wanted keys, owner-scoped pinned keys, and
-/// active per-exchange multiplexed tasks under one mutex (N6).
+/// Atomic registry holding owner-scoped pinned keys and active per-exchange
+/// multiplexed tasks under one mutex (N6).
 #[derive(Default)]
 struct StreamRegistry {
-    ui: HashSet<StreamKey>,
     pinned: HashMap<StreamKey, HashSet<String>>,
     mux: HashMap<String, MuxHandle>,
 }
 
 impl StreamRegistry {
     fn is_wanted(&self, key: &StreamKey) -> bool {
-        self.ui.contains(key) || self.pinned.contains_key(key)
+        self.pinned.contains_key(key)
     }
 
     fn wanted_symbols_for(&self, exchange_id: &str) -> HashSet<String> {
         let mut syms = HashSet::new();
-        for (ex, sym) in self.ui.iter().chain(self.pinned.keys()) {
+        for (ex, sym) in self.pinned.keys() {
             if ex == exchange_id {
                 syms.insert(sym.clone());
             }
@@ -116,10 +115,7 @@ impl StreamRegistry {
     }
 
     fn has_any_wanted_for(&self, exchange_id: &str) -> bool {
-        self.ui
-            .iter()
-            .chain(self.pinned.keys())
-            .any(|(ex, _)| ex == exchange_id)
+        self.pinned.keys().any(|(ex, _)| ex == exchange_id)
     }
 }
 
@@ -369,58 +365,7 @@ impl RealtimeEngine {
         reg.mux.insert(exchange_id.to_string(), MuxHandle { tx, task });
     }
 
-    /// Reconcile the ui wanted set with the keys on screen (F4.4: only
-    /// the ui half is replaced — pinned keys are untouched).
-    pub fn set_wanted(self: &Arc<Self>, keys: Vec<StreamKey>) {
-        let new_ui: HashSet<StreamKey> = keys.into_iter().collect();
-        let clearing = new_ui.is_empty();
-        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let old_effective: HashSet<StreamKey> =
-            reg.ui.iter().chain(reg.pinned.keys()).cloned().collect();
-        let new_effective: HashSet<StreamKey> =
-            new_ui.iter().chain(reg.pinned.keys()).cloned().collect();
-        let removed: Vec<StreamKey> = old_effective.difference(&new_effective).cloned().collect();
-        let added: Vec<StreamKey> = new_effective.difference(&old_effective).cloned().collect();
-        reg.ui = new_ui;
-        if removed.is_empty() && added.is_empty() {
-            return;
-        }
-        let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
-        let mut by_ex_added: HashMap<String, Vec<String>> = HashMap::new();
-        let mut removed_count = 0;
-        for key in removed {
-            removed_count += 1;
-            self.bus.log(
-                "debug",
-                "行情",
-                format!("[公共 WS] {} {} 实时流已断开", crate::core::util::exchange_label(&key.0), key.1),
-            );
-            self.clear_stream_state(&key);
-            by_ex_removed.entry(key.0).or_default().push(key.1);
-        }
-        if clearing && removed_count > 0 {
-            self.bus.log(
-                "debug",
-                "行情",
-                format!("[公共 WS] 已清空 {removed_count} 个订阅"),
-            );
-        }
-        for key in added {
-            by_ex_added.entry(key.0).or_default().push(key.1);
-        }
-        let affected: HashSet<String> = by_ex_removed
-            .keys()
-            .chain(by_ex_added.keys())
-            .cloned()
-            .collect();
-        for ex in affected {
-            let add = by_ex_added.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
-            let rem = by_ex_removed.get(&ex).map(|v| v.as_slice()).unwrap_or(&[]);
-            self.sync_exchange_locked(&mut reg, &ex, add, rem);
-        }
-    }
-
-    /// True when the key is wanted on either half (ui ∪ pinned).
+    /// True when at least one owner currently pins `key`.
     pub fn is_wanted(&self, key: &StreamKey) -> bool {
         self.registry
             .lock()
@@ -480,10 +425,8 @@ impl RealtimeEngine {
             };
             if empty {
                 reg.pinned.remove(&key);
-                if !reg.ui.contains(&key) {
-                    self.clear_stream_state(&key);
-                    by_ex_removed.entry(key.0).or_default().push(key.1);
-                }
+                self.clear_stream_state(&key);
+                by_ex_removed.entry(key.0).or_default().push(key.1);
             }
         }
         for key in new_set {
@@ -508,8 +451,8 @@ impl RealtimeEngine {
         }
     }
 
-    /// Release `keys` pinned by `owner`. If no other owner holds a key and it
-    /// is not on the `ui` half, unsubscribe it (and abort the exchange mux if empty).
+    /// Release `keys` pinned by `owner`. If no other owner holds a key,
+    /// unsubscribe it (and abort the exchange mux if empty).
     /// Truly unsubscribed keys are aggregated into at most one `"debug"` log line.
     pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey], reason: &str) {
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,10 +468,8 @@ impl RealtimeEngine {
                 continue;
             }
             reg.pinned.remove(key);
-            if !reg.ui.contains(key) {
-                self.clear_stream_state(key);
-                by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
-            }
+            self.clear_stream_state(key);
+            by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
         }
         let total_removed: usize = by_ex_removed.values().map(|v| v.len()).sum();
         let log_line = if total_removed == 1 {
@@ -625,7 +566,8 @@ impl RealtimeEngine {
     }
 
     fn exchange_alive_handle(&self, exchange_id: &str) -> Arc<AtomicI64> {
-        if let Ok(r) = self.exchange_alive.read() {
+        {
+            let r = crate::core::util::read_recover(&self.exchange_alive);
             if let Some(a) = r.get(exchange_id) {
                 return Arc::clone(a);
             }
@@ -687,9 +629,8 @@ impl RealtimeEngine {
                     // C9: drop cached books and primed timestamps for this exchange immediately
                     // on disconnect so neither strategies nor `place_order` trade on a dead book.
                     self.clear_exchange_state(&exchange_id);
-                    if let Ok(mut d) = self.dropped_exchanges.lock() {
-                        d.insert(exchange_id.clone());
-                    }
+                    crate::core::util::lock_recover(&self.dropped_exchanges)
+                        .insert(exchange_id.clone());
                     let has_demand = self
                         .registry
                         .lock()
@@ -861,9 +802,7 @@ impl RealtimeEngine {
                 sub_ctx.subscribed.len()
             ),
         );
-        if let Ok(mut last) = self.last_failed.lock() {
-            last.remove(exchange_id);
-        }
+        crate::core::util::lock_recover(&self.last_failed).remove(exchange_id);
 
         // Keepalive & silence guard (unified 20s heartbeat / 45s silence):
         // - Hyperliquid/Entropy: 20s JSON `{"method":"ping"}` (no redundant 5s Ping).
@@ -1026,22 +965,16 @@ impl RealtimeEngine {
 
     /// C9: clear one stream's primed timestamp and cached EventBus book.
     pub fn clear_stream_state(&self, key: &StreamKey) {
-        if let Ok(mut m) = self.last_update.write() {
-            m.remove(key);
-        }
+        crate::core::util::write_recover(&self.last_update).remove(key);
         self.bus.remove_book(&key.0, &key.1);
     }
 
     /// C9 + P2: clear all primed timestamps, socket heartbeat, and cached EventBus books for an exchange.
     pub fn clear_exchange_state(&self, exchange_id: &str) {
-        if let Ok(r) = self.exchange_alive.read() {
-            if let Some(a) = r.get(exchange_id) {
-                a.store(0, Ordering::Release);
-            }
+        if let Some(a) = crate::core::util::read_recover(&self.exchange_alive).get(exchange_id) {
+            a.store(0, Ordering::Release);
         }
-        if let Ok(mut m) = self.last_update.write() {
-            m.retain(|(ex, _), _| ex != exchange_id);
-        }
+        crate::core::util::write_recover(&self.last_update).retain(|(ex, _), _| ex != exchange_id);
         self.bus.clear_exchange_books(exchange_id);
     }
 
@@ -1347,36 +1280,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_wanted_only_replaces_ui_pinned_survives_clear() {
+    async fn replace_wanted_only_replaces_owner_other_pins_survive() {
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
-        let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
         let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
         let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
         engine.ensure_wanted_for("test", vec![leg.clone()]);
-        engine.set_wanted(vec![row.clone()]);
+        engine.replace_wanted_for("page:data", vec![row.clone()]);
         assert!(engine.is_wanted(&leg));
         assert!(engine.is_wanted(&row));
         assert_eq!(engine.mux_count(), 2);
-        engine.set_wanted(vec![]);
-        assert!(engine.is_wanted(&leg), "pinned leg survives a ui clear");
-        assert!(!engine.is_wanted(&row), "ui row is gone after the clear");
+        engine.replace_wanted_for("page:data", vec![]);
+        assert!(engine.is_wanted(&leg), "other owner's pinned leg survives clear");
+        assert!(!engine.is_wanted(&row), "cleared owner's row is gone");
         assert_eq!(engine.mux_count(), 1, "entropy mux aborted when empty");
-        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
-        assert!(
-            msgs.iter().any(|m| m == "[公共 WS] Entropy ETH 实时流已断开"),
-            "removed task logs 已断开: {msgs:?}"
-        );
-        assert!(
-            msgs.iter().any(|m| m == "[公共 WS] 已清空 1 个订阅"),
-            "explicit clear logs one 清空 line: {msgs:?}"
-        );
-        assert!(
-            !msgs
-                .iter()
-                .any(|m| m.contains("Hyperliquid BTC 实时流已断开")),
-            "pinned leg must not log 已断开: {msgs:?}"
-        );
     }
 
     #[tokio::test]
@@ -1432,14 +1350,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_pinned_aborts_only_when_not_on_ui() {
+    async fn release_pinned_aborts_only_when_no_other_owner() {
         let bus = EventBus::new(16);
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
         let leg: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
         let row: StreamKey = ("entropy".to_string(), "ETH".to_string());
         engine.ensure_wanted_for("test", vec![leg.clone()]);
-        engine.set_wanted(vec![row.clone()]);
+        engine.ensure_wanted_for("page:data", vec![row.clone()]);
         engine.ensure_wanted_for("test", vec![row.clone()]);
         assert!(engine.has_task(&leg) && engine.has_task(&row));
         engine.release_pinned_for("test", &[leg.clone(), row.clone()], "策略已停用");
@@ -1584,7 +1502,7 @@ mod prop_tests {
 
     #[derive(Clone, Debug)]
     enum StreamOp {
-        SetUi(Vec<usize>),
+        Replace(usize, Vec<usize>),
         Pin(usize, Vec<usize>),
         Release(usize, Vec<usize>),
         ReleaseAll(usize),
@@ -1592,7 +1510,8 @@ mod prop_tests {
 
     fn stream_op_strategy() -> impl Strategy<Value = StreamOp> {
         prop_oneof![
-            prop::collection::vec(0usize..4, 0..=4).prop_map(StreamOp::SetUi),
+            (0usize..3, prop::collection::vec(0usize..4, 0..=4))
+                .prop_map(|(o, ks)| StreamOp::Replace(o, ks)),
             (0usize..3, prop::collection::vec(0usize..4, 1..=3))
                 .prop_map(|(o, ks)| StreamOp::Pin(o, ks)),
             (0usize..3, prop::collection::vec(0usize..4, 1..=3))
@@ -1624,15 +1543,21 @@ mod prop_tests {
                 let catalog = Arc::new(MarketCatalog::new(bus.clone()));
                 let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
 
-                let mut model_ui: HashSet<StreamKey> = HashSet::new();
                 let mut model_pinned: HashMap<StreamKey, HashSet<String>> = HashMap::new();
 
                 for op in ops {
                     match op {
-                        StreamOp::SetUi(idxs) => {
+                        StreamOp::Replace(o_idx, idxs) => {
+                            let owner = owners[o_idx];
                             let ks: Vec<StreamKey> = idxs.into_iter().map(|i| universe[i].clone()).collect();
-                            engine.set_wanted(ks.clone());
-                            model_ui = ks.into_iter().collect();
+                            engine.replace_wanted_for(owner, ks.clone());
+                            model_pinned.retain(|_, set| {
+                                set.remove(owner);
+                                !set.is_empty()
+                            });
+                            for k in ks {
+                                model_pinned.entry(k).or_default().insert(owner.to_string());
+                            }
                         }
                         StreamOp::Pin(o_idx, idxs) => {
                             let owner = owners[o_idx];
@@ -1665,12 +1590,10 @@ mod prop_tests {
                         }
                     }
                     for k in &universe {
-                        let expected = model_ui.contains(k)
-                            || model_pinned.get(k).map(|s| !s.is_empty()).unwrap_or(false);
+                        let expected = model_pinned.get(k).map(|s| !s.is_empty()).unwrap_or(false);
                         assert_eq!(engine.is_wanted(k), expected, "mismatch for {k:?}");
                     }
                 }
-                engine.set_wanted(vec![]);
                 for owner in owners {
                     engine.release_all_for(owner, "测试释放");
                 }

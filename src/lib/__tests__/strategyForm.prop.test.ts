@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
+import {
+  DEFAULT_PARAMS,
+  toNativeSymbol,
+  type StrategyFormValues,
+  type VenueSchema,
+} from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
 import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
@@ -23,20 +28,146 @@ function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues
 }
 
 describe("Strategy form real validation property tests", () => {
-  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in auto mode", () => {
+  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in auto mode (rejecting floats & out-of-range)", () => {
     fc.assert(
-      fc.property(fc.integer({ min: -50, max: 350 }), (poolSize) => {
-        const base = mkForm({ mode: "auto" });
-        base.params.autoPoolSize = String(poolSize);
-        const res = validateSpreadForm(base, null, null, null);
-        if (poolSize >= 0 && poolSize <= 200) {
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: -50, max: 350 }),
+          fc.double({ min: 0.1, max: 199.9, noNaN: true, noDefaultInfinity: true }).filter((n) => !Number.isInteger(n)),
+        ),
+        (poolSize) => {
+          const base = mkForm({ mode: "auto" });
+          base.params.autoPoolSize = String(poolSize);
+          const res = validateSpreadForm(base, null, null, null);
+          if (Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 200) {
+            expect(res.ok).toBe(true);
+          } else {
+            expect(res.ok).toBe(false);
+            if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm zeroes leverageA, leverageB, and leg symbols in auto mode regardless of stale form values", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 100 }),
+        fc.integer({ min: 1, max: 100 }),
+        fc.string({ minLength: 1, maxLength: 12 }),
+        (levA, levB, staleSym) => {
+          const form = mkForm({
+            mode: "auto",
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: staleSym },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: staleSym },
+          });
+          form.params.leverageA = String(levA);
+          form.params.leverageB = String(levB);
+          const res = validateSpreadForm(form, null, null, null);
           expect(res.ok).toBe(true);
-        } else {
-          expect(res.ok).toBe(false);
-          if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
-        }
-      }),
+          if (res.ok) {
+            expect(res.input.params.leverageA).toBe(0);
+            expect(res.input.params.leverageB).toBe(0);
+            expect(res.input.legA.symbol).toBe("");
+            expect(res.input.legB.symbol).toBe("");
+          }
+        },
+      ),
       { numRuns: 100 },
+    );
+  });
+
+  it("validateSpreadForm enforces takeFraction in (0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -5, max: 5, noNaN: true, noDefaultInfinity: true }),
+        (tf) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.takeFraction = String(tf);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = tf > 0 && tf <= 1;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.takeFraction).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm enforces inventoryFloorFrac in [0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -5, max: 5, noNaN: true, noDefaultInfinity: true }),
+        (floorFrac) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.inventoryFloorFrac = String(floorFrac);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = floorFrac >= 0 && floorFrac <= 1;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.inventoryFloorFrac).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm enforces maxConsecutiveFailures as a non-negative integer", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: -20, max: 100 }),
+          fc.double({ min: 0.05, max: 20, noNaN: true, noDefaultInfinity: true }).filter((n) => !Number.isInteger(n)),
+        ),
+        (failures) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.maxConsecutiveFailures = String(failures);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = Number.isInteger(failures) && failures >= 0;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.maxConsecutiveFailures).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("toNativeSymbol is idempotent across prefixed and unprefixed venues", () => {
+    const schemas: VenueSchema[] = [
+      {
+        id: "entropy",
+        name: "Entropy",
+        symbolPrefix: "xyz:",
+        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        fields: [],
+      },
+      {
+        id: "hyperliquid",
+        name: "Hyperliquid",
+        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        fields: [],
+      },
+    ];
+    fc.assert(
+      fc.property(
+        fc.constantFrom("entropy", "hyperliquid", "unknown"),
+        fc.oneof(
+          fc.string({ minLength: 1, maxLength: 12 }),
+          fc.string({ minLength: 1, maxLength: 12 }).map((s) => `xyz:${s}`),
+        ),
+        (exchangeId, sym) => {
+          const once = toNativeSymbol(exchangeId, sym, schemas);
+          const twice = toNativeSymbol(exchangeId, once, schemas);
+          expect(twice).toBe(once);
+          if (exchangeId === "entropy") {
+            expect(once.startsWith("xyz:")).toBe(true);
+          } else {
+            expect(once).toBe(sym);
+          }
+        },
+      ),
+      { numRuns: 150 },
     );
   });
 

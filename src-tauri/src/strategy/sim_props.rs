@@ -18,7 +18,7 @@ use crate::market::catalog::MarketCatalog;
 use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 
 use super::spread::premium;
-use super::rescue::aggressive_rescue_price;
+use crate::execution::aggressive_flatten_price;
 use super::spread::{self, BookSnapshot, MarketSpec, SpreadState};
 use super::testkit;
 
@@ -495,7 +495,7 @@ proptest! {
                     if is_flat(rem, max_step) {
                         break;
                     }
-                    let raw_px = aggressive_rescue_price(Some(&ob), rescue_side, px_a, slip_bps);
+                    let raw_px = aggressive_flatten_price(Some(&ob), rescue_side, px_a, slip_bps);
                     let r_px = align_price_for_order_type(
                         to_decimal(raw_px),
                         to_decimal(spec_a.tick_size),

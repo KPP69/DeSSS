@@ -289,7 +289,7 @@ impl HyperliquidAdapter {
         // only, never block or retry). Compared against the live map's
         // current estimate, before this replace overwrites it.
         if !self.reconcile.in_grace(&self.account_id) {
-          if let Ok(map) = self.live.read() {
+            let map = crate::core::util::read_recover(&self.live);
             if let Some(old) = map.get(&self.account_id) {
                 let mut syms: Vec<&str> =
                     snap.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -314,7 +314,6 @@ impl HyperliquidAdapter {
                     }
                 }
             }
-          }
         }
         let live = AccountLive {
             account_id: self.account_id.clone(),
@@ -336,9 +335,7 @@ impl HyperliquidAdapter {
             error,
             ts: now_ms(),
         };
-        if let Ok(mut map) = self.live.write() {
-            map.insert(self.account_id.clone(), live.clone());
-        }
+        crate::core::util::write_recover(&self.live).insert(self.account_id.clone(), live.clone());
         self.bus.publish(AppEvent::AccountLive(live));
     }
 

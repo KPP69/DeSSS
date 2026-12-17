@@ -32,7 +32,7 @@ export type VenueSchemaField = {
 };
 
 /** Per-venue runtime capabilities reported by `get_venue_schemas`. */
-export type VenueCapabilities = {
+type VenueCapabilities = {
   trading: boolean;
   triggerOrders: boolean;
   triggerLimitOrders?: boolean;
@@ -54,11 +54,11 @@ export type VenueSchema = {
 };
 
 /** One price level of an order book: [price, quantity]. */
-export type PriceLevel = [number, number];
+type PriceLevel = [number, number];
 
 export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[]; asks: PriceLevel[]; ts: number };
 
-export type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
+type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 
 /** One runtime log line pushed by the Rust backend for the console drawer. */
 export type LogEntry = {
@@ -137,7 +137,7 @@ export type CatalogRefresh = { count: number; updatedAt: number };
 export type QuoteVenueResult = { exchangeId: string; ok: boolean; rows: number; error: string | null };
 
 /** Per-venue catalog status (PR-0.3): row count, newest row time, last error. */
-export type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
+type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
 export type CatalogStatus = { venues: VenueCatalogStatus[]; logDir: string; dataDir: string };
 
 /** Ranked common symbol across two exchanges (`rank_common_symbols`). */
@@ -213,8 +213,6 @@ export type TradeInfo = {
  * and Entropy are two rows of the same wallet. */
 export type LegRef = { accountId: string; exchangeId: string; symbol: string };
 
-/** One leg of the strategy form (editable; same shape as LegRef). */
-export type LegForm = { exchangeId: string; accountId: string; symbol: string };
 
 /** Mean-reversion spread parameters (all bps unless noted). */
 export type SpreadParams = {
@@ -409,8 +407,8 @@ export type StrategyFormValues = {
   id: string | null;
   kind: string;
   mode: "manual" | "auto";
-  legA: LegForm;
-  legB: LegForm;
+  legA: LegRef;
+  legB: LegRef;
   params: Record<keyof SpreadParams, string>;
   enabled: boolean;
   recordOnly: boolean;

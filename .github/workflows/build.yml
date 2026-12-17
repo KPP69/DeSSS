@@ -52,6 +52,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
       - run: npm run build
+      - name: Frontend bundle budget
+        run: npm run check:budget
       - name: Frontend property tests
         run: npm test
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --all-targets
@@ -59,3 +61,5 @@ jobs:
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Hot-path benchmarks
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths -- --nocapture

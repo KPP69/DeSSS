@@ -1112,7 +1112,7 @@ mod tests {
         streams.ensure_wanted_for("strategy:strat-del", vec![leg_a.clone()]);
         streams.ensure_wanted_for("strategy:strat-del", vec![leg_b.clone()]);
         // The A leg is also on the Data page: its stream must survive.
-        streams.set_wanted(vec![leg_a.clone()]);
+        streams.ensure_wanted_for("page:data", vec![leg_a.clone()]);
         let removed = delete_strategy(&db, &streams, "strat-del").expect("delete");
         assert_eq!(removed.id, "strat-del");
         assert!(load_strategies(&db).unwrap().is_empty());

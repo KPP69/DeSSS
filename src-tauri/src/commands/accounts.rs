@@ -27,9 +27,7 @@ struct ConnectGuard(String);
 impl Drop for ConnectGuard {
     fn drop(&mut self) {
         if let Some(set) = CONNECTING.get() {
-            if let Ok(mut guard) = set.lock() {
-                guard.remove(&self.0);
-            }
+            crate::core::util::lock_recover(set).remove(&self.0);
         }
     }
 }
@@ -185,13 +183,11 @@ async fn connect_account_inner(
 /// credential disappear, or the adapter would keep syncing a deleted
 /// account. A disconnect failure is a warning, never a reason to block
 /// the delete.
-async fn stop_account_sync_parts(
+async fn stop_account_sync_parts_locked(
     sync: &crate::market::sync::SyncManager,
     bus: &crate::bus::EventBus,
     id: &str,
 ) {
-    let lc_lock = account_lifecycle_lock(id);
-    let _lc_guard = lc_lock.lock().await;
     sync.abort_task(id);
     if let Some(adapter) = sync.remove(id) {
         match tokio::time::timeout(Duration::from_secs(3), adapter.disconnect()).await {
@@ -207,6 +203,16 @@ async fn stop_account_sync_parts(
         }
     }
     sync.remove_live(id);
+}
+
+async fn stop_account_sync_parts(
+    sync: &crate::market::sync::SyncManager,
+    bus: &crate::bus::EventBus,
+    id: &str,
+) {
+    let lc_lock = account_lifecycle_lock(id);
+    let _lc_guard = lc_lock.lock().await;
+    stop_account_sync_parts_locked(sync, bus, id).await;
 }
 
 async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
@@ -326,21 +332,34 @@ pub async fn update_account(
 
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    let lc_lock = account_lifecycle_lock(&id);
+    let lc_guard = lc_lock.lock().await;
     if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id) {
         return Err(format!(
             "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
         ));
     }
     let tag = state.bus.account_tag(&id);
-    // Stop the sync first: abort any running connection / reconnect task
-    // and drop the cached live state (zeroizing any in-memory signer keys)
-    // before the DB row and vault credential disappear.
-    stop_account_sync(state.inner(), &id).await;
+    // Stop the sync first while holding the per-account lifecycle lock: abort
+    // any running connection / reconnect task and drop the cached live state
+    // (zeroizing any in-memory signer keys) before the DB row and vault
+    // credential disappear.
+    stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+    // Re-check strategy references after awaiting disconnect so a concurrent
+    // save_strategy cannot bind an account that is mid-deletion.
+    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id) {
+        return Err(format!(
+            "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
+        ));
+    }
     let vault = state.vault.store()?;
     crate::accounts::delete_account(&state.db, vault, &id)?;
     state.bus.remove_account_label(&id);
+    drop(lc_guard);
+    drop(lc_lock);
     if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
-        if let Ok(mut m) = locks.lock() {
+        let mut m = crate::core::util::lock_recover(locks);
+        if m.get(&id).is_some_and(|l| Arc::strong_count(l) == 1) {
             m.remove(&id);
         }
     }

@@ -25,15 +25,33 @@ pub mod ws;
 /// errors. `reqwest::Client` is cheap to clone: clones share the pool.
 /// 20s timeout covers the slowest endpoint (Lighter can be slow); the
 /// timeout only bounds the worst case, it does not slow fast requests.
+/// One global `ring` rustls `CryptoProvider`, initialized once for both
+/// HTTP (`reqwest`) and WebSocket (`tokio-rustls`) clients.
+static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::OnceLock::new();
+
+#[allow(deprecated)]
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
+/// Install `ring` as the process-wide rustls `CryptoProvider` (idempotent).
+pub fn install_crypto_provider() {
+    let _ = (*crypto_provider()).clone().install_default();
+}
+
 static SHARED_CLIENT: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new(None);
 
 pub fn shared_http_client() -> reqwest::Client {
-    if let Ok(guard) = SHARED_CLIENT.read() {
+    {
+        let guard = crate::core::util::read_recover(&SHARED_CLIENT);
         if let Some(client) = guard.as_ref() {
             return client.clone();
         }
     }
-    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::core::util::write_recover(&SHARED_CLIENT);
     if let Some(client) = guard.as_ref() {
         return client.clone();
     }
@@ -45,13 +63,12 @@ pub fn shared_http_client() -> reqwest::Client {
 /// Drop the cached HTTP client so the next `shared_http_client()` call
 /// rebuilds it with the updated proxy configuration.
 pub fn reset_http_client() {
-    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::core::util::write_recover(&SHARED_CLIENT);
     *guard = None;
 }
 
 fn build_shared_client() -> reqwest::Client {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_crypto_provider();
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)

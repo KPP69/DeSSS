@@ -8,8 +8,8 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/pages/` | 5 个业务页：`Account` / `Strategy` / `Trading` / `Data` / `System` |
-| `src/components/ui/` | 基础组件库（全仓唯一允许原生 `<button>` / `<input>` 的目录） |
+| `src/pages/` | 5 个固定业务页：`Account` / `Strategy` / `Trading` / `Data` / `System` |
+| `src/components/ui/` | 基础组件库（UI 纪律与原生控件边界由前端静态门禁守门） |
 | `src/components/` | 侧边栏、控制台及各业务页子组件（`strategy/`、`trading/`） |
 | `src/hooks/` | 数据订阅与业务 Hook（`useLiveStream`、`useStrategies` 等） |
 | `src/store/` | Zustand 全局状态与切页表单草稿持久化 |
@@ -30,9 +30,9 @@
 | `src-tauri/src/data_engine/` | SQLite WAL 持久化（`mod.rs`）与公共行情 WS 聚合（`realtime.rs`） |
 | `src-tauri/src/store/` | 内存订单/成交存储（`orders.rs`，500 条封顶 + 异步写 SQLite） |
 | `src-tauri/src/reconcile/` | 统一对账中心（健康 20s 校对 / 断线 1s 接管 / 宽限期防覆盖） |
-| `src-tauri/src/execution/` | **唯一写路径**：前置安全检查、下单/撤单/设杠杆与终态确认 |
+| `src-tauri/src/execution/` | 唯一写路径：前置安全检查、下单/撤单/设杠杆与终态确认 |
 | `src-tauri/src/strategy/` | 策略调度底座（`runtime/`）、救援闭环（`rescue/`）与 `spread/` 引擎 |
-| `src-tauri/src/commands/` | Tauri IPC 薄封装，所有跨边界 DTO 统一 `#[serde(rename_all = "camelCase")]` |
+| `src-tauri/src/commands/` | Tauri IPC 薄封装，跨边界 DTO 统一 `#[serde(rename_all = "camelCase")]` |
 | `src-tauri/tests/` | Cargo 原生顶层测试：`gates.rs`（静态红线门禁）与 `integration.rs` |
 
 ## 二、三条核心数据流
@@ -71,9 +71,9 @@ reconcile/ (健康 20s / 断线 1s) ----+       |
 - **加密凭证**：`./data/vault.key` + `vault.enc`（AES-256-GCM），损毁时绝不覆写原文件。
 - **纯内存态（重启清零）**：实时盘口、连接状态、策略运行时统计（`status_phase` / `last_error`）与 60s 下单预算冷却。
 
-## 四、常见扩展与 CI 门禁入口
+## 四、常见扩展与自动化门禁
 
 - **新增交易所**：实现 `src-tauri/src/venues/<dex>/` 并在 `src-tauri/src/venues/mod.rs` 的 `all()` 注册 1 行（详见 `docs/VENUES.md`）。
 - **新增策略**：在 `src-tauri/src/strategy/<name>/` 独立实现并在 `strategy/runtime/` 注册分支；前端在 `src/components/strategy/` 新增编辑器并在 `src/pages/StrategyPage.tsx` 的 `STRATEGY_CARDS` 注册 1 项。
 - **新增 IPC 命令**：在 `src-tauri/src/commands/` 定义命令、在 `src-tauri/src/lib.rs` 注册 `invoke_handler`，并在前端 `src/lib/tauri.ts` 补对应封装。
-- **CI 静态门禁**：后端 `src-tauri/tests/gates.rs`（文档路径/免滚动/无 BOM、禁裸 `.send()`、单写路径、零硬编码交易所、TLS 约束）；前端 `src/__tests__/gates.test.ts`（UI 纪律、WCAG 对比度、全中文枚举）。
+- **自动化静态门禁**：所有结构、写路径、日志来源、TLS、文档与 UI 纪律均由 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 自动守门，具体规则以测试源码为唯一真源。

@@ -51,9 +51,7 @@ impl ReconcileState {
     }
 
     pub fn note_fill_at(&self, account_id: &str, now: Instant) {
-        if let Ok(mut m) = self.last_fill_at.lock() {
-            m.insert(account_id.to_string(), now);
-        }
+        crate::core::util::lock_recover(&self.last_fill_at).insert(account_id.to_string(), now);
     }
 
     pub fn in_grace(&self, account_id: &str) -> bool {

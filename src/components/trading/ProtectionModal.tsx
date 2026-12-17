@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Input, Modal, SegmentedControl } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
@@ -7,6 +7,15 @@ import type { OrderInfo } from "../../lib/types";
 import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
 import { toast } from "../../store/useToastStore";
 import { useVenueStore } from "../../store/useVenueStore";
+
+/** Parse and validate an optional TP/SL quantity against the position's max size. */
+export function parseQty(raw: string, maxQty: number): { val: number; err?: string } {
+  if (raw.trim() === "") return { val: maxQty };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return { val: maxQty, err: "数量须大于 0" };
+  if (n > maxQty) return { val: maxQty, err: `不能超过 ${fmtQty(maxQty)}` };
+  return { val: n };
+}
 
 /** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
@@ -53,14 +62,6 @@ export default function ProtectionModal({
     setNote(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target]);
-
-  const parseQty = (raw: string, maxQty: number): { val: number; err?: string } => {
-    if (raw.trim() === "") return { val: maxQty };
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n <= 0) return { val: maxQty, err: "数量须大于 0" };
-    if (n > maxQty) return { val: maxQty, err: `不能超过 ${fmtQty(maxQty)}` };
-    return { val: n };
-  };
 
   const save = async () => {
     if (!target) return;

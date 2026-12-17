@@ -8,8 +8,6 @@ import type {
   VenueSchema,
 } from "../../../lib/types";
 
-const ALLOW_NEGATIVE_KEYS = new Set(["midlineBps"]);
-
 const parseNumbers = (
   values: Record<string, string>,
   keys: readonly string[],
@@ -28,7 +26,7 @@ const parseNumbers = (
       errors[k] = "必须是数字。";
       continue;
     }
-    if (n < 0 && !ALLOW_NEGATIVE_KEYS.has(k)) {
+    if (n < 0) {
       errors[k] = "不能为负数。";
       continue;
     }
@@ -146,33 +144,18 @@ export function validateSpreadForm(
   ) {
     errors.orderSliceFrac = "单笔比例必须大于 0 且不超过 1。";
   }
-  if (parsed.maxPriceDiffBps !== undefined && parsed.maxPriceDiffBps < 0) {
-    errors.maxPriceDiffBps = "最大价差保护不能为负数。";
-  }
   if (
     isAuto &&
     parsed.autoPoolSize !== undefined &&
-    (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
+    (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
   }
   if (
     parsed.maxConsecutiveFailures !== undefined &&
-    (!Number.isInteger(parsed.maxConsecutiveFailures) || parsed.maxConsecutiveFailures < 0)
+    !Number.isInteger(parsed.maxConsecutiveFailures)
   ) {
     errors.maxConsecutiveFailures = "连续失败次数必须为非负整数。";
-  }
-  if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
-    errors.legSlippageBps = "滑点保护不能为负数。";
-  }
-  if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps < 0) {
-    errors.hedgeSlippageBps = "补平滑点不能为负数。";
-  }
-  if (parsed.autoMinUpperBps !== undefined && parsed.autoMinUpperBps < 0) {
-    errors.autoMinUpperBps = "上轨门槛不能为负数。";
-  }
-  if (parsed.autoMinLowerBps !== undefined && parsed.autoMinLowerBps < 0) {
-    errors.autoMinLowerBps = "下轨门槛不能为负数。";
   }
   if (
     parsed.takeFraction !== undefined &&
@@ -182,7 +165,7 @@ export function validateSpreadForm(
   }
   if (
     parsed.inventoryFloorFrac !== undefined &&
-    (parsed.inventoryFloorFrac < 0 || parsed.inventoryFloorFrac > 1)
+    parsed.inventoryFloorFrac > 1
   ) {
     errors.inventoryFloorFrac = "偏移起点必须在 0 到 1 之间。";
   }

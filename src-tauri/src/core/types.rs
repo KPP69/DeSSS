@@ -40,9 +40,9 @@ pub struct OrderRequest {
 /// without it serde expects snake_case (`account_id`, `order_type`) while
 /// the frontend sends camelCase, and the command fails with
 /// "missing field `account_id`" (real-machine incident 2026-11-26).
-/// Wire DTOs live here — not in `commands/` — so the serde alignment
-/// tests below run in the scratch crate; see `commands/mod.rs` for the
-/// two alignment rules that every new command must follow.
+/// Wire DTOs live here — not in `commands/` — so serde alignment tests
+/// stay decoupled from Tauri commands; see `commands/mod.rs` for the
+/// two alignment rules every new command must follow.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceOrderInput {
@@ -52,7 +52,7 @@ pub struct PlaceOrderInput {
     pub order_type: String,
     pub quantity: f64,
     pub price: f64,
-    /// Reduce-only (PR-3.1.1): close / TP/SL orders set this.
+    /// Reduce-only: close / TP/SL orders set this.
     #[serde(default)]
     pub reduce_only: Option<bool>,
     /// Trigger price: when set, this is a trigger (TP/SL) order.
@@ -98,9 +98,7 @@ pub struct Order {
     pub average_fill_price: Option<f64>,
 }
 
-/// Canonical order status (phase 5A §3, task-book §三.1). Serialized as
-/// the snake_case name, so the frontend and the console see the same
-/// words the task book uses.
+/// Canonical order status, serialized as snake_case across IPC and logs.
 ///
 /// Timeouts are NEVER treated as fills: a send that times out or whose
 /// outcome is unknown lands in `Unresolved` and must be reconciled by
@@ -163,15 +161,12 @@ impl OrderStatus {
     }
 }
 
-/// Canonical order record (phase 5A §3, field names per the §3 spec).
-/// `Order` above is the thin wire shape the adapter trait and
-/// `AppEvent::OrderUpdate` carry; this is the record the order store,
-/// the execution engine and the Trading page reason about. The two agree by
-/// construction (`Order::from_info`).
+/// Canonical order record used by the order store, execution engine,
+/// and Trading page. `Order` above is the thin wire shape carried by
+/// `ExchangeAdapter` and `AppEvent::OrderUpdate` (`Order::from`).
 ///
-/// `account_id` is not in the spec's wire shape but the order path
-/// routes by account, so it is kept. `remaining_quantity` is always
-/// `quantity - filled_quantity`, maintained by `apply_fill`.
+/// `remaining_quantity` is always `quantity - filled_quantity`,
+/// maintained by `apply_fill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderInfo {
@@ -217,8 +212,8 @@ impl OrderInfo {
     /// Submitted) are rejected — a state machine that accepts anything
     /// silently is not a state machine.
     ///
-    /// Rules (§3 spec §2; the chain is Pending → Submitted → Open →
-    /// PartiallyFilled → Filled, plus the terminal / abnormal states):
+    /// Legal transitions (Pending → Submitted → Open → PartiallyFilled → Filled,
+    /// plus terminal and abnormal states):
     /// - Pending → Submitted | Rejected | Failed
     /// - Submitted → Open | PartiallyFilled | Filled | Canceled |
     ///   Rejected | Failed (an IOC / market order can fill, or be
@@ -368,10 +363,9 @@ impl From<&OrderInfo> for Order {
     }
 }
 
-/// One fill against an order (§3 spec field names). `fee_currency`
-/// matters because fees are not always in the settlement currency;
-/// `client_order_id` / `account_id` are kept for reconciliation and
-/// routing although the spec's wire shape omits them.
+/// One fill against an order. `fee_currency` is tracked explicitly
+/// because fees are not always denominated in the settlement currency;
+/// `client_order_id` and `account_id` are kept for reconciliation and routing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeInfo {
@@ -478,7 +472,7 @@ fn default_source_rest() -> String {
     "rest".to_string()
 }
 
-/// C17: graceful shutdown barrier for the strategy runner. Prevents new
+/// Graceful shutdown barrier for the strategy runner. Prevents new
 /// rounds from starting once `request_stop()` is called and lets
 /// `RunEvent::Exit` await all in-flight rounds up to a bounded timeout.
 pub struct ShutdownBarrier {

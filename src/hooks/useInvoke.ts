@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export type InvokeResult<T> = {
+type InvokeResult<T> = {
   data: T | null;
   loading: boolean;
   error: string | null;

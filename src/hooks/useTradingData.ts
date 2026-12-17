@@ -123,7 +123,7 @@ export function statusTone(status: string): "up" | "down" | "warn" | "info" | "n
 }
 
 /** A trigger (TP/SL) order carries a trigger price. */
-export function isTriggerOrder(o: OrderInfo): boolean {
+function isTriggerOrder(o: OrderInfo): boolean {
   return o.triggerPx != null;
 }
 
@@ -184,8 +184,8 @@ export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook 
 }
 
 /** The book counts as fresh for 10s — matching backend `BOOK_STALE_MS` (10_000 ms). */
-export function bookFresh(book: OrderBook | undefined): boolean {
-  return book != null && Date.now() - book.ts <= 10_000;
+export function bookFresh(book: OrderBook | undefined, now = Date.now()): boolean {
+  return book != null && now - book.ts <= 10_000;
 }
 
 /** Validate the protect inputs against the position's mark price,
@@ -437,7 +437,8 @@ export function useTradingData() {
   /** Build the close target from a position, or null (with a toast)
    * when the book isn't fresh enough to price the close. */
   const askClose = (p: PositionRow): CloseTarget | null => {
-    const price = closePrice(p, useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`]);
+    const book = useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`];
+    const price = bookFresh(book) ? closePrice(p, book) : null;
     if (price == null) {
       toast.error("盘口未就绪，无法平仓");
       return null;

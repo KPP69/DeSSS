@@ -13,6 +13,10 @@ use crate::data_engine::DataEngine;
 /// Maximum number of terminal orders retained in RAM before evicting oldest.
 const MAX_TERMINAL_ORDERS: usize = 500;
 
+/// Maximum number of per-account applied fill keys retained in RAM between
+/// snapshots so WS-only operation without snapshots stays bounded.
+const MAX_APPLIED_FILLS_PER_ACCOUNT: usize = MAX_TERMINAL_ORDERS * 4;
+
 /// D10: one applied fill — (exchange order id, filled-size bits,
 /// exchange time). Size is stored as bits because f64 has no Eq.
 type AppliedFillKey = (u64, u64, i64);
@@ -34,9 +38,6 @@ pub struct OrderStore {
     /// userFills copy of the same execution is recognised by
     /// (oid, size, 0). Cleared by the next snapshot (§5).
     applied_fills: std::sync::Mutex<HashMap<String, HashSet<AppliedFillKey>>>,
-    /// C6: trade-id fill dedup per account: (order_id, trade_id).
-    /// Cleared on `note_snapshot`.
-    applied_fill_ids: std::sync::Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// C6 / H2: monotonic cumulative filled qty per (account_id, order_id)
     /// for non-numeric order IDs and partial fills. Preserved across `note_snapshot`
     /// so partial fills spanning a snapshot never double-count pre-snapshot volume.
@@ -69,7 +70,6 @@ impl OrderStore {
             fills: RwLock::new(HashMap::new()),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
-            applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
             applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
@@ -115,7 +115,6 @@ impl OrderStore {
             fills: RwLock::new(initial_fills),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
             applied_fills: std::sync::Mutex::new(HashMap::new()),
-            applied_fill_ids: std::sync::Mutex::new(HashMap::new()),
             applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
@@ -130,10 +129,7 @@ impl OrderStore {
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
         let notify = {
-            let mut m = self
-                .order_notifiers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut m = crate::core::util::lock_recover(&self.order_notifiers);
             m.entry(cloid.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
                 .clone()
@@ -157,14 +153,13 @@ impl OrderStore {
     /// Must be called without holding `self.orders` lock.
     fn after_order_change(&self, order: &OrderInfo) {
         if !order.order_id.is_empty() {
-            if let Ok(mut idx) = self.oid_to_cloid.write() {
-                idx.insert(
-                    (order.account_id.clone(), order.order_id.clone()),
-                    order.client_order_id.clone(),
-                );
-            }
+            crate::core::util::write_recover(&self.oid_to_cloid).insert(
+                (order.account_id.clone(), order.order_id.clone()),
+                order.client_order_id.clone(),
+            );
         }
-        if let Ok(mut m) = self.order_notifiers.lock() {
+        {
+            let mut m = crate::core::util::lock_recover(&self.order_notifiers);
             if order.status.is_terminal() {
                 if let Some(n) = m.remove(&order.client_order_id) {
                     n.notify_waiters();
@@ -189,9 +184,7 @@ impl OrderStore {
 
     fn evict_old_terminal_orders(&self) {
         let evicted: Vec<(String, String, String)> = {
-            let Ok(mut m) = self.orders.write() else {
-                return;
-            };
+            let mut m = crate::core::util::write_recover(&self.orders);
             let mut terminal: Vec<(String, i64)> = m
                 .iter()
                 .filter(|(_, o)| o.status.is_terminal())
@@ -218,7 +211,8 @@ impl OrderStore {
             dropped
         };
         if !evicted.is_empty() {
-            if let Ok(mut f) = self.fills.write() {
+            {
+                let mut f = crate::core::util::write_recover(&self.fills);
                 for (cloid, oid, _) in &evicted {
                     f.remove(cloid);
                     if !oid.is_empty() {
@@ -226,19 +220,22 @@ impl OrderStore {
                     }
                 }
             }
-            if let Ok(mut idx) = self.oid_to_cloid.write() {
+            {
+                let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
                 for (_, oid, acc) in &evicted {
                     if !oid.is_empty() {
                         idx.remove(&(acc.clone(), oid.clone()));
                     }
                 }
             }
-            if let Ok(mut notifiers) = self.order_notifiers.lock() {
+            {
+                let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
                 for (cloid, _, _) in &evicted {
                     notifiers.remove(cloid);
                 }
             }
-            if let Ok(mut cum) = self.applied_cum_fills.lock() {
+            {
+                let mut cum = crate::core::util::lock_recover(&self.applied_cum_fills);
                 for (cloid, oid, acc) in &evicted {
                     cum.remove(&(acc.clone(), cloid.clone()));
                     if !oid.is_empty() {
@@ -256,9 +253,7 @@ impl OrderStore {
     pub fn note_applied_fill(&self, account_id: &str, oid: u64, sz: f64, time: i64) -> bool {
         let sz_bits = sz.to_bits();
         let key = (oid, sz_bits, time);
-        let Ok(mut m) = self.applied_fills.lock() else {
-            return false;
-        };
+        let mut m = crate::core::util::lock_recover(&self.applied_fills);
         let set = m.entry(account_id.to_string()).or_default();
         if set.contains(&key) {
             return false;
@@ -273,18 +268,18 @@ impl OrderStore {
             return false;
         }
         set.insert(key);
+        if set.len() > MAX_APPLIED_FILLS_PER_ACCOUNT {
+            let mut ordered: Vec<AppliedFillKey> = set.iter().copied().collect();
+            ordered.sort_by_key(|&(o, _, t)| (t, o));
+            let target = MAX_APPLIED_FILLS_PER_ACCOUNT / 2;
+            let drop_count = ordered.len().saturating_sub(target);
+            for old in ordered.into_iter().take(drop_count) {
+                if old != key {
+                    set.remove(&old);
+                }
+            }
+        }
         true
-    }
-
-    /// C6: dedup a fill by `(order_id, trade_id)` for `account_id`.
-    /// Returns true on first sight, false on duplicate. Cleared on `note_snapshot`.
-    pub fn note_applied_fill_id(&self, account_id: &str, order_id: &str, trade_id: &str) -> bool {
-        let Ok(mut m) = self.applied_fill_ids.lock() else {
-            return false;
-        };
-        m.entry(account_id.to_string())
-            .or_default()
-            .insert((order_id.to_string(), trade_id.to_string()))
     }
 
     /// C6: track monotonic cumulative filled qty per `(account_id, order_id)`
@@ -294,9 +289,7 @@ impl OrderStore {
         if !cum_qty.is_finite() || cum_qty <= 0.0 {
             return 0.0;
         }
-        let Ok(mut m) = self.applied_cum_fills.lock() else {
-            return 0.0;
-        };
+        let mut m = crate::core::util::lock_recover(&self.applied_cum_fills);
         let entry = m
             .entry((account_id.to_string(), order_id.to_string()))
             .or_insert(0.0);
@@ -310,9 +303,7 @@ impl OrderStore {
     /// D10 §4: only apply fills received after the latest snapshot.
     /// A fill received before it is already inside it.
     pub fn fill_fresh(&self, account_id: &str, now: Instant) -> bool {
-        let Ok(m) = self.last_snapshot_at.lock() else {
-            return true;
-        };
+        let m = crate::core::util::lock_recover(&self.last_snapshot_at);
         m.get(account_id).is_none_or(|&t| now > t)
     }
 
@@ -321,15 +312,9 @@ impl OrderStore {
     /// watermarks (H2: clearing `applied_cum_fills` causes pre-snapshot partial
     /// fills to be double-counted when a later partial fill reports cumulative qty).
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
-        if let Ok(mut m) = self.applied_fills.lock() {
-            m.remove(account_id);
-        }
-        if let Ok(mut m) = self.applied_fill_ids.lock() {
-            m.remove(account_id);
-        }
-        if let Ok(mut m) = self.last_snapshot_at.lock() {
-            m.insert(account_id.to_string(), now);
-        }
+        crate::core::util::lock_recover(&self.applied_fills).remove(account_id);
+        crate::core::util::lock_recover(&self.last_snapshot_at)
+            .insert(account_id.to_string(), now);
     }
 
     pub fn insert(&self, info: OrderInfo) {
@@ -356,11 +341,7 @@ impl OrderStore {
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
-        let m = self.orders.read().unwrap_or_else(|e| {
-            tracing::warn!("OrderStore orders RwLock poisoned in get; recovering");
-            e.into_inner()
-        });
-        m.get(cloid).cloned()
+        crate::core::util::read_recover(&self.orders).get(cloid).cloned()
     }
 
     /// Account-isolated O(1) lookup by `(account_id, order_id)` via
@@ -413,10 +394,7 @@ impl OrderStore {
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let guard = self.orders.read().unwrap_or_else(|e| {
-            tracing::warn!("OrderStore orders RwLock poisoned in fresh_unresolved_for_origin; recovering");
-            e.into_inner()
-        });
+        let guard = crate::core::util::read_recover(&self.orders);
         guard.values().find_map(|o| {
             let age = now - o.updated_at;
             (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
@@ -426,11 +404,10 @@ impl OrderStore {
 
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = self
-            .orders
-            .read()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default();
+        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+            .values()
+            .cloned()
+            .collect();
         out.sort_by_key(|o| -o.created_at);
         out
     }
@@ -438,16 +415,11 @@ impl OrderStore {
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
     /// Unresolved), newest first (P7: filter under read lock before cloning).
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = self
-            .orders
-            .read()
-            .map(|m| {
-                m.values()
-                    .filter(|o| !o.status.is_terminal())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+            .values()
+            .filter(|o| !o.status.is_terminal())
+            .cloned()
+            .collect();
         out.sort_by_key(|o| -o.created_at);
         out
     }
@@ -455,21 +427,20 @@ impl OrderStore {
     /// P7: zero-clone O(O) count of stored orders per `origin` for `list_strategy_views`.
     pub fn counts_by_origin(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
-        if let Ok(m) = self.orders.read() {
-            for o in m.values() {
-                *counts.entry(o.origin.clone()).or_insert(0) += 1;
-            }
+        let m = crate::core::util::read_recover(&self.orders);
+        for o in m.values() {
+            *counts.entry(o.origin.clone()).or_insert(0) += 1;
         }
         counts
     }
 
     /// All recorded fills, newest first.
     pub fn list_fills(&self) -> Vec<TradeInfo> {
-        let mut out: Vec<TradeInfo> = self
-            .fills
-            .read()
-            .map(|m| m.values().flatten().cloned().collect())
-            .unwrap_or_default();
+        let mut out: Vec<TradeInfo> = crate::core::util::read_recover(&self.fills)
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         out.sort_by_key(|f| -f.timestamp);
         out
     }
@@ -516,10 +487,7 @@ impl OrderStore {
     /// copy must never duplicate the record (Phase 3.3).
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
     pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
-        let m = self.fills.read().unwrap_or_else(|e| {
-            tracing::warn!("OrderStore fills RwLock poisoned in real_fill_vwap; recovering");
-            e.into_inner()
-        });
+        let m = crate::core::util::read_recover(&self.fills);
         let entry = m.get(cloid)?;
         vwap_of_real_fills(entry)
     }
@@ -904,14 +872,11 @@ mod tests {
         let res = store.apply_query(&open_again);
         assert_eq!(res.status, OrderStatus::Filled);
 
-        // Fill dedup by trade_id and monotonic cumulative fill qty.
-        assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
-        assert!(!store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
+        // Monotonic cumulative fill qty across snapshots.
         assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.4), 0.4);
         assert_eq!(store.note_applied_cum_fill("acc-1", "oid-x", 0.4), 0.0);
         assert!((store.note_applied_cum_fill("acc-1", "oid-x", 1.0) - 0.6).abs() < 1e-12);
         store.note_snapshot("acc-1", Instant::now());
-        assert!(store.note_applied_fill_id("acc-1", "oid-x", "t-1"));
         // H2: `applied_cum_fills` watermark (1.0) survives `note_snapshot` so
         // pre-snapshot volume is never double-counted, while post-snapshot
         // fills only return their incremental delta.
@@ -992,5 +957,35 @@ mod tests {
         let fills = store.list_fills();
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].trade_id, "998877");
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::{OrderStore, MAX_APPLIED_FILLS_PER_ACCOUNT};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn prop_applied_fills_never_exceeds_cap_without_snapshots(
+            fills in prop::collection::vec((1u64..100_000, 1u32..1000, 0i64..1_000_000), 1..=3000),
+        ) {
+            let store = OrderStore::new();
+            for (oid, sz_milli, ts) in fills {
+                let sz = f64::from(sz_milli) * 0.001;
+                let _ = store.note_applied_fill("acc-1", oid, sz, ts);
+                let len = crate::core::util::lock_recover(&store.applied_fills)
+                    .get("acc-1")
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                prop_assert!(
+                    len <= MAX_APPLIED_FILLS_PER_ACCOUNT,
+                    "applied_fills len {len} exceeded cap {MAX_APPLIED_FILLS_PER_ACCOUNT}"
+                );
+            }
+        }
     }
 }

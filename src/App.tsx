@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import AppShell from "./components/AppShell";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { useLiveStream } from "./hooks/useLiveStream";
@@ -21,7 +21,7 @@ const PAGE_TITLES: Record<PageKey, string> = {
 
 const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system"];
 
-export type GlobalShortcutMatch =
+type GlobalShortcutMatch =
   | { kind: "page"; index: number }
   | { kind: "console" }
   | null;

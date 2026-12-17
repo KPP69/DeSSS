@@ -87,17 +87,11 @@ pub fn save_strategy(
             state
                 .streams
                 .release_all_for(&format!("strategy:{}", res.instance.id), "策略配置变更");
-            if let Ok(mut ex) = state.dust_exempt.lock() {
-                ex.remove(&res.instance.id);
-            }
-            if let Ok(mut tr) = state.dust_bump_tried.lock() {
-                tr.remove(&res.instance.id);
-            }
+            crate::core::util::lock_recover(&state.dust_exempt).remove(&res.instance.id);
+            crate::core::util::lock_recover(&state.dust_bump_tried).remove(&res.instance.id);
         }
     }
-    if let Ok(mut pools) = state.auto_pools.lock() {
-        pools.remove(&res.instance.id);
-    }
+    crate::core::util::lock_recover(&state.auto_pools).remove(&res.instance.id);
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     let msg = if is_update {
         format!("[策略更新] {}", res.instance.display_tag())
@@ -189,25 +183,18 @@ pub async fn delete_strategy(
             let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
         });
     }
-    if let Ok(mut st) = state.strategy_stats.lock() {
-        st.remove(&id);
-    }
-    if let Ok(mut rounds) = state.open_rounds.lock() {
+    crate::core::util::lock_recover(&state.strategy_stats).remove(&id);
+    {
+        let mut rounds = crate::core::util::lock_recover(&state.open_rounds);
         if rounds.remove(&id).is_some() {
             let snapshot = rounds.clone();
             drop(rounds);
             crate::strategy::round_tracker::persist_open_rounds(&state.db, &snapshot);
         }
     }
-    if let Ok(mut ex) = state.dust_exempt.lock() {
-        ex.remove(&id);
-    }
-    if let Ok(mut tr) = state.dust_bump_tried.lock() {
-        tr.remove(&id);
-    }
-    if let Ok(mut pools) = state.auto_pools.lock() {
-        pools.remove(&id);
-    }
+    crate::core::util::lock_recover(&state.dust_exempt).remove(&id);
+    crate::core::util::lock_recover(&state.dust_bump_tried).remove(&id);
+    crate::core::util::lock_recover(&state.auto_pools).remove(&id);
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     Ok(res)
 }
@@ -244,12 +231,8 @@ pub async fn close_strategy_positions(
     )
     .await;
     if res.is_ok() {
-        if let Ok(mut exempt) = state.dust_exempt.lock() {
-            exempt.remove(&strategy_id);
-        }
-        if let Ok(mut tried) = state.dust_bump_tried.lock() {
-            tried.remove(&strategy_id);
-        }
+        crate::core::util::lock_recover(&state.dust_exempt).remove(&strategy_id);
+        crate::core::util::lock_recover(&state.dust_bump_tried).remove(&strategy_id);
     }
     res
 }

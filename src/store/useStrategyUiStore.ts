@@ -8,9 +8,9 @@ import type {
   StrategyView,
 } from "../lib/types";
 
-export type StrategyUiView = "list" | "pick" | "edit" | "analyze";
+type StrategyUiView = "list" | "pick" | "edit" | "analyze";
 
-export type StrategyDraft = {
+type StrategyDraft = {
   mode: "manual" | "auto";
   exA: string;
   accA: string;
