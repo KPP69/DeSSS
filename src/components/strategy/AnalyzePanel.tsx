@@ -3,6 +3,7 @@ import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
 import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
+import RotationSignalView from "./rotation/RotationSignalView";
 
 type AnalyzePanelProps = {
   analysis: AnalyzeTarget;
@@ -18,7 +19,7 @@ function AnalyzeHeader({
   return (
     <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
+        <div className="text-base font-semibold text-ds-text-1">信号数据</div>
         <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
           {legs}
         </span>
@@ -464,6 +465,9 @@ function ManualSingleView({
 
 /** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
 export default function AnalyzePanel({ analysis }: AnalyzePanelProps) {
+  if (analysis.mode === "rotation") {
+    return <RotationSignalView legs={analysis.legs} report={analysis.report} />;
+  }
   if (analysis.mode === "auto") {
     return <AutoPoolView legs={analysis.legs} pool={analysis.pool} />;
   }

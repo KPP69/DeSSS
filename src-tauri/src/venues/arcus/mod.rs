@@ -207,6 +207,12 @@ impl Venue for ArcusVenue {
             set_leverage: true,
             ws_trading: true,
             isolated_margin_only: false,
+            post_only_orders: true,
+            atomic_tpsl_pair: true,
+            native_liquidation_price: false,
+            server_time_endpoint: true,
+            market_trigger_slippage_bps: 500,
+            max_position_tpsl_groups: 1,
         }
     }
 
@@ -256,6 +262,27 @@ impl Venue for ArcusVenue {
             )
             .with_sync(ctx.sync.clone()),
         ))
+    }
+
+    async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
+        let v = crate::core::market::get_json(http, &format!("{ARCUS_REST_URL}/v1/time")).await?;
+        if let Some(ms) = v.get("timestampMs").and_then(|x| x.as_i64()) {
+            return Ok(ms);
+        }
+        if let Some(ts) = v
+            .get("timestamp")
+            .or_else(|| v.get("serverTime"))
+            .and_then(|x| x.as_i64())
+        {
+            return Ok(if ts > 1_000_000_000_000_000 {
+                ts / 1_000_000
+            } else if ts > 1_000_000_000_000 {
+                ts
+            } else {
+                ts * 1000
+            });
+        }
+        crate::venues::common::fetch_http_date_ms(http, &format!("{ARCUS_REST_URL}/v1/time")).await
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {

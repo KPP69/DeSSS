@@ -79,6 +79,9 @@ fn parse_hyperliquid(
             market_id: None,
             settlement_currency: "USDC".to_string(),
             max_leverage: num_field(u, "maxLeverage"),
+            maintenance_margin_fraction: num_field(u, "maxLeverage")
+                .filter(|l| *l > 0.0)
+                .map(|l| 1.0 / (2.0 * l)),
             tick_size: tick,
             step_size: Some(10f64.powi(-sz_decimals as i32)),
             min_notional: Some(10.0),
@@ -91,6 +94,7 @@ fn parse_hyperliquid(
             mark_px,
             index_px: num_field(ctx, "oraclePx"),
             funding_rate_raw: funding,
+            next_funding_rate: None,
             funding_interval_hours: Some(1.0),
             funding_1h: funding,
             funding_apr: funding.map(funding_apr_pct),

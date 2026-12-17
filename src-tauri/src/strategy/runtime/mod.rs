@@ -1113,14 +1113,23 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
             return;
         }
     };
+    static ROTATION_CACHE: std::sync::OnceLock<Arc<super::rotation::RotationRuntimeCache>> =
+        std::sync::OnceLock::new();
+    let rot_cache = ROTATION_CACHE
+        .get_or_init(super::rotation::RotationRuntimeCache::new);
+
     let enabled: Vec<StrategyInstance> = instances
         .into_iter()
-        .filter(|s| s.enabled && s.kind == "spread")
+        .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "rotation"))
         .collect();
     join_all(enabled.into_iter().map(|inst| async move {
         let Some(_inflight) = deps.shutdown.enter() else {
             return;
         };
+        if inst.kind == "rotation" {
+            super::rotation::tick_rotation_strategy(deps, rot_cache, &inst).await;
+            return;
+        }
         let mut base = inst.clone();
         apply_account_fees(&deps.db, &mut base);
         super::spread::run_tick(deps, &base, now, false).await;

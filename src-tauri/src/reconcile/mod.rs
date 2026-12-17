@@ -960,6 +960,8 @@ mod tests {
                     origin: "test".into(),
                     created_at: 1000,
                     updated_at: 1001,
+                    reduce_only: false,
+                    is_position_tpsl: false,
                 };
                 o.status = OrderStatus::Filled;
                 Ok(o)
@@ -990,6 +992,8 @@ mod tests {
             origin: "test".into(),
             created_at: 1000,
             updated_at: 1000,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         orders.insert(initial.clone());
 

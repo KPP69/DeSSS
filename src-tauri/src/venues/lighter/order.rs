@@ -489,6 +489,8 @@ impl LighterAdapter {
                     .as_i64()
                     .unwrap_or_else(|| v["timestamp"].as_i64().unwrap_or(0)),
             ),
+            reduce_only: v["reduce_only"].as_bool().unwrap_or(false),
+            is_position_tpsl: false,
         }
     }
 
@@ -577,7 +579,16 @@ impl LighterAdapter {
                     trigger_is_market,
                     precision.price_decimals,
                 )?;
-                let tp_int = sign::to_price_int(tp, precision.price_decimals)
+                let tick_step = rust_decimal::Decimal::new(1, precision.price_decimals as u32);
+                let aligned_tp_dec = crate::core::precision::align_trigger_price(
+                    crate::core::precision::to_decimal(tp),
+                    tick_step,
+                    !is_ask,
+                    req.tpsl.as_deref().unwrap_or("sl"),
+                );
+                let aligned_tp = rust_decimal::prelude::ToPrimitive::to_f64(&aligned_tp_dec)
+                    .unwrap_or(tp);
+                let tp_int = sign::to_price_int(aligned_tp, precision.price_decimals)
                     .map_err(VenueError::rejected)?;
                 (ot, tif, exp, exec_px, tp_int, true)
             } else {
@@ -746,6 +757,8 @@ impl LighterAdapter {
                 origin: String::new(),
                 created_at: now,
                 updated_at: now,
+                reduce_only: false,
+                is_position_tpsl: false,
             });
             if !info.status.is_terminal() {
                 info.status = OrderStatus::Unresolved;
@@ -791,6 +804,8 @@ impl LighterAdapter {
             origin: String::new(),
             created_at: now,
             updated_at: now,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         Ok(Order::from(&info))
     }
@@ -1049,6 +1064,8 @@ impl LighterAdapter {
                         origin: String::new(),
                         created_at: now,
                         updated_at: now,
+                        reduce_only: false,
+                        is_position_tpsl: false,
                     });
                     info.status = OrderStatus::Rejected;
                     info.error = Some(
@@ -1409,6 +1426,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 1795874665516,
             updated_at: 1795874665516,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         let t = parse_trade(&f, &info);
         assert_eq!(t.trade_id, "43012776435");

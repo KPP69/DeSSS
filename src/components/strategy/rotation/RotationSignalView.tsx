@@ -1,0 +1,281 @@
+import React, { useState } from "react";
+import { Icon } from "../../ui";
+import { fmtNum1 } from "../../../lib/format";
+import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
+
+type RotationSignalViewProps = {
+  legs: string;
+  report: RotationSignalReport;
+};
+
+function fmtPx(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return "—";
+  if (v >= 1000) return v.toFixed(2);
+  if (v >= 1) return v.toFixed(4);
+  return v.toPrecision(4);
+}
+
+function fmtUsdCompact(v: number | null): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(0)}`;
+}
+
+function StatusBadge({ row }: { row: RotationSignalRow }) {
+  if (row.tradable) {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
+        可交易
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3 border border-ds-line">
+      已拦截
+    </span>
+  );
+}
+
+export default function RotationSignalView({ legs, report }: RotationSignalViewProps) {
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+  const topRow = report.rows[0] ?? null;
+
+  return (
+    <div className="h-full flex flex-col min-h-0 gap-2.5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="text-base font-semibold text-ds-text-1">信号数据</div>
+          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+            {legs}
+          </span>
+          <span className="text-xs text-ds-text-3">按综合最优自动排序</span>
+        </div>
+      </div>
+
+      {/* 4 KPI Tiles */}
+      <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+          <div className="text-xs text-ds-text-3">共同标的池</div>
+          <div className="mt-0.5 flex items-baseline gap-1.5">
+            <span className="num text-base font-semibold text-ds-text-1">
+              {report.totalCommon}
+            </span>
+            <span className="text-xs text-ds-text-3 truncate">全部纳入综合排序</span>
+          </div>
+        </div>
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+          <div className="text-xs text-ds-text-3">当前可交易</div>
+          <div className="mt-0.5 flex items-baseline gap-1.5">
+            <span className="num text-base font-semibold text-ds-up">
+              {report.tradableCount}
+            </span>
+            <span className="text-xs text-ds-text-3 truncate">
+              拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个
+            </span>
+          </div>
+        </div>
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+          <div className="text-xs text-ds-text-3">首选最优标的</div>
+          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
+            {report.bestSymbol && topRow ? (
+              <>
+                <span className="text-base font-semibold text-ds-accent shrink-0">
+                  {report.bestSymbol}
+                </span>
+                <span className="text-xs num text-ds-text-3 truncate">
+                  净年化 {fmtNum1(topRow.netAprPct)}% · {topRow.directionLabel}
+                </span>
+              </>
+            ) : (
+              <span className="text-base font-semibold text-ds-text-2 truncate">暂无可交易</span>
+            )}
+          </div>
+        </div>
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+          <div className="text-xs text-ds-text-3">排序规则</div>
+          <div className="mt-0.5 flex items-baseline gap-1.5">
+            <span className="text-base font-semibold text-ds-text-1 truncate">综合最优排序</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Full Symbol Table (zero filter pills, zero sort selector, inline 3-column expand) */}
+      <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
+              <tr className="text-ds-text-3 border-b border-ds-line">
+                <th className="py-2.5 px-3 font-medium w-12">排名</th>
+                <th className="py-2.5 px-3 font-medium">标的</th>
+                <th className="py-2.5 px-3 font-medium">方向</th>
+                <th className="py-2.5 px-3 font-medium">净年化</th>
+                <th className="py-2.5 px-3 font-medium">毛年化</th>
+                <th className="py-2.5 px-3 font-medium">安全杠杆</th>
+                <th className="py-2.5 px-3 font-medium">安全走廊</th>
+                <th className="py-2.5 px-3 font-medium">深度成本</th>
+                <th className="py-2.5 px-3 font-medium">回本时长</th>
+                <th className="py-2.5 px-3 font-medium">状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-10 text-center text-xs text-ds-text-3">
+                    暂无共同标的信号数据
+                  </td>
+                </tr>
+              ) : (
+                report.rows.map((row, idx) => {
+                  const expanded = expandedSymbol === row.symbol;
+                  return (
+                    <React.Fragment key={row.symbol}>
+                      <tr
+                        onClick={() => setExpandedSymbol(expanded ? null : row.symbol)}
+                        className="border-b border-ds-line/60 hover:bg-ds-hover cursor-pointer transition-colors"
+                      >
+                        <td className="py-2.5 px-3 num text-ds-text-3">#{idx + 1}</td>
+                        <td className="py-2.5 px-3 font-semibold text-ds-text-1">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Icon
+                              name={expanded ? "chevron-down" : "chevron-right"}
+                              size={12}
+                              className="text-ds-text-3"
+                            />
+                            {row.symbol}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-ds-text-2">{row.directionLabel}</td>
+                        <td
+                          className={`py-2.5 px-3 num font-semibold ${
+                            row.netAprPct >= 0 ? "text-ds-up" : "text-ds-down"
+                          }`}
+                        >
+                          {fmtNum1(row.netAprPct)}%
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2">
+                          {fmtNum1(row.grossAprPct)}%
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-1">{row.safeLeverage}x</td>
+                        <td className="py-2.5 px-3 num text-ds-text-1">
+                          {row.corridorPct.toFixed(2)}%
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2">
+                          {row.depthCostBps != null ? `${row.depthCostBps.toFixed(2)} bps` : "—"}
+                        </td>
+                        <td className="py-2.5 px-3 num text-ds-text-2">
+                          {row.breakevenHours != null ? `${row.breakevenHours.toFixed(1)}h` : "—"}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <StatusBadge row={row} />
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr className="bg-ds-panel-2/50 border-b border-ds-line">
+                          <td colSpan={10} className="px-4 py-3">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                              {/* Col 1: Funding */}
+                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
+                                <div className="font-semibold text-ds-text-1 mb-1">
+                                  费率与收益拆解
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">A 腿 1h 费率</span>
+                                  <span className="num text-ds-text-1">
+                                    {row.rateA1hBps.toFixed(3)} bps/h
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">B 腿 1h 费率</span>
+                                  <span className="num text-ds-text-1">
+                                    {row.rateB1hBps.toFixed(3)} bps/h
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">双边来回手续费</span>
+                                  <span className="num text-ds-text-1">
+                                    {row.roundTripFeeBps.toFixed(2)} bps ({row.makerLegLabel})
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">下期预测年化</span>
+                                  <span className="num text-ds-text-1">
+                                    {row.nextAprPct != null ? `${fmtNum1(row.nextAprPct)}%` : "—"}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Col 2: Corridor */}
+                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
+                                <div className="font-semibold text-ds-text-1 mb-1">
+                                  走廊与仓位测算
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">当前标记价</span>
+                                  <span className="num text-ds-text-1">{fmtPx(row.markPx)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">安全走廊区间</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtPx(row.lowerLiqPx)} ~ {fmtPx(row.upperLiqPx)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">触发平仓线</span>
+                                  <span className="num text-ds-text-1">
+                                    ±{row.closeCorridorPct.toFixed(2)}%
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">单腿名义 / 数量</span>
+                                  <span className="num text-ds-text-1">
+                                    ${row.targetNotionalUsd.toFixed(0)} / {row.targetQty.toPrecision(4)}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Col 3: Depth & Reasons */}
+                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
+                                <div className="font-semibold text-ds-text-1 mb-1">
+                                  盘口与风控诊断
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">实时基差</span>
+                                  <span className="num text-ds-text-1">
+                                    {row.basisBps != null ? `${row.basisBps.toFixed(2)} bps` : "—"}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">24h 最小成交额</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtUsdCompact(row.volume24hUsd)}
+                                  </span>
+                                </div>
+                                <div className="pt-1 border-t border-ds-line/60">
+                                  {row.blockReasons.length === 0 ? (
+                                    <span className="text-ds-up">全部风控门槛通过</span>
+                                  ) : (
+                                    <div className="space-y-0.5 text-ds-warn">
+                                      {row.blockReasons.map((r) => (
+                                        <div key={r}>· {r}</div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -54,3 +54,37 @@
 ## 五、参数唯一真源
 
 全部策略参数、默认值与合法区间以代码为唯一真源，不再在文档重复抄表：后端定义见 `src-tauri/src/strategy/mod.rs::SpreadParams`，前端默认值见 `src/lib/types.ts::DEFAULT_PARAMS`。
+
+---
+
+## 六、费率对冲轮换策略（`kind = "rotation"`）
+
+移植并泛化自 `Parallax-Hedge v1.12.0`，支持 DeUn 全量 6 家永续合约交易所，**纯自动模式**（无手动选标切换），前端统一通过「信号数据」入口查看按综合最优自动排序的共同标的池。
+
+### 1. 模块分层（`src-tauri/src/strategy/`）
+- `src-tauri/src/strategy/funding.rs`：纯 `Decimal` 资金费率标准化（1h/4h/8h，单期 `|rate| <= 5%` 异常值拦截）、多空方向自动选择、下期预测费率保守取小、Maker/Taker 双边手续费摊销、回本时长与地板费率预警，以及「信号数据」综合最优评分 `composite_rank_score`。
+- `src-tauri/src/strategy/rotation/corridor.rs`：双腿强平走廊 `x_cross`、安全整数杠杆 `L_safe`（含 `0.95` 安全系数与 `5 bps` 开仓缓冲）及安全 Rebase 守卫。
+- `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断）与超时放行择时门控。
+- `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐）。
+- `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单。
+- `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`）；永不因异常或修复自动停用策略，触发交易所价格边界保护时自动暂停 `30` 分钟。
+- `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`（崩溃重启恢复）与 `rotation_cycles`（周期台账）。
+- `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`）。
+
+### 2. 默认参数（`RotationParams` / `DEFAULT_ROTATION_PARAMS`）
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `marginPerLegUsd` | `1000` | 单腿保证金 (USD) |
+| `autoPoolSize` | `200` | 共同标的池上限 |
+| `basisWindowHours` | `4` | 基差均值窗口 (小时) |
+| `makerLegMode` | `"AutoLowFee"` | Maker 挂单腿（`AutoLowFee` / `LegA` / `LegB` / `None`） |
+| `minAprPct` | `0` | 净年化门槛 (%) |
+| `holdMinutes` / `holdMinutesMax` | `60` / `120` | 轮换周期下限 / 上限 (分钟) |
+| `cooldownSeconds` | `60` | 轮换冷却 (秒) |
+| `minCorridorPct` / `closeCorridorPct` | `3.0` / `1.5` | 开仓走廊下限 / 绝对平仓走廊 (%) |
+| `monitorCloseFraction` / `protectLiqBufferPct` | `0.5` / `1.0` | 走廊平仓比例 / 防强平缓冲 (%) |
+| `depthCostCapBps` | `4.0` | 双边深度成本上限 (bps) |
+| `entryEdgeBps` / `exitEdgeBps` / `timingTimeoutMin` | `2.0` / `2.0` / `30` | 开平仓基差优势 (bps) 与择时超时 (分钟) |
+| `makerTimeoutSec` / `orderSlippageBps` | `120` / `10` | Maker 超时 (秒) 与吃单滑点上限 (bps) |
+| `tpBufferBps` / `takeProfitMinUsd` | `1.0` / `0` | 浮盈止盈缓冲 (bps) 与止盈最低净赚 (USD，0 关闭) |
+| `protectOrders` | `true` | 持仓期间维持交易所侧保护性 TP/SL 委托 |

@@ -664,6 +664,10 @@ mod tests {
             entry_price: 90000.0,
             mark_price: 91000.0,
             unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: Some(false),
+            leverage: None,
         }
     }
 

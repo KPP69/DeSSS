@@ -20,6 +20,8 @@ pub mod guard;
 pub mod pool;
 pub mod rescue;
 pub mod round_tracker;
+pub mod funding;
+pub mod rotation;
 pub mod runtime;
 #[cfg(test)]
 mod sim_props;
@@ -84,7 +86,7 @@ fn default_auto_min_lower_bps() -> f64 {
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SpreadParams {
     pub midline_bps: f64,
@@ -248,6 +250,8 @@ pub struct StrategyInstance {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     /// `#[serde(default)]` keeps old saved configs readable.
@@ -339,6 +343,8 @@ pub struct StrategyView {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     pub record_only: bool,
     pub created_at: i64,
@@ -619,6 +625,7 @@ pub fn save_strategy(
         leg_a,
         leg_b,
         params,
+        rotation_params: None,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
@@ -630,6 +637,59 @@ pub fn save_strategy(
     }
     store_strategies(db, &list)?;
     Ok(SaveStrategyResult { instance, warning })
+}
+
+pub fn save_rotation_strategy(
+    db: &DataEngine,
+    sync: &SyncManager,
+    input: rotation::SaveRotationStrategyInput,
+) -> Result<SaveStrategyResult, String> {
+    input.params.validate()?;
+    validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
+    let now = now_ms();
+    let mut leg_a = input.leg_a;
+    let mut leg_b = input.leg_b;
+    let mode = "auto".to_string();
+    let (id, created_at, active_symbol) = match &input.id {
+        Some(id) if !id.is_empty() => {
+            let prev = list.iter().find(|s| &s.id == id);
+            let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
+            (
+                id.clone(),
+                prev.map(|s| s.created_at).unwrap_or(now),
+                reconciled_active,
+            )
+        }
+        _ => {
+            let reconciled_active = reconcile_saved_leg_symbols(None, &mode, &mut leg_a, &mut leg_b);
+            (uuid::Uuid::new_v4().to_string(), now, reconciled_active)
+        }
+    };
+    let instance = StrategyInstance {
+        id,
+        kind: "rotation".to_string(),
+        mode,
+        active_symbol,
+        leg_a,
+        leg_b,
+        params: SpreadParams::default(),
+        rotation_params: Some(input.params),
+        enabled: input.enabled,
+        record_only: input.record_only,
+        created_at,
+    };
+    check_strategy_account_conflict(&list, &instance)?;
+    match list.iter_mut().find(|s| s.id == instance.id) {
+        Some(slot) => *slot = instance.clone(),
+        None => list.push(instance.clone()),
+    }
+    store_strategies(db, &list)?;
+    Ok(SaveStrategyResult {
+        instance,
+        warning: None,
+    })
 }
 
 /// Residual net position for a strategy instance, if either leg exceeds one
@@ -673,7 +733,7 @@ pub fn residual_position_warn(
     let open_a = !crate::core::precision::is_flat(pos_a, step_a);
     let open_b = !crate::core::precision::is_flat(pos_b, step_b);
     if open_a || open_b {
-        let label = "价差回归";
+        let label = if inst.kind == "rotation" { "费率轮换" } else { "价差回归" };
         let sym = inst
             .active_symbol
             .as_deref()
@@ -901,6 +961,7 @@ pub fn list_strategy_views(
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
+                rotation_params: s.rotation_params.clone(),
                 enabled: s.enabled,
                 record_only: s.record_only,
                 created_at: s.created_at,
@@ -1065,6 +1126,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 0,
             updated_at: 0,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         orders.insert(manual.clone());
         manual.client_order_id = "0xstrat".to_string();
@@ -1102,6 +1165,7 @@ mod tests {
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1241,6 +1305,7 @@ mod tests {
                 symbol: "ZEC".to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1322,6 +1387,7 @@ mod prop_tests {
                 symbol: sym_b.to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled,
             record_only: false,
             created_at: 0,
@@ -1500,6 +1566,10 @@ mod prop_tests {
                         entry_price: 90000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
                     }]
                 }
             };
@@ -1562,6 +1632,7 @@ mod prop_tests {
                     symbol: String::new(),
                 },
                 params: testkit::input().params,
+                rotation_params: None,
                 enabled: false,
                 record_only: false,
                 created_at: 1000 + i as i64,

@@ -475,6 +475,10 @@ pub(crate) fn set_position(deps: &RunnerDeps, account_id: &str, symbol: &str, si
             entry_price: 10000.0,
             mark_price: 10000.0,
             unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
         }];
     }
 }
@@ -507,6 +511,10 @@ pub(crate) fn set_position_pnl(
             entry_price,
             mark_price: entry_price,
             unrealized_pnl,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
         });
     }
 }
@@ -757,6 +765,7 @@ pub(crate) fn auto_test_row(
         market_id: None,
         status: "trading".to_string(),
         updated_at: 1,
+        maintenance_margin_fraction: None,
     };
     let q = crate::core::market::Quote {
         bid_px: Some(bid),
@@ -838,6 +847,7 @@ mod prop_tests {
                 symbol: sym_b.to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -862,6 +872,10 @@ mod prop_tests {
                 entry_price: entry_px,
                 mark_price: entry_px,
                 unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
             }],
             error: None,
             source: "ws".to_string(),
@@ -891,6 +905,8 @@ mod prop_tests {
             error: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 
@@ -1003,6 +1019,10 @@ mod prop_tests {
                             entry_price: 90000.0,
                             mark_price: 90000.0,
                             unrealized_pnl: 0.0,
+                            liquidation_price: None,
+                            margin_used: None,
+                            is_isolated: None,
+                            leverage: None,
                         }],
                         now,
                     ),
@@ -1115,6 +1135,10 @@ mod prop_tests {
                         entry_price: 89000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 100.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
                     }],
                     now,
                 ),
@@ -1131,6 +1155,10 @@ mod prop_tests {
                         entry_price: 90500.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 50.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
                     }],
                     now,
                 ),
@@ -1339,6 +1367,10 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         entry_price: 90000.0,
         mark_price: 90000.0,
         unrealized_pnl: 0.0,
+        liquidation_price: None,
+        margin_used: None,
+        is_isolated: None,
+        leverage: None,
     }]));
     *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![]));
 
@@ -1367,6 +1399,8 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         updated_at: now,
         trigger_px: None,
         tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
     });
     let rb: Result<OrderInfo, String> = Ok(OrderInfo {
         order_id: "oid-b".into(),
@@ -1388,6 +1422,8 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         updated_at: now,
         trigger_px: None,
         tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
     });
 
     reconcile_pair_immediately(

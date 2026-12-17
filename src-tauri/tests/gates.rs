@@ -983,3 +983,71 @@ fn prod_expect_calls_are_strictly_bounded() {
         found.join("\n")
     );
 }
+
+/// Parity gate: Rust `RotationParams::default()` in `src-tauri/src/strategy/rotation/params.rs`
+/// must match `DEFAULT_ROTATION_PARAMS` in `src/lib/types.ts` 1-to-1.
+#[test]
+fn rotation_params_defaults_match_frontend_types() {
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().expect("src-tauri parent is repo root");
+    let ts_src = fs::read_to_string(repo_root.join("src/lib/types.ts"))
+        .expect("read src/lib/types.ts");
+
+    let marker = "export const DEFAULT_ROTATION_PARAMS: RotationParams = {";
+    let start = ts_src
+        .find(marker)
+        .expect("DEFAULT_ROTATION_PARAMS block not found in src/lib/types.ts")
+        + marker.len();
+    let end = ts_src[start..]
+        .find("};")
+        .expect("closing `};` of DEFAULT_ROTATION_PARAMS not found in src/lib/types.ts");
+    let ts_block = &ts_src[start..start + end];
+
+    let mut ts_obj = serde_json::Map::new();
+    for line in ts_block.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_str = v.trim().trim_end_matches(',').trim();
+        let jv = if val_str == "true" {
+            serde_json::Value::Bool(true)
+        } else if val_str == "false" {
+            serde_json::Value::Bool(false)
+        } else if let Some(s) = val_str.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            serde_json::Value::String(s.to_string())
+        } else if let Ok(num) = val_str.parse::<f64>() {
+            if key == "autoPoolSize" {
+                serde_json::Value::from(num as u64)
+            } else {
+                serde_json::Value::from(num)
+            }
+        } else {
+            panic!("unrecognized value `{val_str}` for `{key}` in DEFAULT_ROTATION_PARAMS");
+        };
+        ts_obj.insert(key.to_string(), jv);
+    }
+
+    assert_eq!(
+        ts_obj.len(),
+        21,
+        "expected exactly 21 fields in DEFAULT_ROTATION_PARAMS, got {}",
+        ts_obj.len()
+    );
+
+    let from_ts: deun_lib::strategy::rotation::RotationParams =
+        serde_json::from_value(serde_json::Value::Object(ts_obj))
+            .expect("TS DEFAULT_ROTATION_PARAMS must deserialize into Rust RotationParams");
+    let rust_default = deun_lib::strategy::rotation::RotationParams::default();
+    assert_eq!(
+        from_ts, rust_default,
+        "TS DEFAULT_ROTATION_PARAMS and Rust RotationParams::default() must match 1-to-1"
+    );
+}

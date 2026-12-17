@@ -92,6 +92,7 @@ pub enum OrderErrorKind {
     InsufficientMargin,
     MinNotional,
     SymbolRestricted,
+    PostOnlyCrossed,
     Hard,
 }
 
@@ -140,6 +141,21 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
     {
         return OrderErrorKind::MinNotional;
     }
+    if lower.contains("badalopx")
+        || lower.contains("post only order would have immediately matched")
+        || lower.contains("post_only_has_match")
+        || lower.contains("canceled-post-only")
+        || lower.contains("post-only")
+        || lower.contains("post_only")
+        || lower.contains("would_match")
+        || lower.contains("would match")
+        || lower.contains("would immediately match")
+        || err.contains("挂单穿盘被拒")
+        || (lower.contains("alo")
+            && (lower.contains("reject") || lower.contains("cross") || lower.contains("match")))
+    {
+        return OrderErrorKind::PostOnlyCrossed;
+    }
     if lower.contains("order price too far from oracle")
         || lower.contains("open interest")
         || lower.contains("exceed margin tier limit")
@@ -154,6 +170,24 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         return OrderErrorKind::SymbolRestricted;
     }
     OrderErrorKind::Hard
+}
+
+/// True when a reduce-only rejection proves the position is already flat on the exchange.
+pub fn is_reduce_only_gone(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("reduce_only_would_increase")
+        || lower.contains("reduce only order would increase position")
+        || lower.contains("reduce-only order would increase")
+        || lower.contains("no position to reduce")
+        || lower.contains("position is zero")
+}
+
+/// True when an error indicates an exchange after-hours / trading-bound price cap.
+pub fn is_trading_bound_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("fill_will_exceed_trading_bound")
+        || lower.contains("trading_bound")
+        || err.contains("盘后交易价格限制")
 }
 
 #[cfg(test)]

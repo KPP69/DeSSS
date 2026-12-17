@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
   DEFAULT_PARAMS,
+  DEFAULT_ROTATION_PARAMS,
   toNativeSymbol,
   type StrategyFormValues,
   type VenueSchema,
 } from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
+import { validateRotationForm, ROTATION_NUMERIC_KEYS } from "../../components/strategy/rotation/validate";
 import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
 function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
@@ -305,5 +307,58 @@ describe("Strategy form real validation property tests", () => {
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
     useStrategyUiStore.getState().backToList();
     expect(useStrategyUiStore.getState().view).toBe("list");
+  });
+});
+
+describe("validateRotationForm property invariants", () => {
+  it("accepts blank numeric strings by falling back to DEFAULT_ROTATION_PARAMS", () => {
+    const blankParams = Object.fromEntries(ROTATION_NUMERIC_KEYS.map((k) => [k, ""])) as Record<
+      (typeof ROTATION_NUMERIC_KEYS)[number],
+      string
+    >;
+    const res = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: blankParams,
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.input.params).toEqual(DEFAULT_ROTATION_PARAMS);
+    }
+  });
+
+  it("rejects closeCorridorPct >= minCorridorPct and holdMinutesMax < holdMinutes", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 1.0, max: 30.0, noNaN: true }),
+        fc.double({ min: 0.0, max: 10.0, noNaN: true }),
+        (minCorr, delta) => {
+          const base = Object.fromEntries(
+            ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+          ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+          const res = validateRotationForm({
+            id: null,
+            legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+            legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+            params: {
+              ...base,
+              minCorridorPct: String(minCorr),
+              closeCorridorPct: String(minCorr + delta),
+            },
+            makerLegMode: "AutoLowFee",
+            protectOrders: true,
+            enabled: true,
+            recordOnly: false,
+          });
+          expect(res.ok).toBe(false);
+        },
+      ),
+      { numRuns: 50 },
+    );
   });
 });

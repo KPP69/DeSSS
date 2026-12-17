@@ -36,7 +36,12 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             num_field(m, "initialMarginFraction")
         };
         let max_leverage = imf.filter(|f| *f > 0.0).map(|f| 1.0 / f);
+        let maintenance_margin_fraction = num_field(m, "maintenanceMarginFraction")
+            .filter(|f| *f > 0.0 && *f < 1.0)
+            .or_else(|| max_leverage.filter(|l| *l > 0.0).map(|l| 1.0 / (2.0 * l)));
         let funding_raw = num_field(m, "fundingRate");
+        let next_funding_rate = num_field(m, "nextFundingRate");
+        let effective_funding = next_funding_rate.or(funding_raw);
         let next_funding = m
             .get("nextFundingAt")
             .and_then(|n| n.as_i64())
@@ -56,6 +61,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             market_id: None,
             settlement_currency: "USDG".to_string(),
             max_leverage,
+            maintenance_margin_fraction,
             // Arcus ticks are tiered (`tickTiers`); only the base tier is used here.
             tick_size: num_field(m, "tickSize"),
             step_size: num_field(m, "stepSize"),
@@ -66,9 +72,10 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             mark_px: num_field(m, "markPrice"),
             index_px: num_field(m, "oraclePrice"),
             funding_rate_raw: funding_raw,
+            next_funding_rate,
             funding_interval_hours: Some(1.0),
-            funding_1h: funding_raw,
-            funding_apr: funding_raw.map(funding_apr_pct),
+            funding_1h: effective_funding,
+            funding_apr: effective_funding.map(funding_apr_pct),
             next_funding_time: next_funding,
             volume_24h_usd: num_field(m, "volume24hNotional"),
             open_interest_usd,

@@ -258,10 +258,105 @@ fn spawn_order_history_writer(
     tx
 }
 
+const LATEST_SCHEMA_VERSION: i64 = 1;
+
+fn table_has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_schema(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if cur > LATEST_SCHEMA_VERSION {
+        return Err(format!(
+            "数据库架构版本 ({cur}) 高于当前程序支持版本 ({LATEST_SCHEMA_VERSION})"
+        )
+        .into());
+    }
+    if cur < 1 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !table_has_column(&tx, "instruments", "maintenance_margin_fraction")? {
+            tx.execute_batch(
+                "ALTER TABLE instruments ADD COLUMN maintenance_margin_fraction REAL;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS rotation_state (
+                strategy_id                   TEXT    PRIMARY KEY,
+                phase                         TEXT    NOT NULL DEFAULT 'idle',
+                is_dry_run                    INTEGER NOT NULL DEFAULT 0,
+                locked_symbol                 TEXT,
+                leg_a_symbol                  TEXT,
+                leg_b_symbol                  TEXT,
+                direction                     TEXT,
+                target_qty                    REAL,
+                open_qty_a                    REAL    NOT NULL DEFAULT 0.0,
+                open_qty_b                    REAL    NOT NULL DEFAULT 0.0,
+                entry_px_a                    REAL,
+                entry_px_b                    REAL,
+                corridor_at_open_pct          REAL,
+                open_fee_usd                  REAL    NOT NULL DEFAULT 0.0,
+                funding_net_at_open_bps_h     REAL,
+                opened_at_ms                  INTEGER,
+                hold_duration_ms              INTEGER,
+                rotation_deadline_ms          INTEGER,
+                last_closed_at_ms             INTEGER,
+                cooldown_until_ms             INTEGER,
+                entry_wait_since_ms           INTEGER,
+                exit_wait_since_ms            INTEGER,
+                active_maker_cloid            TEXT,
+                active_maker_leg              TEXT,
+                active_maker_purpose          TEXT,
+                protect_upper_px              REAL,
+                protect_lower_px              REAL,
+                protect_qty_a                 REAL,
+                protect_qty_b                 REAL,
+                protect_oids_a_json           TEXT    NOT NULL DEFAULT '[]',
+                protect_oids_b_json           TEXT    NOT NULL DEFAULT '[]',
+                protect_placed_at_ms          INTEGER,
+                protect_verified_at_ms        INTEGER,
+                protect_error                 TEXT,
+                trading_bound_pause_until_ms  INTEGER,
+                venue_a_halt_until_ms         INTEGER,
+                venue_b_halt_until_ms         INTEGER,
+                venue_halt_reason             TEXT,
+                orphan_fail_count             INTEGER NOT NULL DEFAULT 0,
+                midline_snapshot_json         TEXT,
+                updated_at_ms                 INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rotation_cycles (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id   TEXT    NOT NULL,
+                symbol        TEXT    NOT NULL,
+                plan          TEXT    NOT NULL,
+                reason        TEXT,
+                urgent        INTEGER NOT NULL DEFAULT 0,
+                dry_run       INTEGER NOT NULL DEFAULT 0,
+                detail_json   TEXT,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rotation_cycles_strat
+                ON rotation_cycles(strategy_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_rotation_cycles_ts
+                ON rotation_cycles(created_at_ms DESC);
+            PRAGMA user_version = 1;",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 impl DataEngine {
     pub fn open(paths: PortablePaths) -> Result<Self, Box<dyn std::error::Error>> {
         paths.ensure_dirs()?;
-        let conn = Connection::open(&paths.db_path)?;
+        let mut conn = Connection::open(&paths.db_path)?;
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
              PRAGMA journal_mode=WAL;
@@ -286,6 +381,7 @@ impl DataEngine {
                step_size REAL,
                min_notional REAL,
                max_leverage REAL,
+               maintenance_margin_fraction REAL,
                funding_interval_h REAL,
                settlement_currency TEXT NOT NULL DEFAULT '',
                market_id INTEGER,
@@ -342,6 +438,7 @@ impl DataEngine {
              );
              CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
         )?;
+        migrate_schema(&mut conn)?;
         #[cfg(test)]
         let writer_started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         #[cfg(test)]
@@ -713,6 +810,8 @@ mod writer_tx_tests {
             origin: "manual".into(),
             created_at: 1000,
             updated_at: 1000,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         let fill = TradeInfo {
             trade_id: "t-1".into(),
@@ -933,6 +1032,8 @@ mod writer_tx_tests {
                     origin: "manual".into(),
                     created_at: 1000 + i as i64,
                     updated_at: 1000 + i as i64,
+                    reduce_only: false,
+                    is_position_tpsl: false,
                 })));
             }
             cmds.push(OrderWriteCmd::SaveFills {

@@ -1103,6 +1103,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         catalog.store(
@@ -1132,6 +1134,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         assert_eq!(catalog.search("", all), Vec::<MarketInfo>::new());
@@ -1236,6 +1240,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         assert!(catalog.has_rows_for("hyperliquid"));
@@ -1303,6 +1309,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         let all: Vec<String> = crate::venues::all()
@@ -1362,6 +1370,8 @@ mod tests {
             change_24h: Some(0.0123),
             quote_at: Some(1_700_000_000_000),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         };
         // Seed via one catalog, then cold-load via a fresh one.
         {
@@ -1424,6 +1434,8 @@ mod tests {
             change_24h: None,
             quote_at: Some(quote_at),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         }
     }
 
@@ -1455,6 +1467,7 @@ mod tests {
                     volume_24h_usd: Some(3_500_000_000.0),
                     open_interest_usd: None, // untouched
                     change_24h: Some(0.02),
+                    next_funding_rate: None,
                 },
                 QuoteUpdate {
                     symbol: "NOPE".into(), // no such row: ignored
@@ -1467,6 +1480,7 @@ mod tests {
                     volume_24h_usd: None,
                     open_interest_usd: None,
                     change_24h: None,
+                    next_funding_rate: None,
                 },
             ],
             now,
@@ -1512,6 +1526,7 @@ mod tests {
                 volume_24h_usd: None,
                 open_interest_usd: None,
                 change_24h: None,
+                next_funding_rate: None,
             }],
             1_700_000_100_000,
         );

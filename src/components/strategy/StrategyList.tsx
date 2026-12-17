@@ -7,6 +7,7 @@ import type { AccountView, LegRef, StrategyView } from "../../lib/types";
 
 const KIND_NAMES: Record<string, string> = {
   spread: "均值回归",
+  rotation: "费率轮换",
 };
 const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
 
@@ -138,8 +139,11 @@ export default function StrategyList({
         colWidths={[56, "19%", "18%", "29%", "10%", "18%"]}
         rows={instances.map((v) => {
           const pm = phaseMeta(v);
-          const isAuto = v.mode === "auto";
-          const poolSize = v.params.autoPoolSize || 200;
+          const isRotation = v.kind === "rotation";
+          const isAuto = isRotation || v.mode === "auto";
+          const rp = v.rotationParams;
+          const poolSize = isRotation ? (rp?.autoPoolSize ?? 200) : (v.params.autoPoolSize || 200);
+          const marginUsd = isRotation ? (rp?.marginPerLegUsd ?? 1000) : v.params.marginPerLegUsd;
           const symbolLabel = isAuto
             ? v.activeSymbol
               ? displaySymbol(v.activeSymbol)
@@ -147,16 +151,19 @@ export default function StrategyList({
             : displaySymbol(v.legA.symbol);
           const isLockedSymbol = !isAuto || Boolean(v.activeSymbol);
 
-          const levText = isAuto
-            ? "自动杠杆"
-            : v.params.leverageA === v.params.leverageB
-              ? `${v.params.leverageA}x`
-              : `${v.params.leverageA}x/${v.params.leverageB}x`;
-          const ruleText =
-            !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
+          const levText = isRotation
+            ? "自动安全杠杆"
+            : isAuto
+              ? "自动杠杆"
+              : v.params.leverageA === v.params.leverageB
+                ? `${v.params.leverageA}x`
+                : `${v.params.leverageA}x/${v.params.leverageB}x`;
+          const ruleText = isRotation
+            ? `净年化 ≥ ${rp?.minAprPct ?? 0}% / 走廊 ≥ ${rp?.minCorridorPct ?? 3}%`
+            : !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
               ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
               : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
-          const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
+          const fullParamText = `$${marginUsd} · ${levText} · ${ruleText}`;
 
           const dim = !v.enabled;
           const canAnalyze = isAuto
@@ -226,7 +233,7 @@ export default function StrategyList({
               <Tooltip content={fullParamText}>
                 <div className={`truncate text-xs num ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
                   <span className={`font-medium ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
-                    ${v.params.marginPerLegUsd}
+                    ${marginUsd}
                   </span>
                   <span className="mx-1 text-ds-text-3">·</span>
                   <span className={isAuto || dim ? "" : "font-medium text-ds-text-1"}>
@@ -258,7 +265,7 @@ export default function StrategyList({
                 onClick={() => void onAnalyze(v)}
                 disabled={analyzingId === v.id || !canAnalyze}
               >
-                分析
+                信号数据
               </Button>
               <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
                 编辑

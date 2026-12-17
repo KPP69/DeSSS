@@ -126,6 +126,14 @@ pub(crate) fn parse_ondoperps(
                 .map(|s| s.quote.clone())
                 .unwrap_or_else(|| "USD".to_string()),
             max_leverage: spec.and_then(|s| s.max_leverage),
+            maintenance_margin_fraction: num_field(c, "maintenanceMarginRate")
+                .or_else(|| num_field(c, "maintenanceMarginFraction"))
+                .filter(|f| *f > 0.0 && *f < 1.0)
+                .or_else(|| {
+                    spec.and_then(|s| s.max_leverage)
+                        .filter(|l| *l > 0.0)
+                        .map(|l| 1.0 / (2.0 * l))
+                }),
             tick_size: spec.and_then(|s| s.tick_size),
             step_size: spec.and_then(|s| s.step_size),
             min_notional: None,
@@ -135,6 +143,7 @@ pub(crate) fn parse_ondoperps(
             mark_px,
             index_px,
             funding_rate_raw: funding_raw,
+            next_funding_rate: None,
             funding_interval_hours: Some(1.0),
             funding_1h: funding_raw,
             funding_apr: funding_raw.map(funding_apr_pct),
@@ -179,6 +188,7 @@ pub(crate) fn parse_ondoperps_quotes(contracts_val: &Value) -> Result<Vec<QuoteU
             mark_px,
             index_px,
             funding_rate_raw: funding_raw,
+            next_funding_rate: None,
             funding_1h: funding_raw,
             funding_apr: funding_raw.map(funding_apr_pct),
             next_funding_time: parse_iso_ms(str_field(c, "nextFundingRateTimestamp")),

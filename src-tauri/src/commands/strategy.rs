@@ -405,6 +405,69 @@ pub(crate) async fn cancel_strategy_open_orders(
     cancel_open_orders_for_origin(&deps, exact_origin).await
 }
 
+#[tauri::command]
+pub async fn save_rotation_strategy(
+    state: State<'_, Arc<AppState>>,
+    input: crate::strategy::rotation::SaveRotationStrategyInput,
+) -> Result<crate::strategy::SaveStrategyResult, String> {
+    let was_existing = input
+        .id
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let saved = crate::strategy::save_rotation_strategy(&state.db, &state.sync, input)?;
+    let inst = &saved.instance;
+    let action = if was_existing { "更新" } else { "创建" };
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    state.bus.log(
+        "info",
+        "策略",
+        format!(
+            "{}已{}费率对冲轮换策略（{}，{}）",
+            inst.display_tag(),
+            action,
+            if inst.enabled { "已启用" } else { "已停用" },
+            if inst.record_only { "仅记录" } else { "实盘" }
+        ),
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn analyze_rotation_signals(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<crate::strategy::rotation::RotationSignalReport, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let inst = crate::strategy::load_strategies(&state.db)?
+            .into_iter()
+            .find(|s| s.id == strategy_id)
+            .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
+        let params = inst.rotation_params.unwrap_or_default();
+        let fees_a = crate::strategy::rotation::exec::account_fees_fraction(
+            &state.db,
+            &inst.leg_a.account_id,
+        );
+        let fees_b = crate::strategy::rotation::exec::account_fees_fraction(
+            &state.db,
+            &inst.leg_b.account_id,
+        );
+        Ok(crate::strategy::rotation::analyze_rotation_signals(
+            &state.catalog,
+            &state.bus,
+            &inst.leg_a.exchange_id,
+            &inst.leg_b.exchange_id,
+            &params,
+            fees_a,
+            fees_b,
+            crate::core::util::now_ms(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("信号分析任务异常：{e}"))?
+}
+
 #[cfg(test)]
 mod lock_concurrency_tests {
     use crate::bus::EventBus;

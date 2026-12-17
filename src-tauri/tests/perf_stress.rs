@@ -59,6 +59,8 @@ fn terminal_order(idx: usize) -> OrderInfo {
         origin: "strategy:stress".to_string(),
         created_at: ts,
         updated_at: ts,
+        reduce_only: false,
+        is_position_tpsl: false,
     }
 }
 

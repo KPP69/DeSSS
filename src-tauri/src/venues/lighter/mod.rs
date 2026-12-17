@@ -335,6 +335,12 @@ impl Venue for LighterVenue {
             set_leverage: true,
             ws_trading: true,
             isolated_margin_only: false,
+            post_only_orders: true,
+            atomic_tpsl_pair: false,
+            native_liquidation_price: true,
+            server_time_endpoint: false,
+            market_trigger_slippage_bps: 500,
+            max_position_tpsl_groups: 0,
         }
     }
 
@@ -435,6 +441,10 @@ impl Venue for LighterVenue {
             .with_catalog(ctx.catalog.clone())
             .with_sync(ctx.sync.clone()),
         ))
+    }
+
+    async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
+        crate::venues::common::fetch_http_date_ms(http, self.network.rest_base()).await
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {

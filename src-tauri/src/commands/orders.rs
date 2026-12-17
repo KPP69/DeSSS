@@ -49,6 +49,8 @@ pub async fn place_order(
             is_market: input.is_market,
             trigger_is_market: input.trigger_is_market,
             origin: "manual".to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
         },
     )
     .await

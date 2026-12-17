@@ -1,0 +1,470 @@
+//! Maker+Taker hybrid execution engine and orphan rollback ladder for `费率对冲轮换`.
+//!
+//! Lives under `strategy/rotation/maker.rs` (respecting DeUn's static gate banning
+//! `execution/maker.rs`) and routes 100% of exchange writes through `crate::execution`
+//! (`place_order`, `cancel_order`, `flatten_leg_with_steps`).
+
+use std::time::Duration;
+
+use crate::core::error::{classify_order_error, is_trading_bound_error, OrderErrorKind};
+use crate::core::util::now_ms;
+use crate::execution::{self, ExecDeps, PlaceIntent};
+use crate::strategy::funding::{resolve_maker_role, FundingLegInput, MakerFeeRole};
+use crate::strategy::rotation::params::MakerLegMode;
+
+/// Taker hedge slippage allowance (bps) once the Maker leg fills.
+pub const HEDGE_SLIPPAGE_BPS: f64 = 25.0;
+
+/// Progressive orphan rollback slippage ladder (bps), capped at 150 bps.
+pub const ORPHAN_SLIPPAGE_STEPS: &[f64] = &[3.0, 6.0, 10.0, 15.0, 30.0, 60.0, 100.0, 150.0];
+
+/// Minimum remaining hold time (seconds) to allow a position top-up.
+pub const TOPUP_MIN_LEFT_SEC: i64 = 300;
+
+/// Minimum missing fraction (`2%`) before attempting a top-up.
+pub const TOPUP_MIN_FRACTION: f64 = 0.02;
+
+/// Outcome of executing a two-leg open or close batch.
+#[derive(Debug, Clone)]
+pub enum TwoLegOutcome {
+    /// Both legs filled cleanly and are hedged.
+    Hedged { filled_qty: f64, avg_px: f64 },
+    /// Neither leg filled (or clean zero-fill timeout).
+    NoFill { reason: String },
+    /// One leg filled and was rolled back flat via `ORPHAN_SLIPPAGE_STEPS`.
+    RolledBack { reason: String },
+    /// Venue returned a trading price-bound error -> pause 30 min.
+    TradingBound { reason: String },
+    /// Non-flat residual exposure remains -> transition to `Reconciling`.
+    Imbalanced { reason: String },
+}
+
+/// Parameters for one leg in a two-leg execution.
+#[derive(Debug, Clone)]
+pub struct LegExecSpec {
+    pub account_id: String,
+    pub exchange_id: String,
+    pub symbol: String,
+    pub side: String, // "buy" | "sell"
+    pub mark_px: f64,
+    pub reduce_only: bool,
+    pub taker_fee: f64,
+    pub maker_fee: f64,
+}
+
+/// Compute an aggressive IOC limit price given `side` and `slippage_bps`.
+pub fn ioc_price(mark_px: f64, side: &str, slippage_bps: f64) -> f64 {
+    let frac = slippage_bps.clamp(0.0, 300.0) / 10_000.0;
+    if side == "buy" {
+        mark_px * (1.0 + frac)
+    } else {
+        (mark_px * (1.0 - frac)).max(f64::EPSILON)
+    }
+}
+
+/// Compute a passive top-of-book Post-Only price stepped back by `extra_ticks`.
+pub fn passive_maker_price(
+    exec: &ExecDeps,
+    leg: &LegExecSpec,
+    extra_ticks: u32,
+) -> f64 {
+    let tick = exec
+        .catalog
+        .get_exact(&leg.exchange_id, &leg.symbol)
+        .and_then(|i| i.tick_size)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or_else(|| (leg.mark_px * 1e-4).max(1e-8));
+    let book = exec.bus.get_book(&leg.exchange_id, &leg.symbol);
+    let base = if leg.side == "buy" {
+        book.as_deref()
+            .and_then(|b| b.bids.first().map(|l| l.0))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(leg.mark_px - tick)
+    } else {
+        book.as_deref()
+            .and_then(|b| b.asks.first().map(|l| l.0))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(leg.mark_px + tick)
+    };
+    let step = tick * (extra_ticks as f64);
+    if leg.side == "buy" {
+        (base - step).max(tick)
+    } else {
+        base + step
+    }
+}
+
+/// Execute a two-leg open or close via DeUn's single write path (`crate::execution`).
+///
+/// - When `maker_mode` selects a leg whose venue supports `post_only_orders` and
+///   `maker_timeout_sec > 0`, places a Post-Only limit order on the Maker leg (repricing
+///   up to 3 ticks on `PostOnlyCrossed`), waits up to `maker_timeout_sec` for fill, and
+///   immediately hedges the exact filled quantity on the second leg via Taker IOC at
+///   `HEDGE_SLIPPAGE_BPS` (with `ORPHAN_SLIPPAGE_STEPS` rollback on hedge failure).
+/// - Otherwise executes simultaneous dual-Taker IOC at `order_slippage_bps` with
+///   automatic orphan rollback.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_two_leg(
+    exec: &ExecDeps,
+    leg_a: &LegExecSpec,
+    leg_b: &LegExecSpec,
+    quantity: f64,
+    maker_mode: MakerLegMode,
+    maker_timeout_sec: f64,
+    order_slippage_bps: f64,
+    origin: &str,
+) -> TwoLegOutcome {
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return TwoLegOutcome::NoFill {
+            reason: "下单数量无效".into(),
+        };
+    }
+
+    let role = resolve_maker_role(
+        maker_mode.into(),
+        &FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: leg_a.taker_fee,
+            maker_fee: leg_a.maker_fee,
+        },
+        &FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: leg_b.taker_fee,
+            maker_fee: leg_b.maker_fee,
+        },
+    );
+
+    let maker_pair = match role {
+        MakerFeeRole::LegA => Some((leg_a, leg_b)),
+        MakerFeeRole::LegB => Some((leg_b, leg_a)),
+        MakerFeeRole::None | MakerFeeRole::AutoLowFee => None,
+    };
+
+    if let Some((maker_leg, taker_leg)) = maker_pair {
+        let supports_post_only = crate::venues::by_id(&maker_leg.exchange_id)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(false);
+        if supports_post_only && maker_timeout_sec > 0.0 {
+            return execute_maker_then_taker(
+                exec,
+                maker_leg,
+                taker_leg,
+                quantity,
+                maker_timeout_sec,
+                origin,
+            )
+            .await;
+        }
+    }
+
+    execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
+}
+
+async fn execute_maker_then_taker(
+    exec: &ExecDeps,
+    maker_leg: &LegExecSpec,
+    taker_leg: &LegExecSpec,
+    quantity: f64,
+    maker_timeout_sec: f64,
+    origin: &str,
+) -> TwoLegOutcome {
+    // 1. Place Post-Only Maker order, backing off 1 tick on PostOnlyCrossed (up to 3 tries).
+    let mut placed = None;
+    for attempt in 0..3u32 {
+        let px = passive_maker_price(exec, maker_leg, attempt);
+        let intent = PlaceIntent {
+            account_id: maker_leg.account_id.clone(),
+            symbol: maker_leg.symbol.clone(),
+            side: maker_leg.side.clone(),
+            order_type: "post_only".to_string(),
+            quantity,
+            price: px,
+            reduce_only: maker_leg.reduce_only,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
+        };
+        match execution::place_order(exec, intent).await {
+            Ok(order) => {
+                placed = Some(order);
+                break;
+            }
+            Err(e) => {
+                if is_trading_bound_error(&e) {
+                    return TwoLegOutcome::TradingBound { reason: e };
+                }
+                if classify_order_error(&e) == OrderErrorKind::PostOnlyCrossed && attempt < 2 {
+                    continue;
+                }
+                return TwoLegOutcome::NoFill {
+                    reason: format!("Maker 挂单失败: {e}"),
+                };
+            }
+        }
+    }
+
+    let Some(mut maker_order) = placed else {
+        return TwoLegOutcome::NoFill {
+            reason: "Maker 挂单连续穿过盘口，放弃本轮".into(),
+        };
+    };
+
+    // 2. Poll order store until filled or `maker_timeout_sec` elapses.
+    let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
+    while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
+        if maker_order.filled_quantity >= quantity * 0.98 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
+            maker_order = latest;
+        }
+    }
+
+    // Cancel any resting remainder before hedging.
+    if !maker_order.status.is_terminal() {
+        let _ = execution::cancel_order(
+            exec,
+            &maker_leg.account_id,
+            &maker_order.order_id,
+            &maker_leg.symbol,
+        )
+        .await;
+        if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
+            maker_order = latest;
+        }
+    }
+
+    let filled_maker = maker_order.filled_quantity;
+    if filled_maker <= 0.0 {
+        return TwoLegOutcome::NoFill {
+            reason: "Maker 挂单超时未成交，已撤单".into(),
+        };
+    }
+
+    // 3. Hedge exact filled qty on Taker leg via IOC at HEDGE_SLIPPAGE_BPS.
+    let hedge_px = ioc_price(taker_leg.mark_px, &taker_leg.side, HEDGE_SLIPPAGE_BPS);
+    let hedge_res = execution::place_order(
+        exec,
+        PlaceIntent {
+            account_id: taker_leg.account_id.clone(),
+            symbol: taker_leg.symbol.clone(),
+            side: taker_leg.side.clone(),
+            order_type: "ioc".to_string(),
+            quantity: filled_maker,
+            price: hedge_px,
+            reduce_only: taker_leg.reduce_only,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
+        },
+    )
+    .await;
+
+    let filled_taker = hedge_res.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+    if filled_taker > 0.0 && (filled_maker - filled_taker).abs() / filled_maker <= 0.02 {
+        let avg_m = maker_order.average_fill_price.unwrap_or(maker_leg.mark_px);
+        let avg_t = hedge_res
+            .as_ref()
+            .ok()
+            .and_then(|o| o.average_fill_price)
+            .unwrap_or(taker_leg.mark_px);
+        return TwoLegOutcome::Hedged {
+            filled_qty: filled_maker.min(filled_taker),
+            avg_px: (avg_m + avg_t) * 0.5,
+        };
+    }
+
+    // 4. Roll back unhedged Maker excess via ORPHAN_SLIPPAGE_STEPS.
+    let excess = (filled_maker - filled_taker).max(0.0);
+    let rollback = execution::flatten_leg_with_steps(
+        exec,
+        &maker_leg.account_id,
+        &maker_leg.exchange_id,
+        &maker_leg.symbol,
+        &maker_leg.side,
+        excess,
+        maker_leg.mark_px,
+        &format!("{origin}:orphan"),
+        ORPHAN_SLIPPAGE_STEPS,
+    )
+    .await;
+
+    match rollback {
+        Ok(o) if o.filled_quantity >= excess * 0.98 => {
+            if filled_taker <= 0.0 {
+                TwoLegOutcome::RolledBack {
+                    reason: format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
+                }
+            } else {
+                TwoLegOutcome::Hedged {
+                    filled_qty: filled_taker,
+                    avg_px: (maker_leg.mark_px + taker_leg.mark_px) * 0.5,
+                }
+            }
+        }
+        Ok(_) => TwoLegOutcome::Imbalanced {
+            reason: format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
+        },
+        Err(e) => TwoLegOutcome::Imbalanced {
+            reason: format!("Maker 孤儿腿回滚失败: {e}"),
+        },
+    }
+}
+
+async fn execute_dual_ioc(
+    exec: &ExecDeps,
+    leg_a: &LegExecSpec,
+    leg_b: &LegExecSpec,
+    quantity: f64,
+    order_slippage_bps: f64,
+    origin: &str,
+) -> TwoLegOutcome {
+    let px_a = ioc_price(leg_a.mark_px, &leg_a.side, order_slippage_bps);
+    let px_b = ioc_price(leg_b.mark_px, &leg_b.side, order_slippage_bps);
+
+    let intent_a = PlaceIntent {
+        account_id: leg_a.account_id.clone(),
+        symbol: leg_a.symbol.clone(),
+        side: leg_a.side.clone(),
+        order_type: "ioc".to_string(),
+        quantity,
+        price: px_a,
+        reduce_only: leg_a.reduce_only,
+        trigger_px: None,
+        tpsl: None,
+        is_market: None,
+        trigger_is_market: None,
+        origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    };
+    let intent_b = PlaceIntent {
+        account_id: leg_b.account_id.clone(),
+        symbol: leg_b.symbol.clone(),
+        side: leg_b.side.clone(),
+        order_type: "ioc".to_string(),
+        quantity,
+        price: px_b,
+        reduce_only: leg_b.reduce_only,
+        trigger_px: None,
+        tpsl: None,
+        is_market: None,
+        trigger_is_market: None,
+        origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    };
+
+    let (res_a, res_b) = tokio::join!(
+        execution::place_order(exec, intent_a),
+        execution::place_order(exec, intent_b),
+    );
+
+    let filled_a = res_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+    let filled_b = res_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+
+    if filled_a <= 0.0 && filled_b <= 0.0 {
+        for err in [res_a.err(), res_b.err()].into_iter().flatten() {
+            if is_trading_bound_error(&err) {
+                return TwoLegOutcome::TradingBound { reason: err };
+            }
+        }
+        return TwoLegOutcome::NoFill {
+            reason: "双腿均未成交".into(),
+        };
+    }
+
+    let max_fill = filled_a.max(filled_b);
+    let diff = (filled_a - filled_b).abs();
+    if filled_a > 0.0 && filled_b > 0.0 && diff / max_fill <= 0.02 {
+        let avg_a = res_a
+            .as_ref()
+            .ok()
+            .and_then(|o| o.average_fill_price)
+            .unwrap_or(leg_a.mark_px);
+        let avg_b = res_b
+            .as_ref()
+            .ok()
+            .and_then(|o| o.average_fill_price)
+            .unwrap_or(leg_b.mark_px);
+        return TwoLegOutcome::Hedged {
+            filled_qty: filled_a.min(filled_b),
+            avg_px: (avg_a + avg_b) * 0.5,
+        };
+    }
+
+    let (excess_leg, excess_qty) = if filled_a > filled_b {
+        (leg_a, filled_a - filled_b)
+    } else {
+        (leg_b, filled_b - filled_a)
+    };
+
+    let rollback = execution::flatten_leg_with_steps(
+        exec,
+        &excess_leg.account_id,
+        &excess_leg.exchange_id,
+        &excess_leg.symbol,
+        &excess_leg.side,
+        excess_qty,
+        excess_leg.mark_px,
+        &format!("{origin}:orphan"),
+        ORPHAN_SLIPPAGE_STEPS,
+    )
+    .await;
+
+    match rollback {
+        Ok(o) if o.filled_quantity >= excess_qty * 0.98 => {
+            if filled_a.min(filled_b) <= 0.0 {
+                TwoLegOutcome::RolledBack {
+                    reason: format!("单腿成交已自动回滚 ({:.6})", excess_qty),
+                }
+            } else {
+                TwoLegOutcome::Hedged {
+                    filled_qty: filled_a.min(filled_b),
+                    avg_px: (leg_a.mark_px + leg_b.mark_px) * 0.5,
+                }
+            }
+        }
+        Ok(_) => TwoLegOutcome::Imbalanced {
+            reason: format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
+        },
+        Err(e) => TwoLegOutcome::Imbalanced {
+            reason: format!("孤儿腿回滚失败: {e}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioc_price_moves_aggressively_by_side() {
+        let buy_px = ioc_price(100.0, "buy", 10.0);
+        let sell_px = ioc_price(100.0, "sell", 10.0);
+        assert!((buy_px - 100.1).abs() < 1e-9);
+        assert!((sell_px - 99.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn orphan_ladder_is_monotonically_increasing_and_capped_at_150_bps() {
+        assert!(!ORPHAN_SLIPPAGE_STEPS.is_empty());
+        assert_eq!(*ORPHAN_SLIPPAGE_STEPS.last().unwrap(), 150.0);
+        for w in ORPHAN_SLIPPAGE_STEPS.windows(2) {
+            assert!(w[1] > w[0]);
+        }
+    }
+}

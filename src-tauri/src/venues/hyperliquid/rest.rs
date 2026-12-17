@@ -120,6 +120,10 @@ pub(crate) fn merge_spot(
             entry_price: entry,
             mark_price: mid,
             unrealized_pnl: upnl,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
         });
     }
     snap.pnl_usd += spot_pnl;
@@ -211,6 +215,12 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
             }
             let upnl = f64_from(&p["unrealizedPnl"]);
             pnl += upnl;
+            let liq_px = crate::core::market::opt_f64(&p["liquidationPx"]).filter(|v| *v > 0.0);
+            let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
+            let is_isolated = p["leverage"]["type"]
+                .as_str()
+                .map(|t| t.eq_ignore_ascii_case("isolated"));
+            let leverage = crate::core::market::opt_f64(&p["leverage"]["value"]).filter(|v| *v > 0.0);
             positions.push(LivePosition {
                 symbol: p["coin"].as_str().unwrap_or("").to_string(),
                 side: if szi >= 0.0 {
@@ -222,6 +232,10 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
                 entry_price: f64_from(&p["entryPx"]),
                 mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
                 unrealized_pnl: upnl,
+                liquidation_price: liq_px,
+                margin_used,
+                is_isolated,
+                leverage,
             });
         }
     }
@@ -637,6 +651,10 @@ mod tests {
                 entry_price: 58000.0,
                 mark_price: 58100.0,
                 unrealized_pnl: 10.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
             }],
         };
         let io = Snapshot {
@@ -651,6 +669,10 @@ mod tests {
                 entry_price: 143.0,
                 mark_price: 140.0,
                 unrealized_pnl: 6.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
             }],
         };
         let merged = merge_perp(main, io);
@@ -788,6 +810,10 @@ mod tests {
             entry_price: 90000.0,
             mark_price: 90000.0,
             unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
@@ -896,6 +922,10 @@ mod prop_tests {
                 entry_price: px,
                 mark_price: px,
                 unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
             }];
             let mut streak = 0u8;
             let mut snap = Snapshot::default();

@@ -68,6 +68,13 @@ fn parse_lighter(
             .and_then(opt_f64)
             .filter(|f| *f > 0.0)
             .map(|f| 10000.0 / f);
+        let maintenance_margin_fraction = r
+            .get("maintenance_margin_fraction")
+            .and_then(opt_f64)
+            .filter(|f| *f > 0.0)
+            .map(|f| if f > 1.0 { f / 10_000.0 } else { f })
+            .filter(|f| *f > 0.0 && *f < 1.0)
+            .or_else(|| max_leverage.filter(|l| *l > 0.0).map(|l| 1.0 / (2.0 * l)));
         let mark_px = num_field(r, "mark_price");
         let funding_raw = funding_by_id.get(&mid).copied();
         // The funding-rates `rate` is an 8h-equivalent quote; the venue
@@ -81,6 +88,7 @@ fn parse_lighter(
             market_id: Some(mid),
             settlement_currency: settlement_currency.to_string(),
             max_leverage,
+            maintenance_margin_fraction,
             tick_size: Some(10f64.powi(-price_decimals as i32)),
             step_size: Some(10f64.powi(-size_decimals as i32)),
             min_notional: num_field(r, "min_quote_amount"),
@@ -93,6 +101,7 @@ fn parse_lighter(
             mark_px,
             index_px: num_field(r, "index_price"),
             funding_rate_raw: funding_raw,
+            next_funding_rate: None,
             funding_interval_hours: Some(1.0),
             funding_1h,
             funding_apr: funding_1h.map(funding_apr_pct),

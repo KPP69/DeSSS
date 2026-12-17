@@ -26,6 +26,8 @@ pub struct MarketInfo {
     pub market_id: Option<u64>,
     pub settlement_currency: String,
     pub max_leverage: Option<f64>,
+    #[serde(default)]
+    pub maintenance_margin_fraction: Option<f64>,
     pub tick_size: Option<f64>,
     pub step_size: Option<f64>,
     pub min_notional: Option<f64>,
@@ -35,6 +37,8 @@ pub struct MarketInfo {
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
+    #[serde(default)]
+    pub next_funding_rate: Option<f64>,
     /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus/Ondo Perps.
     /// `None` means the period could not be confirmed — then `funding_1h` and
     /// `funding_apr` are `None` too.
@@ -83,6 +87,7 @@ pub struct Instrument {
     pub step_size: Option<f64>,
     pub min_notional: Option<f64>,
     pub max_leverage: Option<f64>,
+    pub maintenance_margin_fraction: Option<f64>,
     pub funding_interval_h: Option<f64>,
     pub settlement_currency: String,
     pub market_id: Option<u64>,
@@ -103,6 +108,7 @@ pub struct Quote {
     pub ask_px: Option<f64>,
     pub mid_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
+    pub next_funding_rate: Option<f64>,
     pub funding_1h: Option<f64>,
     pub funding_apr: Option<f64>,
     pub next_funding_time: Option<i64>,
@@ -126,6 +132,7 @@ pub struct QuoteUpdate {
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
+    pub next_funding_rate: Option<f64>,
     pub funding_1h: Option<f64>,
     pub funding_apr: Option<f64>,
     pub next_funding_time: Option<i64>,
@@ -147,6 +154,7 @@ impl MarketInfo {
                 step_size: self.step_size,
                 min_notional: self.min_notional,
                 max_leverage: self.max_leverage,
+                maintenance_margin_fraction: self.maintenance_margin_fraction,
                 funding_interval_h: self.funding_interval_hours,
                 settlement_currency: self.settlement_currency.clone(),
                 market_id: self.market_id,
@@ -161,6 +169,7 @@ impl MarketInfo {
                 ask_px: self.ask_px,
                 mid_px: self.mid_px,
                 funding_rate_raw: self.funding_rate_raw,
+                next_funding_rate: self.next_funding_rate,
                 funding_1h: self.funding_1h,
                 funding_apr: self.funding_apr,
                 next_funding_time: self.next_funding_time,
@@ -183,6 +192,7 @@ impl MarketInfo {
             market_id: ins.market_id,
             settlement_currency: ins.settlement_currency.clone(),
             max_leverage: ins.max_leverage,
+            maintenance_margin_fraction: ins.maintenance_margin_fraction,
             tick_size: ins.tick_size,
             step_size: ins.step_size,
             min_notional: ins.min_notional,
@@ -192,6 +202,7 @@ impl MarketInfo {
             mark_px: q.mark_px,
             index_px: q.index_px,
             funding_rate_raw: q.funding_rate_raw,
+            next_funding_rate: q.next_funding_rate,
             funding_interval_hours: ins.funding_interval_h,
             funding_1h: q.funding_1h,
             funding_apr: q.funding_apr,
@@ -213,6 +224,7 @@ impl MarketInfo {
             mark_px: self.mark_px,
             index_px: self.index_px,
             funding_rate_raw: self.funding_rate_raw,
+            next_funding_rate: self.next_funding_rate,
             funding_1h: self.funding_1h,
             funding_apr: self.funding_apr,
             next_funding_time: self.next_funding_time,
@@ -351,6 +363,8 @@ mod tests {
             change_24h: Some(0.018),
             quote_at: Some(1_700_000_000_000),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         };
         let q = row.to_quote_update();
         assert_eq!(q.symbol, "BTC");
@@ -393,6 +407,8 @@ mod tests {
                 change_24h: Some(0.0123),
                 quote_at: Some(1_700_000_000_000),
                 updated_at: 1_700_000_000_000,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             };
             let (ins, quote) = row.split();
             assert_eq!(MarketInfo::assemble(&ins, &quote), row);

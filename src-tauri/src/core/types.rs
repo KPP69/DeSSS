@@ -96,6 +96,10 @@ pub struct Order {
     /// Actual average fill price when `filled_quantity > 0.0`.
     #[serde(default)]
     pub average_fill_price: Option<f64>,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub is_position_tpsl: bool,
 }
 
 /// Canonical order status, serialized as snake_case across IPC and logs.
@@ -195,6 +199,10 @@ pub struct OrderInfo {
     /// or when the exchange did not report it).
     #[serde(default)]
     pub tpsl: Option<String>,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub is_position_tpsl: bool,
     /// Last rejection / failure / reconciliation note, if any.
     pub error: Option<String>,
     /// Where the order came from: "manual", or "strategy:<id>" for a
@@ -359,6 +367,8 @@ impl From<&OrderInfo> for Order {
             tpsl: info.tpsl.clone(),
             filled_quantity: info.filled_quantity,
             average_fill_price: info.average_fill_price,
+            reduce_only: info.reduce_only,
+            is_position_tpsl: info.is_position_tpsl,
         }
     }
 }
@@ -409,6 +419,14 @@ pub struct LivePosition {
     pub entry_price: f64,
     pub mark_price: f64,
     pub unrealized_pnl: f64,
+    #[serde(default)]
+    pub liquidation_price: Option<f64>,
+    #[serde(default)]
+    pub margin_used: Option<f64>,
+    #[serde(default)]
+    pub is_isolated: Option<bool>,
+    #[serde(default)]
+    pub leverage: Option<f64>,
 }
 
 /// Live read-only state of one connected real account, pushed on every
@@ -577,6 +595,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 0,
             updated_at: 0,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 

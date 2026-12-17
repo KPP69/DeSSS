@@ -32,6 +32,18 @@ pub struct VenueCapabilities {
     pub ws_trading: bool,
     /// True when the venue only operates in isolated margin mode (e.g. Entropy HIP-3).
     pub isolated_margin_only: bool,
+    /// True when the venue supports ALO / Post-Only passive limit orders.
+    pub post_only_orders: bool,
+    /// True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
+    pub atomic_tpsl_pair: bool,
+    /// True when the venue reports native `liquidation_price` on positions.
+    pub native_liquidation_price: bool,
+    /// True when the venue exposes a dedicated server-time REST endpoint.
+    pub server_time_endpoint: bool,
+    /// Worst-price slippage buffer (bps) applied to market trigger (TP/SL) orders.
+    pub market_trigger_slippage_bps: i32,
+    /// Max concurrent positionTpsl groups per market (0 = unlimited / independent triggers).
+    pub max_position_tpsl_groups: i32,
 }
 
 /// One credential field, shared by the frontend form and the backend
@@ -183,6 +195,11 @@ pub trait Venue: Send + Sync {
         let _ = (http, row);
         Ok(())
     }
+    /// Fetch exchange server epoch milliseconds (dedicated time endpoint or HTTP `Date` header).
+    async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
+        let _ = http;
+        Err("fetch_server_time_ms unsupported".to_string())
+    }
 }
 
 /// Unified exchange contract, implemented by the real read-only adapters
@@ -196,6 +213,16 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn disconnect(&self) -> VenueResult<()>;
     async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>>;
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order>;
+    /// Atomically place a paired `(SL, TP)` position protection group on venues
+    /// where `capabilities().atomic_tpsl_pair == true`.
+    async fn place_tpsl_pair(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<(Order, Order)> {
+        let _ = (sl, tp);
+        Err(VenueError::Unsupported("place_tpsl_pair"))
+    }
     /// Cancel one order. `order_id` is the exchange oid, or a cloid
     /// (`0x…`); `symbol` is needed to resolve the asset index.
     /// `Ok(())` means the exchange confirmed the cancel. A definite

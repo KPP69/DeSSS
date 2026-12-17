@@ -136,6 +136,8 @@ fn to_exec_intent(
         is_market: None,
         trigger_is_market: None,
         origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
     }
 }
 

@@ -165,6 +165,10 @@ impl SyncManager {
                     entry_price: fill_price,
                     mark_price: fill_price,
                     unrealized_pnl: 0.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: None,
+                    leverage: None,
                 });
             }
         }
@@ -335,6 +339,10 @@ mod tests {
                 entry_price: 90000.0,
                 mark_price: 91000.0,
                 unrealized_pnl: 100.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
             }],
             source: "rest".to_string(),
             degraded: false,

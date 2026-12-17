@@ -326,6 +326,8 @@ impl OndoPerpsAdapter {
             origin: String::new(),
             created_at,
             updated_at,
+            reduce_only: o["reduceOnly"].as_bool().unwrap_or(trigger_px.is_some()),
+            is_position_tpsl: false,
         }
     }
 
@@ -362,7 +364,16 @@ impl OndoPerpsAdapter {
                 return Err(VenueError::rejected("触发价必须大于 0"));
             }
             let is_buy = side == "buy";
-            let aligned_trig = align_price(trigger_px, prec.tick_size, is_buy, false);
+            let tpsl_tag = match req.tpsl.as_deref().map(|s| s.to_ascii_lowercase()) {
+                Some(ref s) if s == "tp" => "tp",
+                _ => "sl",
+            };
+            let aligned_trig = crate::core::precision::align_trigger_price(
+                crate::core::precision::to_decimal(trigger_px),
+                crate::core::precision::to_decimal(prec.tick_size),
+                is_buy,
+                tpsl_tag,
+            );
             let trig_str = format_decimal(aligned_trig);
             // Closing a long requires selling; closing a short requires buying.
             let position_direction = if is_buy { "short" } else { "long" };
@@ -414,6 +425,8 @@ impl OndoPerpsAdapter {
                 tpsl: req.tpsl,
                 filled_quantity: 0.0,
                 average_fill_price: None,
+                reduce_only: false,
+                is_position_tpsl: false,
             });
         }
 
@@ -549,14 +562,16 @@ impl OndoPerpsAdapter {
                     }
                 }
             }
+            Err(VenueError::Rejected { code: Some(404), .. }) => {}
             Err(e) => {
                 self.log(
                     "warn",
                     format!(
-                        "[REST] {} 条件挂单列表查询失败（已保留普通挂单）：{e}",
+                        "[REST] {} 条件挂单列表查询失败：{e}",
                         self.account_tag()
                     ),
                 );
+                return Err(e);
             }
         }
         Ok(out)

@@ -162,6 +162,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
                 tpsl: r.tpsl.clone(),
                 filled_quantity: 0.0,
                 average_fill_price: None,
+                reduce_only: false,
+                is_position_tpsl: false,
             })
             .collect())
     }
@@ -257,6 +259,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             } else {
                 None
             },
+            reduce_only: false,
+            is_position_tpsl: false,
         })
     }
     async fn cancel_order(
@@ -345,6 +349,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             origin: "manual".to_string(),
             created_at: 0,
             updated_at: crate::core::util::now_ms(),
+            reduce_only: false,
+            is_position_tpsl: false,
         })
     }
     async fn query_order_by_oid(&self, _account_id: &str, _oid: u64) -> VenueResult<OrderInfo> {
@@ -527,6 +533,7 @@ pub fn seed_instrument(db: &DataEngine, exchange: &str, symbol: &str, now: i64) 
             market_id: None,
             status: "trading".to_string(),
             updated_at: now,
+            maintenance_margin_fraction: None,
         }],
     )
     .expect("seed catalog");

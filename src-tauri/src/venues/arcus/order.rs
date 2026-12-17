@@ -608,6 +608,142 @@ impl ArcusAdapter {
     /// POST /v1/placeOrder (op 1): tick-rounded, exact ticks and
     /// quantums. A 202 (ACK) has no status → Submitted; a 200
     /// carries the definitive status.
+    /// Atomically submit a paired `(SL, TP)` `positionTpsl` batch on Arcus.
+    /// Each order is individually signed with `op = 4` and carries its own
+    /// `address`/`accountIndex`/`timestamp`/`signature`; `X-Signature` matches `orders[0]`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn place_tpsl_pair_arcus(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<(Order, Order)> {
+        self.check_cool()?;
+        if sl.symbol != tp.symbol {
+            return Err(VenueError::rejected("positionTpsl 配对保护单标的必须一致"));
+        }
+        let market = self.market_row(&sl.symbol).await?;
+        let prepare = |req: &OrderRequest, default_tpsl: &'static str| -> VenueResult<(
+            i64,
+            &'static str,
+            i64,
+            &'static str,
+            &'static str,
+            Decimal,
+            Decimal,
+            i64,
+            &'static str,
+            String,
+        )> {
+            let (side, side_str) = match req.side.as_str() {
+                "buy" => (0i64, "BUY"),
+                "sell" => (1i64, "SELL"),
+                _ => return Err(VenueError::rejected(format!("不支持的下单方向：{}", req.side))),
+            };
+            let trigger_px = req
+                .trigger_px
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .ok_or_else(|| VenueError::rejected("触发价必须大于 0"))?;
+            let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+            let tpsl = match req.tpsl.as_deref() {
+                Some("tp") => "tp",
+                Some("sl") => "sl",
+                _ => default_tpsl,
+            };
+            let exec_px = if is_market {
+                trigger_px * if side == 0 { 1.05 } else { 0.95 }
+            } else {
+                req.price.filter(|p| *p > 0.0).unwrap_or(trigger_px)
+            };
+            let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位"))?;
+            let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
+                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位"))?;
+            let trigger_dec = crate::core::precision::align_trigger_price(
+                crate::core::precision::to_decimal(trigger_px),
+                crate::core::precision::to_decimal(trig_tick),
+                side == 0,
+                tpsl,
+            );
+            let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
+            if rounded_dec <= Decimal::ZERO {
+                return Err(VenueError::rejected("归整后价格不大于 0，无法下单"));
+            }
+            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let _ = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let (tif, order_type, time_in_force) = if is_market {
+                (2i64, "MARKET", "IOC")
+            } else {
+                (0i64, "LIMIT", "GTT")
+            };
+            let cloid = req.client_order_id.clone().unwrap_or_default();
+            Ok((side, side_str, tif, order_type, time_in_force, rounded_dec, trigger_dec, p, tpsl, cloid))
+        };
+
+        let sl_p = prepare(&sl, "sl")?;
+        let tp_p = prepare(&tp, "tp")?;
+        let (ts, v) = {
+            let _write_guard = self.write_lock.lock().await;
+            let ts = sign::now_ns();
+            let good_til = sign::good_til_us();
+            let sl_msg = Self::batch_tpsl_canonical(
+                &self.address, market.market_id, sl_p.0, sl_p.2, sl_p.7, &sl_p.9, ts, good_til,
+            );
+            let tp_msg = Self::batch_tpsl_canonical(
+                &self.address, market.market_id, tp_p.0, tp_p.2, tp_p.7, &tp_p.9, ts, good_til,
+            );
+            let sl_sig = self.signer.sign_hex(sl_msg.as_bytes());
+            let tp_sig = self.signer.sign_hex(tp_msg.as_bytes());
+            let mut sl_obj = build_position_tpsl_order_entry(
+                market.market_id, sl_p.1, sl_p.3, sl_p.5, sl_p.6, sl_p.8, sl_p.4, good_til, &sl_p.9,
+            );
+            let mut tp_obj = build_position_tpsl_order_entry(
+                market.market_id, tp_p.1, tp_p.3, tp_p.5, tp_p.6, tp_p.8, tp_p.4, good_til, &tp_p.9,
+            );
+            if let Some(m) = sl_obj.as_object_mut() {
+                m.insert("address".into(), json!(self.address));
+                m.insert("accountIndex".into(), json!(0));
+                m.insert("timestamp".into(), json!(ts));
+                m.insert("signature".into(), json!(sl_sig));
+            }
+            if let Some(m) = tp_obj.as_object_mut() {
+                m.insert("address".into(), json!(self.address));
+                m.insert("accountIndex".into(), json!(0));
+                m.insert("timestamp".into(), json!(ts));
+                m.insert("signature".into(), json!(tp_sig));
+            }
+            let body = json!({
+                "address": self.address,
+                "accountIndex": 0,
+                "grouping": "positionTpsl",
+                "timestamp": ts,
+                "orders": [sl_obj, tp_obj],
+            });
+            let body_str = serde_json::to_string(&body)
+                .map_err(|e| VenueError::transport(format!("配对保护单请求构造失败：{e}")))?;
+            let v = self
+                .signed_post("/v1/batchPlaceOrders", &sl_msg, &body_str, ts)
+                .await?;
+            (ts, v)
+        };
+        let arr = v
+            .get("orders")
+            .or_else(|| v.get("results"))
+            .and_then(|x| x.as_array())
+            .filter(|a| a.len() >= 2)
+            .ok_or_else(|| VenueError::UnknownOutcome("Arcus batchPlaceOrders 返回结果不足 2 条".to_string()))?;
+        let mut sl_info = self.parse_place_response(&arr[0], &sl, sl_p.5.to_f64().unwrap_or(0.0), ts);
+        sl_info.trigger_px = Some(sl_p.6.to_f64().unwrap_or(0.0));
+        sl_info.tpsl = Some("sl".to_string());
+        sl_info.reduce_only = true;
+        sl_info.is_position_tpsl = true;
+        let mut tp_info = self.parse_place_response(&arr[1], &tp, tp_p.5.to_f64().unwrap_or(0.0), ts);
+        tp_info.trigger_px = Some(tp_p.6.to_f64().unwrap_or(0.0));
+        tp_info.tpsl = Some("tp".to_string());
+        tp_info.reduce_only = true;
+        tp_info.is_position_tpsl = true;
+        Ok((Order::from(&sl_info), Order::from(&tp_info)))
+    }
+
     pub(crate) async fn place_order_arcus(&self, req: OrderRequest) -> VenueResult<Order> {
         self.check_cool()?;
         let (side, side_str) = match req.side.as_str() {
@@ -643,7 +779,12 @@ impl ArcusAdapter {
                 .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
             let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
                 .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
-            let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
+            let trigger_dec = crate::core::precision::align_trigger_price(
+                crate::core::precision::to_decimal(trigger_px),
+                crate::core::precision::to_decimal(trig_tick),
+                side == 0,
+                tpsl,
+            );
             let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
             let rounded = rounded_dec.to_f64().unwrap_or(0.0);
             if rounded <= 0.0 {
@@ -831,6 +972,8 @@ impl ArcusAdapter {
             origin: String::new(),
             created_at: ts_ns / 1_000_000,
             updated_at: ts_ns / 1_000_000,
+            reduce_only: req.reduce_only,
+            is_position_tpsl: false,
         }
     }
 
@@ -1010,6 +1153,8 @@ impl ArcusAdapter {
             origin: String::new(),
             created_at: to_ms(v["createdAt"].as_i64().unwrap_or(0)),
             updated_at: to_ms(v["updatedAt"].as_i64().unwrap_or(0)),
+            reduce_only: v["reduceOnly"].as_bool().unwrap_or(false),
+            is_position_tpsl: v["isPositionTPSL"].as_bool().unwrap_or(false),
         }
     }
 
@@ -1026,8 +1171,12 @@ impl ArcusAdapter {
         let active_arr = active_res?["orders"].as_array().cloned().unwrap_or_default();
         let untriggered_arr = match untriggered_res {
             Ok(v) => v["orders"].as_array().cloned().unwrap_or_default(),
-            Err(VenueError::Rejected { msg, .. }) => {
-                tracing::debug!("[arcus] untriggered openOrders rejected; treating as empty: {msg}");
+            Err(VenueError::Rejected { code, ref msg })
+                if code == Some(404)
+                    || msg.to_ascii_lowercase().contains("not found")
+                    || msg.to_ascii_lowercase().contains("no orders") =>
+            {
+                tracing::debug!("[arcus] untriggered openOrders empty/404: {msg}");
                 Vec::new()
             }
             Err(e) => return Err(e),
@@ -1831,6 +1980,8 @@ mod tests {
             origin: "strategy:s1".into(),
             created_at: 1,
             updated_at: 1,
+            reduce_only: false,
+            is_position_tpsl: false,
         });
         let notify = orders.notifier_for(&cloid);
         let mut wake = Box::pin(notify.notified());
@@ -1860,6 +2011,8 @@ mod tests {
                 origin: "strategy:s1".into(),
                 created_at: 1,
                 updated_at: 2,
+                reduce_only: false,
+                is_position_tpsl: false,
             });
         });
 

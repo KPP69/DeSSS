@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
+import RotationStrategyEditor from "../components/strategy/rotation/RotationStrategyEditor";
 import StrategyList from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
 import { pushEscape } from "../lib/escapeStack";
@@ -14,7 +15,12 @@ const STRATEGY_CARDS = [
   {
     kind: "spread",
     title: "价差均值回归",
-    desc: "监控两所同一标的价差偏离 24h 中线时开仓、回归时按 50% 对侧轨平仓，支持手动标的与自动池 24h 标定分析。",
+    desc: "监控两所同一标的价差偏离 24h 中线时开仓、回归时按 50% 对侧轨平仓，支持手动标的与自动池信号数据。",
+  },
+  {
+    kind: "rotation",
+    title: "费率对冲轮换",
+    desc: "自动扫描两所共同标的资金费率差与安全走廊，择优自动开仓对冲、周期轮换，内置防强平保护单与孤儿腿回滚。",
   },
 ] as const;
 
@@ -22,9 +28,11 @@ export default function StrategyPage() {
   const s = useStrategies();
   const view = useStrategyUiStore((x) => x.view);
   const editingId = useStrategyUiStore((x) => x.editingId);
+  const editingKind = useStrategyUiStore((x) => x.editingKind);
   const analyzeTarget = useStrategyUiStore((x) => x.analyzeTarget);
   const openPick = useStrategyUiStore((x) => x.openPick);
   const openNew = useStrategyUiStore((x) => x.openNew);
+  const openNewRotation = useStrategyUiStore((x) => x.openNewRotation);
   const openEdit = useStrategyUiStore((x) => x.openEdit);
   const openAnalyze = useStrategyUiStore((x) => x.openAnalyze);
   const backToList = useStrategyUiStore((x) => x.backToList);
@@ -49,7 +57,16 @@ export default function StrategyPage() {
   const handleAnalyze = async (v: StrategyView) => {
     const outcome = await s.analyze(v);
     if (!outcome) return;
-    if (outcome.mode === "auto") {
+    if (outcome.mode === "rotation") {
+      const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
+      const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
+      openAnalyze({
+        mode: "rotation",
+        id: v.id,
+        legs: `${exA} ↔ ${exB}`,
+        report: outcome.report,
+      });
+    } else if (outcome.mode === "auto") {
       const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
       const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
       openAnalyze({
@@ -138,7 +155,7 @@ export default function StrategyPage() {
                 onClick={() => void handleAnalyzeRef.current(analyzeInstance)}
                 loading={s.analyzingId === analyzeInstance.id}
               >
-                刷新分析
+                刷新信号
               </Button>
             )}
           </>
@@ -195,7 +212,8 @@ export default function StrategyPage() {
                   s.resetSymbols();
                   const exA = s.tradable[0]?.id ?? "";
                   const exB = s.tradable[1]?.id ?? exA;
-                  openNew(exA, exB);
+                  if (card.kind === "rotation") openNewRotation(exA, exB);
+                  else openNew(exA, exB);
                 }}
                 className="w-full text-left cursor-pointer rounded-ds-md border border-ds-line bg-ds-panel p-4 shadow-ds-card transition-colors duration-ds-fast hover:border-ds-accent ds-focus-ring"
               >
@@ -210,7 +228,23 @@ export default function StrategyPage() {
         </div>
       )}
 
-      {view === "edit" && (
+      {view === "edit" && editingKind === "rotation" && (
+        <RotationStrategyEditor
+          instance={editingInstance}
+          onSaved={backToList}
+          onCancel={backToList}
+          registerBack={registerEditBack}
+          onAnalyze={(v) => void handleAnalyze(v)}
+          analyzing={editingInstance != null && s.analyzingId === editingInstance.id}
+          tradable={s.tradable}
+          names={s.names}
+          accounts={s.accounts}
+          saveRotation={s.saveRotation}
+          saving={s.saving}
+        />
+      )}
+
+      {view === "edit" && editingKind === "spread" && (
         <SpreadStrategyEditor
           instance={editingInstance}
           instances={s.instances}

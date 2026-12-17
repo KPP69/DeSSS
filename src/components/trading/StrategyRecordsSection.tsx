@@ -5,6 +5,7 @@ import type { StrategyRecord } from "../../lib/types";
 
 export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
+  rotation: "费率轮换",
 };
 
 export const REASON_LABEL: Record<string, string> = {

@@ -249,6 +249,15 @@ impl LighterAdapter {
                 } else {
                     pnl_known = false;
                 }
+                let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
+                let imf_bps = crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
+                let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
+                    .filter(|v| *v > 0.0)
+                    .or_else(|| imf_bps.map(|imf| (qty * mark) * imf / 10_000.0));
+                let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
+                let leverage = crate::core::market::opt_f64(&p["leverage"])
+                    .filter(|v| *v > 0.0)
+                    .or_else(|| imf_bps.map(|imf| 10_000.0 / imf));
                 positions.push(LivePosition {
                     symbol,
                     side: if sign >= 0 {
@@ -260,6 +269,10 @@ impl LighterAdapter {
                     entry_price: entry,
                     mark_price: mark,
                     unrealized_pnl: upnl,
+                    liquidation_price: liq_px,
+                    margin_used,
+                    is_isolated,
+                    leverage,
                 });
             }
         }

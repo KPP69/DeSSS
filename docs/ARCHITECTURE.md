@@ -77,3 +77,7 @@ reconcile/ (健康 20s / 断线 1s) ----+       |
 - **新增策略**：在 `src-tauri/src/strategy/<name>/` 独立实现并在 `strategy/runtime/` 注册分支；前端在 `src/components/strategy/` 新增编辑器并在 `src/pages/StrategyPage.tsx` 的 `STRATEGY_CARDS` 注册 1 项。
 - **新增 IPC 命令**：在 `src-tauri/src/commands/` 定义命令、在 `src-tauri/src/lib.rs` 注册 `invoke_handler`，并在前端 `src/lib/tauri.ts` 补对应封装。
 - **自动化静态门禁**：所有结构、写路径、日志来源、TLS、文档与 UI 纪律均由 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 自动守门，具体规则以测试源码为唯一真源。
+
+### 费率对冲轮换与 SQLite Schema 迁移
+- 支持两类量化策略：`spread`（价差均值回归）与 `rotation`（费率对冲轮换），统一通过 `src-tauri/src/strategy/runtime/mod.rs` 定时驱动，共暴露 **35** 个 Tauri IPC 命令（新增 `save_rotation_strategy` 与 `analyze_rotation_signals`）。
+- `src-tauri/src/data_engine/mod.rs` 引入基于 `PRAGMA user_version` 的幂等 WAL 迁移（v1 新增 `instruments.maintenance_margin_fraction`、`rotation_state` 与 `rotation_cycles`）。

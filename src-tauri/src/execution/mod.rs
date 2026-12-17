@@ -33,10 +33,10 @@ use rust_decimal::Decimal;
 use crate::bus::EventBus;
 use crate::core::error::VenueError;
 use crate::core::precision::{
-    align_down, align_price_for_order_type, align_price_for_side, align_up, is_aligned, to_decimal,
+    align_down, align_price_for_order_type, align_up, is_aligned, to_decimal,
 };
 use crate::core::signing;
-use crate::core::types::{OrderInfo, OrderRequest, OrderStatus};
+use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus};
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
@@ -106,8 +106,12 @@ pub struct PlaceIntent {
     /// Explicit V3.1 market-vs-limit trigger execution flag (passed
     /// through to `OrderRequest.trigger_is_market`).
     pub trigger_is_market: Option<bool>,
-    /// "manual", or "strategy:<id>" — carried onto the order record.
+    /// "manual", "strategy:<id>", "rescue:<id>", or "protect:<id>" — carried onto the order record.
     pub origin: String,
+    /// Optional pre-armed client order id (for Maker loops subscribing to WS before send).
+    pub client_order_id: Option<String>,
+    /// Optional explicit market-trigger slippage override in bps (e.g. Some(500) for ±5% protection TP/SL).
+    pub trigger_slippage_bps: Option<i64>,
 }
 
 fn log(deps: &ExecDeps, level: &str, message: String) {
@@ -119,6 +123,8 @@ fn origin_tag(origin: &str) -> &'static str {
         "手动"
     } else if origin.starts_with("rescue:") {
         "补平"
+    } else if origin.starts_with("protect:") {
+        "保护"
     } else if origin.starts_with("strategy:") {
         "策略"
     } else {
@@ -275,33 +281,33 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     // is exactly 86330; the tick alignment below still applies.
     // Take-profit keeps `p` = trigger price.
     let trigger_is_market = intent.trigger_is_market.or(intent.is_market).unwrap_or(true);
+    let is_protect_trigger = intent.origin.starts_with("protect:") || intent.trigger_slippage_bps.is_some();
     let price_dec = if intent.trigger_px.is_some()
-        && intent.tpsl.as_deref() == Some("sl")
         && trigger_is_market
+        && (is_protect_trigger || intent.tpsl.as_deref() == Some("sl"))
     {
+        let slip_bps = intent
+            .trigger_slippage_bps
+            .unwrap_or(if is_protect_trigger { 500 } else { SL_SLIPPAGE_BPS });
         let bps = if intent.side == "sell" {
-            10_000 - SL_SLIPPAGE_BPS
+            10_000 - slip_bps
         } else {
-            10_000 + SL_SLIPPAGE_BPS
+            10_000 + slip_bps
         };
         price_dec * Decimal::new(bps, 4)
     } else {
         price_dec
     };
-    // Align price directionally by order type: taker ("ioc"/"market")
-    // rounds aggressively (buy UP, sell DOWN) so slippage protection is
-    // never wiped out; maker ("limit"/"post_only") rounds passively
-    // (buy DOWN, sell UP).
     let aligned_price =
         align_price_for_order_type(price_dec, tick, intent.side == "buy", &intent.order_type);
-    // (3.1.2) a trigger price is a price too: align it the same way,
-    // so a computed (or typed) trigger like 90072.18 on a tick-1
-    // market is not rejected by the exchange. The stored trigger_px
-    // is the aligned value. This also fixes the manual TP/SL flow,
-    // which used to send the typed trigger unaligned.
-    let aligned_trigger_px = intent
-        .trigger_px
-        .map(|tp| align_price_for_side(to_decimal(tp), tick, intent.side == "buy"));
+    let aligned_trigger_px = intent.trigger_px.map(|tp| {
+        crate::core::precision::align_trigger_price(
+            to_decimal(tp),
+            tick,
+            intent.side == "buy",
+            intent.tpsl.as_deref().unwrap_or("sl"),
+        )
+    });
     let aligned_qty = align_down(qty_dec, step);
     if aligned_qty <= Decimal::ZERO {
         return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
@@ -344,6 +350,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         &intent.side,
         aligned_qty.to_f64().unwrap_or(0.0),
         aligned_price.to_f64().unwrap_or(0.0),
+        intent.tpsl.as_deref(),
+        aligned_trigger_px.and_then(|d| d.to_f64()),
     ) {
         return Err(format!(
             "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
@@ -351,7 +359,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         ));
     }
 
-    let cloid = signing::generate_cloid();
+    let cloid = intent
+        .client_order_id
+        .clone()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(signing::generate_cloid);
     let mut info = OrderInfo {
         order_id: String::new(),
         client_order_id: cloid.clone(),
@@ -369,6 +381,8 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         error: None,
         trigger_px: aligned_trigger_px.map(|d| d.to_f64().unwrap_or(0.0)),
         tpsl: intent.tpsl.clone(),
+        reduce_only: intent.reduce_only,
+        is_position_tpsl: aligned_trigger_px.is_some() && intent.origin.starts_with("protect:"),
         origin: intent.origin.clone(),
         created_at: now,
         updated_at: now,
@@ -825,13 +839,6 @@ pub async fn flatten_leg_ladder(
     origin: &str,
     base_slippage_bps: f64,
 ) -> Result<OrderInfo, String> {
-    let close_side = if original_side == "sell" { "buy" } else { "sell" };
-    let step_size = exec
-        .catalog
-        .get_exact(exchange_id, symbol)
-        .and_then(|i| i.step_size)
-        .filter(|s| *s > 0.0)
-        .unwrap_or(0.0);
     let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
         base_slippage_bps.min(80.0)
     } else {
@@ -843,13 +850,51 @@ pub async fn flatten_leg_ladder(
         (base + 20.0).min(80.0),
         80.0,
     ];
+    flatten_leg_with_steps(
+        exec,
+        account_id,
+        exchange_id,
+        symbol,
+        original_side,
+        excess,
+        fallback_px,
+        origin,
+        &ladder,
+    )
+    .await
+}
+
+/// Parameterized reduce-only IOC flatten ladder.
+///
+/// Walks `slippage_steps_bps` sequentially until `remaining` is flat (within `step_size`)
+/// or all steps are exhausted. Used by `rotation` orphan recovery (`[3, 6, 10, 15]` bps
+/// up to 150 bps) without altering `spread`'s 80 bps ladder.
+#[allow(clippy::too_many_arguments)]
+pub async fn flatten_leg_with_steps(
+    exec: &ExecDeps,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    original_side: &str,
+    excess: f64,
+    fallback_px: f64,
+    origin: &str,
+    slippage_steps_bps: &[f64],
+) -> Result<OrderInfo, String> {
+    let close_side = if original_side == "sell" { "buy" } else { "sell" };
+    let step_size = exec
+        .catalog
+        .get_exact(exchange_id, symbol)
+        .and_then(|i| i.step_size)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(0.0);
     let mut remaining = excess;
     let mut total_filled = 0.0f64;
     let mut total_notional = 0.0f64;
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
 
-    for &slip_bps in &ladder {
+    for &slip_bps in slippage_steps_bps {
         if crate::core::precision::is_flat(remaining, step_size) {
             break;
         }
@@ -877,6 +922,8 @@ pub async fn flatten_leg_ladder(
                 is_market: None,
                 trigger_is_market: None,
                 origin: origin.to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1017,6 +1064,8 @@ pub async fn top_up_lighter_leg(
             is_market: None,
             trigger_is_market: None,
             origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
         },
     )
     .await?;
@@ -1109,6 +1158,8 @@ pub async fn bump_and_flatten_leg(
             is_market: None,
             trigger_is_market: None,
             origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
         },
     )
     .await?;
@@ -1145,6 +1196,85 @@ pub async fn bump_and_flatten_leg(
 /// PartiallyFilled-then-Canceled (status Canceled with fills), or
 /// Unresolved when the outcome could not be confirmed. Only a
 /// cancel that was never attempted (no key, bad symbol) is `Err`.
+/// Atomically submit a paired `(SL, TP)` protection bracket on venues where
+/// `capabilities().atomic_tpsl_pair == true` (Arcus), or fall back to two
+/// independent `place_order` calls on all other venues.
+pub async fn place_position_tpsl_pair(
+    deps: &ExecDeps,
+    sl_intent: PlaceIntent,
+    tp_intent: PlaceIntent,
+) -> Result<(OrderInfo, OrderInfo), String> {
+    let adapter = deps
+        .sync
+        .adapter(&sl_intent.account_id)
+        .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
+    let exchange_id = adapter.id().to_string();
+    let atomic = crate::venues::by_id(&exchange_id)
+        .map(|v| v.capabilities().atomic_tpsl_pair)
+        .unwrap_or(false);
+    if !atomic {
+        let sl = place_order(deps, sl_intent).await?;
+        let tp = place_order(deps, tp_intent).await?;
+        return Ok((sl, tp));
+    }
+    let build_req = |intent: &PlaceIntent, default_tpsl: &str| -> OrderRequest {
+        let cloid = intent
+            .client_order_id
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(signing::generate_cloid);
+        OrderRequest {
+            exchange_id: exchange_id.clone(),
+            account_id: intent.account_id.clone(),
+            symbol: intent.symbol.clone(),
+            side: intent.side.clone(),
+            order_type: intent.order_type.clone(),
+            quantity: intent.quantity,
+            price: Some(intent.price),
+            client_order_id: Some(cloid),
+            reduce_only: true,
+            trigger_px: intent.trigger_px,
+            tpsl: intent.tpsl.clone().or_else(|| Some(default_tpsl.to_string())),
+            is_market: intent.is_market.or(Some(true)),
+            trigger_is_market: intent.trigger_is_market.or(Some(true)),
+        }
+    };
+    let sl_req = build_req(&sl_intent, "sl");
+    let tp_req = build_req(&tp_intent, "tp");
+    let (sl_ord, tp_ord) = adapter
+        .place_tpsl_pair(sl_req, tp_req)
+        .await
+        .map_err(|e| crate::core::util::sanitize_error(&e.to_string()))?;
+    let to_info = |o: Order, origin: String| OrderInfo {
+        order_id: o.order_id,
+        client_order_id: o.client_order_id,
+        exchange_id: o.exchange_id,
+        account_id: o.account_id,
+        symbol: o.symbol,
+        side: o.side,
+        order_type: o.order_type,
+        status: o.status,
+        price: o.price,
+        quantity: o.quantity,
+        filled_quantity: o.filled_quantity,
+        remaining_quantity: (o.quantity - o.filled_quantity).max(0.0),
+        average_fill_price: o.average_fill_price,
+        trigger_px: o.trigger_px,
+        tpsl: o.tpsl,
+        reduce_only: o.reduce_only,
+        is_position_tpsl: o.is_position_tpsl,
+        error: None,
+        origin,
+        created_at: o.ts,
+        updated_at: o.ts,
+    };
+    let sl_info = to_info(sl_ord, sl_intent.origin);
+    let tp_info = to_info(tp_ord, tp_intent.origin);
+    deps.orders.insert(sl_info.clone());
+    deps.orders.insert(tp_info.clone());
+    Ok((sl_info, tp_info))
+}
+
 pub async fn cancel_order(
     deps: &ExecDeps,
     account_id: &str,
@@ -1198,6 +1328,8 @@ pub async fn cancel_order(
                 origin: "manual".to_string(),
                 created_at: crate::core::util::now_ms(),
                 updated_at: crate::core::util::now_ms(),
+                reduce_only: false,
+                is_position_tpsl: false,
             },
         ),
     };
@@ -1376,6 +1508,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 1000,
             updated_at: 1000,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 
@@ -1387,16 +1521,16 @@ mod tests {
         store.insert(unresolved);
         store.insert(record("0xbbb", OrderStatus::Filled));
 
-        let dup = store.has_unresolved_duplicate("acc-1", "BTC", "buy", 0.01, 90000.0);
+        let dup = store.has_unresolved_duplicate("acc-1", "BTC", "buy", 0.01, 90000.0, None, None);
         assert_eq!(dup.as_deref(), Some("0xaaa"));
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "sell", 0.01, 90000.0)
+            .has_unresolved_duplicate("acc-1", "BTC", "sell", 0.01, 90000.0, None, None)
             .is_none());
         assert!(store
-            .has_unresolved_duplicate("acc-1", "ETH", "buy", 0.01, 90000.0)
+            .has_unresolved_duplicate("acc-1", "ETH", "buy", 0.01, 90000.0, None, None)
             .is_none());
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", 0.02, 90000.0)
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", 0.02, 90000.0, None, None)
             .is_none());
     }
 
@@ -1488,6 +1622,8 @@ mod tests {
                 is_market: None,
                 trigger_is_market: None,
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1532,6 +1668,8 @@ mod tests {
                 is_market: None,
                 trigger_is_market: None,
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1572,6 +1710,7 @@ mod tests {
                 market_id: None,
                 status: "trading".to_string(),
                 updated_at: now,
+                maintenance_margin_fraction: None,
             }],
         )
         .expect("seed catalog");
@@ -1601,6 +1740,10 @@ mod tests {
                         entry_price: 90000.0,
                         mark_price: 91000.0,
                         unrealized_pnl: 10.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
                     }],
                     source: "rest".to_string(),
                     degraded: false,
@@ -1642,6 +1785,8 @@ mod tests {
                 is_market: Some(true),
                 trigger_is_market: Some(true),
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1680,6 +1825,8 @@ mod tests {
                 is_market: None,
                 trigger_is_market: None,
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1713,6 +1860,8 @@ mod tests {
                 is_market: Some(true),
                 trigger_is_market: Some(true),
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1749,6 +1898,8 @@ mod tests {
                     is_market: Some(true),
                     trigger_is_market: Some(true),
                     origin: "manual".to_string(),
+                    client_order_id: None,
+                    trigger_slippage_bps: None,
                 },
             )
             .await
@@ -1797,6 +1948,7 @@ mod tests {
                 market_id: None,
                 status: "trading".to_string(),
                 updated_at: now,
+                maintenance_margin_fraction: None,
             }],
         )
         .expect("seed catalog");
@@ -1877,6 +2029,8 @@ mod tests {
                 is_market: None,
                 trigger_is_market: None,
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -1988,6 +2142,8 @@ mod tests {
             tpsl: None,
             filled_quantity: 0.0,
             average_fill_price: None,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 
@@ -2204,7 +2360,7 @@ mod tests {
         assert_eq!(store.get("0xbbb").unwrap().status, OrderStatus::Unresolved);
         assert_eq!(store.get("0xerr").unwrap().status, OrderStatus::Unresolved);
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", 0.01, 90000.0)
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", 0.01, 90000.0, None, None)
             .is_none());
         // A terminal answer updates the record instead of striking.
         let mut old2 = record("0xccc", OrderStatus::Unresolved);
@@ -2269,6 +2425,8 @@ mod tests {
                 is_market: Some(false),
                 trigger_is_market: Some(false),
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await
@@ -2290,6 +2448,8 @@ mod tests {
                 is_market: Some(true),
                 trigger_is_market: Some(true),
                 origin: "manual".to_string(),
+                client_order_id: None,
+                trigger_slippage_bps: None,
             },
         )
         .await

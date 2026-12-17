@@ -617,6 +617,8 @@ impl OrderStore {
                     error: None,
                     trigger_px: o.trigger_px,
                     tpsl: o.tpsl.clone(),
+                    reduce_only: o.reduce_only,
+                    is_position_tpsl: o.is_position_tpsl,
                     // Imported from the exchange (e.g. placed on the
                     // website): a human order, never a strategy order.
                     origin: "manual".to_string(),
@@ -646,8 +648,9 @@ impl OrderStore {
     }
 
     /// True when an order with the same account + symbol + side +
-    /// quantity + price is Unresolved — resubmitting it would be a
-    /// duplicate while its outcome is unknown.
+    /// quantity + price + (tpsl, trigger_px) is Unresolved — resubmitting
+    /// it would be a duplicate while its outcome is unknown.
+    #[allow(clippy::too_many_arguments)]
     pub fn has_unresolved_duplicate(
         &self,
         account_id: &str,
@@ -655,16 +658,25 @@ impl OrderStore {
         side: &str,
         qty: f64,
         price: f64,
+        tpsl: Option<&str>,
+        trigger_px: Option<f64>,
     ) -> Option<String> {
         crate::core::util::read_recover(&self.orders)
             .values()
             .find(|o| {
+                let trig_match = match (o.trigger_px, trigger_px) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => (a - b).abs() <= 1e-9_f64.max(a.abs() * 1e-6),
+                    _ => false,
+                };
                 o.status == OrderStatus::Unresolved
                     && o.account_id == account_id
                     && o.symbol == symbol
                     && o.side == side
                     && (o.quantity - qty).abs() < 1e-12
                     && o.price.map(|p| (p - price).abs() < 1e-12).unwrap_or(false)
+                    && o.tpsl.as_deref() == tpsl
+                    && trig_match
             })
             .map(|o| o.client_order_id.clone())
     }
@@ -811,6 +823,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: updated_at,
             updated_at,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 

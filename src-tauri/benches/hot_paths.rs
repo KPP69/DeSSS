@@ -99,6 +99,8 @@ fn make_terminal_order(i: usize) -> OrderInfo {
         origin: "strategy:bench".to_string(),
         created_at: ts,
         updated_at: ts,
+        reduce_only: false,
+        is_position_tpsl: false,
     }
 }
 

@@ -830,3 +830,23 @@ mod ws_rpc_waiter_tests {
         );
     }
 }
+
+
+/// Fetch server epoch milliseconds from an HTTP `Date` response header via `HEAD` (fallback `GET`).
+pub(crate) async fn fetch_http_date_ms(http: &reqwest::Client, url: &str) -> Result<i64, String> {
+    let resp = crate::net::send_read(|| http.head(url))
+        .await
+        .map_err(|_| "HEAD failed".to_string());
+    let resp = match resp {
+        Ok(r) => r,
+        Err(_) => crate::net::send_read(|| http.get(url)).await?,
+    };
+    let date_str = resp
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "响应缺少 HTTP Date 头".to_string())?;
+    let dt = chrono::DateTime::parse_from_rfc2822(date_str)
+        .map_err(|e| format!("解析 HTTP Date 失败：{e}"))?;
+    Ok(dt.timestamp_millis())
+}

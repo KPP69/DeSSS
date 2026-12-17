@@ -191,6 +191,8 @@ pub(crate) fn parse_order_status_response(
         origin: "manual".to_string(),
         created_at: o["timestamp"].as_i64().unwrap_or(0),
         updated_at: inner["statusTimestamp"].as_i64().unwrap_or(0),
+        reduce_only: o["reduceOnly"].as_bool().unwrap_or(false),
+        is_position_tpsl: o["isPositionTpsl"].as_bool().unwrap_or(false),
     })
 }
 
@@ -241,6 +243,8 @@ pub(crate) fn parse_open_orders(
                 },
                 filled_quantity: 0.0,
                 average_fill_price: None,
+                reduce_only: o["reduceOnly"].as_bool().unwrap_or(false),
+                is_position_tpsl: o["isPositionTpsl"].as_bool().unwrap_or(false),
             })
         })
         .collect())
@@ -416,6 +420,8 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
             f64_from(&filled["totalSz"]),
             f64_from(&filled["avgPx"]),
         ))
+    } else if first.as_str() == Some("waitingForTrigger") {
+        Ok((String::new(), OrderStatus::Open, 0.0, 0.0))
     } else if let Some(err) = first.get("error").and_then(|e| e.as_str()) {
         if is_ioc_no_match_error(err) {
             Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
@@ -791,27 +797,24 @@ impl ExchangeAdapter for HyperliquidAdapter {
             "user": self.address,
         });
         let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
+        let io_val = res_io?;
         let mut merged = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let mut any_ok = false;
-        let mut last_err = None;
-        for res in [res_io, res_main] {
-            match res {
-                Ok(v) => {
-                    any_ok = true;
-                    if let Ok(orders) = parse_open_orders(&v, &self.id, &self.account_id) {
-                        for o in orders {
-                            if seen.insert(o.order_id.clone()) {
-                                merged.push(o);
-                            }
-                        }
-                    }
+        if let Ok(orders) = parse_open_orders(&io_val, &self.id, &self.account_id) {
+            for o in orders {
+                if seen.insert(o.order_id.clone()) {
+                    merged.push(o);
                 }
-                Err(e) => last_err = Some(e),
             }
         }
-        if !any_ok {
-            return Err(last_err.unwrap_or_else(|| VenueError::transport("拉取挂单失败".to_string())));
+        if let Ok(main_val) = res_main {
+            if let Ok(orders) = parse_open_orders(&main_val, &self.id, &self.account_id) {
+                for o in orders {
+                    if seen.insert(o.order_id.clone()) {
+                        merged.push(o);
+                    }
+                }
+            }
         }
         Ok(merged)
     }
@@ -850,7 +853,11 @@ impl ExchangeAdapter for HyperliquidAdapter {
                     ))
                 }
             };
-            trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", false)
+            let earlier_up = (req.side == "buy" && tpsl == "tp")
+                || (req.side != "buy" && tpsl == "sl");
+            // align_hl_price rounds UP when (is_buy && is_taker) || (!is_buy && !is_taker)
+            let hl_is_taker = earlier_up == (req.side == "buy");
+            trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", hl_is_taker)
                 .map_err(VenueError::rejected)?;
             OrderTypeWire::Trigger {
                 is_market: trigger_is_market,
@@ -934,6 +941,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
             } else {
                 None
             },
+            reduce_only: false,
+            is_position_tpsl: false,
         })
     }
 

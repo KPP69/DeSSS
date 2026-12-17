@@ -278,6 +278,124 @@ export const DEFAULT_PARAMS: SpreadParams = {
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
 
+export type MakerLegMode = "AutoLowFee" | "LegA" | "LegB" | "None";
+
+export type RotationParams = {
+  marginPerLegUsd: number;
+  autoPoolSize: number;
+  basisWindowHours: number;
+  makerLegMode: MakerLegMode;
+  minAprPct: number;
+  holdMinutes: number;
+  holdMinutesMax: number;
+  cooldownSeconds: number;
+  minCorridorPct: number;
+  closeCorridorPct: number;
+  monitorCloseFraction: number;
+  protectLiqBufferPct: number;
+  depthCostCapBps: number;
+  entryEdgeBps: number;
+  exitEdgeBps: number;
+  timingTimeoutMin: number;
+  makerTimeoutSec: number;
+  orderSlippageBps: number;
+  tpBufferBps: number;
+  takeProfitMinUsd: number;
+  protectOrders: boolean;
+};
+
+/** Funding-hedge rotation defaults (aligned with Rust backend & docs/STRATEGIES.md). */
+export const DEFAULT_ROTATION_PARAMS: RotationParams = {
+  marginPerLegUsd: 1000,
+  autoPoolSize: 200,
+  basisWindowHours: 4,
+  makerLegMode: "AutoLowFee",
+  minAprPct: 0,
+  holdMinutes: 60,
+  holdMinutesMax: 120,
+  cooldownSeconds: 60,
+  minCorridorPct: 3.0,
+  closeCorridorPct: 1.5,
+  monitorCloseFraction: 0.5,
+  protectLiqBufferPct: 1.0,
+  depthCostCapBps: 4.0,
+  entryEdgeBps: 2.0,
+  exitEdgeBps: 2.0,
+  timingTimeoutMin: 30,
+  makerTimeoutSec: 120,
+  orderSlippageBps: 10,
+  tpBufferBps: 1.0,
+  takeProfitMinUsd: 0,
+  protectOrders: true,
+};
+
+export type RotationNumericParamKey = Exclude<
+  keyof RotationParams,
+  "makerLegMode" | "protectOrders"
+>;
+
+export type SaveRotationStrategyInput = {
+  id?: string | null;
+  legA: LegRef;
+  legB: LegRef;
+  params: RotationParams;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type RotationFormValues = {
+  id: string | null;
+  legA: LegRef;
+  legB: LegRef;
+  params: Record<RotationNumericParamKey, string>;
+  makerLegMode: MakerLegMode;
+  protectOrders: boolean;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type RotationSignalRow = {
+  symbol: string;
+  legASymbol: string;
+  legBSymbol: string;
+  direction: string;
+  directionLabel: string;
+  tradable: boolean;
+  blockReasons: string[];
+  rankScore: number;
+  rateA1hBps: number;
+  rateB1hBps: number;
+  grossAprPct: number;
+  netAprPct: number;
+  nextAprPct: number | null;
+  roundTripFeeBps: number;
+  breakevenHours: number | null;
+  floorRateWarning: boolean;
+  markPx: number;
+  safeLeverage: number;
+  corridorPct: number;
+  closeCorridorPct: number;
+  upperLiqPx: number;
+  lowerLiqPx: number;
+  targetNotionalUsd: number;
+  targetQty: number;
+  basisBps: number | null;
+  depthCostBps: number | null;
+  volume24hUsd: number | null;
+  makerLegLabel: string;
+};
+
+export type RotationSignalReport = {
+  exchangeA: string;
+  exchangeB: string;
+  totalCommon: number;
+  tradableCount: number;
+  bestSymbol: string | null;
+  generatedAtMs: number;
+  rows: RotationSignalRow[];
+};
+
+
 /** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
 export const toNativeSymbol = (
   exchangeId: string,
@@ -299,6 +417,7 @@ export type StrategyInstance = {
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  rotationParams?: RotationParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;

@@ -251,6 +251,118 @@ impl std::fmt::Display for BookGap {
 
 impl std::error::Error for BookGap {}
 
+const QTY_EPS: f64 = 1e-12;
+
+/// Strict volume-weighted average price to execute `qty` across sorted book levels
+/// (`(price, size)` ascending for asks, descending for bids).
+/// Returns `None` if `qty <= 0.0`, non-finite, or book depth is insufficient (`remaining > 1e-12`).
+pub fn strict_vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    if !qty.is_finite() || qty <= QTY_EPS {
+        return None;
+    }
+    let mut remaining = qty;
+    let mut notional = 0.0_f64;
+
+    for &(px, sz) in levels {
+        if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+            continue;
+        }
+        let take = remaining.min(sz);
+        notional += take * px;
+        remaining -= take;
+        if remaining <= QTY_EPS {
+            let vwap = notional / qty;
+            return vwap.is_finite().then_some(vwap);
+        }
+    }
+    None
+}
+
+/// Returns `(buy_vwap, sell_vwap)` for `qty` using asks for buy and bids for sell.
+pub fn executable_prices(asks: &[(f64, f64)], bids: &[(f64, f64)], qty: f64) -> Option<(f64, f64)> {
+    let buy_px = strict_vwap_for_qty(asks, qty)?;
+    let sell_px = strict_vwap_for_qty(bids, qty)?;
+    Some((buy_px, sell_px))
+}
+
+/// Signed basis in bps between `short_px` (sell leg) and `long_px` (buy leg):
+/// positive means selling higher than buying.
+pub fn basis_bps(long_px: f64, short_px: f64) -> Option<f64> {
+    if !long_px.is_finite() || !short_px.is_finite() || long_px <= 0.0 || short_px <= 0.0 {
+        return None;
+    }
+    let mid = 0.5 * (long_px + short_px);
+    if !mid.is_finite() || mid <= 0.0 {
+        return None;
+    }
+    let bps = ((short_px - long_px) / mid) * 10_000.0;
+    bps.is_finite().then_some(bps)
+}
+
+/// Round-trip spread + slippage cost in bps for entering and exiting `qty` on a two-venue pair.
+/// Returns `None` if any side lacks depth for `qty`.
+pub fn round_trip_cost_bps(
+    long_asks: &[(f64, f64)],
+    long_bids: &[(f64, f64)],
+    short_asks: &[(f64, f64)],
+    short_bids: &[(f64, f64)],
+    qty: f64,
+) -> Option<f64> {
+    let long_buy = strict_vwap_for_qty(long_asks, qty)?;
+    let long_sell = strict_vwap_for_qty(long_bids, qty)?;
+    let short_buy = strict_vwap_for_qty(short_asks, qty)?;
+    let short_sell = strict_vwap_for_qty(short_bids, qty)?;
+    let mid4 = 0.25 * (long_buy + long_sell + short_buy + short_sell);
+    if !mid4.is_finite() || mid4 <= 0.0 {
+        return None;
+    }
+    let cost = (((long_buy - long_sell) + (short_buy - short_sell)) / mid4) * 10_000.0;
+    cost.is_finite().then_some(cost)
+}
+
+/// Binary search over integer `step` units to find the maximum executable `qty` in `[0, max_qty]`
+/// whose `round_trip_cost_bps` is `<= max_cost_bps`.
+pub fn max_quantity_within_cost(
+    long_asks: &[(f64, f64)],
+    long_bids: &[(f64, f64)],
+    short_asks: &[(f64, f64)],
+    short_bids: &[(f64, f64)],
+    step: f64,
+    max_qty: f64,
+    max_cost_bps: f64,
+) -> f64 {
+    if !step.is_finite()
+        || step <= 0.0
+        || !max_qty.is_finite()
+        || max_qty < step
+        || !max_cost_bps.is_finite()
+        || max_cost_bps < 0.0
+    {
+        return 0.0;
+    }
+    let mut lo: u64 = 1;
+    let mut hi: u64 = ((max_qty / step) + 1e-9).floor() as u64;
+    let mut best: u64 = 0;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let qty = (mid as f64) * step;
+        match round_trip_cost_bps(long_asks, long_bids, short_asks, short_bids, qty) {
+            Some(cost) if cost <= max_cost_bps => {
+                best = mid;
+                lo = mid + 1;
+            }
+            _ => {
+                if mid <= 1 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    (best as f64) * step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

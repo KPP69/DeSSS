@@ -93,6 +93,18 @@ pub fn align_price_for_order_type(
     }
 }
 
+/// Align a trigger price toward EARLIER trigger (宁早勿晚):
+/// - Buy TP (short TP, fires on drop) or Sell SL (long SL, fires on drop): round UP.
+/// - Buy SL (short SL, fires on rise) or Sell TP (long TP, fires on rise): round DOWN.
+pub fn align_trigger_price(price: Decimal, tick: Decimal, is_buy: bool, tpsl: &str) -> Decimal {
+    let earlier_up = (is_buy && tpsl == "tp") || (!is_buy && tpsl == "sl");
+    if earlier_up {
+        align_up(price, tick)
+    } else {
+        align_down(price, tick)
+    }
+}
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;

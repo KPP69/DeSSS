@@ -40,6 +40,12 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
     if size == 0.0 {
         return None;
     }
+    let liq = crate::core::market::opt_f64(&p["liquidationPrice"]).filter(|v| *v > 0.0);
+    let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
+    let is_isolated = p["marginMode"]
+        .as_str()
+        .map(|m| m.eq_ignore_ascii_case("ISOLATED"));
+    let leverage = crate::core::market::opt_f64(&p["leverage"]).filter(|v| *v > 0.0);
     Some(LivePosition {
         symbol: p["marketDisplayName"].as_str().unwrap_or("").to_string(),
         side: parse_side(&p["side"], size).to_string(),
@@ -47,6 +53,10 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         entry_price: f64_from(&p["averageEntryPrice"]),
         mark_price: f64_from(&p["markPx"]),
         unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+        liquidation_price: liq,
+        margin_used,
+        is_isolated,
+        leverage,
     })
 }
 
@@ -544,6 +554,14 @@ impl ExchangeAdapter for ArcusAdapter {
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
         self.place_order_arcus(req).await
+    }
+
+    async fn place_tpsl_pair(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<(Order, Order)> {
+        self.place_tpsl_pair_arcus(sl, tp).await
     }
 
     async fn cancel_order(

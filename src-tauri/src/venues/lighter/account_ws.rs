@@ -94,6 +94,15 @@ pub(crate) fn merge_ws_positions(
             entry
         };
         let upnl = f64_from(&p["unrealized_pnl"]);
+        let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
+        let imf_bps = crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
+        let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| imf_bps.map(|imf| (qty * mark) * imf / 10_000.0));
+        let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
+        let leverage = crate::core::market::opt_f64(&p["leverage"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| imf_bps.map(|imf| 10_000.0 / imf));
         let next = LivePosition {
             symbol: symbol.clone(),
             side: if sign >= 0 {
@@ -105,6 +114,10 @@ pub(crate) fn merge_ws_positions(
             entry_price: entry,
             mark_price: mark,
             unrealized_pnl: upnl,
+            liquidation_price: liq_px,
+            margin_used,
+            is_isolated,
+            leverage,
         };
         if let Some(slot) = existing.iter_mut().find(|pos| pos.symbol == symbol) {
             *slot = next;
@@ -187,6 +200,15 @@ pub(crate) fn parse_ws_positions(
         } else {
             pnl_known = false;
         }
+        let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
+        let imf_bps = crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
+        let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| imf_bps.map(|imf| (qty * mark) * imf / 10_000.0));
+        let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
+        let leverage = crate::core::market::opt_f64(&p["leverage"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| imf_bps.map(|imf| 10_000.0 / imf));
         out.push(LivePosition {
             symbol,
             side: if sign >= 0 {
@@ -198,6 +220,10 @@ pub(crate) fn parse_ws_positions(
             entry_price: entry,
             mark_price: mark,
             unrealized_pnl: upnl,
+            liquidation_price: liq_px,
+            margin_used,
+            is_isolated,
+            leverage,
         });
     }
     (out, pnl_known.then_some(pnl_sum))
@@ -614,6 +640,10 @@ mod tests {
             entry_price: 36.10,
             mark_price: 36.05,
             unrealized_pnl: 0.22,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
         }];
         let sym_fn = |id: u64| match id {
             1 => "BTC".to_string(),
@@ -698,6 +728,8 @@ mod tests {
             origin: "strategy:s1".into(),
             created_at: 1,
             updated_at: 1,
+            reduce_only: false,
+            is_position_tpsl: false,
         });
 
         let notify = orders.notifier_for(&cloid);
@@ -763,6 +795,8 @@ mod tests {
             origin: "manual".into(),
             created_at: 2,
             updated_at: 2,
+            reduce_only: false,
+            is_position_tpsl: false,
         });
         let notify2 = orders.notifier_for(&cloid2);
         let mut fut2 = Box::pin(notify2.notified());

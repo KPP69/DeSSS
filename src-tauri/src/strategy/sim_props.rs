@@ -106,6 +106,8 @@ fn make_market_row(
         change_24h: None,
         quote_at: Some(1),
         updated_at: 1,
+        maintenance_margin_fraction: None,
+        next_funding_rate: None,
     }
 }
 

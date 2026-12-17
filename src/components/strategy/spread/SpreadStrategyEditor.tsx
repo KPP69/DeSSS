@@ -214,7 +214,7 @@ export default function SpreadStrategyEditor({
             }
             onClick={() => (isDirty ? setPendingDiscard("analyze") : onAnalyze(instance))}
           >
-            24h 标定分析
+            信号数据
           </Button>
         )}
       </div>
@@ -337,18 +337,15 @@ export default function SpreadStrategyEditor({
           {/* Card 3: Position Params */}
           <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
-                {isAuto && instance?.activeSymbol && (
-                  <span className="text-xs text-ds-text-2 truncate">
-                    当前锁定：<span className="num">{displaySymbol(instance.activeSymbol)}</span>
-                  </span>
-                )}
-              </div>
+              <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
               {isAuto ? (
                 <ReadonlyBadgeField
                   label="选择标的"
-                  badge="自动动态选标的"
+                  badge={
+                    instance?.activeSymbol
+                      ? `自动动态选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
+                      : "自动动态选标的"
+                  }
                   tone="info"
                 />
               ) : (
@@ -609,7 +606,7 @@ export default function SpreadStrategyEditor({
         tone="primary"
         message={
           pendingDiscard === "analyze"
-            ? "当前策略参数有未保存的改动，进入标定分析将丢失这些修改。"
+            ? "当前策略参数有未保存的改动，进入信号数据将丢失这些修改。"
             : "当前策略参数有未保存的改动，返回列表将丢失这些修改。"
         }
         onCancel={() => setPendingDiscard(null)}

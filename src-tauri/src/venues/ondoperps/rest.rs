@@ -60,6 +60,14 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
             }
         }
     };
+    let liq_px = crate::core::market::opt_f64(&p["liquidationPrice"]).filter(|v| *v > 0.0);
+    let margin_used = crate::core::market::opt_f64(&p["marginUsed"])
+        .or_else(|| crate::core::market::opt_f64(&p["initialMargin"]))
+        .filter(|v| *v >= 0.0);
+    let is_isolated = p["marginMode"]
+        .as_str()
+        .map(|m| m.eq_ignore_ascii_case("ISOLATED"));
+    let leverage = crate::core::market::opt_f64(&p["leverage"]).filter(|v| *v > 0.0);
     Some(LivePosition {
         symbol,
         side: side.to_string(),
@@ -67,6 +75,10 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         entry_price: f64_from(&p["averageEntryPrice"]),
         mark_price: f64_from(&p["markPrice"]),
         unrealized_pnl: f64_from(&p["unrealizedPnl"]),
+        liquidation_price: liq_px,
+        margin_used,
+        is_isolated,
+        leverage,
     })
 }
 
