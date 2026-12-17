@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, ConfirmDialog, SelectDropdown, Switch } from "../../ui";
 import { pushEscape } from "../../../lib/escapeStack";
+import { fmtUsd } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import { DEFAULT_ROTATION_PARAMS } from "../../../lib/types";
 import type {
@@ -12,6 +13,7 @@ import type {
   StrategyView,
   VenueSchema,
 } from "../../../lib/types";
+import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
 import {
   EDITOR_LABEL_CLS,
@@ -19,8 +21,8 @@ import {
   ReadonlyBadgeField,
 } from "../shared/EditorPrimitives";
 
-const SECTION_CARD_CLS =
-  "rounded-ds-md border border-ds-line bg-ds-panel px-4 py-3.5 shadow-ds-card";
+const SECTION_CARD_CLS = "rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5";
+const PARAM_ROW_CLS = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4";
 
 const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
   { value: "AutoLowFee", label: "自动低费腿" },
@@ -31,6 +33,7 @@ const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
 
 type RotationStrategyEditorProps = {
   instance: StrategyView | null;
+  instances?: StrategyView[];
   onSaved: () => void;
   onCancel: () => void;
   registerBack?: (fn: (() => void) | null) => void;
@@ -45,17 +48,20 @@ type RotationStrategyEditorProps = {
 
 export default function RotationStrategyEditor({
   instance,
+  instances = [],
   onSaved,
   onCancel,
   registerBack,
   onAnalyze,
-  analyzing,
+  analyzing = false,
   tradable,
   names,
   accounts,
   saveRotation,
   saving,
 }: RotationStrategyEditorProps) {
+  const live = useLiveStore((s) => s.live);
+  const editingId = useStrategyUiStore((x) => x.editingId);
   const rotDraft = useStrategyUiStore((x) => x.rotationDraft);
   const initialSnap = useStrategyUiStore((x) => x.initialRotationSnap);
   const patchRot = useStrategyUiStore((x) => x.patchRotationDraft);
@@ -63,44 +69,46 @@ export default function RotationStrategyEditor({
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [confirmDiscard, setConfirmDiscard] = useState<"back" | "analyze" | null>(null);
+  const formBodyRef = useRef<HTMLDivElement>(null);
 
   const isDirty = useMemo(
     () => JSON.stringify(rotDraft) !== initialSnap,
     [rotDraft, initialSnap],
   );
+  const isEdit = editingId !== null;
 
-  const tryBack = useCallback(() => {
-    if (isDirty) setConfirmDiscard("back");
-    else onCancel();
-  }, [isDirty, onCancel]);
-
-  useEffect(() => {
-    registerBack?.(tryBack);
-    return () => registerBack?.(null);
-  }, [registerBack, tryBack]);
-
-  useEffect(() => pushEscape(tryBack), [tryBack]);
+  const usedAccountIds = useMemo(() => {
+    const used = new Set<string>();
+    for (const s of instances) {
+      if (s.id === editingId) continue;
+      if (s.legA.accountId) used.add(s.legA.accountId);
+      if (s.legB.accountId) used.add(s.legB.accountId);
+    }
+    return used;
+  }, [instances, editingId]);
 
   const exchangeOptions = useMemo(
     () => tradable.map((v) => ({ value: v.id, label: names[v.id] ?? v.name })),
     [tradable, names],
   );
-  const accountsA = useMemo(
-    () =>
-      accounts
-        .filter((a) => a.exchangeId === rotDraft.exA)
-        .map((a) => ({ value: a.id, label: a.label })),
-    [accounts, rotDraft.exA],
+  const allAccountsA = accounts.filter((a) => a.exchangeId === rotDraft.exA);
+  const allAccountsB = accounts.filter((a) => a.exchangeId === rotDraft.exB);
+  const accountsA = allAccountsA.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== rotDraft.accB) || a.id === rotDraft.accA,
   );
-  const accountsB = useMemo(
-    () =>
-      accounts
-        .filter((a) => a.exchangeId === rotDraft.exB)
-        .map((a) => ({ value: a.id, label: a.label })),
-    [accounts, rotDraft.exB],
+  const accountsB = allAccountsB.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== rotDraft.accA) || a.id === rotDraft.accB,
   );
+  const accountAObj = accounts.find((a) => a.id === rotDraft.accA) ?? null;
+  const accountBObj = accounts.find((a) => a.id === rotDraft.accB) ?? null;
+  const availA = rotDraft.accA ? live[rotDraft.accA]?.availableUsd : undefined;
+  const availB = rotDraft.accB ? live[rotDraft.accB]?.availableUsd : undefined;
+  const marginUsd = Number(rotDraft.params.marginPerLegUsd) || null;
+  const lowA = availA != null && marginUsd != null && marginUsd > 0 && availA < marginUsd;
+  const lowB = availB != null && marginUsd != null && marginUsd > 0 && availB < marginUsd;
 
   const handleSubmit = async () => {
+    if (saving) return;
     const res = await saveRotation({
       id: instance?.id ?? null,
       legA: { exchangeId: rotDraft.exA, accountId: rotDraft.accA, symbol: "" },
@@ -114,11 +122,47 @@ export default function RotationStrategyEditor({
     if (!res) return;
     if (!res.ok) {
       setErrors(res.errors);
+      requestAnimationFrame(() => {
+        formBodyRef.current
+          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
+          ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
       return;
     }
     setErrors({});
     onSaved();
   };
+
+  const handleSubmitRef = useRef(handleSubmit);
+  handleSubmitRef.current = handleSubmit;
+
+  const tryBack = useCallback(() => {
+    if (saving) return;
+    if (isDirty) setConfirmDiscard("back");
+    else onCancel();
+  }, [saving, isDirty, onCancel]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSubmitRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const tryBackRef = useRef(tryBack);
+  tryBackRef.current = tryBack;
+
+  useEffect(() => pushEscape(() => tryBackRef.current()), []);
+
+  useEffect(() => {
+    if (!registerBack) return;
+    registerBack(() => tryBackRef.current());
+    return () => registerBack(null);
+  }, [registerBack]);
 
   const p = (k: RotationNumericParamKey) => rotDraft.params[k] ?? "";
   const setP = (k: RotationNumericParamKey) => (v: string) => {
@@ -137,113 +181,169 @@ export default function RotationStrategyEditor({
     : "自动动态选标的";
 
   return (
-    <div className="h-full flex flex-col min-h-0">
-      <div className="shrink-0 flex items-center justify-between gap-3 pb-3 mb-3 border-b border-ds-line">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
+        <div className="flex items-center gap-3">
           <div className="text-base font-semibold text-ds-text-1">费率对冲轮换</div>
-          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
-            自动模式
-          </span>
         </div>
-        <div className="flex items-center gap-2">
-          {instance && onAnalyze && (
-            <Button
-              variant="secondary"
-              size="md"
-              loading={analyzing}
-              onClick={() => {
-                if (isDirty) setConfirmDiscard("analyze");
-                else onAnalyze(instance);
-              }}
-            >
-              信号数据
-            </Button>
-          )}
-        </div>
+        {isEdit && instance && onAnalyze && (
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={analyzing}
+            disabled={!instance.legA.exchangeId || !instance.legB.exchangeId}
+            onClick={() => (isDirty ? setConfirmDiscard("analyze") : onAnalyze(instance))}
+          >
+            信号数据
+          </Button>
+        )}
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-0.5">
-        {/* Top 3 cards: Leg A, Leg B, Position Params */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+        {/* Top row: 3 equal-height cards */}
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
           {/* Card 1: Leg A */}
-          <div className={`${SECTION_CARD_CLS} space-y-2.5`}>
-            <div className="text-[13px] font-semibold text-ds-text-1">A 腿通道</div>
-            <div>
-              <label className={EDITOR_LABEL_CLS}>交易所</label>
-              <SelectDropdown
-                options={exchangeOptions}
-                value={rotDraft.exA}
-                onChange={(v) => patchRot({ exA: v, accA: "" })}
-                placeholder="选择交易所"
-              />
-              {errors.legA && <p className="text-xs text-ds-down mt-1">{errors.legA}</p>}
+          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
+            <div className="text-[13px] font-semibold text-ds-text-1">A 腿</div>
+            <div className="space-y-2.5 flex-1">
+              <div>
+                <label className={EDITOR_LABEL_CLS}>交易所</label>
+                <SelectDropdown
+                  options={exchangeOptions}
+                  value={rotDraft.exA}
+                  onChange={(v) => patchRot({ exA: v, accA: "" })}
+                />
+              </div>
+              <div>
+                <label className={EDITOR_LABEL_CLS}>账户</label>
+                <SelectDropdown
+                  options={accountsA.map((a) => ({ value: a.id, label: a.label }))}
+                  value={rotDraft.accA}
+                  onChange={(v) => patchRot({ accA: v })}
+                  placeholder={
+                    allAccountsA.length === 0
+                      ? "暂无账户"
+                      : accountsA.length === 0
+                        ? "无可用账户"
+                        : "请选择账户"
+                  }
+                  error={errors.accA ?? errors.legA}
+                />
+              </div>
             </div>
-            <div>
-              <label className={EDITOR_LABEL_CLS}>账户</label>
-              <SelectDropdown
-                options={accountsA}
-                value={rotDraft.accA}
-                onChange={(v) => patchRot({ accA: v })}
-                placeholder="选择账户"
-              />
-              {errors.accA && <p className="text-xs text-ds-down mt-1">{errors.accA}</p>}
+            <div className="mt-auto border-t border-ds-line/70 pt-2.5 grid grid-cols-3 gap-2 text-xs">
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3">可用资金</div>
+                <div
+                  className={`num mt-0.5 truncate ${lowA ? "text-ds-warn font-medium" : "text-ds-text-1"}`}
+                  title={lowA ? "可用资金低于每腿保证金" : undefined}
+                >
+                  {availA != null ? fmtUsd(availA) : "—"}
+                </div>
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3" title="Taker 手续费自动取自账户设置">
+                  手续费
+                </div>
+                <div className="num mt-0.5 truncate text-ds-text-2">
+                  {accountAObj?.takerFeePct ?? 0}%
+                </div>
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3">最大杠杆</div>
+                <div className="num mt-0.5 truncate text-ds-text-1">—</div>
+              </div>
             </div>
           </div>
 
           {/* Card 2: Leg B */}
-          <div className={`${SECTION_CARD_CLS} space-y-2.5`}>
-            <div className="text-[13px] font-semibold text-ds-text-1">B 腿通道</div>
-            <div>
-              <label className={EDITOR_LABEL_CLS}>交易所</label>
-              <SelectDropdown
-                options={exchangeOptions}
-                value={rotDraft.exB}
-                onChange={(v) => patchRot({ exB: v, accB: "" })}
-                placeholder="选择交易所"
-              />
-              {errors.legB && <p className="text-xs text-ds-down mt-1">{errors.legB}</p>}
+          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
+            <div className="text-[13px] font-semibold text-ds-text-1">B 腿</div>
+            <div className="space-y-2.5 flex-1">
+              <div>
+                <label className={EDITOR_LABEL_CLS}>交易所</label>
+                <SelectDropdown
+                  options={exchangeOptions}
+                  value={rotDraft.exB}
+                  onChange={(v) => patchRot({ exB: v, accB: "" })}
+                />
+              </div>
+              <div>
+                <label className={EDITOR_LABEL_CLS}>账户</label>
+                <SelectDropdown
+                  options={accountsB.map((a) => ({ value: a.id, label: a.label }))}
+                  value={rotDraft.accB}
+                  onChange={(v) => patchRot({ accB: v })}
+                  placeholder={
+                    allAccountsB.length === 0
+                      ? "暂无账户"
+                      : accountsB.length === 0
+                        ? "无可用账户"
+                        : "请选择账户"
+                  }
+                  error={errors.accB ?? errors.legB}
+                />
+              </div>
             </div>
-            <div>
-              <label className={EDITOR_LABEL_CLS}>账户</label>
-              <SelectDropdown
-                options={accountsB}
-                value={rotDraft.accB}
-                onChange={(v) => patchRot({ accB: v })}
-                placeholder="选择账户"
-              />
-              {errors.accB && <p className="text-xs text-ds-down mt-1">{errors.accB}</p>}
+            <div className="mt-auto border-t border-ds-line/70 pt-2.5 grid grid-cols-3 gap-2 text-xs">
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3">可用资金</div>
+                <div
+                  className={`num mt-0.5 truncate ${lowB ? "text-ds-warn font-medium" : "text-ds-text-1"}`}
+                  title={lowB ? "可用资金低于每腿保证金" : undefined}
+                >
+                  {availB != null ? fmtUsd(availB) : "—"}
+                </div>
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3" title="Taker 手续费自动取自账户设置">
+                  手续费
+                </div>
+                <div className="num mt-0.5 truncate text-ds-text-2">
+                  {accountBObj?.takerFeePct ?? 0}%
+                </div>
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-ds-text-3">最大杠杆</div>
+                <div className="num mt-0.5 truncate text-ds-text-1">—</div>
+              </div>
             </div>
           </div>
 
           {/* Card 3: Position Params */}
-          <div className={`${SECTION_CARD_CLS} space-y-2.5`}>
-            <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
-            <ReadonlyBadgeField label="选择标的" badge={lockedBadge} tone="info" />
-            <div className="grid grid-cols-2 gap-2.5">
+          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
+            <div className="space-y-2.5">
+              <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
+              <ReadonlyBadgeField label="选择标的" badge={lockedBadge} tone="info" />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <ReadonlyBadgeField
+                label="两腿杠杆"
+                unit="x"
+                hint="按开仓走廊自动测算安全杠杆"
+                badge="自动安全杠杆"
+                tone="info"
+              />
               <EditorField
-                label="单腿保证金"
+                label="每腿保证金"
                 unit="USD"
-                hint="每腿投入保证金"
+                hint="每条腿投入的最大保证金本金"
                 value={p("marginPerLegUsd")}
                 onChange={setP("marginPerLegUsd")}
                 placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.marginPerLegUsd}`}
                 error={errors.marginPerLegUsd}
               />
-              <ReadonlyBadgeField
-                label="两腿杠杆"
-                hint="按开仓走廊自动测算"
-                badge="自动安全杠杆"
-                tone="info"
-              />
             </div>
           </div>
         </div>
 
-        {/* Strategy Params: Flat 5x4 Grid (20 cells, zero collapsible sections) */}
+        {/* Bottom card: Strategy Params (5 rows, 4-column grid, zero collapsible sections) */}
         <div className={`${SECTION_CARD_CLS} space-y-3`}>
           <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-3 gap-y-3">
-            {/* Row 1 */}
+
+          {/* Row 1 */}
+          <div className={PARAM_ROW_CLS}>
             <EditorField
               label="标的池上限"
               unit="个"
@@ -282,8 +382,10 @@ export default function RotationStrategyEditor({
                 onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
               />
             </div>
+          </div>
 
-            {/* Row 2 */}
+          {/* Row 2 */}
+          <div className={PARAM_ROW_CLS}>
             <EditorField
               label="净年化门槛"
               unit="%"
@@ -320,8 +422,10 @@ export default function RotationStrategyEditor({
               placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.cooldownSeconds}`}
               error={errors.cooldownSeconds}
             />
+          </div>
 
-            {/* Row 3 */}
+          {/* Row 3 */}
+          <div className={PARAM_ROW_CLS}>
             <EditorField
               label="开仓走廊下限"
               unit="%"
@@ -358,8 +462,10 @@ export default function RotationStrategyEditor({
               placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.protectLiqBufferPct}`}
               error={errors.protectLiqBufferPct}
             />
+          </div>
 
-            {/* Row 4 */}
+          {/* Row 4 */}
+          <div className={PARAM_ROW_CLS}>
             <EditorField
               label="深度成本上限"
               unit="bps"
@@ -396,8 +502,10 @@ export default function RotationStrategyEditor({
               placeholder={`默认 ${DEFAULT_ROTATION_PARAMS.timingTimeoutMin}`}
               error={errors.timingTimeoutMin}
             />
+          </div>
 
-            {/* Row 5 */}
+          {/* Row 5 */}
+          <div className={PARAM_ROW_CLS}>
             <EditorField
               label="Maker 超时"
               unit="秒"
@@ -438,14 +546,13 @@ export default function RotationStrategyEditor({
         </div>
       </div>
 
-      {/* Footer toggles & save bar */}
-      <div className="shrink-0 mt-3 pt-3 border-t border-ds-line flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-5">
+      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
             <Switch
               checked={rotDraft.protectOrders}
               onChange={(v) => patchRot({ protectOrders: v })}
-              label="保护性 TP/SL 委托"
+              label="保护性 TP/SL"
             />
             <span className="text-xs text-ds-text-2">保护性 TP/SL</span>
           </div>
@@ -453,9 +560,9 @@ export default function RotationStrategyEditor({
             <Switch
               checked={rotDraft.recordOnly}
               onChange={(v) => patchRot({ recordOnly: v })}
-              label="仅记录演练"
+              label="演练（只录不下单）"
             />
-            <span className="text-xs text-ds-text-2">仅记录演练</span>
+            <span className="text-xs text-ds-text-2">演练（只录不下单）</span>
           </div>
           <div className="flex items-center gap-2">
             <Switch
@@ -463,23 +570,24 @@ export default function RotationStrategyEditor({
               onChange={(v) => patchRot({ enabled: v })}
               label="保存后启用"
             />
-            <span className="text-xs text-ds-text-2">启用策略</span>
+            <span className="text-xs text-ds-text-2">保存后启用</span>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="secondary" onClick={tryBack}>
+          <Button variant="secondary" onClick={tryBack} disabled={saving}>
             取消
           </Button>
           <Button onClick={() => void handleSubmit()} loading={saving}>
-            {instance ? "保存修改" : "创建策略"}
+            保存
           </Button>
         </div>
       </div>
 
       <ConfirmDialog
         open={confirmDiscard !== null}
-        title="放弃未保存的改动？"
-        confirmText="放弃改动"
+        title="放弃未保存的修改"
+        confirmText="确认放弃"
+        tone="primary"
         message={
           confirmDiscard === "analyze"
             ? "当前策略参数有未保存的改动，进入信号数据将丢失这些修改。"

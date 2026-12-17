@@ -231,6 +231,7 @@ export default function StrategyPage() {
       {view === "edit" && editingKind === "rotation" && (
         <RotationStrategyEditor
           instance={editingInstance}
+          instances={s.instances}
           onSaved={backToList}
           onCancel={backToList}
           registerBack={registerEditBack}
