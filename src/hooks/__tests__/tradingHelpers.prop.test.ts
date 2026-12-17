@@ -1,7 +1,49 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { closePrice, validateProtect, type PositionRow } from "../useTradingData";
-import type { OrderBook } from "../../lib/types";
+import {
+  closePrice,
+  mergeRestOpenOrders,
+  validateProtect,
+  type PositionRow,
+} from "../useTradingData";
+import type { OrderBook, OrderInfo, OrderStatus } from "../../lib/types";
+
+const ACTIVE_STATUSES: readonly OrderStatus[] = [
+  "pending",
+  "submitted",
+  "open",
+  "partially_filled",
+];
+
+const TERMINAL_STATUSES: readonly OrderStatus[] = [
+  "filled",
+  "canceled",
+  "failed",
+  "rejected",
+];
+
+function makeOrder(
+  overrides: Partial<OrderInfo> & Pick<OrderInfo, "clientOrderId" | "orderId" | "status" | "updatedAt">,
+): OrderInfo {
+  return {
+    exchangeId: "hl",
+    accountId: "acc-1",
+    symbol: "BTC",
+    side: "buy",
+    orderType: "limit",
+    price: 50_000,
+    quantity: 1,
+    filledQuantity: 0,
+    remainingQuantity: 1,
+    averageFillPrice: null,
+    error: null,
+    triggerPx: null,
+    tpsl: null,
+    origin: "manual",
+    createdAt: 1_000,
+    ...overrides,
+  };
+}
 
 describe("useTradingData pure helper property tests", () => {
   it("validateProtect enforces long (tp > mark > sl) and short (tp < mark < sl)", () => {
@@ -55,6 +97,165 @@ describe("useTradingData pure helper property tests", () => {
           expect(px).not.toBeNull();
           if (side === "long") expect(px!).toBeLessThan(bid);
           else expect(px!).toBeGreaterThan(ask);
+        },
+      ),
+    );
+  });
+
+  it("mergeRestOpenOrders never resurrects an order that transitioned to terminal via WS after pollStartedAt", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 10_000, max: 1_000_000 }),
+        fc.integer({ min: 0, max: 10_000 }),
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.constantFrom(...ACTIVE_STATUSES),
+        fc.constantFrom(...TERMINAL_STATUSES),
+        fc.boolean(),
+        (pollStartedAt, deltaAfterPoll, restUpdatedAt, restStatus, terminalStatus, keyByClientId) => {
+          const cid = "cid-race-1";
+          const oid = "oid-race-1";
+          const terminalAt = pollStartedAt + deltaAfterPoll;
+
+          const staleRestOrder = makeOrder({
+            clientOrderId: cid,
+            orderId: oid,
+            status: restStatus,
+            updatedAt: restUpdatedAt,
+          });
+          const wsTerminalOrder = makeOrder({
+            clientOrderId: cid,
+            orderId: oid,
+            status: terminalStatus,
+            updatedAt: terminalAt,
+          });
+
+          const key = keyByClientId ? cid : oid;
+          const wsTerminalAt = new Map<string, number>([[key, terminalAt]]);
+          const wsLatestByKey = new Map<string, OrderInfo>([[key, wsTerminalOrder]]);
+
+          const merged = mergeRestOpenOrders(
+            [],
+            [staleRestOrder],
+            wsTerminalAt,
+            wsLatestByKey,
+            pollStartedAt,
+          );
+          expect(merged).toHaveLength(0);
+        },
+      ),
+    );
+  });
+
+  it("mergeRestOpenOrders never overwrites an open order with an older updatedAt than live WS state", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 10_000, max: 1_000_000 }),
+        fc.integer({ min: 1, max: 50_000 }),
+        fc.constantFrom(...ACTIVE_STATUSES),
+        fc.constantFrom(...ACTIVE_STATUSES),
+        fc.double({ min: 0.01, max: 0.99, noNaN: true, noDefaultInfinity: true }),
+        (restUpdatedAt, newerDelta, restStatus, wsStatus, wsFilledQty) => {
+          const wsUpdatedAt = restUpdatedAt + newerDelta;
+          const cid = "cid-open-1";
+          const oid = "oid-open-1";
+
+          const staleRestOrder = makeOrder({
+            clientOrderId: cid,
+            orderId: oid,
+            status: restStatus,
+            filledQuantity: 0,
+            remainingQuantity: 1,
+            updatedAt: restUpdatedAt,
+          });
+          const newerWsOrder = makeOrder({
+            clientOrderId: cid,
+            orderId: oid,
+            status: wsStatus,
+            filledQuantity: wsFilledQty,
+            remainingQuantity: 1 - wsFilledQty,
+            updatedAt: wsUpdatedAt,
+          });
+
+          const wsLatestByKey = new Map<string, OrderInfo>([[cid, newerWsOrder]]);
+          const merged = mergeRestOpenOrders(
+            [newerWsOrder],
+            [staleRestOrder],
+            new Map(),
+            wsLatestByKey,
+            restUpdatedAt,
+          );
+
+          expect(merged).toHaveLength(1);
+          expect(merged[0].updatedAt).toBe(wsUpdatedAt);
+          expect(merged[0].status).toBe(wsStatus);
+          expect(merged[0].filledQuantity).toBe(wsFilledQty);
+        },
+      ),
+    );
+  });
+
+  it("mergeRestOpenOrders preserves fresh REST orders not contradicted by newer WS updates", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 10_000, max: 1_000_000 }),
+        fc.array(
+          fc.record({
+            id: fc.integer({ min: 1, max: 500 }),
+            status: fc.constantFrom(...ACTIVE_STATUSES),
+            updatedAt: fc.integer({ min: 10_000, max: 1_000_000 }),
+            hasOlderWs: fc.boolean(),
+          }),
+          { minLength: 1, maxLength: 10 },
+        ),
+        (pollStartedAt, specs) => {
+          // Deduplicate IDs so each REST order is distinct
+          const seen = new Set<number>();
+          const uniqueSpecs = specs.filter((s) => {
+            if (seen.has(s.id)) return false;
+            seen.add(s.id);
+            return true;
+          });
+
+          const restOpen: OrderInfo[] = [];
+          const wsLatestByKey = new Map<string, OrderInfo>();
+
+          for (const s of uniqueSpecs) {
+            const cid = `cid-${s.id}`;
+            const oid = `oid-${s.id}`;
+            const restOrder = makeOrder({
+              clientOrderId: cid,
+              orderId: oid,
+              status: s.status,
+              updatedAt: s.updatedAt,
+            });
+            restOpen.push(restOrder);
+
+            if (s.hasOlderWs) {
+              const olderWs = makeOrder({
+                clientOrderId: cid,
+                orderId: oid,
+                status: "pending",
+                updatedAt: s.updatedAt - 1,
+              });
+              wsLatestByKey.set(cid, olderWs);
+            }
+          }
+
+          const merged = mergeRestOpenOrders(
+            [],
+            restOpen,
+            new Map(),
+            wsLatestByKey,
+            pollStartedAt,
+          );
+
+          expect(merged).toHaveLength(restOpen.length);
+          for (const expected of restOpen) {
+            const found = merged.find((o) => o.clientOrderId === expected.clientOrderId);
+            expect(found).toBeDefined();
+            expect(found!.updatedAt).toBe(expected.updatedAt);
+            expect(found!.status).toBe(expected.status);
+          }
         },
       ),
     );

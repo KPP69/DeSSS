@@ -423,7 +423,7 @@ pub(crate) fn last_skip(deps: &RunnerDeps, inst_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Phase 3.3 §10: a degraded leg blocks new fires — the snapshot
+/// A degraded leg blocks new fires — the snapshot
 /// is REST fallback, not live — but the instance stays enabled,
 /// and recovery lets the next round fire again.
 #[tokio::test]

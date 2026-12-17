@@ -1,6 +1,6 @@
-//! Strategy commands (Phase 3.1, commit 1): the Strategy page's
+//! Strategy commands: the Strategy page's
 //! surface over the `strategy` module. Thin wrappers — validation
-//! and storage live in `crate::strategy` so the scratch crate tests
+//! and storage live in `crate::strategy` so unit tests
 //! them; the commands only adapt Tauri state to those functions.
 //! Command names are the function names: `list_strategies`,
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
@@ -145,6 +145,28 @@ pub async fn set_strategy_enabled(
     Ok(inst)
 }
 
+async fn acquire_delete_round_guard(
+    db: &crate::data_engine::DataEngine,
+    bus: &crate::bus::EventBus,
+    id: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+    if crate::strategy::set_strategy_enabled(db, id, false).is_ok() {
+        crate::strategy::runtime::invalidate_strategy_cache(db);
+        let guard = crate::strategy::runtime::acquire_strategy_round_lock(
+            id,
+            bus,
+            "删除策略",
+            timeout,
+        )
+        .await
+        .ok_or_else(|| "策略正在执行当前轮次，请稍后重试删除".to_string())?;
+        Ok(Some(guard))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Delete one instance. Disables first, waits for any in-flight round lock,
 /// and cancels this strategy's open orders before removing the DB row so
 /// deleting a running strategy never leaves orphaned resting orders.
@@ -153,20 +175,13 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let _guard = if crate::strategy::set_strategy_enabled(&state.db, &id, false).is_ok() {
-        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-        Some(
-            crate::strategy::runtime::acquire_strategy_round_lock(
-                &id,
-                &state.bus,
-                "删除策略",
-                std::time::Duration::from_secs(3),
-            )
-            .await,
-        )
-    } else {
-        None
-    };
+    let _guard = acquire_delete_round_guard(
+        &state.db,
+        &state.bus,
+        &id,
+        std::time::Duration::from_secs(3),
+    )
+    .await?;
     let canceled = if _guard.is_some() {
         cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
     } else {
@@ -460,6 +475,47 @@ mod lock_concurrency_tests {
         // Orphan-lock protection: must NOT remove map entry while `_inflight` is still alive.
         assert!(!remove_strategy_round_lock(&id));
         drop(_inflight);
+        assert!(remove_strategy_round_lock(&id));
+    }
+
+    #[tokio::test]
+    async fn delete_strategy_rejects_when_round_lock_times_out() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let lock = strategy_round_lock(&id);
+        let inflight = lock.lock_owned().await;
+
+        let err = super::acquire_delete_round_guard(
+            &env.db,
+            &env.exec.bus,
+            &id,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("delete must fail while round lock is held");
+        assert_eq!(err, "策略正在执行当前轮次，请稍后重试删除");
+
+        // Strategy must remain intact in SQLite (not deleted), with enabled=false to prevent new rounds.
+        let remaining = crate::strategy::load_strategies(&env.db).expect("load strategies");
+        let kept = remaining
+            .iter()
+            .find(|s| s.id == id)
+            .expect("strategy must not be deleted on round-lock timeout");
+        assert!(!kept.enabled);
+        assert!(!remove_strategy_round_lock(&id));
+
+        // Once the active round releases the lock, delete guard acquisition succeeds cleanly.
+        drop(inflight);
+        let guard = super::acquire_delete_round_guard(
+            &env.db,
+            &env.exec.bus,
+            &id,
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("guard acquisition succeeds after round finishes");
+        assert!(guard.is_some());
+        drop(guard);
         assert!(remove_strategy_round_lock(&id));
     }
 }

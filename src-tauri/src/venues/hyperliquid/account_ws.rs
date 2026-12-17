@@ -1,4 +1,4 @@
-//! Hyperliquid / Entropy account WebSocket (Phase 3.3): one socket
+//! Hyperliquid / Entropy account WebSocket: one socket
 //! per connected account, carrying positions + equity + available +
 //! open orders + order updates + fills in real time. REST polling
 //! runs unified 20s reconciliation while the socket is healthy and
@@ -297,7 +297,7 @@ impl HyperliquidAdapter {
         // applied since the last one (receipt time is `recv`).
         self.orders.note_snapshot(&self.account_id, recv);
         self.publish_live("ws");
-        // First-frame instrumentation (Phase 3.3 §17): dial → frame
+        // First-frame instrumentation: dial → frame
         // plus frame → published position, logged once per connection.
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = st.session.as_mut() {
@@ -384,7 +384,7 @@ impl HyperliquidAdapter {
     }
 
     /// A `userFills` frame applies each NEW fill to the local position
-    /// at once (D10 — the Phase 3.3 §6 rule is reversed: the snapshot
+    /// at once (the snapshot
     /// corrects within 5s, it does not gate). Dedup is (oid, size,
     /// time); a snapshot replay (`isSnapshot`) only records fills,
     /// never moves positions — the fills it replays are already in the

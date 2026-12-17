@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(q.change_24h, Some(0.018));
     }
 
-    /// PR-0.3: the Instrument/Quote split is lossless — assembling the
+    /// The Instrument/Quote split is lossless — assembling the
     /// pair returns the original row, field for field, on both the
     /// plain and the `io:`-prefixed (Entropy) shapes.
     #[test]

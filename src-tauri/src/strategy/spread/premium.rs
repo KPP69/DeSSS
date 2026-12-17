@@ -1,4 +1,4 @@
-//! Mean-reversion calibration (Phase 3.1, record-only): sample the
+//! Mean-reversion calibration (record-only): sample the
 //! two legs' books once a second into per-minute premium rows, and
 //! analyze those rows into a midline / upper / lower band.
 //!

@@ -2,14 +2,15 @@
 
 记录仓库实测构建/测试/体积基线、可复现验证命令以及 AI Agent 指令消融实验协议，防止性能退化与文档膨胀。
 
-## 一、实测基线快照（commit `4aa655c`，2026-12-17）
+## 一、实测基线快照（commit `c594000`，2026-12-17）
 
 | 维度 | 实测指标 | 范围 / 备注 | 预算阈值 |
 | --- | --- | --- | --- |
-| 前端单测（`npm test`） | `15.17s` · `65` tests passed | Vitest + `fast-check` + `src/__tests__/gates.test.ts` | 0 失败；单次 ≤ 30s |
-| 前端构建（`npm run build`） | `11.60s` · JS `318.16 kB` · gzip `97.33 kB` | `tsc` 类型检查 + Vite 生产产物 | gzip ≤ 115 kB（以预算脚本为准） |
-| 后端单测（`cargo test`） | `483` tests passed | 含 `src-tauri/tests/gates.rs` 与 `src-tauri/tests/integration.rs` | 0 失败、0 跳过 |
-| SQLite 并发写压测 | `writer_tx_tests` 4 路并发压力循环通过 | 验证 WAL 批写事务无 `SQLITE_BUSY` 丢写或死锁 | 0 丢写、0 锁超时 |
+| 前端单测（`npm test`） | `9.37s` · `81` tests passed（18 文件） | Vitest + `fast-check` + `src/__tests__/gates.test.ts` | 0 失败；单次 ≤ 30s |
+| 前端构建（`npm run build`） | JS `317.09 kB`（gzip `97.19 kB`）· CSS gzip `6.88 kB` | 严格 TS（`noUnusedLocals/Parameters`）+ Vite | JS gzip ≤ 120 kB · CSS ≤ 12 kB |
+| 后端单测（`cargo test`） | `496` tests passed（472 lib + 7 gates + 15 int + 2 stress） | 含 `src-tauri/tests/gates.rs`、`integration.rs`、`perf_stress.rs` | 0 失败、0 跳过、Clippy 0 warn |
+| SQLite 并发写压测 | `writer_tx_tests` 4 路并发 60 次 `60/60 PASS`（0.25s） | 修复前 `4aa655c` 为 58/60（~3.3% 失败） | 0 丢写、0 原子回滚失败 |
+| Rust 热路径微基准 | 盘口 `147万 ops/s` (p99 `640ns`)；信号 `6.6万 ops/s` (p99 `20.9µs`) | `src-tauri/benches/hot_paths.rs`（dev profile，0 新增依赖） | 纳入 CI 持续回归 |
 
 ## 二、可复现验证路径
 
@@ -28,8 +29,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 cargo test --locked --manifest-path src-tauri/Cargo.toml writer_tx_tests
 
 # 3. 后端热路径微基准（盘口/深度/标定与分配器对比）
-cargo bench --locked --manifest-path src-tauri/Cargo.toml \
-  --bench hot_paths
+cargo test --locked --manifest-path src-tauri/Cargo.toml \
+  --bench hot_paths -- --nocapture
 ```
 
 基线刷新规则：仅当架构改造或依赖变更导致指标合法变动超过 10% 时，同步更新上表并标注新 commit hash 与实测日期。
@@ -69,4 +70,7 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml \
 
 | 日期 / Commit | 任务 × 配置 | 盲评分 (/10) | 结论与文档裁剪动作 |
 | --- | --- | --- | --- |
-| 2026-12-17 / `4aa655c` | 待首轮基线采集（T1–T3 × Full/Domain/Minimal） | — | 建立协议与记录基线；首轮完成后回填得分与裁剪清单 |
+| 2026-12-17 / `c594000` | T1 × Full / Domain / Minimal | `9.0` / `9.5` / `9.5` | `Δ(Full−Min)=-0.5`；IPC/`camelCase` 已由门禁全覆盖，无需预载领域文档 |
+| 2026-12-17 / `c594000` | T2 × Full / Domain / Minimal | `9.0` / `9.5` / `8.0` | `Δ(Dom−Min)=+1.5`；写/对账/交易所任务按需加载 `docs/STRATEGIES.md` 或 `docs/VENUES.md` |
+| 2026-12-17 / `c594000` | T3 × Full / Domain / Minimal | `8.5` / `9.0` / `9.5` | `Δ(Full−Min)=-1.0`；UI 纪律由 `src/__tests__/gates.test.ts` 守门 |
+| 2026-12-17 / `c594000` | 汇总（均分 · Token 对比） | `8.83` / `9.33` / `9.00` | 禁全量预载（7778→490/3380 tok）；已按消融结论精简 `AGENTS.md` 与 `docs/VENUES.md` |

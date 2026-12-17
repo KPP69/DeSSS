@@ -1085,13 +1085,13 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn run(&self) {
         // Account sync is the REST poll loop plus the per-account
-        // private WS (Phase 3.3): both run until the adapter stops.
+        // private WS: both run until the adapter stops.
         // Public market data still comes from the on-demand catalog,
         // never from a per-account connection.
         tokio::join!(self.rest_loop(), self.ws_loop());
     }
 
-    /// Phase 3.3 §6: the local fill estimate is skipped while the
+    /// The local fill estimate is skipped while the
     /// account WS is live — the full snapshot carries every fill.
     fn ws_healthy(&self) -> bool {
         !self.ws_degraded()

@@ -13,7 +13,7 @@ use super::StrategyInstance;
 
 const OPEN_ROUNDS_KEY: &str = "open_rounds";
 
-/// Open trade round tracked per strategy instance for Phase 4
+/// Open trade round tracked per strategy instance for
 /// `strategy_records` PnL accounting.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

@@ -344,7 +344,7 @@ mod tests {
         assert!(st.is_degraded_at(t0 + Duration::from_secs(2)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ws_rpc_hub_resolves_and_detaches_cleanly() {
         let hub = WsRpcHub::new();
         assert!(!hub.is_connected());

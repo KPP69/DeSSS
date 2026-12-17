@@ -1,6 +1,6 @@
 # DeUn Agent Guide (`AGENTS.md`)
 
-精简工程入口：首次接手先读 `docs/ARCHITECTURE.md`；架构边界、单写路径、零生产 `.unwrap()`、零硬编码交易所/错误码、不自动停策略、前端 5 页/无多余 Drawer/表格左对齐/UI 纪律均已下沉为 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 的 CI 门禁（`.github/workflows/build.yml`）。技术债台账见 `docs/TECH_DEBT.md`，实测基线与消融协议见 `docs/BASELINES.md`。
+精简工程入口：静态架构与 UI 门禁以 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 为唯一真源（`.github/workflows/build.yml`）；仅在涉及对应领域时按需查阅 `docs/ARCHITECTURE.md`、`docs/STRATEGIES.md` 或 `docs/VENUES.md`。技术债见 `docs/TECH_DEBT.md`，基线与消融记录见 `docs/BASELINES.md`。
 
 ## 构建与验证
 

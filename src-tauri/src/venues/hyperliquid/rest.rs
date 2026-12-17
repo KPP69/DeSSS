@@ -191,7 +191,7 @@ pub(crate) fn apply_flash0_stickiness(
 
 /// Parse one `clearinghouseState` object (REST response or WS
 /// `clearinghouseState` frame — the shapes are identical) into a
-/// snapshot. Pure, so the account WS reuses it (Phase 3.3).
+/// snapshot. Pure, so the account WS reuses it.
 pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
     let margin = &v["marginSummary"];
     let equity = f64_from(&margin["accountValue"]);
@@ -447,7 +447,7 @@ impl HyperliquidAdapter {
         );
         let main_snap = main?;
         let mut snap = main_snap.clone();
-        // Phase 3.3: keep the per-leg snapshots for the WS merge —
+        // Keep the per-leg snapshots for the WS merge —
         // a WS frame replaces one dex leg, the other legs stay as the
         // last REST poll left them. A failed leg keeps its old value,
         // never a zeroed one.

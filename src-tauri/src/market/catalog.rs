@@ -2,7 +2,7 @@
 //! for all six exchanges, standardized into [`MarketInfo`] and served to the
 //! Data page's symbol search.
 //!
-//! Search is zero-network (PR-0.3): static fields live in SQLite
+//! Search is zero-network: static fields live in SQLite
 //! `instruments` as [`Instrument`] and load into memory at startup, so
 //! the first search after a restart reads local data only; live fields
 //! ([`Quote`]) stay in memory and come from bulk refreshes, WS frames,
@@ -1246,7 +1246,7 @@ mod tests {
         assert!(catalog.last_refresh_error("entropy").is_none());
     }
 
-    /// PR-0.3: the refresh gate is TTL + backoff, decided without
+    /// The refresh gate is TTL + backoff, decided without
     /// network. Fresh (inside 30s) skips; a failed exchange backs off
     /// 60s; `force` (manual refresh) overrides both; a later success
     /// clears the backoff.
@@ -1270,7 +1270,7 @@ mod tests {
         assert!(!catalog.in_backoff("entropy"));
     }
 
-    /// PR-0.3: an unknown symbol misses locally but the exchange is
+    /// An unknown symbol misses locally but the exchange is
     /// due exactly one forced refresh; once that fails, the 60s
     /// backoff stops further retries (no retry on every keystroke).
     #[test]
@@ -1317,7 +1317,7 @@ mod tests {
         assert!(!catalog.should_refresh("hyperliquid", false));
     }
 
-    /// PR-0.3: cold start loads instruments from SQLite with no
+    /// Cold start loads instruments from SQLite with no
     /// network — statics survive, quotes start empty (prices show
     /// "—" until a refresh or WS frame). Timings are asserted
     /// generously (temp dir, tiny DB) and printed for the record.

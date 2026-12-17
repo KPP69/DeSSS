@@ -63,7 +63,7 @@ pub fn run() {
 
     let paths = PortablePaths::resolve();
     paths.ensure_dirs().expect("create ./data");
-    // File logging first (PR-0.3): ./data/logs/app.log, 5 MB x 2
+    // File logging first: ./data/logs/app.log, 5 MB x 2
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
     let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open deun.db"));

@@ -1,4 +1,4 @@
-//! Phase 1 Property-Based Tests (`P14–P17`, `P21`) & Pure-Rust `OrderMatchingCore` L2 Simulator.
+//! Property-Based Tests (`P14–P17`, `P21`) & Pure-Rust `OrderMatchingCore` L2 Simulator.
 
 use std::collections::HashSet;
 

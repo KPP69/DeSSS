@@ -797,7 +797,7 @@ mod tests {
         assert!(!s.in_grace_at("b", at(8000)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn degraded_loop_polls_account_every_tick_and_orders_every_5_ticks() {
         let running = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -844,7 +844,11 @@ mod tests {
         });
 
         // Allow ~6 ticks (initial + 5 degraded ticks) so orders sync runs twice (initial + 5th tick).
-        tokio::time::sleep(Duration::from_millis(85)).await;
+        tokio::task::yield_now().await;
+        for _ in 0..6 {
+            tokio::time::advance(Duration::from_millis(12)).await;
+            tokio::task::yield_now().await;
+        }
         running.store(false, Ordering::SeqCst);
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
@@ -857,7 +861,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wake_sync_passes_force_true_while_regular_ticks_pass_false() {
         let running = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -895,9 +899,11 @@ mod tests {
             .await;
         });
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
         wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
         running.store(false, Ordering::SeqCst);
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
@@ -909,7 +915,7 @@ mod tests {
     /// P1-B regression: 6 rapid non-terminal WS frames must NOT burn through
     /// `confirm_order_after_submit`'s 4 delay slots — the REST fallback poll
     /// must still run and observe the terminal `Filled` state.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn confirm_order_survives_rapid_non_terminal_ws_frames() {
         use crate::core::error::{VenueError, VenueResult};
         use crate::venues::ExchangeAdapter;

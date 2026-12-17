@@ -484,7 +484,7 @@ impl OrderStore {
     /// Append fills for one order, keyed by trade id: the WS
     /// userFills channel sends a snapshot on subscribe and then
     /// live fills, so the same fill can arrive twice — a second
-    /// copy must never duplicate the record (Phase 3.3).
+    /// copy must never duplicate the record.
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
     pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
         let m = crate::core::util::read_recover(&self.fills);
@@ -538,7 +538,7 @@ impl OrderStore {
     /// Merge the exchange's live open orders into the store (pure step,
     /// no network) and return the live list plus the local non-terminal
     /// records that are no longer on the exchange. Moved here from
-    /// `execution` (Phase 3.3): the account WS applies its openOrders
+    /// `execution`: the account WS applies its openOrders
     /// frames through the same merge, and the store owns the merge.
     ///
     /// - Each exchange row is authoritative for open state: a stored

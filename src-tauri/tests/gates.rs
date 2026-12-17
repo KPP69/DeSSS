@@ -840,3 +840,146 @@ fn commands_serde_structs_enforce_camel_case() {
         "expected >= 6 serde structs checked in src-tauri/src/commands/, got {checked_structs}"
     );
 }
+
+/// Strip `#[cfg(test)]` items (modules, functions, impl blocks, declarations)
+/// from Rust source while preserving 1-based line numbers for accurate diagnostics.
+fn strip_test_code(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("#[cfg(test)]") {
+            out.push("");
+            i += 1;
+            while i < lines.len() {
+                let s = lines[i].trim();
+                if s.starts_with("#[") || s.is_empty() || s.starts_with("//") {
+                    out.push("");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut depth = 0i32;
+            let mut saw_brace = false;
+            while i < lines.len() {
+                let line = lines[i];
+                out.push("");
+                let chars: Vec<char> = line.chars().collect();
+                let mut j = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                let mut done_semi = false;
+                while j < chars.len() {
+                    let ch = chars[j];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                    } else if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '/' {
+                        break;
+                    } else if ch == '"' {
+                        in_str = true;
+                    } else if ch == '\'' && j + 2 < chars.len() && chars[j + 2] == '\'' {
+                        j += 2;
+                    } else if ch == '{' {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    } else if ch == ';' && !saw_brace {
+                        done_semi = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                i += 1;
+                if done_semi || (saw_brace && depth <= 0) {
+                    break;
+                }
+            }
+        } else {
+            out.push(lines[i]);
+            i += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// Static gate: production `.expect(` calls in `src-tauri/src/` (strictly excluding
+/// `#[cfg(test)]` blocks) may only appear in the verified allowlist of startup and
+/// static-invariant files, and total count must remain `<= 6`.
+#[test]
+fn prod_expect_calls_are_strictly_bounded() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const ALLOWED_EXPECT_FILES: &[&str] = &[
+        "lib.rs",
+        "net/ws.rs",
+        "market/catalog.rs",
+        "venues/lighter/sign.rs",
+    ];
+    const MAX_PROD_EXPECT_CALLS: usize = 6;
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    let mut total_expects = 0usize;
+    let mut found: Vec<String> = Vec::new();
+
+    for path in &files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.contains("test") || rel.contains("props") {
+            continue;
+        }
+        let raw = fs::read_to_string(path).expect("read rust source");
+        let prod = strip_test_code(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let count = t.matches(".expect(").count();
+            if count > 0 {
+                assert!(
+                    ALLOWED_EXPECT_FILES.contains(&rel.as_str()),
+                    "unexpected production `.expect(` outside allowlist {ALLOWED_EXPECT_FILES:?} at {rel}:{}: {t}",
+                    idx + 1
+                );
+                total_expects += count;
+                found.push(format!("{rel}:{}: {t}", idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        total_expects <= MAX_PROD_EXPECT_CALLS,
+        "production `.expect(` count exceeded cap ({total_expects} > {MAX_PROD_EXPECT_CALLS}):\n{}",
+        found.join("\n")
+    );
+}

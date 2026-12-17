@@ -269,8 +269,8 @@ pub trait ExchangeAdapter: Send + Sync {
     /// True while this adapter's account WS is live (socket up and
     /// frames flowing): the execution layer must NOT apply local fill
     /// estimates to positions then — the WS full snapshot carries
-    /// every fill, and applying both would double-count (Phase 3.3
-    /// §6). Default false: venues without an account WS keep the
+    /// every fill, and applying both would double-count. Default
+    /// false: venues without an account WS keep the
     /// local estimate.
     fn ws_healthy(&self) -> bool {
         false
@@ -315,7 +315,7 @@ pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
     all().iter().copied().find(|v| v.id() == id)
 }
 
-/// One credential field as the frontend form sees it (Phase 2, I10):
+/// One credential field as the frontend form sees it:
 /// the wire shape of [`CredentialField`]. The form renders exactly
 /// this — field order, required flag, number bounds, forbidden
 /// values and hints all come from the registry, never from a
@@ -339,7 +339,7 @@ pub struct VenueSchemaField {
     pub hint: Option<&'static str>,
 }
 
-/// One venue as the account form sees it (Phase 2, I10).
+/// One venue as the account form sees it.
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueSchema {
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn venue_schemas_mirror_the_registry() {
-        // Phase 2, I10: the schema is a 1:1 projection of the
+        // The schema is a 1:1 projection of the
         // registry — ids in registry order, every field key present
         // in the same order, nothing invented, nothing dropped. A
         // field added to (or removed from) a venue's credentials()

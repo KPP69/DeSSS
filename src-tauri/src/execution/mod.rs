@@ -1,4 +1,4 @@
-//! Execution engine (phase 5A §4): the only path from a trading
+//! Execution engine: the only path from a trading
 //! intent to an adapter.
 //!
 //! Pipeline: 下单意图 → Execution Engine（内联硬安全不变量 + 精度对齐） → Adapter.
@@ -139,6 +139,39 @@ fn live_of(deps: &ExecDeps, account_id: &str) -> Option<crate::core::types::Acco
 /// stop-loss gets its `p` set 3% beyond the trigger price; a
 /// take-profit hugs the trigger price.
 const SL_SLIPPAGE_BPS: i64 = 300;
+
+/// Hard pre-trade notional ceiling for a single non-reduce-only order ($10M USD).
+pub const MAX_SINGLE_ORDER_NOTIONAL_USD: f64 = 10_000_000.0;
+
+/// Pure pre-trade notional sanity guardrail: for non-reduce-only orders with a
+/// price, `qty * price` must be finite, strictly positive, and within
+/// `MAX_SINGLE_ORDER_NOTIONAL_USD`. Reduce-only orders are never blocked by
+/// the notional ceiling.
+pub fn validate_pre_trade_notional(
+    qty: f64,
+    price: Option<f64>,
+    reduce_only: bool,
+) -> Result<(), String> {
+    if reduce_only {
+        return Ok(());
+    }
+    let Some(px) = price else {
+        return Ok(());
+    };
+    if !qty.is_finite() || !px.is_finite() || qty <= 0.0 || px <= 0.0 {
+        return Err("订单数量与价格必须为有限正数".to_string());
+    }
+    let notional = qty * px;
+    if !notional.is_finite() || notional <= 0.0 {
+        return Err("订单名义价值无效（非有限正数）".to_string());
+    }
+    if notional > MAX_SINGLE_ORDER_NOTIONAL_USD {
+        return Err(format!(
+            "单笔订单名义价值 ${notional:.2} 超过安全上限 ${MAX_SINGLE_ORDER_NOTIONAL_USD:.0}"
+        ));
+    }
+    Ok(())
+}
 
 /// Place one order through the full pipeline. Returns the order
 /// record: Open / Filled / Unresolved are all `Ok` (an Unresolved
@@ -283,6 +316,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             }
         }
     }
+    validate_pre_trade_notional(
+        aligned_qty.to_f64().unwrap_or(intent.quantity),
+        Some(aligned_price.to_f64().unwrap_or(intent.price)),
+        intent.reduce_only,
+    )?;
     if aligned_price != price_dec || aligned_qty != qty_dec {
         log(
             deps,
@@ -1502,7 +1540,7 @@ mod tests {
         assert!(deps.orders.list().is_empty());
     }
 
-    /// PR-3.1.1: a trigger (TP/SL) intent reaches the adapter with
+    /// A trigger (TP/SL) intent reaches the adapter with
     /// reduce_only + trigger fields intact, and the stored record
     /// carries them (so the Trading page can show the protection).
     /// A plain reduce-only close carries reduce_only and no trigger.
@@ -2265,7 +2303,7 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{aggressive_flatten_price, order_is_settled};
+    use super::{aggressive_flatten_price, order_is_settled, validate_pre_trade_notional, MAX_SINGLE_ORDER_NOTIONAL_USD};
     use crate::core::types::{OrderBook, OrderStatus, PriceLevel};
 
     proptest! {
@@ -2317,6 +2355,52 @@ mod prop_tests {
             let sell1 = aggressive_flatten_price(Some(&book), "sell", bid, slip1);
             let sell2 = aggressive_flatten_price(Some(&book), "sell", bid, slip2);
             prop_assert!(sell1 <= bid && sell2 <= sell1);
+        }
+
+        #[test]
+        fn prop_pre_trade_notional_guardrail_enforces_ceiling_and_exempts_reduce_only(
+            price in 1.0f64..1_000_000.0,
+            excess_factor in 1.0001f64..1_000.0,
+            valid_notional in 1.0f64..=MAX_SINGLE_ORDER_NOTIONAL_USD,
+        ) {
+            let excessive_qty = (MAX_SINGLE_ORDER_NOTIONAL_USD / price) * excess_factor;
+            if excessive_qty.is_finite() && (excessive_qty * price) > MAX_SINGLE_ORDER_NOTIONAL_USD {
+                prop_assert!(
+                    validate_pre_trade_notional(excessive_qty, Some(price), false).is_err(),
+                    "non-reduce-only order above $10M must be rejected"
+                );
+                prop_assert!(
+                    validate_pre_trade_notional(excessive_qty, Some(price), true).is_ok(),
+                    "reduce-only order must never be blocked by ceiling"
+                );
+            }
+
+            let ok_qty = valid_notional / price;
+            if ok_qty.is_finite() && ok_qty > 0.0 && (ok_qty * price) <= MAX_SINGLE_ORDER_NOTIONAL_USD {
+                prop_assert!(
+                    validate_pre_trade_notional(ok_qty, Some(price), false).is_ok(),
+                    "valid notional within ceiling must pass"
+                );
+            }
+        }
+
+        #[test]
+        fn prop_pre_trade_notional_rejects_non_finite_and_non_positive_for_open_orders(
+            bad in prop_oneof![
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(0.0),
+                Just(-0.0),
+                -1e9f64..-1e-6f64,
+            ],
+            ok in 1.0f64..10_000.0,
+        ) {
+            prop_assert!(validate_pre_trade_notional(bad, Some(ok), false).is_err());
+            prop_assert!(validate_pre_trade_notional(ok, Some(bad), false).is_err());
+            prop_assert!(validate_pre_trade_notional(bad, Some(ok), true).is_ok());
+            prop_assert!(validate_pre_trade_notional(ok, Some(bad), true).is_ok());
+            prop_assert!(validate_pre_trade_notional(bad, None, false).is_ok());
         }
     }
 }

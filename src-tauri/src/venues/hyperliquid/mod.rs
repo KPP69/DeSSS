@@ -103,19 +103,19 @@ pub struct HyperliquidAdapter {
     main_asset_meta: Arc<Mutex<Option<AssetMeta>>>,
     /// Single-flight guard for `main_asset_meta` background refresh.
     main_asset_meta_refreshing: Arc<AtomicBool>,
-    /// Order store (Phase 3.3): the account WS applies orderUpdates /
+    /// Order store: the account WS applies orderUpdates /
     /// openOrders / userFills frames to it. Shared with the execution
     /// layer — the store is the single record of orders and fills.
     orders: Arc<OrderStore>,
     /// Sync manager (D10): the account WS applies fills through it —
     /// one position writer, shared with the execution layer.
     sync: Arc<crate::market::sync::SyncManager>,
-    /// Per-dex account snapshots for the WS merge (Phase 3.3): the
+    /// Per-dex account snapshots for the WS merge: the
     /// clearinghouseState channel pushes one dex at a time, and the
     /// published snapshot is main + io + spot, exactly like the REST
     /// aggregation in `fetch_account_state`.
     ws_legs: Mutex<WsLegs>,
-    /// Account-WS connection state (Phase 3.3): socket up/down, last
+    /// Account-WS connection state: socket up/down, last
     /// frame time, degraded flag. The single source for
     /// `AccountLive.source` / `degraded` and for the REST cadence.
     ws_state: Mutex<WsState>,

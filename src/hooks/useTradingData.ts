@@ -13,6 +13,77 @@ import { useVenueStore } from "../store/useVenueStore";
 const isActiveOrderStatus = (st: string) =>
   st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
 
+const isTerminalOrderStatus = (st: string) =>
+  st === "filled" || st === "canceled" || st === "failed" || st === "rejected" || st === "expired";
+
+function lookupOrderMap<T>(
+  map: ReadonlyMap<string, T>,
+  o: Pick<OrderInfo, "clientOrderId" | "orderId">,
+): T | undefined {
+  if (o.clientOrderId) {
+    const byClient = map.get(o.clientOrderId);
+    if (byClient !== undefined) return byClient;
+  }
+  if (o.orderId) {
+    const byOrder = map.get(o.orderId);
+    if (byOrder !== undefined) return byOrder;
+  }
+  return undefined;
+}
+
+/**
+ * Pure merge of a 10s REST `openOrders` snapshot against live WS `order://update`
+ * state so stale in-flight REST responses never resurrect terminal orders or
+ * overwrite newer WS open-order updates.
+ */
+export function mergeRestOpenOrders(
+  prev: OrderInfo[],
+  restOpen: OrderInfo[],
+  wsTerminalAt: ReadonlyMap<string, number>,
+  wsLatestByKey: ReadonlyMap<string, OrderInfo>,
+  pollStartedAt: number,
+): OrderInfo[] {
+  const merged: OrderInfo[] = [];
+
+  for (const restOrder of restOpen) {
+    const terminalTs = lookupOrderMap(wsTerminalAt, restOrder);
+    const wsOrder = lookupOrderMap(wsLatestByKey, restOrder);
+
+    if (
+      terminalTs !== undefined &&
+      (terminalTs >= pollStartedAt || (restOrder.updatedAt > 0 && terminalTs >= restOrder.updatedAt))
+    ) {
+      continue;
+    }
+    if (wsOrder && isTerminalOrderStatus(wsOrder.status) && wsOrder.updatedAt >= restOrder.updatedAt) {
+      continue;
+    }
+
+    let best = restOrder;
+    if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > best.updatedAt) {
+      best = wsOrder;
+    }
+    const prevOrder = prev.find((p) => sameOrder(p, restOrder));
+    if (prevOrder && isActiveOrderStatus(prevOrder.status) && prevOrder.updatedAt > best.updatedAt) {
+      best = prevOrder;
+    }
+    merged.push(best);
+  }
+
+  for (const prevOrder of prev) {
+    if (!isActiveOrderStatus(prevOrder.status)) continue;
+    if (merged.some((m) => sameOrder(m, prevOrder))) continue;
+    const terminalTs = lookupOrderMap(wsTerminalAt, prevOrder);
+    if (terminalTs !== undefined && terminalTs >= pollStartedAt) continue;
+    const wsOrder = lookupOrderMap(wsLatestByKey, prevOrder);
+    if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt >= pollStartedAt) {
+      merged.unshift(wsOrder.updatedAt > prevOrder.updatedAt ? wsOrder : prevOrder);
+    }
+  }
+
+  return merged;
+}
+
 /**
  * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer.
  * Prevents ghost duplicate records and stuck open orders when an order
@@ -239,7 +310,13 @@ export function useTradingData() {
   );
   const tradableKey = [...tradable].sort().join(",");
   const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
+  const pollStartedAtRef = useRef<number>(0);
+  const wsTerminalAtRef = useRef<Map<string, number>>(new Map());
+  const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
+
   const lists = useInvoke(async () => {
+    const startedAt = Date.now();
+    pollStartedAtRef.current = startedAt;
     const ids = accounts
       .filter((a) => tradable.has(a.exchangeId))
       .map((a) => a.id);
@@ -249,7 +326,7 @@ export function useTradingData() {
       api.listOrderFills(),
       api.listStrategyRecords(200).catch(() => [] as StrategyRecord[]),
     ]);
-    return { open, records, fills, strategyRecords };
+    return { open, records, fills, strategyRecords, startedAt };
   }, [accounts, tradableKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
@@ -259,10 +336,39 @@ export function useTradingData() {
 
   useEffect(() => {
     if (!lists.data) return;
-    setOpenOrders(lists.data.open);
-    setRecords(lists.data.records);
+    const pollStartedAt = lists.data.startedAt || pollStartedAtRef.current;
+    const restOpen = lists.data.open;
+    const restRecords = lists.data.records;
+    const wsTerminalAt = wsTerminalAtRef.current;
+    const wsLatestByKey = wsLatestByKeyRef.current;
+
+    setOpenOrders((prev) =>
+      mergeRestOpenOrders(prev, restOpen, wsTerminalAt, wsLatestByKey, pollStartedAt),
+    );
+    setRecords((prev) => {
+      const merged = restRecords.map((r) => {
+        const ws = lookupOrderMap(wsLatestByKey, r);
+        if (ws && ws.updatedAt > r.updatedAt) return ws;
+        return r;
+      });
+      for (const p of prev) {
+        const ws = lookupOrderMap(wsLatestByKey, p);
+        if (ws && ws.updatedAt >= pollStartedAt && !merged.some((m) => sameOrder(m, ws))) {
+          merged.unshift(ws);
+        }
+      }
+      return merged;
+    });
     setFills(lists.data.fills);
     setStrategyRecords(lists.data.strategyRecords);
+
+    const cutoff = Date.now() - 5 * 60_000;
+    for (const [k, ts] of wsTerminalAt) {
+      if (ts < cutoff) wsTerminalAt.delete(k);
+    }
+    for (const [k, o] of wsLatestByKey) {
+      if (o.updatedAt > 0 && o.updatedAt < cutoff) wsLatestByKey.delete(k);
+    }
   }, [lists.data]);
 
   // Upsert pushed `order://update` directly in memory (zero IPC storm);
@@ -275,6 +381,21 @@ export function useTradingData() {
     if (batch.length === 0 && !sawFill) return;
 
     if (batch.length > 0) {
+      const now = Date.now();
+      const wsTerminalAt = wsTerminalAtRef.current;
+      const wsLatestByKey = wsLatestByKeyRef.current;
+      for (const o of batch) {
+        const keys = [o.clientOrderId, o.orderId].filter(Boolean);
+        for (const k of keys) {
+          const existing = wsLatestByKey.get(k);
+          if (!existing || o.updatedAt >= existing.updatedAt) {
+            wsLatestByKey.set(k, o);
+          }
+          if (isTerminalOrderStatus(o.status)) {
+            wsTerminalAt.set(k, Math.max(now, o.updatedAt));
+          }
+        }
+      }
       setRecords((prev) => applyOrderUpdates(prev, [], batch).records);
       setOpenOrders((prev) => applyOrderUpdates([], prev, batch).openOrders);
     }
