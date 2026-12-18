@@ -33,17 +33,97 @@ pub const HEALTHY_RECONCILE_INTERVAL: Duration = Duration::from_secs(20);
 /// also reconcile open orders + unresolved orders every N ticks (~5s).
 pub const DEGRADED_ORDERS_EVERY_N_TICKS: u32 = 5;
 
-/// Tracks per-account monotonic post-fill grace windows so stale REST snapshots
-/// landing right after a fill never overwrite a fresh local position estimate.
+/// Per-account monotonic snapshot watermark tracker.
+///
+/// Rejects out-of-order / stale snapshots (`ts_ms < last_accepted_ts_ms`) while
+/// accepting newer or equal timestamps (`ts_ms >= last_accepted_ts_ms`), and
+/// resets cleanly when an account is removed.
+pub struct SyncWatermark {
+    watermarks: Mutex<HashMap<String, i64>>,
+}
+
+impl SyncWatermark {
+    pub fn new() -> Self {
+        Self {
+            watermarks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record and validate an incoming snapshot timestamp for `account_id`.
+    /// Returns `true` and advances the watermark when `ts_ms >= last_accepted`
+    /// (or on the first snapshot for `account_id`); returns `false` without
+    /// mutating state when `ts_ms < last_accepted`.
+    pub fn accept_snapshot(&self, account_id: &str, ts_ms: i64) -> bool {
+        let mut map = crate::core::util::lock_recover(&self.watermarks);
+        if let Some(&last) = map.get(account_id) {
+            if ts_ms < last {
+                return false;
+            }
+        }
+        map.insert(account_id.to_string(), ts_ms);
+        true
+    }
+
+    /// Return the highest accepted snapshot timestamp for `account_id`, if any.
+    pub fn last_accepted(&self, account_id: &str) -> Option<i64> {
+        crate::core::util::lock_recover(&self.watermarks)
+            .get(account_id)
+            .copied()
+    }
+
+    /// Clear the watermark for `account_id` (e.g. on disconnect / account removal)
+    /// so a future reconnect starts cleanly without stale watermark residue.
+    pub fn remove_account(&self, account_id: &str) {
+        crate::core::util::lock_recover(&self.watermarks).remove(account_id);
+    }
+
+    /// Clear all tracked account watermarks.
+    pub fn clear(&self) {
+        crate::core::util::lock_recover(&self.watermarks).clear();
+    }
+}
+
+impl Default for SyncWatermark {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tracks per-account monotonic post-fill grace windows and snapshot watermarks
+/// so stale REST/WS snapshots never overwrite newer account state.
 pub struct ReconcileState {
     last_fill_at: Mutex<HashMap<String, Instant>>,
+    watermark: SyncWatermark,
 }
 
 impl ReconcileState {
     pub fn new() -> Self {
         Self {
             last_fill_at: Mutex::new(HashMap::new()),
+            watermark: SyncWatermark::new(),
         }
+    }
+
+    /// Accept a snapshot for `account_id` iff `ts_ms >= last_accepted_ts_ms`.
+    pub fn accept_snapshot(&self, account_id: &str, ts_ms: i64) -> bool {
+        self.watermark.accept_snapshot(account_id, ts_ms)
+    }
+
+    /// Return the latest accepted snapshot timestamp for `account_id`.
+    pub fn last_snapshot_ts(&self, account_id: &str) -> Option<i64> {
+        self.watermark.last_accepted(account_id)
+    }
+
+    /// Access the underlying `SyncWatermark` tracker.
+    pub fn watermark(&self) -> &SyncWatermark {
+        &self.watermark
+    }
+
+    /// Remove all reconciliation tracking (grace window + snapshot watermark)
+    /// for `account_id` so re-connecting starts from a clean slate.
+    pub fn remove_account(&self, account_id: &str) {
+        crate::core::util::lock_recover(&self.last_fill_at).remove(account_id);
+        self.watermark.remove_account(account_id);
     }
 
     pub fn note_fill(&self, account_id: &str) {
@@ -1022,5 +1102,102 @@ mod tests {
         let _ = bg.await;
         assert_eq!(final_order.status, OrderStatus::Filled);
         assert!(adapter.queries.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn sync_watermark_monotonic_equal_stale_and_reset() {
+        let state = ReconcileState::new();
+        assert_eq!(state.last_snapshot_ts("acc-a"), None);
+
+        // First snapshot accepted
+        assert!(state.accept_snapshot("acc-a", 1_000));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(1_000));
+
+        // Equal timestamp accepted
+        assert!(state.accept_snapshot("acc-a", 1_000));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(1_000));
+
+        // Newer timestamp accepted
+        assert!(state.accept_snapshot("acc-a", 1_500));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(1_500));
+
+        // Out-of-order / stale timestamp rejected without moving watermark
+        assert!(!state.accept_snapshot("acc-a", 1_499));
+        assert!(!state.accept_snapshot("acc-a", 0));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(1_500));
+
+        // Account isolation: acc-b is unaffected by acc-a's watermark
+        assert!(state.accept_snapshot("acc-b", 500));
+        assert_eq!(state.last_snapshot_ts("acc-b"), Some(500));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(1_500));
+
+        // Removing acc-a resets its watermark cleanly without affecting acc-b
+        state.remove_account("acc-a");
+        assert_eq!(state.last_snapshot_ts("acc-a"), None);
+        assert!(state.accept_snapshot("acc-a", 200));
+        assert_eq!(state.last_snapshot_ts("acc-a"), Some(200));
+        assert_eq!(state.last_snapshot_ts("acc-b"), Some(500));
+        assert!(!state.accept_snapshot("acc-b", 499));
+    }
+
+    mod watermark_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_watermark_monotonic_across_arbitrary_sequences(
+                seq in proptest::collection::vec(i64::MIN / 2..=i64::MAX / 2, 1..64),
+            ) {
+                let wm = SyncWatermark::new();
+                let mut high_water: Option<i64> = None;
+                let mut accepted_history = Vec::new();
+
+                for ts in seq {
+                    let expected_accept = match high_water {
+                        None => true,
+                        Some(last) => ts >= last,
+                    };
+                    let accepted = wm.accept_snapshot("acc-prop", ts);
+                    prop_assert_eq!(accepted, expected_accept);
+                    if accepted {
+                        if let Some(prev) = accepted_history.last().copied() {
+                            prop_assert!(ts >= prev, "accepted timestamps must be non-decreasing");
+                        }
+                        high_water = Some(ts);
+                        accepted_history.push(ts);
+                    }
+                    prop_assert_eq!(wm.last_accepted("acc-prop"), high_water);
+                }
+            }
+
+            #[test]
+            fn prop_watermark_multi_account_isolation_and_removal(
+                ops in proptest::collection::vec(
+                    (0u8..4, prop_oneof![Just(true), Just(false)], -1_000_000i64..=1_000_000i64),
+                    1..80
+                )
+            ) {
+                let state = ReconcileState::new();
+                let mut model: HashMap<String, i64> = HashMap::new();
+
+                for (acct_idx, is_remove, ts) in ops {
+                    let acct = format!("acct-{acct_idx}");
+                    if is_remove {
+                        state.remove_account(&acct);
+                        model.remove(&acct);
+                        prop_assert_eq!(state.last_snapshot_ts(&acct), None);
+                    } else {
+                        let expected = model.get(&acct).map(|&last| ts >= last).unwrap_or(true);
+                        let actual = state.accept_snapshot(&acct, ts);
+                        prop_assert_eq!(actual, expected);
+                        if expected {
+                            model.insert(acct.clone(), ts);
+                        }
+                        prop_assert_eq!(state.last_snapshot_ts(&acct), model.get(&acct).copied());
+                    }
+                }
+            }
+        }
     }
 }

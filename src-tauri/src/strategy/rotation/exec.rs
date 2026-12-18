@@ -34,11 +34,14 @@ use crate::strategy::rotation::timing::{BasisMidlineRing, TimingDecision};
 use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{self, StrategyInstance};
 
-/// In-memory cache of rotation state + basis midline rings per strategy ID.
+/// In-memory cache of rotation state + basis midline rings + last persisted snapshot per strategy ID.
 #[derive(Default)]
 pub struct RotationRuntimeCache {
     pub states: Mutex<HashMap<String, RotationState>>,
     pub rings: Mutex<HashMap<String, BasisMidlineRing>>,
+    /// Last `(RotationState, record_only)` successfully persisted to SQLite, used to skip
+    /// redundant disk writes on unchanged ticks.
+    pub(crate) last_persisted: Mutex<HashMap<String, (RotationState, bool)>>,
 }
 
 impl RotationRuntimeCache {
@@ -95,13 +98,19 @@ pub async fn tick_rotation_strategy(
     let (taker_a, maker_a) = fees_a.unwrap_or((0.00045, 0.00015));
     let (taker_b, maker_b) = fees_b.unwrap_or((0.00045, 0.00015));
 
-    // Load cached or SQLite-persisted state.
-    let mut state = {
-        let mut guard = lock_recover(&cache.states);
-        guard
-            .entry(inst.id.clone())
-            .or_insert_with(|| load_rotation_state(&deps.db, &inst.id))
-            .clone()
+    // Load cached or SQLite-persisted state (offloaded to blocking pool on cold start).
+    let cached = lock_recover(&cache.states).get(&inst.id).cloned();
+    let mut state = match cached {
+        Some(s) => s,
+        None => {
+            let db = Arc::clone(&deps.db);
+            let id = inst.id.clone();
+            let loaded = tokio::task::spawn_blocking(move || load_rotation_state(&db, &id))
+                .await
+                .unwrap_or_default();
+            lock_recover(&cache.states).insert(inst.id.clone(), loaded.clone());
+            loaded
+        }
     };
 
     // Advance Paused / Cooldown timers first.
@@ -111,7 +120,7 @@ pub async fn tick_rotation_strategy(
 
     match state.phase {
         RotationPhase::Paused | RotationPhase::Cooldown => {
-            persist_and_cache(deps, cache, inst, &state, ts);
+            persist_and_cache(deps, cache, inst, &state, ts).await;
         }
 
         RotationPhase::Idle => {
@@ -127,7 +136,7 @@ pub async fn tick_rotation_strategy(
             );
             let Some(best) = report.rows.iter().find(|r| r.tradable) else {
                 update_stats_note(deps, &inst.id, "暂无满足门槛的可交易标的", ts);
-                persist_and_cache(deps, cache, inst, &state, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             };
 
@@ -166,12 +175,12 @@ pub async fn tick_rotation_strategy(
                         ),
                         ts,
                     );
-                    persist_and_cache(deps, cache, inst, &state, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
                     return;
                 }
                 TimingDecision::Blocked { reason, .. } => {
                     update_stats_note(deps, &inst.id, reason, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
                     return;
                 }
                 TimingDecision::Execute { .. } | TimingDecision::TimeoutExecute { .. } => {}
@@ -187,7 +196,7 @@ pub async fn tick_rotation_strategy(
                     ),
                     ts,
                 );
-                persist_and_cache(deps, cache, inst, &state, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             }
 
@@ -216,7 +225,7 @@ pub async fn tick_rotation_strategy(
                 Some(best.leg_a_symbol.clone()),
                 Some(best.leg_b_symbol.clone()),
             );
-            persist_and_cache(deps, cache, inst, &state, ts);
+            persist_and_cache(deps, cache, inst, &state, ts).await;
 
             for cmd in cmds {
                 if let RotationCommand::StartOpen {
@@ -302,7 +311,7 @@ pub async fn tick_rotation_strategy(
                     };
                     let (s_after, after_cmds) = step(&state, ev, &params);
                     state = s_after;
-                    persist_and_cache(deps, cache, inst, &state, now_ms());
+                    persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
                         if matches!(ac, RotationCommand::SyncProtect) {
                             sync_protect_orders(deps, inst, &state, &params).await;
@@ -315,7 +324,7 @@ pub async fn tick_rotation_strategy(
         RotationPhase::Holding => {
             let Some(base_sym) = state.active_symbol.clone() else {
                 state.phase = RotationPhase::Idle;
-                persist_and_cache(deps, cache, inst, &state, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             };
             let (sym_a, sym_b) = resolve_leg_symbols(inst, &base_sym);
@@ -387,7 +396,7 @@ pub async fn tick_rotation_strategy(
                 &params,
             );
             state = s_next;
-            persist_and_cache(deps, cache, inst, &state, ts);
+            persist_and_cache(deps, cache, inst, &state, ts).await;
 
             for cmd in cmds {
                 match cmd {
@@ -424,7 +433,7 @@ pub async fn tick_rotation_strategy(
                                     ),
                                     ts,
                                 );
-                                persist_and_cache(deps, cache, inst, &state, ts);
+                                persist_and_cache(deps, cache, inst, &state, ts).await;
                                 return;
                             }
                         }
@@ -503,7 +512,7 @@ pub async fn tick_rotation_strategy(
                         ),
                         ts,
                     );
-                    persist_and_cache(deps, cache, inst, &state, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
                     return;
                 }
                 run_close(
@@ -523,7 +532,7 @@ pub async fn tick_rotation_strategy(
                 .await;
             } else {
                 state.phase = RotationPhase::Idle;
-                persist_and_cache(deps, cache, inst, &state, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
             }
         }
 
@@ -538,7 +547,7 @@ pub async fn tick_rotation_strategy(
                     .await;
             } else {
                 state.phase = RotationPhase::Cooldown;
-                persist_and_cache(deps, cache, inst, &state, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
             }
         }
 
@@ -575,7 +584,7 @@ pub async fn tick_rotation_strategy(
             } else {
                 state.phase = RotationPhase::Idle;
             }
-            persist_and_cache(deps, cache, inst, &state, ts);
+            persist_and_cache(deps, cache, inst, &state, ts).await;
         }
     }
 }
@@ -747,7 +756,7 @@ async fn run_close(
                 *state = s_next;
             }
         }
-        persist_and_cache(deps, cache, inst, state, now);
+        persist_and_cache(deps, cache, inst, state, now).await;
         return;
     }
 
@@ -862,7 +871,7 @@ async fn run_close(
         }
         TwoLegOutcome::NoFill { .. } | TwoLegOutcome::RolledBack { .. } => {}
     }
-    persist_and_cache(deps, cache, inst, state, now_ms());
+    persist_and_cache(deps, cache, inst, state, now_ms()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -918,7 +927,7 @@ async fn run_reconcile(
         params,
     );
     *state = s_next;
-    persist_and_cache(deps, cache, inst, state, now_ms());
+    persist_and_cache(deps, cache, inst, state, now_ms()).await;
 }
 
 async fn sync_protect_orders(
@@ -1092,15 +1101,58 @@ async fn sync_protect_orders(
     }
 }
 
-fn persist_and_cache(
+async fn persist_state_if_dirty(
+    db: &Arc<crate::data_engine::DataEngine>,
+    cache: &RotationRuntimeCache,
+    strategy_id: &str,
+    record_only: bool,
+    state: &RotationState,
+    ts: i64,
+) -> bool {
+    lock_recover(&cache.states).insert(strategy_id.to_string(), state.clone());
+    let unchanged = {
+        let persisted = lock_recover(&cache.last_persisted);
+        persisted
+            .get(strategy_id)
+            .is_some_and(|(prev_state, prev_dry_run)| {
+                prev_state == state && *prev_dry_run == record_only
+            })
+    };
+    if unchanged {
+        return false;
+    }
+    let db_cloned = Arc::clone(db);
+    let id_owned = strategy_id.to_string();
+    let state_owned = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        save_rotation_state(&db_cloned, &id_owned, &state_owned, record_only, ts)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            lock_recover(&cache.last_persisted)
+                .insert(strategy_id.to_string(), (state.clone(), record_only));
+            true
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("[rotation] persist state failed for {strategy_id}: {err}");
+            false
+        }
+        Err(err) => {
+            tracing::warn!("[rotation] persist task join error for {strategy_id}: {err}");
+            false
+        }
+    }
+}
+
+async fn persist_and_cache(
     deps: &RunnerDeps,
     cache: &RotationRuntimeCache,
     inst: &StrategyInstance,
     state: &RotationState,
     ts: i64,
 ) {
-    lock_recover(&cache.states).insert(inst.id.clone(), state.clone());
-    let _ = save_rotation_state(&deps.db, &inst.id, state, inst.record_only, ts);
+    let _ = persist_state_if_dirty(&deps.db, cache, &inst.id, inst.record_only, state, ts).await;
 }
 
 fn update_stats_phase(deps: &RunnerDeps, id: &str, state: &RotationState, ts: i64) {
@@ -1266,5 +1318,61 @@ mod tests {
         );
         assert_eq!(next.phase, RotationPhase::Cooldown);
         assert_eq!(next.active_symbol, None);
+    }
+
+    #[tokio::test]
+    async fn persist_state_if_dirty_skips_unchanged_and_persists_changes_async() {
+        let root = std::env::temp_dir()
+            .join(format!("deun_rot_exec_dirty_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+        let cache = RotationRuntimeCache::new();
+        let mut st = closing_state();
+
+        let read_updated_at = |engine: &crate::data_engine::DataEngine, id: &str| -> i64 {
+            engine
+                .transaction(|conn| {
+                    conn.query_row(
+                        "SELECT updated_at_ms FROM rotation_state WHERE strategy_id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+
+        // First persist must write to SQLite.
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 1_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 1_000);
+        assert_eq!(load_rotation_state(&db, "rot-dirty"), st);
+
+        // Identical state + record_only must skip SQLite write (timestamp stays 1_000).
+        assert!(!persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 2_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 1_000);
+
+        // Mutating a state field must trigger an async SQLite write.
+        st.anchor_px = Some(101_500.0);
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 3_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 3_000);
+        assert_eq!(load_rotation_state(&db, "rot-dirty"), st);
+
+        // Toggling record_only must also trigger a SQLite write.
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", true, &st, 4_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 4_000);
+
+        // Unchanged after toggle must skip again.
+        assert!(!persist_state_if_dirty(&db, &cache, "rot-dirty", true, &st, 5_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 4_000);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -173,8 +173,8 @@ export const api = {
   listAccountLive: () => invoke<AccountLive[]>("list_account_live"),
 };
 
-export function onBook(cb: (b: OrderBook) => void): Promise<UnlistenFn> {
-  return listen<OrderBook>("market://book", (e) => cb(e.payload));
+export function onBooks(cb: (books: OrderBook[]) => void): Promise<UnlistenFn> {
+  return listen<OrderBook[]>("market://books", (e) => cb(e.payload));
 }
 export function onCatalogUpdated(cb: () => void): Promise<UnlistenFn> {
   return listen("catalog://updated", () => cb());

@@ -36,9 +36,9 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                 crate::net::proxy::resolve_proxy().unwrap_or_else(|| "直连".to_string())
             ),
         );
-        // B8: Coalesce high-frequency `market://book` frames into a 33ms
-        // (30fps) latest-wins flush to the WebView, while keeping
-        // AccountLive / OrderUpdate / Log / CatalogUpdated immediate.
+        // B8 + P4: Coalesce high-frequency orderbook frames into a single
+        // batched `market://books` emit every 33ms (30fps) to the WebView,
+        // while keeping AccountLive / OrderUpdate / Log / CatalogUpdated immediate.
         let mut dirty_books: std::collections::HashMap<
             (String, String),
             Arc<crate::core::types::OrderBook>,
@@ -48,8 +48,12 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
         loop {
             tokio::select! {
                 _ = flush_tick.tick(), if !dirty_books.is_empty() => {
-                    for (_, book) in dirty_books.drain() {
-                        let _ = handle.emit("market://book", &*book);
+                    let drained: Vec<Arc<crate::core::types::OrderBook>> =
+                        dirty_books.drain().map(|(_, book)| book).collect();
+                    if !drained.is_empty() {
+                        let batch: Vec<&crate::core::types::OrderBook> =
+                            drained.iter().map(|b| &**b).collect();
+                        let _ = handle.emit("market://books", &batch);
                     }
                 }
                 book = book_rx.recv() => {

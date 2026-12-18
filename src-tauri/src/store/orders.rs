@@ -2,7 +2,7 @@
 //! for terminal orders (`order_history`) and live `AppEvent::OrderUpdate`
 //! push over the `EventBus`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -50,7 +50,11 @@ pub struct OrderStore {
     /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
     /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
     oid_to_cloid: RwLock<HashMap<(String, String), String>>,
-    /// B6: count of terminal orders in `self.orders` so eviction only scans
+    /// P4: FIFO queue of terminal order `client_order_id`s for O(1) amortized
+    /// eviction when RAM cap (`MAX_TERMINAL_ORDERS`) is exceeded.
+    /// Lock ordering: only acquired inside `self.orders` write lock.
+    terminal_queue: std::sync::Mutex<VecDeque<String>>,
+    /// B6: count of terminal orders in `self.orders` so eviction only runs
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
     db: Option<Arc<DataEngine>>,
@@ -74,6 +78,7 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(HashMap::new()),
+            terminal_queue: std::sync::Mutex::new(VecDeque::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
             db: None,
             bus: None,
@@ -85,10 +90,10 @@ impl OrderStore {
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
         let mut oid_idx = HashMap::new();
-        let mut term_count = 0usize;
+        let mut hydrated_terminal: Vec<(i64, String)> = Vec::new();
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
             if o.status.is_terminal() {
-                term_count += 1;
+                hydrated_terminal.push((o.updated_at, o.client_order_id.clone()));
             }
             if !o.order_id.is_empty() {
                 oid_idx.insert(
@@ -98,6 +103,12 @@ impl OrderStore {
             }
             initial.insert(o.client_order_id.clone(), o);
         }
+        hydrated_terminal.sort_by_key(|(ts, _)| *ts);
+        let term_count = hydrated_terminal.len();
+        let terminal_queue: VecDeque<String> = hydrated_terminal
+            .into_iter()
+            .map(|(_, cloid)| cloid)
+            .collect();
         let mut initial_fills: HashMap<String, Vec<TradeInfo>> = HashMap::new();
         for f in db.load_trade_fills(1000) {
             let key = if f.client_order_id.is_empty() {
@@ -119,6 +130,7 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(oid_idx),
+            terminal_queue: std::sync::Mutex::new(terminal_queue),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             db: Some(db),
             bus: Some(bus),
@@ -185,29 +197,25 @@ impl OrderStore {
     fn evict_old_terminal_orders(&self) {
         let evicted: Vec<(String, String, String)> = {
             let mut m = crate::core::util::write_recover(&self.orders);
-            let mut terminal: Vec<(String, i64)> = m
-                .iter()
-                .filter(|(_, o)| o.status.is_terminal())
-                .map(|(k, o)| (k.clone(), o.updated_at))
-                .collect();
-            let total_terminal = terminal.len();
-            self.terminal_count
-                .store(total_terminal, std::sync::atomic::Ordering::Release);
+            let mut q = crate::core::util::lock_recover(&self.terminal_queue);
+            let total_terminal = q.len();
             if total_terminal <= MAX_TERMINAL_ORDERS {
+                self.terminal_count
+                    .store(total_terminal, std::sync::atomic::Ordering::Release);
                 return;
             }
-            terminal.sort_by_key(|(_, ts)| *ts);
             let to_drop = total_terminal - MAX_TERMINAL_ORDERS;
             let mut dropped = Vec::with_capacity(to_drop);
-            for (key, _) in terminal.into_iter().take(to_drop) {
+            while q.len() > MAX_TERMINAL_ORDERS {
+                let Some(key) = q.pop_front() else {
+                    break;
+                };
                 if let Some(removed) = m.remove(&key) {
                     dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
-            self.terminal_count.store(
-                total_terminal.saturating_sub(dropped.len()),
-                std::sync::atomic::Ordering::Release,
-            );
+            self.terminal_count
+                .store(q.len(), std::sync::atomic::Ordering::Release);
             dropped
         };
         if !evicted.is_empty() {
@@ -326,8 +334,10 @@ impl OrderStore {
                 .unwrap_or(false);
             if !was_terminal {
                 if info.status.is_terminal() {
+                    let mut q = crate::core::util::lock_recover(&self.terminal_queue);
+                    q.push_back(info.client_order_id.clone());
                     self.terminal_count
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        .store(q.len(), std::sync::atomic::Ordering::Release);
                 }
                 m.insert(info.client_order_id.clone(), info.clone());
                 true
@@ -756,16 +766,20 @@ impl OrderStore {
                         self.clear_unknown_oid(&queried.client_order_id);
                     }
                     if merged.status.is_terminal() {
+                        let mut q = crate::core::util::lock_recover(&self.terminal_queue);
+                        q.push_back(queried.client_order_id.clone());
                         self.terminal_count
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            .store(q.len(), std::sync::atomic::Ordering::Release);
                     }
                     *stored = merged.clone();
                     (merged, true)
                 }
             } else {
                 if queried.status.is_terminal() {
+                    let mut q = crate::core::util::lock_recover(&self.terminal_queue);
+                    q.push_back(queried.client_order_id.clone());
                     self.terminal_count
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        .store(q.len(), std::sync::atomic::Ordering::Release);
                 }
                 m.insert(queried.client_order_id.clone(), queried.clone());
                 (queried.clone(), true)
@@ -972,13 +986,112 @@ mod tests {
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].trade_id, "998877");
     }
+
+    #[test]
+    fn terminal_eviction_queue_preserves_fifo_order_open_orders_and_immutability() {
+        let store = OrderStore::new();
+        // Keep several open orders in RAM alongside terminal churn.
+        for i in 0..5 {
+            store.insert(sample_order(&format!("open-{i}"), OrderStatus::Open, i as i64));
+        }
+
+        // Transition an open order via apply_query into terminal first so it is the
+        // oldest terminal order in the FIFO queue.
+        store.insert(sample_order("first-term", OrderStatus::Open, 10));
+        let queried_fill = sample_order("first-term", OrderStatus::Filled, 20);
+        store.apply_query(&queried_fill);
+
+        // Repeated insert / apply_query on an already-terminal order must be ignored
+        // and must not push duplicate entries into `terminal_queue`.
+        store.insert(sample_order("first-term", OrderStatus::Canceled, 30));
+        store.apply_query(&sample_order("first-term", OrderStatus::Open, 40));
+        assert_eq!(
+            store.get("first-term").expect("present").status,
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            1
+        );
+
+        // Push MAX_TERMINAL_ORDERS more terminal orders (total 501) -> evicts `first-term`.
+        for i in 0..MAX_TERMINAL_ORDERS {
+            let cloid = format!("term-{i}");
+            if i % 2 == 0 {
+                store.insert(sample_order(&cloid, OrderStatus::Filled, 100 + i as i64));
+            } else {
+                store.apply_query(&sample_order(&cloid, OrderStatus::Canceled, 100 + i as i64));
+            }
+        }
+
+        assert!(
+            store.get("first-term").is_none(),
+            "oldest terminal order must be evicted first"
+        );
+        assert!(
+            store.get_by_account_oid("acc-1", "oid-first-term").is_none(),
+            "evicted order oid index must be cleaned up"
+        );
+        assert!(
+            store.get("term-0").is_some(),
+            "second-oldest terminal order must still be retained"
+        );
+        assert!(
+            store.get(&format!("term-{}", MAX_TERMINAL_ORDERS - 1)).is_some(),
+            "newest terminal order must be retained"
+        );
+        for i in 0..5 {
+            assert!(
+                store.get(&format!("open-{i}")).is_some(),
+                "non-terminal open order open-{i} must never be evicted"
+            );
+        }
+        assert_eq!(
+            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            MAX_TERMINAL_ORDERS
+        );
+        assert_eq!(
+            store.terminal_count.load(std::sync::atomic::Ordering::Acquire),
+            MAX_TERMINAL_ORDERS
+        );
+    }
 }
 
 #[cfg(test)]
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{OrderStore, MAX_APPLIED_FILLS_PER_ACCOUNT};
+    use std::collections::HashSet;
+
+    use crate::core::types::{OrderInfo, OrderStatus};
+
+    use super::{OrderStore, MAX_APPLIED_FILLS_PER_ACCOUNT, MAX_TERMINAL_ORDERS};
+
+    fn prop_order(cloid: &str, status: OrderStatus, ts: i64) -> OrderInfo {
+        OrderInfo {
+            order_id: format!("oid-{cloid}"),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: Some(90_000.0),
+            quantity: 0.1,
+            filled_quantity: if status == OrderStatus::Filled { 0.1 } else { 0.0 },
+            remaining_quantity: if status == OrderStatus::Filled { 0.0 } else { 0.1 },
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "manual".to_string(),
+            created_at: ts,
+            updated_at: ts,
+            reduce_only: false,
+            is_position_tpsl: false,
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
@@ -998,6 +1111,71 @@ mod prop_tests {
                 prop_assert!(
                     len <= MAX_APPLIED_FILLS_PER_ACCOUNT,
                     "applied_fills len {len} exceeded cap {MAX_APPLIED_FILLS_PER_ACCOUNT}"
+                );
+            }
+        }
+
+        #[test]
+        fn prop_terminal_eviction_queue_stays_bounded_and_preserves_open_orders(
+            ops in prop::collection::vec((0u16..700, 0u8..5, any::<bool>()), 1..=900),
+        ) {
+            let store = OrderStore::new();
+            let mut ever_terminal: HashSet<String> = HashSet::new();
+            let mut active_non_terminal: HashSet<String> = HashSet::new();
+
+            for (step, (id, status_idx, use_query)) in ops.into_iter().enumerate() {
+                let cloid = format!("p-{id}");
+                let status = match status_idx {
+                    0 => OrderStatus::Open,
+                    1 => OrderStatus::PartiallyFilled,
+                    2 => OrderStatus::Filled,
+                    3 => OrderStatus::Canceled,
+                    _ => OrderStatus::Rejected,
+                };
+                let order = prop_order(&cloid, status, 1_000 + step as i64);
+                if use_query {
+                    let _ = store.apply_query(&order);
+                } else {
+                    store.insert(order);
+                }
+
+                if status.is_terminal() {
+                    ever_terminal.insert(cloid.clone());
+                    active_non_terminal.remove(&cloid);
+                } else if !ever_terminal.contains(&cloid) {
+                    active_non_terminal.insert(cloid.clone());
+                }
+
+                // Terminal immutability: if a previously-terminal order is still in RAM,
+                // it must still have a terminal status.
+                if let Some(cur) = store.get(&cloid) {
+                    if ever_terminal.contains(&cloid) {
+                        prop_assert!(
+                            cur.status.is_terminal(),
+                            "terminal order {cloid} regressed to {:?}",
+                            cur.status
+                        );
+                    }
+                }
+            }
+
+            let all = store.list();
+            let actual_terminal = all.iter().filter(|o| o.status.is_terminal()).count();
+            let queue_len = crate::core::util::lock_recover(&store.terminal_queue).len();
+            let atomic_count = store
+                .terminal_count
+                .load(std::sync::atomic::Ordering::Acquire);
+
+            prop_assert!(
+                actual_terminal <= MAX_TERMINAL_ORDERS,
+                "terminal count {actual_terminal} exceeded cap {MAX_TERMINAL_ORDERS}"
+            );
+            prop_assert_eq!(queue_len, actual_terminal);
+            prop_assert_eq!(atomic_count, actual_terminal);
+            for open_cloid in active_non_terminal {
+                prop_assert!(
+                    store.get(&open_cloid).is_some(),
+                    "open order {open_cloid} was unexpectedly evicted"
                 );
             }
         }

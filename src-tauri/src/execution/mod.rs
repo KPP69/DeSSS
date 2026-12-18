@@ -25,6 +25,8 @@
 //!   failures (UnknownOutcome, definite rejections) do.
 
 
+pub mod hedge;
+
 use std::sync::Arc;
 
 use rust_decimal::prelude::ToPrimitive;
@@ -1204,6 +1206,7 @@ pub async fn place_position_tpsl_pair(
     sl_intent: PlaceIntent,
     tp_intent: PlaceIntent,
 ) -> Result<(OrderInfo, OrderInfo), String> {
+    hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, None)?;
     let adapter = deps
         .sync
         .adapter(&sl_intent.account_id)
@@ -2455,6 +2458,65 @@ mod tests {
         .await
         .expect("market SL places");
         assert_eq!(mkt.price, Some(58200.0)); // 60000 * 0.97
+    }
+
+    #[tokio::test]
+    async fn place_position_tpsl_pair_enforces_hedge_guardrails_before_adapter() {
+        let bus = EventBus::new(16);
+        let sync = Arc::new(SyncManager::new());
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let deps = ExecDeps {
+            orders: Arc::new(OrderStore::new()),
+            sync: Arc::clone(&sync),
+            streams: Arc::new(RealtimeEngine::new(
+                bus.clone(),
+                Arc::clone(&catalog),
+                Some(sync),
+            )),
+            catalog,
+            bus,
+        };
+        // Inverted long TP/SL (sl 120 > tp 90) on an unconnected account must fail
+        // with the guardrail error rather than an adapter-missing error.
+        let sl_intent = PlaceIntent {
+            account_id: "unconnected-acc".to_string(),
+            symbol: "BTC".to_string(),
+            side: "sell".to_string(),
+            order_type: "market".to_string(),
+            quantity: 1.0,
+            price: 120.0,
+            reduce_only: true,
+            trigger_px: Some(120.0),
+            tpsl: Some("sl".to_string()),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            origin: "protect:test".to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: Some(500),
+        };
+        let tp_intent = PlaceIntent {
+            account_id: "unconnected-acc".to_string(),
+            symbol: "BTC".to_string(),
+            side: "sell".to_string(),
+            order_type: "market".to_string(),
+            quantity: 1.0,
+            price: 90.0,
+            reduce_only: true,
+            trigger_px: Some(90.0),
+            tpsl: Some("tp".to_string()),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            origin: "protect:test".to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: Some(500),
+        };
+        let err = place_position_tpsl_pair(&deps, sl_intent, tp_intent)
+            .await
+            .expect_err("inverted long TP/SL must be rejected before adapter lookup");
+        assert!(
+            err.contains("止损触发价") || err.contains("止盈触发价"),
+            "expected TP/SL guardrail error before adapter lookup, got: {err}"
+        );
     }
 }
 

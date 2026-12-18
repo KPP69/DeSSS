@@ -94,6 +94,7 @@ type S = {
   hydrateLiveBatch: (list: AccountLive[]) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
+  pushBookBatch: (books: OrderBook[]) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
   drainOrderUpdates: () => OrderInfo[];
   consumeOrderFillFlag: () => boolean;
@@ -171,6 +172,14 @@ export const useLiveStore = create<S>((set) => {
     setBook: (b) => {
       const key = `${b.adapterId}:${b.symbol}`;
       pending.set(key, mergeBookUpdate(pending.get(key), b));
+      if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
+    },
+    pushBookBatch: (books) => {
+      if (books.length === 0) return;
+      for (const b of books) {
+        const key = `${b.adapterId}:${b.symbol}`;
+        pending.set(key, mergeBookUpdate(pending.get(key), b));
+      }
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
     pushOrderUpdate: (o) =>

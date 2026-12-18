@@ -530,9 +530,9 @@ impl MarketCatalog {
     /// alone. A `None` field in an update leaves the stored value in
     /// place (never cleared). Rows missing from the update keep their
     /// old `quote_at` — they age out and the frontend shows
-    /// 无实时数据. `quote_at` is set to `now_ms` only for rows where at
-    /// least one quote field actually moved. Returns the number of
-    /// rows updated.
+    /// 无实时数据. `quote_at` is set to `now_ms` when at least one quote
+    /// field is present, while `self.version` and the returned changed-row
+    /// count only bump when at least one quote field value actually changed.
     pub(crate) fn apply_quotes(
         &self,
         exchange_id: &str,
@@ -541,53 +541,85 @@ impl MarketCatalog {
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = 0;
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
         for u in updates {
-            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
+            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol)) else {
                 continue;
             };
             let mut moved = false;
+            let mut changed = false;
             if let Some(v) = u.mark_px {
-                row.mark_px = Some(v);
+                if row.mark_px != Some(v) {
+                    row.mark_px = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.index_px {
-                row.index_px = Some(v);
+                if row.index_px != Some(v) {
+                    row.index_px = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_rate_raw {
-                row.funding_rate_raw = Some(v);
+                if row.funding_rate_raw != Some(v) {
+                    row.funding_rate_raw = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_1h {
-                row.funding_1h = Some(v);
+                if row.funding_1h != Some(v) {
+                    row.funding_1h = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_apr {
-                row.funding_apr = Some(v);
+                if row.funding_apr != Some(v) {
+                    row.funding_apr = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.next_funding_time {
-                row.next_funding_time = Some(v);
+                if row.next_funding_time != Some(v) {
+                    row.next_funding_time = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.volume_24h_usd {
-                row.volume_24h_usd = Some(v);
+                if row.volume_24h_usd != Some(v) {
+                    row.volume_24h_usd = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.open_interest_usd {
-                row.open_interest_usd = Some(v);
+                if row.open_interest_usd != Some(v) {
+                    row.open_interest_usd = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.change_24h {
-                row.change_24h = Some(v);
+                if row.change_24h != Some(v) {
+                    row.change_24h = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if moved {
                 row.quote_at = Some(now_ms);
+            }
+            if changed {
                 updated += 1;
             }
+        }
+        if updated > 0 {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         updated
     }
@@ -1627,5 +1659,84 @@ mod tests {
         assert!(catalog
             .search("", &["hyperliquid".to_string()])
             .is_empty());
+    }
+
+    #[test]
+    fn apply_quotes_bumps_version_only_when_fields_change() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        catalog.store(
+            "hyperliquid",
+            vec![quote_row("BTC", 58033.0, 1_700_000_000_000)],
+        );
+        let v0 = catalog.catalog_version();
+
+        // Empty update batch does not bump version.
+        assert_eq!(catalog.apply_quotes("hyperliquid", vec![], 1_700_000_010_000), 0);
+        assert_eq!(catalog.catalog_version(), v0);
+
+        // Identical quote values refresh quote_at (liveness) but do not bump version.
+        let unchanged = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58033.0),
+                index_px: Some(58056.0),
+                funding_rate_raw: Some(0.0000069845),
+                funding_1h: Some(0.0000069845),
+                funding_apr: Some(6.11),
+                next_funding_time: Some(1_795_626_000_000),
+                volume_24h_usd: Some(3_411_439_784.874),
+                open_interest_usd: Some(1_997_000_000.0),
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_020_000,
+        );
+        assert_eq!(unchanged, 0);
+        assert_eq!(catalog.catalog_version(), v0);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].quote_at, Some(1_700_000_020_000));
+
+        // Changing at least one quote field bumps version by 1.
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58100.0),
+                index_px: None,
+                funding_rate_raw: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_030_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+
+        // Re-polling the same updated value does not bump version again.
+        let repeated = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58100.0),
+                index_px: None,
+                funding_rate_raw: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_040_000,
+        );
+        assert_eq!(repeated, 0);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
     }
 }

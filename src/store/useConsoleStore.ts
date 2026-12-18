@@ -37,30 +37,86 @@ type ConsoleFilterOptions = {
 };
 
 /**
- * Trim newest-first logs to `max` entries, evicting the oldest `"debug"` entries
- * first so low-level telemetry never crowds out business/error logs.
+ * Merge newest-first `fresh` entries ahead of `existing` and trim to `max` in a
+ * single O(N) pass with at most one array allocation (no intermediate spread or
+ * O(K*N) splice). Evicts the oldest `"debug"` entries first so low-level
+ * telemetry never crowds out business/error logs.
  */
-function trimLogsPreservingBusiness<T extends LogEntry>(
-  logs: T[],
+function trimMergedLogsPreservingBusiness<T extends LogEntry>(
+  fresh: readonly T[],
+  existing: readonly T[],
   max: number = MAX_CONSOLE_LOGS,
 ): T[] {
-  if (logs.length <= max) return logs;
-  const out = [...logs];
-  while (out.length > max) {
-    // Newest-first: scan from the tail (oldest) for a debug entry first.
-    let debugIdx = -1;
-    for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].level === "debug") {
-        debugIdx = i;
-        break;
+  const fLen = fresh.length;
+  const eLen = existing.length;
+  if (fLen === 0) return existing as T[];
+
+  const total = fLen + eLen;
+  if (total <= max) {
+    const out = new Array<T>(total);
+    for (let i = 0; i < fLen; i++) out[i] = fresh[i];
+    for (let i = 0; i < eLen; i++) out[fLen + i] = existing[i];
+    return out;
+  }
+
+  let totalDebug = 0;
+  for (let i = 0; i < fLen; i++) {
+    if (fresh[i].level === "debug") totalDebug++;
+  }
+  for (let i = 0; i < eLen; i++) {
+    if (existing[i].level === "debug") totalDebug++;
+  }
+
+  const excess = total - max;
+  // Fast path: a single incoming debug entry when the buffer is already full of
+  // non-debug logs would be immediately evicted — return `existing` unchanged.
+  if (fLen === 1 && eLen === max && fresh[0].level === "debug" && totalDebug === 1) {
+    return existing as T[];
+  }
+
+  const out = new Array<T>(max);
+  let writeIdx = max - 1;
+
+  if (totalDebug >= excess) {
+    let debugToDrop = excess;
+    for (let i = eLen - 1; i >= 0; i--) {
+      const item = existing[i];
+      if (item.level === "debug" && debugToDrop > 0) {
+        debugToDrop--;
+      } else {
+        out[writeIdx--] = item;
       }
     }
-    if (debugIdx >= 0) {
-      out.splice(debugIdx, 1);
-    } else {
-      out.pop();
+    for (let i = fLen - 1; i >= 0; i--) {
+      const item = fresh[i];
+      if (item.level === "debug" && debugToDrop > 0) {
+        debugToDrop--;
+      } else {
+        out[writeIdx--] = item;
+      }
+    }
+  } else {
+    let otherToDrop = excess - totalDebug;
+    for (let i = eLen - 1; i >= 0; i--) {
+      const item = existing[i];
+      if (item.level === "debug") continue;
+      if (otherToDrop > 0) {
+        otherToDrop--;
+      } else {
+        out[writeIdx--] = item;
+      }
+    }
+    for (let i = fLen - 1; i >= 0; i--) {
+      const item = fresh[i];
+      if (item.level === "debug") continue;
+      if (otherToDrop > 0) {
+        otherToDrop--;
+      } else {
+        out[writeIdx--] = item;
+      }
     }
   }
+
   return out;
 }
 
@@ -81,12 +137,21 @@ export function filterConsoleLogs<T extends LogEntry>(
 
 /** Count of warn- and error-level log lines (the drawer's 异常 tab total). */
 export function warnCount(logs: readonly LogEntry[]): number {
-  return logs.reduce((n, l) => (l.level === "warn" || l.level === "error" ? n + 1 : n), 0);
+  let n = 0;
+  for (let i = 0; i < logs.length; i++) {
+    const lvl = logs[i].level;
+    if (lvl === "warn" || lvl === "error") n++;
+  }
+  return n;
 }
 
 /** Count of error-level log lines (the drawer's 错误 tab total). */
 export function errorCount(logs: readonly LogEntry[]): number {
-  return logs.reduce((n, l) => (l.level === "error" ? n + 1 : n), 0);
+  let n = 0;
+  for (let i = 0; i < logs.length; i++) {
+    if (logs[i].level === "error") n++;
+  }
+  return n;
 }
 
 type S = {
@@ -111,7 +176,7 @@ type S = {
   clear: () => void;
 };
 
-export const useConsoleStore = create<S>((set, get) => ({
+export const useConsoleStore = create<S>((set) => ({
   logs: [],
   filter: "all",
   sourceFilter: "all",
@@ -120,29 +185,65 @@ export const useConsoleStore = create<S>((set, get) => ({
   consoleOpen: false,
   consoleHeight: readInitialConsoleHeight(),
   addLog: (l) =>
-    set((s) => ({
-      logs: trimLogsPreservingBusiness([stampSeq(l), ...s.logs], MAX_CONSOLE_LOGS),
-      unreadErrorCount:
+    set((s) => {
+      const nextUnread =
         l.level === "error" && !s.consoleOpen
           ? s.unreadErrorCount + 1
-          : s.unreadErrorCount,
-    })),
+          : s.unreadErrorCount;
+      // Fast path: incoming debug log when buffer is full of non-debug logs.
+      if (l.level === "debug" && s.logs.length >= MAX_CONSOLE_LOGS) {
+        let hasDebug = false;
+        for (let i = s.logs.length - 1; i >= 0; i--) {
+          if (s.logs[i].level === "debug") {
+            hasDebug = true;
+            break;
+          }
+        }
+        if (!hasDebug) return s;
+      }
+      const nextLogs = trimMergedLogsPreservingBusiness(
+        [stampSeq(l)],
+        s.logs,
+        MAX_CONSOLE_LOGS,
+      );
+      if (nextLogs === s.logs && nextUnread === s.unreadErrorCount) return s;
+      return { logs: nextLogs, unreadErrorCount: nextUnread };
+    }),
   addLogs: (ls) =>
     set((s) => {
-      const seen = new Set(s.logs.map((l) => `${l.ts}|${l.level}|${l.source}|${l.message}`));
-      const fresh = ls
-        .filter((l) => !seen.has(`${l.ts}|${l.level}|${l.source}|${l.message}`))
-        .map(stampSeq);
-      return { logs: trimLogsPreservingBusiness([...fresh, ...s.logs], MAX_CONSOLE_LOGS) };
+      if (ls.length === 0) return s;
+      const seen = new Set<string>();
+      for (let i = 0; i < s.logs.length; i++) {
+        const l = s.logs[i];
+        seen.add(`${l.ts}|${l.level}|${l.source}|${l.message}`);
+      }
+      const fresh: ConsoleLogItem[] = [];
+      for (let i = 0; i < ls.length; i++) {
+        const l = ls[i];
+        if (!seen.has(`${l.ts}|${l.level}|${l.source}|${l.message}`)) {
+          fresh.push(stampSeq(l));
+        }
+      }
+      if (fresh.length === 0) return s;
+      const nextLogs = trimMergedLogsPreservingBusiness(fresh, s.logs, MAX_CONSOLE_LOGS);
+      if (nextLogs === s.logs) return s;
+      return { logs: nextLogs };
     }),
-  setFilter: (filter) => set({ filter }),
-  setSourceFilter: (sourceFilter) => set({ sourceFilter }),
-  setShowDebug: (showDebug) => set({ showDebug }),
+  setFilter: (filter) => set((s) => (s.filter === filter ? s : { filter })),
+  setSourceFilter: (sourceFilter) =>
+    set((s) => (s.sourceFilter === sourceFilter ? s : { sourceFilter })),
+  setShowDebug: (showDebug) => set((s) => (s.showDebug === showDebug ? s : { showDebug })),
   setConsoleOpen: (open) =>
-    set({ consoleOpen: open, unreadErrorCount: open ? 0 : get().unreadErrorCount }),
-  setConsoleHeight: (height) =>
-    set({
-      consoleHeight: Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, height)),
+    set((s) => {
+      const nextUnread = open ? 0 : s.unreadErrorCount;
+      if (s.consoleOpen === open && s.unreadErrorCount === nextUnread) return s;
+      return { consoleOpen: open, unreadErrorCount: nextUnread };
     }),
-  clear: () => set({ logs: [], unreadErrorCount: 0 }),
+  setConsoleHeight: (height) =>
+    set((s) => {
+      const clamped = Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, height));
+      return s.consoleHeight === clamped ? s : { consoleHeight: clamped };
+    }),
+  clear: () =>
+    set((s) => (s.logs.length === 0 && s.unreadErrorCount === 0 ? s : { logs: [], unreadErrorCount: 0 })),
 }));
