@@ -971,3 +971,266 @@ fn p7_15_exhaustive_invariants_order_status_and_notifiers() {
         "idle book_notifier must be dropped on clear_exchange_books"
     );
 }
+
+// ---------------------------------------------------------------------------
+// P1-E: Historical Bug Cluster Property & Regression Tests
+// ---------------------------------------------------------------------------
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Historical bug cluster: `BookState` snapshot deduplication & strict ordering,
+    /// crossed-book atomic rollback (preserving both levels and `last_nonce`), and
+    /// `begin_nonce: None` rejection when synced with a nonce.
+    #[test]
+    fn p1e_order_book_snapshot_dedup_crossed_rollback_and_missing_begin_nonce(
+        raw_bids in prop::collection::vec((1u32..50u32, 0.0f64..10.0f64), 1..30),
+        raw_asks in prop::collection::vec((51u32..100u32, 0.0f64..10.0f64), 1..30),
+        init_nonce in 1u64..1_000_000u64,
+        missing_begin_end_nonce in 1u64..1_000_000u64,
+        cross_bump in 0.0f64..20.0f64,
+    ) {
+        use deun_lib::core::book::{BookGap, BookState};
+
+        // 1) Before any snapshot (`AwaitingSnapshot`), deltas are discarded and book stays empty.
+        let mut book = BookState::new();
+        prop_assert!(!book.is_synced());
+        prop_assert!(book
+            .apply_delta(&[(10.0, 1.0)], &[(20.0, 1.0)], None, Some(init_nonce))
+            .is_ok());
+        prop_assert!(!book.is_synced());
+        prop_assert!(book.is_empty());
+
+        // 2) Snapshot dedup: duplicate prices collapse to the LAST positive finite qty,
+        //    non-positive / non-finite levels are filtered out, bids strictly descending,
+        //    asks strictly ascending.
+        let mut bid_levels: Vec<(f64, f64)> = raw_bids
+            .iter()
+            .map(|&(p, q)| (p as f64, q))
+            .collect();
+        bid_levels.push((f64::NAN, 1.0));
+        bid_levels.push((10.0, -5.0));
+        bid_levels.push((10.0, f64::INFINITY));
+
+        let mut ask_levels: Vec<(f64, f64)> = raw_asks
+            .iter()
+            .map(|&(p, q)| (p as f64, q))
+            .collect();
+        ask_levels.push((f64::INFINITY, 1.0));
+        ask_levels.push((60.0, 0.0));
+
+        // Expected last positive finite quantity per integer price bucket.
+        let mut expected_bids: HashMap<u32, f64> = HashMap::new();
+        for &(p, q) in &raw_bids {
+            if q.is_finite() && q > 0.0 {
+                expected_bids.insert(p, q);
+            }
+        }
+        let mut expected_asks: HashMap<u32, f64> = HashMap::new();
+        for &(p, q) in &raw_asks {
+            if q.is_finite() && q > 0.0 {
+                expected_asks.insert(p, q);
+            }
+        }
+
+        book.apply_snapshot_with_nonce(Some(init_nonce), &bid_levels, &ask_levels);
+        prop_assert!(book.is_synced());
+
+        let snap = book.to_book("lighter", "BTC", 256, 1_000);
+        prop_assert_eq!(snap.bids.len(), expected_bids.len());
+        prop_assert_eq!(snap.asks.len(), expected_asks.len());
+        for w in snap.bids.windows(2) {
+            prop_assert!(w[0].0 > w[1].0, "bids must be strictly descending without duplicates");
+        }
+        for w in snap.asks.windows(2) {
+            prop_assert!(w[0].0 < w[1].0, "asks must be strictly ascending without duplicates");
+        }
+        for lvl in &snap.bids {
+            prop_assert!(lvl.0.is_finite() && lvl.0 > 0.0 && lvl.1.is_finite() && lvl.1 > 0.0);
+            let exp_q = expected_bids[&(lvl.0 as u32)];
+            prop_assert!((lvl.1 - exp_q).abs() < 1e-12);
+        }
+        for lvl in &snap.asks {
+            prop_assert!(lvl.0.is_finite() && lvl.0 > 0.0 && lvl.1.is_finite() && lvl.1 > 0.0);
+            let exp_q = expected_asks[&(lvl.0 as u32)];
+            prop_assert!((lvl.1 - exp_q).abs() < 1e-12);
+        }
+
+        // 3) `begin_nonce: None` with `nonce: Some(_)` MUST be rejected when synced with a nonce,
+        //    leaving both book levels and `last_nonce` untouched.
+        let err_missing = book
+            .apply_delta(&[(1.0, 9.0)], &[], None, Some(missing_begin_end_nonce))
+            .expect_err("begin_nonce: None must be rejected when synced with a nonce");
+        prop_assert_eq!(
+            err_missing,
+            BookGap::NonceGap {
+                expected: init_nonce,
+                got: missing_begin_end_nonce,
+            }
+        );
+        let to_bits = |lvls: &[PriceLevel]| -> Vec<(u64, u64)> {
+            lvls.iter().map(|l| (l.0.to_bits(), l.1.to_bits())).collect()
+        };
+        let after_missing = book.to_book("lighter", "BTC", 256, 1_000);
+        prop_assert_eq!(to_bits(&after_missing.bids), to_bits(&snap.bids));
+        prop_assert_eq!(to_bits(&after_missing.asks), to_bits(&snap.asks));
+
+        // 4) Crossed-book atomic rollback: a delta whose bid >= best_ask must return
+        //    `Err(BookGap::Crossed { .. })` and roll back ALL mutations (including side
+        //    levels and `last_nonce`).
+        if let Some(best_ask) = snap.asks.first().map(|l| l.0) {
+            let crossing_bid = best_ask + cross_bump;
+            let err_crossed = book
+                .apply_delta(
+                    &[(crossing_bid, 3.0), (0.5, 2.0)],
+                    &[(200.0, 4.0)],
+                    Some(init_nonce),
+                    Some(init_nonce + 1),
+                )
+                .expect_err("crossed delta must return BookGap::Crossed");
+            match err_crossed {
+                BookGap::Crossed { best_bid, best_ask: ba } => {
+                    prop_assert!(best_bid >= ba);
+                }
+                other => prop_assert!(false, "expected BookGap::Crossed, got {other:?}"),
+            }
+            let after_crossed = book.to_book("lighter", "BTC", 256, 1_000);
+            prop_assert_eq!(to_bits(&after_crossed.bids), to_bits(&snap.bids));
+            prop_assert_eq!(to_bits(&after_crossed.asks), to_bits(&snap.asks));
+
+            // Prove `last_nonce` was NOT advanced by the rolled-back crossed delta:
+            // a valid non-crossing delta with `begin_nonce = Some(init_nonce)` must succeed.
+            let valid_res = book.apply_delta(
+                &[(0.25, 1.5)],
+                &[(250.0, 2.5)],
+                Some(init_nonce),
+                Some(init_nonce + 1),
+            );
+            prop_assert!(valid_res.is_ok(), "last_nonce must remain at init_nonce after rollback");
+        }
+    }
+
+    /// Historical bug cluster: `NonceAllocator` normalizes signing addresses case-insensitively
+    /// (preventing EIP-55 checksummed vs lowercase collisions) and guarantees strict monotonicity
+    /// even when wall-clock `now` stalls or moves backwards.
+    #[test]
+    fn p1e_nonce_allocator_case_insensitive_and_strictly_monotonic(
+        hex_body in "[0-9a-f]{40}",
+        steps in prop::collection::vec((0u8..3u8, 1_700_000_000_000u64..1_700_000_005_000u64), 2..40),
+    ) {
+        use deun_lib::core::signing::NonceAllocator;
+
+        // Unique per-case address prefix avoids cross-case interference in static NONCE_LAST.
+        let uid = uuid::Uuid::new_v4().simple().to_string();
+        let lower = format!("0x{uid}{hex_body}");
+        let upper = format!("0x{}{}", uid.to_ascii_uppercase(), hex_body.to_ascii_uppercase());
+        let mixed: String = lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i % 2 == 1 { c.to_ascii_uppercase() } else { c })
+            .collect();
+
+        let mut prev = 0u64;
+        for (case_mode, now) in steps {
+            let addr = match case_mode {
+                0 => &lower,
+                1 => &upper,
+                _ => &mixed,
+            };
+            let n = NonceAllocator::next_at(addr, now);
+            prop_assert!(n > prev, "nonce must strictly increase across case variants: {n} <= {prev}");
+            prop_assert!(n >= now, "nonce must never be below wall-clock `now`: {n} < {now}");
+            prev = n;
+        }
+
+        // A distinct address is isolated and can start at a lower timestamp independently.
+        let other_addr = format!("0xother-{}", uuid::Uuid::new_v4().simple());
+        let other_now = 1_600_000_000_000u64;
+        prop_assert_eq!(NonceAllocator::next_at(&other_addr, other_now), other_now);
+    }
+
+    /// Historical bug cluster: `OrderStore` multi-account OID isolation and terminal-state
+    /// immutability under random interleaved `insert` / `apply_query` sequences sharing OIDs.
+    #[test]
+    fn p1e_order_store_multi_account_oid_isolation_and_terminal_immutability(
+        ops in prop::collection::vec(
+            (
+                0usize..4usize,       // account index
+                0usize..4usize,       // shared numeric OID index
+                any::<bool>(),        // true = apply_query, false = insert
+                arb_order_status(),   // target status
+                0.0f64..1.0f64,       // filled_quantity
+            ),
+            1..80
+        )
+    ) {
+        let store = OrderStore::new();
+        let mut locked_terminal: HashMap<String, OrderStatus> = HashMap::new();
+        let mut seen_acc_oid: HashSet<(String, String)> = HashSet::new();
+
+        for (step, (acc_idx, oid_idx, use_query, status, filled_qty)) in ops.into_iter().enumerate() {
+            let acc = format!("acc-{acc_idx}");
+            let oid = format!("shared-oid-{oid_idx}");
+            let cloid = format!("cloid-{acc_idx}-{oid_idx}");
+
+            let prev_stored = store.get(&cloid);
+            let mut ord = sample_order(&acc, &cloid, &oid, status, 1_700_000_000_000 + step as i64);
+            ord.quantity = 1.0;
+            ord.filled_quantity = filled_qty;
+            ord.remaining_quantity = (1.0 - filled_qty).max(0.0);
+
+            if use_query {
+                let _ = store.apply_query(&ord);
+            } else {
+                store.insert(ord);
+            }
+            seen_acc_oid.insert((acc.clone(), oid.clone()));
+
+            let current = store.get(&cloid).expect("inserted/queried order must exist");
+
+            // 1) Terminal immutability: once a cloid becomes terminal, no subsequent
+            //    `insert` or `apply_query` may ever alter its status.
+            if let Some(&term_status) = locked_terminal.get(&cloid) {
+                prop_assert_eq!(
+                    current.status,
+                    term_status,
+                    "terminal order {} mutated from {:?} to {:?}",
+                    cloid,
+                    term_status,
+                    current.status
+                );
+            } else if current.status.is_terminal() {
+                locked_terminal.insert(cloid.clone(), current.status);
+            }
+
+            // 2) `apply_query` must never regress `filled_quantity` or downgrade
+            //    `PartiallyFilled` back to `Open`/`Submitted` relative to stored state.
+            if use_query {
+                if let Some(prev) = &prev_stored {
+                    prop_assert!(
+                        current.filled_quantity + 1e-12 >= prev.filled_quantity,
+                        "apply_query regressed filled_quantity for {}: {} < {}",
+                        cloid,
+                        current.filled_quantity,
+                        prev.filled_quantity
+                    );
+                    if prev.status == OrderStatus::PartiallyFilled
+                        && matches!(status, OrderStatus::Open | OrderStatus::Submitted)
+                    {
+                        prop_assert_eq!(current.status, OrderStatus::PartiallyFilled);
+                    }
+                }
+            }
+
+            // 3) Multi-account OID isolation: every `(acc, oid)` lookup must return ONLY
+            //    that account's own order, never a sibling account's order sharing `oid`.
+            for (check_acc, check_oid) in &seen_acc_oid {
+                let found = store
+                    .get_by_account_oid(check_acc, check_oid)
+                    .expect("known (account, oid) must resolve");
+                prop_assert_eq!(&found.account_id, check_acc);
+                prop_assert_eq!(&found.order_id, check_oid);
+            }
+            prop_assert!(store.get_by_account_oid("acc-nonexistent", &oid).is_none());
+        }
+    }
+}

@@ -104,11 +104,10 @@ impl SyncManager {
         qty: f64,
         fill_price: f64,
     ) -> Option<AccountLive> {
-        self.reconcile.note_fill(account_id);
-        let Ok(mut live) = self.live.write() else {
+        // Reject zero/negative/non-finite qty or price before touching state or grace window.
+        if !qty.is_finite() || qty < 1e-12 || !fill_price.is_finite() || fill_price <= 0.0 {
             return None;
-        };
-        let entry = live.get_mut(account_id)?;
+        }
         // Signed net quantity: buys add, sells subtract.
         // Reject empty/unknown side instead of silently booking as sell.
         let signed = match side {
@@ -116,9 +115,11 @@ impl SyncManager {
             "sell" => -qty,
             _ => return None,
         };
-        if signed.abs() < 1e-12 {
+        self.reconcile.note_fill(account_id);
+        let Ok(mut live) = self.live.write() else {
             return None;
-        }
+        };
+        let entry = live.get_mut(account_id)?;
         let idx = entry.positions.iter().position(|p| p.symbol == symbol);
         match idx {
             Some(i) => {
@@ -351,6 +352,25 @@ mod tests {
         }
     }
 
+    fn flat_live(account_id: &str, degraded: bool, ts: i64) -> AccountLive {
+        AccountLive {
+            account_id: account_id.to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: None,
+            status: "connected".to_string(),
+            latency_ms: Some(50),
+            equity_usd: 5000.0,
+            available_usd: Some(4500.0),
+            pnl_usd: Some(12.5),
+            currency: "USDC".to_string(),
+            positions: vec![],
+            source: "ws".to_string(),
+            degraded,
+            error: None,
+            ts,
+        }
+    }
+
     fn manager_with_live() -> SyncManager {
         let m = SyncManager::new();
         if let Ok(mut map) = m.live.write() {
@@ -391,10 +411,347 @@ mod tests {
         assert_eq!(live.positions[0].side, "short");
         assert!((live.positions[0].qty - 0.2).abs() < 1e-12);
         assert_eq!(live.positions[0].entry_price, 88000.0);
+        assert_eq!(live.positions[0].mark_price, 88000.0);
+        assert_eq!(live.positions[0].unrealized_pnl, 0.0);
         // A new symbol opens a fresh position.
         m.apply_fill("acc-1", "ETH", "buy", 1.0, 3000.0);
         let live = m.live_states().into_iter().next().unwrap();
         assert_eq!(live.positions.len(), 2);
+    }
+
+    #[test]
+    fn apply_fill_open_from_flat_long_and_short() {
+        let m = SyncManager::default();
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-1".to_string(), flat_live("acc-1", false, 1700000000));
+
+        let after_long = m
+            .apply_fill("acc-1", "BTC", "buy", 0.5, 90000.0)
+            .expect("open long from flat");
+        assert_eq!(after_long.positions.len(), 1);
+        assert_eq!(after_long.positions[0].symbol, "BTC");
+        assert_eq!(after_long.positions[0].side, "long");
+        assert!((after_long.positions[0].qty - 0.5).abs() < 1e-12);
+        assert_eq!(after_long.positions[0].entry_price, 90000.0);
+        assert_eq!(after_long.positions[0].mark_price, 90000.0);
+        assert_eq!(after_long.positions[0].unrealized_pnl, 0.0);
+        assert_eq!(after_long.ts, 1700000000);
+        assert_eq!(after_long.equity_usd, 5000.0);
+
+        let after_short = m
+            .apply_fill("acc-1", "ETH", "sell", 2.0, 3200.0)
+            .expect("open short from flat");
+        assert_eq!(after_short.positions.len(), 2);
+        let eth = after_short
+            .positions
+            .iter()
+            .find(|p| p.symbol == "ETH")
+            .expect("ETH position");
+        assert_eq!(eth.side, "short");
+        assert!((eth.qty - 2.0).abs() < 1e-12);
+        assert_eq!(eth.entry_price, 3200.0);
+        assert_eq!(eth.mark_price, 3200.0);
+        assert_eq!(eth.unrealized_pnl, 0.0);
+        assert!(m.reconcile.in_grace("acc-1"));
+    }
+
+    #[test]
+    fn apply_fill_short_add_partial_reduce_flip_to_long_and_exact_close() {
+        let m = SyncManager::new();
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-1".to_string(), flat_live("acc-1", false, 42));
+
+        // Open short 1.0 @ 100.0.
+        m.apply_fill("acc-1", "SOL", "sell", 1.0, 100.0)
+            .expect("open short");
+        // Manually seed mark_price & unrealized_pnl to confirm preservation on add/reduce.
+        {
+            let guard = m.live_map();
+            let mut map = guard.write().expect("lock");
+            let pos = &mut map.get_mut("acc-1").expect("acc").positions[0];
+            pos.mark_price = 98.0;
+            pos.unrealized_pnl = 2.0;
+        }
+
+        // Add short 3.0 @ 120.0 -> qty = 4.0, weighted avg = (100*1 + 120*3)/4 = 115.0.
+        let added = m
+            .apply_fill("acc-1", "SOL", "sell", 3.0, 120.0)
+            .expect("add short");
+        assert_eq!(added.positions[0].side, "short");
+        assert!((added.positions[0].qty - 4.0).abs() < 1e-12);
+        assert!((added.positions[0].entry_price - 115.0).abs() < 1e-12);
+        assert_eq!(added.positions[0].mark_price, 98.0);
+        assert_eq!(added.positions[0].unrealized_pnl, 2.0);
+
+        // Partial reduce: buy 1.5 @ 105.0 -> qty = 2.5, entry stays 115.0, mark/pnl preserved.
+        let reduced = m
+            .apply_fill("acc-1", "SOL", "buy", 1.5, 105.0)
+            .expect("reduce short");
+        assert_eq!(reduced.positions[0].side, "short");
+        assert!((reduced.positions[0].qty - 2.5).abs() < 1e-12);
+        assert!((reduced.positions[0].entry_price - 115.0).abs() < 1e-12);
+        assert_eq!(reduced.positions[0].mark_price, 98.0);
+        assert_eq!(reduced.positions[0].unrealized_pnl, 2.0);
+
+        // Over-close flip: buy 4.0 @ 110.0 against 2.5 short -> 1.5 long @ 110.0, pnl reset.
+        let flipped = m
+            .apply_fill("acc-1", "SOL", "buy", 4.0, 110.0)
+            .expect("flip short to long");
+        assert_eq!(flipped.positions[0].side, "long");
+        assert!((flipped.positions[0].qty - 1.5).abs() < 1e-12);
+        assert_eq!(flipped.positions[0].entry_price, 110.0);
+        assert_eq!(flipped.positions[0].mark_price, 110.0);
+        assert_eq!(flipped.positions[0].unrealized_pnl, 0.0);
+
+        // Exact full close: sell 1.5 @ 112.0 -> removed.
+        let closed = m
+            .apply_fill("acc-1", "SOL", "sell", 1.5, 112.0)
+            .expect("exact close");
+        assert!(closed.positions.is_empty());
+    }
+
+    #[test]
+    fn apply_fill_near_zero_thresholds_and_exact_qty_boundary() {
+        let m = SyncManager::new();
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-1".to_string(), flat_live("acc-1", false, 1));
+
+        // Input qty below 1e-12 is rejected; exact 1e-12 is accepted.
+        assert!(m.apply_fill("acc-1", "BTC", "buy", 5e-13, 50000.0).is_none());
+        assert!(!m.reconcile.in_grace("acc-1"));
+        let tiny = m
+            .apply_fill("acc-1", "BTC", "buy", 1e-12, 50000.0)
+            .expect("exact 1e-12 qty accepted");
+        assert_eq!(tiny.positions.len(), 1);
+        assert!((tiny.positions[0].qty - 1e-12).abs() < 1e-18);
+
+        // Residual |net| < 1e-12 removes the position.
+        m.apply_fill("acc-1", "ETH", "buy", 1.0, 3000.0)
+            .expect("open ETH");
+        let after_dust_close = m
+            .apply_fill("acc-1", "ETH", "sell", 1.0 - 5e-13, 3050.0)
+            .expect("dust close");
+        assert!(
+            after_dust_close.positions.iter().all(|p| p.symbol != "ETH"),
+            "residual 5e-13 < 1e-12 must remove position"
+        );
+
+        // Residual |net| >= 1e-12 keeps the position.
+        m.apply_fill("acc-1", "ETH", "buy", 1.0, 3000.0)
+            .expect("reopen ETH");
+        let after_near_close = m
+            .apply_fill("acc-1", "ETH", "sell", 1.0 - 5e-12, 3050.0)
+            .expect("near close");
+        let eth = after_near_close
+            .positions
+            .iter()
+            .find(|p| p.symbol == "ETH")
+            .expect("residual 5e-12 must stay open");
+        assert_eq!(eth.side, "long");
+        assert!((eth.qty - 5e-12).abs() < 1e-15);
+    }
+
+    #[test]
+    fn apply_fill_rejects_zero_negative_non_finite_qty_price_and_invalid_side() {
+        let m = manager_with_live();
+        let before = m.get_live("acc-1").expect("initial live");
+
+        for bad_qty in [
+            0.0,
+            -0.0,
+            -0.1,
+            -1e-12,
+            5e-13,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(
+                m.apply_fill("acc-1", "BTC", "buy", bad_qty, 91000.0)
+                    .is_none(),
+                "bad qty {bad_qty:?} must be rejected"
+            );
+            assert!(
+                m.apply_fill("acc-1", "BTC", "sell", bad_qty, 91000.0)
+                    .is_none(),
+                "bad qty {bad_qty:?} on sell must be rejected"
+            );
+        }
+
+        for bad_price in [
+            0.0,
+            -0.0,
+            -1.0,
+            -90000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(
+                m.apply_fill("acc-1", "BTC", "buy", 0.1, bad_price)
+                    .is_none(),
+                "bad price {bad_price:?} must be rejected"
+            );
+            assert!(
+                m.apply_fill("acc-1", "BTC", "sell", 0.1, bad_price)
+                    .is_none(),
+                "bad price {bad_price:?} on sell must be rejected"
+            );
+        }
+
+        for bad_side in ["", "BUY", "SELL", "long", "short", "bid", "ask", " "] {
+            assert!(
+                m.apply_fill("acc-1", "BTC", bad_side, 0.1, 91000.0)
+                    .is_none(),
+                "bad side {bad_side:?} must be rejected"
+            );
+        }
+
+        // State and grace window must be completely untouched.
+        assert!(
+            !m.reconcile.in_grace("acc-1"),
+            "rejected fills must not start grace window"
+        );
+        let after = m.get_live("acc-1").expect("live still present");
+        assert_eq!(after.positions.len(), before.positions.len());
+        assert_eq!(after.positions[0].side, before.positions[0].side);
+        assert_eq!(after.positions[0].qty, before.positions[0].qty);
+        assert_eq!(
+            after.positions[0].entry_price,
+            before.positions[0].entry_price
+        );
+    }
+
+    #[test]
+    fn snapshot_updates_degraded_flag_and_remove_live_invariants() {
+        let m = SyncManager::new();
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-1".to_string(), flat_live("acc-1", true, 1000));
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-2".to_string(), flat_live("acc-2", false, 2000));
+
+        // Fill on degraded account still applies and preserves degraded/ts metadata.
+        let updated = m
+            .apply_fill("acc-1", "BTC", "buy", 0.25, 85000.0)
+            .expect("fill on degraded account");
+        assert!(updated.degraded);
+        assert_eq!(updated.ts, 1000);
+        assert_eq!(updated.positions.len(), 1);
+
+        // Confirmed snapshot overwrite replaces local estimate and updates ts/degraded.
+        let mut confirmed = flat_live("acc-1", false, 5000);
+        confirmed.positions.push(LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty: 0.25,
+            entry_price: 85010.0,
+            mark_price: 85100.0,
+            unrealized_pnl: 22.5,
+            liquidation_price: Some(70000.0),
+            margin_used: Some(1000.0),
+            is_isolated: Some(true),
+            leverage: Some(20.0),
+        });
+        m.live_map()
+            .write()
+            .expect("lock")
+            .insert("acc-1".to_string(), confirmed);
+
+        let snap = m.get_live("acc-1").expect("confirmed snapshot");
+        assert!(!snap.degraded);
+        assert_eq!(snap.ts, 5000);
+        assert_eq!(snap.positions[0].entry_price, 85010.0);
+
+        // remove_live removes only the targeted account.
+        m.remove_live("acc-1");
+        assert!(m.get_live("acc-1").is_none());
+        assert!(m.get_live("acc-2").is_some());
+        assert_eq!(m.live_states().len(), 1);
+    }
+
+    #[test]
+    fn sync_manager_leverage_cache_and_adapter_lifecycle() {
+        let m = SyncManager::new();
+        assert!(!m.is_running("acc-1"));
+        assert!(m.adapter("acc-1").is_none());
+        assert!(m.connected_accounts().is_empty());
+
+        m.set_cached_leverage("acc-1", "BTC", 10);
+        m.set_cached_leverage("acc-1", "ETH", 5);
+        m.set_cached_leverage("acc-2", "BTC", 20);
+        assert_eq!(m.cached_leverage("acc-1", "BTC"), Some(10));
+        assert_eq!(m.cached_leverage("acc-1", "ETH"), Some(5));
+        assert_eq!(m.cached_leverage("acc-2", "BTC"), Some(20));
+
+        // Symbol-scoped invalidation.
+        m.invalidate_leverage_symbol("acc-1", "BTC");
+        assert_eq!(m.cached_leverage("acc-1", "BTC"), None);
+        assert_eq!(m.cached_leverage("acc-1", "ETH"), Some(5));
+        assert_eq!(m.cached_leverage("acc-2", "BTC"), Some(20));
+
+        // Account-scoped invalidation via insert.
+        m.insert(
+            "acc-1".to_string(),
+            Arc::new(WsStubAdapter { healthy: true }),
+        );
+        assert!(m.is_running("acc-1"));
+        assert!(m.adapter("acc-1").is_some());
+        assert_eq!(m.cached_leverage("acc-1", "ETH"), None);
+        assert_eq!(m.cached_leverage("acc-2", "BTC"), Some(20));
+        assert_eq!(
+            m.connected_accounts(),
+            vec![("acc-1".to_string(), "hyperliquid".to_string())]
+        );
+
+        // Re-populate cache for acc-1, then remove invalidates it.
+        m.set_cached_leverage("acc-1", "SOL", 7);
+        let removed = m.remove("acc-1");
+        assert!(removed.is_some());
+        assert!(!m.is_running("acc-1"));
+        assert!(m.adapter("acc-1").is_none());
+        assert_eq!(m.cached_leverage("acc-1", "SOL"), None);
+        assert_eq!(m.cached_leverage("acc-2", "BTC"), Some(20));
+    }
+
+    #[test]
+    fn valid_address_boundaries() {
+        let ok_addr = "0x1234567890abcdef1234567890abcdef12345678";
+        assert_eq!(ok_addr.len(), 42);
+        let creds = serde_json::json!({
+            "wallet": ok_addr,
+            "short": "0x1234567890abcdef1234567890abcdef1234567",
+            "long": "0x1234567890abcdef1234567890abcdef123456789",
+            "bad_prefix": "1x1234567890abcdef1234567890abcdef12345678",
+            "upper_prefix": "0X1234567890abcdef1234567890abcdef12345678",
+            "num": 42,
+        });
+
+        assert_eq!(
+            valid_address(&creds, "wallet", "钱包地址").expect("valid"),
+            ok_addr
+        );
+        assert!(valid_address(&creds, "missing", "钱包地址")
+            .expect_err("missing")
+            .contains("缺少钱包地址"));
+        assert!(valid_address(&creds, "num", "钱包地址").is_err());
+        assert!(valid_address(&creds, "short", "钱包地址")
+            .expect_err("41 chars")
+            .contains("42"));
+        assert!(valid_address(&creds, "long", "钱包地址")
+            .expect_err("43 chars")
+            .contains("42"));
+        assert!(valid_address(&creds, "bad_prefix", "钱包地址").is_err());
+        assert!(valid_address(&creds, "upper_prefix", "钱包地址").is_err());
     }
 
     /// Minimal stub adapter with configurable WS health for unit tests.
@@ -464,6 +821,7 @@ mod tests {
         m2.apply_fill("acc-1", "BTC", "buy", 0.1, 92000.0);
         let live = m2.live_states().into_iter().next().unwrap();
         assert!((live.positions[0].qty - 0.2).abs() < 1e-12);
+        assert!(m2.reconcile.in_grace("acc-1"), "grace starts when WS degraded");
     }
 
     #[test]
@@ -472,5 +830,174 @@ mod tests {
         assert!(!m.reconcile.in_grace("acc-1"));
         m.note_fill("acc-1");
         assert!(m.reconcile.in_grace("acc-1"));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::core::types::{AccountLive, LivePosition};
+
+    fn seeded_manager(degraded: bool, ts: i64) -> SyncManager {
+        let m = SyncManager::new();
+        let live = AccountLive {
+            account_id: "acc-1".to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: None,
+            status: "connected".to_string(),
+            latency_ms: Some(40),
+            equity_usd: 10_000.0,
+            available_usd: Some(8_000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: vec![LivePosition {
+                symbol: "OTHER".to_string(),
+                side: "short".to_string(),
+                qty: 3.5,
+                entry_price: 250.0,
+                mark_price: 245.0,
+                unrealized_pnl: 17.5,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
+            }],
+            source: "ws".to_string(),
+            degraded,
+            error: None,
+            ts,
+        };
+        if let Ok(mut map) = m.live_map().write() {
+            map.insert("acc-1".to_string(), live);
+        }
+        m
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn p_apply_fill_signed_net_position_oracle(
+            degraded in any::<bool>(),
+            ts in 0i64..1_000_000_000,
+            fills in prop::collection::vec(
+                (any::<bool>(), 1e-4f64..100.0, 0.01f64..100_000.0),
+                1..25,
+            ),
+        ) {
+            let m = seeded_manager(degraded, ts);
+            let mut oracle_signed: f64 = 0.0;
+            let mut oracle_entry: f64 = 0.0;
+
+            for (is_buy, qty, price) in fills {
+                let side = if is_buy { "buy" } else { "sell" };
+                let delta = if is_buy { qty } else { -qty };
+                let res = m.apply_fill("acc-1", "BTC", side, qty, price);
+                let live = res.expect("valid fill must return updated AccountLive");
+
+                let prev_signed = oracle_signed;
+                let next_signed = prev_signed + delta;
+                if next_signed.abs() < 1e-12 {
+                    oracle_signed = 0.0;
+                    oracle_entry = 0.0;
+                } else if prev_signed == 0.0 || (prev_signed > 0.0) != (next_signed > 0.0) {
+                    // Open from flat or flip side.
+                    oracle_signed = next_signed;
+                    oracle_entry = price;
+                } else if next_signed.abs() > prev_signed.abs() {
+                    // Same-side increase: exact volume-weighted average entry.
+                    oracle_entry =
+                        (oracle_entry * prev_signed.abs() + price * qty) / next_signed.abs();
+                    oracle_signed = next_signed;
+                } else {
+                    // Partial reduce: entry price unchanged.
+                    oracle_signed = next_signed;
+                }
+
+                // Grace window always active after valid fill.
+                prop_assert!(m.reconcile_state().in_grace("acc-1"));
+                // Account metadata preserved.
+                prop_assert_eq!(live.degraded, degraded);
+                prop_assert_eq!(live.ts, ts);
+                prop_assert_eq!(live.equity_usd, 10_000.0);
+
+                // Unrelated symbol untouched.
+                let other = live
+                    .positions
+                    .iter()
+                    .find(|p| p.symbol == "OTHER")
+                    .expect("OTHER symbol must remain untouched");
+                prop_assert_eq!(other.side.as_str(), "short");
+                prop_assert_eq!(other.qty, 3.5);
+                prop_assert_eq!(other.entry_price, 250.0);
+
+                // Check BTC against oracle.
+                let btc_matches: Vec<&LivePosition> = live
+                    .positions
+                    .iter()
+                    .filter(|p| p.symbol == "BTC")
+                    .collect();
+                if oracle_signed == 0.0 {
+                    prop_assert!(btc_matches.is_empty(), "flat BTC must be removed");
+                } else {
+                    prop_assert_eq!(btc_matches.len(), 1);
+                    let pos = btc_matches[0];
+                    let expected_side = if oracle_signed > 0.0 { "long" } else { "short" };
+                    prop_assert_eq!(pos.side.as_str(), expected_side);
+                    prop_assert!(pos.qty.is_finite() && pos.qty > 0.0);
+                    prop_assert!(pos.entry_price.is_finite() && pos.entry_price > 0.0);
+                    prop_assert!(
+                        (pos.qty - oracle_signed.abs()).abs() <= 1e-9 * oracle_signed.abs().max(1.0),
+                        "qty mismatch: got={}, oracle={}",
+                        pos.qty,
+                        oracle_signed.abs()
+                    );
+                    prop_assert!(
+                        (pos.entry_price - oracle_entry).abs() <= 1e-9 * oracle_entry.max(1.0),
+                        "entry mismatch: got={}, oracle={}",
+                        pos.entry_price,
+                        oracle_entry
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn p_apply_fill_never_mutates_on_invalid_inputs(
+            bad_qty in prop_oneof![
+                Just(0.0f64),
+                Just(-0.0f64),
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                -1000.0f64..1e-12,
+            ],
+            bad_price in prop_oneof![
+                Just(0.0f64),
+                Just(-0.0f64),
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                -1000.0f64..=0.0,
+            ],
+            valid_qty in 1e-4f64..100.0,
+            valid_price in 0.01f64..100_000.0,
+            bad_side in "[A-Z]{0,5}",
+        ) {
+            let m = seeded_manager(false, 999);
+            prop_assert!(m.apply_fill("acc-1", "OTHER", "buy", bad_qty, valid_price).is_none());
+            prop_assert!(m.apply_fill("acc-1", "OTHER", "sell", bad_qty, valid_price).is_none());
+            prop_assert!(m.apply_fill("acc-1", "OTHER", "buy", valid_qty, bad_price).is_none());
+            prop_assert!(m.apply_fill("acc-1", "OTHER", "sell", valid_qty, bad_price).is_none());
+            prop_assert!(m.apply_fill("acc-1", "OTHER", &bad_side, valid_qty, valid_price).is_none());
+            prop_assert!(!m.reconcile_state().in_grace("acc-1"));
+
+            let live = m.get_live("acc-1").expect("live still intact");
+            prop_assert_eq!(live.positions.len(), 1);
+            prop_assert_eq!(live.positions[0].qty, 3.5);
+            prop_assert_eq!(live.positions[0].entry_price, 250.0);
+        }
     }
 }

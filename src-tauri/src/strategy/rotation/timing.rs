@@ -269,6 +269,21 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn warm_ring_with_tail(tail_bps: f64) -> (BasisMidlineRing, i64) {
+        // 30 samples spaced 120_000 ms apart (span = 29 * 120_000 = 3_480_000 >= MIN_WINDOW_MS).
+        // First 29 samples are 0.0, final sample is `tail_bps`.
+        // Because spacing is 120_000 > SMOOTH_MS (60_000), smoothed == tail_bps,
+        // and midline == tail_bps / 30.0.
+        let mut ring = BasisMidlineRing::new(4.0);
+        let base_ts = 10_000_000i64;
+        for i in 0..29 {
+            ring.push(base_ts + i * 120_000, 0.0);
+        }
+        let last_ts = base_ts + 29 * 120_000;
+        ring.push(last_ts, tail_bps);
+        (ring, last_ts)
+    }
+
     #[test]
     fn blocks_open_when_basis_exceeds_300_bps() {
         let ring = BasisMidlineRing::new(4.0);
@@ -296,6 +311,453 @@ mod tests {
         assert!(matches!(d_exec, TimingDecision::Execute { .. }));
     }
 
+    #[test]
+    fn new_clamps_window_hours_and_handles_non_finite() {
+        let r_low = BasisMidlineRing::new(0.0);
+        assert_eq!(r_low.window_ms(), 1_800_000);
+        assert!(r_low.is_empty());
+        assert_eq!(r_low.len(), 0);
+
+        assert_eq!(BasisMidlineRing::new(-5.0).window_ms(), 1_800_000);
+        assert_eq!(BasisMidlineRing::new(0.49).window_ms(), 1_800_000);
+        assert_eq!(BasisMidlineRing::new(0.5).window_ms(), 1_800_000);
+        assert_eq!(BasisMidlineRing::new(2.5).window_ms(), 9_000_000);
+        assert_eq!(BasisMidlineRing::new(48.0).window_ms(), 172_800_000);
+        assert_eq!(BasisMidlineRing::new(48.01).window_ms(), 172_800_000);
+        assert_eq!(BasisMidlineRing::new(100.0).window_ms(), 172_800_000);
+
+        assert_eq!(BasisMidlineRing::new(f64::NAN).window_ms(), 14_400_000);
+        assert_eq!(BasisMidlineRing::new(f64::INFINITY).window_ms(), 14_400_000);
+        assert_eq!(
+            BasisMidlineRing::new(f64::NEG_INFINITY).window_ms(),
+            14_400_000
+        );
+    }
+
+    #[test]
+    fn push_ignores_non_finite_and_out_of_order_but_accepts_equal_ts() {
+        let mut ring = BasisMidlineRing::new(1.0);
+        ring.push(10_000, f64::NAN);
+        ring.push(10_000, f64::INFINITY);
+        ring.push(10_000, f64::NEG_INFINITY);
+        assert!(ring.is_empty());
+
+        ring.push(10_000, 4.0);
+        assert!(!ring.is_empty());
+        assert_eq!(ring.len(), 1);
+
+        // Non-finite with far-future ts must NOT evict existing samples.
+        ring.push(99_000_000, f64::NAN);
+        assert_eq!(ring.len(), 1);
+
+        // Strictly older timestamp rejected (kills `<` -> `<=` mutant).
+        ring.push(9_999, 100.0);
+        assert_eq!(ring.len(), 1);
+
+        // Equal timestamp accepted and contributes to mean.
+        ring.push(10_000, 8.0);
+        assert_eq!(ring.len(), 2);
+        let st = ring.stats(10_000);
+        assert_eq!(st.span_ms, 0);
+        assert!((st.midline_bps.unwrap_or(0.0) - 6.0).abs() < 1e-12);
+        assert!((st.smoothed_basis_bps.unwrap_or(0.0) - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn window_eviction_exact_boundary_ts_minus_window_vs_minus_window_minus_1() {
+        let mut ring = BasisMidlineRing::new(0.5); // window_ms = 1_800_000
+        let w = ring.window_ms();
+        assert_eq!(w, 1_800_000);
+
+        let t0 = 5_000_000i64;
+        ring.push(t0, 10.0);
+        ring.push(t0 + 1, 20.0);
+        ring.push(t0 + 100, 30.0);
+
+        // At t0 + w, cutoff == t0; front_ts == cutoff MUST be retained (kills `<` -> `<=`).
+        ring.push(t0 + w, 40.0);
+        assert_eq!(ring.len(), 4);
+        let st_keep = ring.stats(t0 + w);
+        assert_eq!(st_keep.span_ms, w);
+        assert!((st_keep.midline_bps.unwrap_or(0.0) - 25.0).abs() < 1e-12);
+
+        // At t0 + w + 1, cutoff == t0 + 1; t0 MUST be evicted, t0 + 1 MUST be retained.
+        ring.push(t0 + w + 1, 50.0);
+        assert_eq!(ring.len(), 4);
+        let st_evict = ring.stats(t0 + w + 1);
+        assert_eq!(st_evict.span_ms, w);
+        // Retained values: 20, 30, 40, 50 -> mean 35.0
+        assert!((st_evict.midline_bps.unwrap_or(0.0) - 35.0).abs() < 1e-12);
+
+        // Saturating sub near i64::MIN must not panic.
+        let mut min_ring = BasisMidlineRing::new(0.5);
+        min_ring.push(i64::MIN + 10, 1.0);
+        assert_eq!(min_ring.len(), 1);
+    }
+
+    #[test]
+    fn stats_empty_ring_returns_cold_stale_none() {
+        let ring = BasisMidlineRing::new(4.0);
+        assert_eq!(
+            ring.stats(1_000_000),
+            BasisStats {
+                sample_count: 0,
+                span_ms: 0,
+                is_warm: false,
+                is_fresh: false,
+                smoothed_basis_bps: None,
+                midline_bps: None,
+            }
+        );
+    }
+
+    #[test]
+    fn warmup_requires_both_min_window_ms_and_ten_samples() {
+        let base = 10_000_000i64;
+
+        // 1. Exact threshold: span == MIN_WINDOW_MS AND len == 10 -> warm.
+        let mut r_ok = BasisMidlineRing::new(4.0);
+        for i in 0..9 {
+            r_ok.push(base + i * 200_000, 1.0);
+        }
+        r_ok.push(base + MIN_WINDOW_MS, 1.0);
+        let s_ok = r_ok.stats(base + MIN_WINDOW_MS);
+        assert_eq!(s_ok.sample_count, 10);
+        assert_eq!(s_ok.span_ms, MIN_WINDOW_MS);
+        assert!(s_ok.is_warm);
+
+        // 2. Span 1 ms short of MIN_WINDOW_MS with 10 samples -> NOT warm (kills `>=` -> `>`).
+        let mut r_short_span = BasisMidlineRing::new(4.0);
+        for i in 0..9 {
+            r_short_span.push(base + i * 200_000, 1.0);
+        }
+        r_short_span.push(base + MIN_WINDOW_MS - 1, 1.0);
+        let s_short = r_short_span.stats(base + MIN_WINDOW_MS - 1);
+        assert_eq!(s_short.sample_count, 10);
+        assert_eq!(s_short.span_ms, MIN_WINDOW_MS - 1);
+        assert!(!s_short.is_warm);
+
+        // 3. Exact MIN_WINDOW_MS span with only 9 samples -> NOT warm (kills `>= 10` & `&&`).
+        let mut r_few = BasisMidlineRing::new(4.0);
+        for i in 0..8 {
+            r_few.push(base + i * 200_000, 1.0);
+        }
+        r_few.push(base + MIN_WINDOW_MS, 1.0);
+        let s_few = r_few.stats(base + MIN_WINDOW_MS);
+        assert_eq!(s_few.sample_count, 9);
+        assert_eq!(s_few.span_ms, MIN_WINDOW_MS);
+        assert!(!s_few.is_warm);
+
+        // 4. 12 samples at identical timestamp (span == 0) -> NOT warm.
+        let mut r_zero_span = BasisMidlineRing::new(4.0);
+        for _ in 0..12 {
+            r_zero_span.push(base, 1.0);
+        }
+        let s_zero = r_zero_span.stats(base);
+        assert_eq!(s_zero.sample_count, 12);
+        assert_eq!(s_zero.span_ms, 0);
+        assert!(!s_zero.is_warm);
+    }
+
+    #[test]
+    fn freshness_exact_boundary_positive_and_negative_skew() {
+        let mut ring = BasisMidlineRing::new(1.0);
+        let last_ts = 5_000_000i64;
+        ring.push(last_ts, 2.0);
+
+        assert!(ring.stats(last_ts).is_fresh);
+        assert!(ring.stats(last_ts + FRESH_MS).is_fresh);
+        assert!(!ring.stats(last_ts + FRESH_MS + 1).is_fresh);
+        // Negative clock skew also uses `.abs() <= FRESH_MS`.
+        assert!(ring.stats(last_ts - FRESH_MS).is_fresh);
+        assert!(!ring.stats(last_ts - FRESH_MS - 1).is_fresh);
+    }
+
+    #[test]
+    fn smoothing_window_exact_boundary_and_mean_arithmetic() {
+        let mut ring = BasisMidlineRing::new(2.0);
+        let last_ts = 10_000_000i64;
+        // Excluded from smooth window (ts == smooth_cutoff - 1).
+        ring.push(last_ts - SMOOTH_MS - 1, 100.0);
+        // Included in smooth window (ts == smooth_cutoff).
+        ring.push(last_ts - SMOOTH_MS, 10.0);
+        ring.push(last_ts - 10_000, 20.0);
+        ring.push(last_ts, 30.0);
+
+        let st = ring.stats(last_ts);
+        // Smooth mean: (10 + 20 + 30) / 3 = 20.0
+        assert!((st.smoothed_basis_bps.unwrap_or(0.0) - 20.0).abs() < 1e-12);
+        // Midline mean: (100 + 10 + 20 + 30) / 4 = 40.0
+        assert!((st.midline_bps.unwrap_or(0.0) - 40.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn open_basis_300_bps_exact_boundary_signed_and_non_finite() {
+        let (ring, now) = warm_ring_with_tail(0.0);
+
+        // Exact +300.0 and -300.0 are NOT blocked (kills `>` -> `>=`).
+        assert!(!matches!(
+            ring.evaluate_entry(now, now, MAX_OPEN_BASIS_BPS, true, 2.0, 30.0),
+            TimingDecision::Blocked { .. }
+        ));
+        assert!(!matches!(
+            ring.evaluate_entry(now, now, -MAX_OPEN_BASIS_BPS, true, 2.0, 30.0),
+            TimingDecision::Blocked { .. }
+        ));
+
+        // +300.01 and -300.01 ARE blocked (kills removing `.abs()`).
+        assert_eq!(
+            ring.evaluate_entry(now, now, 300.01, true, 0.0, 0.0),
+            TimingDecision::Blocked {
+                reason: "开仓基差超过 300 bps 安全上限",
+                basis_bps: 300.01,
+            }
+        );
+        assert_eq!(
+            ring.evaluate_entry(now, now, -300.01, false, 0.0, 0.0),
+            TimingDecision::Blocked {
+                reason: "开仓基差超过 300 bps 安全上限",
+                basis_bps: -300.01,
+            }
+        );
+
+        // Non-finite current_basis_bps does not trigger the finite safety block.
+        for non_fin in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!matches!(
+                ring.evaluate_entry(now, now, non_fin, true, 2.0, 30.0),
+                TimingDecision::Blocked { .. }
+            ));
+        }
+
+        // Block takes precedence even on an empty/cold ring with 0 entry edge.
+        let cold = BasisMidlineRing::new(4.0);
+        assert!(matches!(
+            cold.evaluate_entry(0, 0, -300.01, true, 0.0, 0.0),
+            TimingDecision::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_entry_bypass_reasons_zero_edge_cold_and_stale() {
+        let (ring, now) = warm_ring_with_tail(0.0);
+
+        // entry_edge_bps == 0.0 and < 0.0 -> immediate execute with zero-threshold reason.
+        assert_eq!(
+            ring.evaluate_entry(now, now, 0.0, true, 0.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "基差门槛为 0，立即执行",
+            }
+        );
+        assert_eq!(
+            ring.evaluate_entry(now, now, 0.0, true, -0.5, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "基差门槛为 0，立即执行",
+            }
+        );
+
+        // Stale ring (now == last_ts + FRESH_MS + 1) -> bypass with warm-up reason.
+        assert_eq!(
+            ring.evaluate_entry(now + FRESH_MS + 1, now, 0.0, true, 2.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "基差窗口预热中，直接执行",
+            }
+        );
+
+        // Cold ring -> bypass with warm-up reason.
+        let mut cold = BasisMidlineRing::new(4.0);
+        cold.push(now, 0.0);
+        assert_eq!(
+            cold.evaluate_entry(now, now, 0.0, true, 2.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "基差窗口预热中，直接执行",
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_entry_direction_sign_exact_edge_and_timeout_boundaries() {
+        // tail = 30.0 => smoothed = 30.0, midline = 1.0 => (smoothed - midline) = +29.0.
+        let (ring, now) = warm_ring_with_tail(30.0);
+        let expected_edge = 29.0;
+
+        // Exact edge boundary for long_a_short_b = true: edge == entry_edge_bps -> Execute.
+        match ring.evaluate_entry(now, now, 30.0, true, expected_edge, 30.0) {
+            TimingDecision::Execute { edge_bps, reason } => {
+                assert!((edge_bps - expected_edge).abs() < 1e-12);
+                assert_eq!(reason, "开仓基差达到优势门槛");
+            }
+            other => panic!("expected Execute at exact edge, got {other:?}"),
+        }
+
+        // Just below edge -> Wait (kills `>=` -> `>`).
+        match ring.evaluate_entry(now, now, 30.0, true, expected_edge + 1e-6, 30.0) {
+            TimingDecision::Wait {
+                edge_bps,
+                needed_bps,
+            } => {
+                assert!((edge_bps - expected_edge).abs() < 1e-12);
+                assert!((needed_bps - (expected_edge + 1e-6)).abs() < 1e-12);
+            }
+            other => panic!("expected Wait just below edge, got {other:?}"),
+        }
+
+        // Opposite direction (long_a_short_b = false) flips sign: edge == -29.0 -> Wait.
+        match ring.evaluate_entry(now, now, 30.0, false, 1.0, 30.0) {
+            TimingDecision::Wait { edge_bps, .. } => {
+                assert!((edge_bps - (-expected_edge)).abs() < 1e-12);
+            }
+            other => panic!("expected Wait for opposite direction, got {other:?}"),
+        }
+
+        // Negative tail (-30.0) makes long_a_short_b = false favorable (+29.0) and true unfavorable (-29.0).
+        let (neg_ring, neg_now) = warm_ring_with_tail(-30.0);
+        match neg_ring.evaluate_entry(neg_now, neg_now, -30.0, false, expected_edge, 30.0) {
+            TimingDecision::Execute { edge_bps, .. } => {
+                assert!((edge_bps - expected_edge).abs() < 1e-12);
+            }
+            other => panic!("expected Execute for short_a_long_b on negative basis, got {other:?}"),
+        }
+        assert!(matches!(
+            neg_ring.evaluate_entry(neg_now, neg_now, -30.0, true, 1.0, 30.0),
+            TimingDecision::Wait { .. }
+        ));
+
+        // Exact timeout boundary: 30 min = 1_800_000 ms.
+        let timeout_ms = 30 * 60_000;
+        assert!(matches!(
+            ring.evaluate_entry(now, now - (timeout_ms - 1), 30.0, true, 50.0, 30.0),
+            TimingDecision::Wait { .. }
+        ));
+        match ring.evaluate_entry(now, now - timeout_ms, 30.0, true, 50.0, 30.0) {
+            TimingDecision::TimeoutExecute {
+                waited_sec,
+                edge_bps,
+            } => {
+                assert!((waited_sec - 1800.0).abs() < 1e-12);
+                assert!((edge_bps.unwrap_or(0.0) - expected_edge).abs() < 1e-12);
+            }
+            other => panic!("expected TimeoutExecute at exact timeout, got {other:?}"),
+        }
+
+        // Timeout disabled (0.0 or negative) never times out.
+        assert!(matches!(
+            ring.evaluate_entry(now, now - 10_000_000, 30.0, true, 50.0, 0.0),
+            TimingDecision::Wait { .. }
+        ));
+        assert!(matches!(
+            ring.evaluate_entry(now, now - 10_000_000, 30.0, true, 50.0, -5.0),
+            TimingDecision::Wait { .. }
+        ));
+
+        // Clock skew (wait_started_ms > now_ms) clamps waited_sec to 0.0 -> Wait.
+        assert!(matches!(
+            ring.evaluate_entry(now, now + 60_000, 30.0, true, 50.0, 1.0),
+            TimingDecision::Wait { .. }
+        ));
+
+        // Precedence: when both edge and timeout are satisfied, Execute wins.
+        assert!(matches!(
+            ring.evaluate_entry(now, now - timeout_ms - 60_000, 30.0, true, expected_edge, 30.0),
+            TimingDecision::Execute { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_exit_opposite_sign_exact_edge_timeout_and_bypass() {
+        // tail = -30.0 => smoothed = -30.0, midline = -1.0 => midline - smoothed = +29.0.
+        let (ring, now) = warm_ring_with_tail(-30.0);
+        let expected_edge = 29.0;
+
+        // Bypass cases: exit_edge_bps <= 0.0, stale, cold.
+        assert_eq!(
+            ring.evaluate_exit(now, now, true, 0.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "平仓择时直接执行",
+            }
+        );
+        assert_eq!(
+            ring.evaluate_exit(now, now, true, -1.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "平仓择时直接执行",
+            }
+        );
+        assert_eq!(
+            ring.evaluate_exit(now + FRESH_MS + 1, now, true, 5.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "平仓择时直接执行",
+            }
+        );
+        let cold = BasisMidlineRing::new(4.0);
+        assert_eq!(
+            cold.evaluate_exit(now, now, true, 5.0, 30.0),
+            TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "平仓择时直接执行",
+            }
+        );
+
+        // Closing long_a_short_b == true is favorable when basis is LOW -> edge == +29.0.
+        match ring.evaluate_exit(now, now, true, expected_edge, 30.0) {
+            TimingDecision::Execute { edge_bps, reason } => {
+                assert!((edge_bps - expected_edge).abs() < 1e-12);
+                assert_eq!(reason, "平仓基差达到优势门槛");
+            }
+            other => panic!("expected Execute at exact exit edge, got {other:?}"),
+        }
+        assert!(matches!(
+            ring.evaluate_exit(now, now, true, expected_edge + 1e-6, 30.0),
+            TimingDecision::Wait { .. }
+        ));
+
+        // Opposite direction (long_a_short_b == false) has edge == -29.0 -> Wait.
+        match ring.evaluate_exit(now, now, false, 1.0, 30.0) {
+            TimingDecision::Wait {
+                edge_bps,
+                needed_bps,
+            } => {
+                assert!((edge_bps - (-expected_edge)).abs() < 1e-12);
+                assert!((needed_bps - 1.0).abs() < 1e-12);
+            }
+            other => panic!("expected Wait for opposite exit direction, got {other:?}"),
+        }
+
+        // Exact exit timeout boundary: 10 min = 600_000 ms.
+        let timeout_ms = 10 * 60_000;
+        assert!(matches!(
+            ring.evaluate_exit(now, now - (timeout_ms - 1), true, 50.0, 10.0),
+            TimingDecision::Wait { .. }
+        ));
+        match ring.evaluate_exit(now, now - timeout_ms, true, 50.0, 10.0) {
+            TimingDecision::TimeoutExecute {
+                waited_sec,
+                edge_bps,
+            } => {
+                assert!((waited_sec - 600.0).abs() < 1e-12);
+                assert!((edge_bps.unwrap_or(0.0) - expected_edge).abs() < 1e-12);
+            }
+            other => panic!("expected TimeoutExecute at exact exit timeout, got {other:?}"),
+        }
+
+        // Zero timeout disables exit timeout.
+        assert!(matches!(
+            ring.evaluate_exit(now, now - 10_000_000, true, 50.0, 0.0),
+            TimingDecision::Wait { .. }
+        ));
+
+        // Edge takes precedence over timeout.
+        assert!(matches!(
+            ring.evaluate_exit(now, now - timeout_ms - 60_000, true, expected_edge, 10.0),
+            TimingDecision::Execute { .. }
+        ));
+    }
+
     proptest! {
         #[test]
         fn midline_always_within_sample_bounds_and_window_enforced(
@@ -315,6 +777,105 @@ mod tests {
                 let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 prop_assert!(mid >= min_v - 1e-9 && mid <= max_v + 1e-9);
             }
+        }
+
+        #[test]
+        fn ring_push_and_stats_match_reference_oracle(
+            events in prop::collection::vec((-5_000i64..250_000i64, -200.0f64..200.0f64, 0u8..12u8), 1..80),
+            window_h in 0.5f64..4.0f64,
+            now_offset in -60_000i64..60_000i64,
+        ) {
+            let mut ring = BasisMidlineRing::new(window_h);
+            let w = ring.window_ms();
+            let mut oracle: Vec<(i64, f64)> = Vec::new();
+            let mut ts = 10_000_000i64;
+
+            for (dt, raw_val, kind) in events {
+                ts += dt;
+                let val = match kind {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    _ => raw_val,
+                };
+                ring.push(ts, val);
+
+                if val.is_finite() {
+                    let allow = oracle.last().map(|&(last_ts, _)| ts >= last_ts).unwrap_or(true);
+                    if allow {
+                        oracle.push((ts, val));
+                        let cutoff = ts.saturating_sub(w);
+                        oracle.retain(|&(t, _)| t >= cutoff);
+                    }
+                }
+
+                prop_assert_eq!(ring.len(), oracle.len());
+                prop_assert_eq!(ring.is_empty(), oracle.is_empty());
+
+                let now_ms = oracle.last().map(|&(t, _)| t).unwrap_or(ts) + now_offset;
+                let st = ring.stats(now_ms);
+                if oracle.is_empty() {
+                    prop_assert_eq!(st.sample_count, 0);
+                    prop_assert!(!st.is_warm);
+                    prop_assert!(!st.is_fresh);
+                    prop_assert!(st.midline_bps.is_none());
+                    prop_assert!(st.smoothed_basis_bps.is_none());
+                } else {
+                    let first_ts = oracle[0].0;
+                    let last_ts = oracle[oracle.len() - 1].0;
+                    let expected_span = (last_ts - first_ts).max(0);
+                    let expected_warm = expected_span >= MIN_WINDOW_MS && oracle.len() >= 10;
+                    let expected_fresh = (now_ms - last_ts).abs() <= FRESH_MS;
+                    let expected_mid = oracle.iter().map(|&(_, v)| v).sum::<f64>() / oracle.len() as f64;
+                    let smooth_cutoff = last_ts.saturating_sub(SMOOTH_MS);
+                    let smooth_vals: Vec<f64> = oracle
+                        .iter()
+                        .filter(|&&(t, _)| t >= smooth_cutoff)
+                        .map(|&(_, v)| v)
+                        .collect();
+                    let expected_smooth = smooth_vals.iter().sum::<f64>() / smooth_vals.len() as f64;
+
+                    prop_assert_eq!(st.sample_count, oracle.len());
+                    prop_assert_eq!(st.span_ms, expected_span);
+                    prop_assert_eq!(st.is_warm, expected_warm);
+                    prop_assert_eq!(st.is_fresh, expected_fresh);
+                    prop_assert!((st.midline_bps.unwrap_or(f64::NAN) - expected_mid).abs() < 1e-9);
+                    prop_assert!((st.smoothed_basis_bps.unwrap_or(f64::NAN) - expected_smooth).abs() < 1e-9);
+                }
+            }
+        }
+
+        #[test]
+        fn entry_exit_edges_are_antisymmetric_and_300_bps_cap_is_exact(
+            tail_bps in -250.0f64..250.0f64,
+            open_basis in -600.0f64..600.0f64,
+        ) {
+            let (ring, now) = warm_ring_with_tail(tail_bps);
+            // High threshold guarantees Wait (not Execute) so we can read exact edge_bps.
+            let huge_edge = 10_000.0;
+            let e_long = match ring.evaluate_entry(now, now, 0.0, true, huge_edge, 0.0) {
+                TimingDecision::Wait { edge_bps, .. } => edge_bps,
+                other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
+            };
+            let e_short = match ring.evaluate_entry(now, now, 0.0, false, huge_edge, 0.0) {
+                TimingDecision::Wait { edge_bps, .. } => edge_bps,
+                other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
+            };
+            let x_long = match ring.evaluate_exit(now, now, true, huge_edge, 0.0) {
+                TimingDecision::Wait { edge_bps, .. } => edge_bps,
+                other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
+            };
+            let x_short = match ring.evaluate_exit(now, now, false, huge_edge, 0.0) {
+                TimingDecision::Wait { edge_bps, .. } => edge_bps,
+                other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
+            };
+
+            prop_assert!((e_long + e_short).abs() < 1e-9);
+            prop_assert!((e_long + x_long).abs() < 1e-9);
+            prop_assert!((x_long + x_short).abs() < 1e-9);
+
+            let cap_decision = ring.evaluate_entry(now, now, open_basis, true, 2.0, 30.0);
+            let is_blocked = matches!(cap_decision, TimingDecision::Blocked { .. });
+            prop_assert_eq!(is_blocked, open_basis.abs() > MAX_OPEN_BASIS_BPS);
         }
     }
 }

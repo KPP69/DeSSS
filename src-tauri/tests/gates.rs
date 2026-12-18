@@ -1051,3 +1051,179 @@ fn rotation_params_defaults_match_frontend_types() {
         "TS DEFAULT_ROTATION_PARAMS and Rust RotationParams::default() must match 1-to-1"
     );
 }
+
+/// P0 regression static gates: permanently ban the fixed P0 bug classes so they can
+/// never be reintroduced across `venues/*/rest.rs`, `strategy/rotation/signal.rs`,
+/// `net/ws.rs`, `core/types.rs` (`ShutdownBarrier`), and `venues/common.rs`.
+#[test]
+fn p0_regression_static_gates_hold() {
+    use std::fs;
+    use std::path::Path;
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| {
+                let mut in_str = false;
+                let mut escaped = false;
+                let bytes = line.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        return &line[..i];
+                    }
+                    i += 1;
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1) `venues/*/rest.rs` production code must never parse position sizes with
+    //    `.parse::<f64>().unwrap_or(0.0)` (must use `parse_finite_f64` or explicit error handling).
+    let venues_dir = src_dir.join("venues");
+    let mut venue_rest_files = Vec::new();
+    for entry in fs::read_dir(&venues_dir).expect("read src/venues").flatten() {
+        let rest_path = entry.path().join("rest.rs");
+        if rest_path.is_file() {
+            venue_rest_files.push(rest_path);
+        }
+    }
+    venue_rest_files.sort();
+    assert!(
+        venue_rest_files.len() >= 4,
+        "expected >= 4 `venues/*/rest.rs` files, found {}",
+        venue_rest_files.len()
+    );
+    for path in &venue_rest_files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(path).expect("read venue rest.rs");
+        let prod = strip_line_comments(&strip_test_code(&raw));
+        let compact_ws: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+
+        for forbidden in [
+            ".parse::<f64>().unwrap_or(0.0)",
+            ".parse::<f64>().unwrap_or(0.)",
+            ".parse::<f64>().unwrap_or_default()",
+        ] {
+            assert!(
+                !compact_ws.contains(forbidden),
+                "P0 regression in {rel}: forbidden `{forbidden}` (use `parse_finite_f64` or explicit error handling)"
+            );
+        }
+        assert!(
+            compact_ws.contains("parse_finite_f64("),
+            "P0 regression in {rel}: production code must use `parse_finite_f64` for numeric parsing"
+        );
+    }
+
+    // 2) `strategy/rotation/signal.rs` must never call `.search("")` on the catalog
+    //    (must use `.list_exchange(...)`).
+    let signal_raw =
+        fs::read_to_string(src_dir.join("strategy/rotation/signal.rs")).expect("read signal.rs");
+    let signal_prod = strip_line_comments(&strip_test_code(&signal_raw));
+    let signal_compact: String = signal_prod.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !signal_compact.contains(".search(\"\")"),
+        "P0 regression in strategy/rotation/signal.rs: `.search(\"\")` is forbidden (use `.list_exchange(...)`)"
+    );
+    assert!(
+        signal_compact.contains(".list_exchange("),
+        "P0 regression in strategy/rotation/signal.rs: must query catalog via `.list_exchange(...)`"
+    );
+
+    // 3) `net/ws.rs` must use `redact_url_for_log` when formatting URLs into error/log strings.
+    let ws_raw = fs::read_to_string(src_dir.join("net/ws.rs")).expect("read net/ws.rs");
+    let ws_prod = strip_line_comments(&strip_test_code(&ws_raw));
+    let redact_calls = ws_prod.matches("redact_url_for_log(").count();
+    assert!(
+        redact_calls >= 3,
+        "P0 regression in net/ws.rs: expected >= 3 `redact_url_for_log(` calls in production code, got {redact_calls}"
+    );
+    for (idx, line) in ws_prod.lines().enumerate() {
+        for raw_interp in ["{url}", "{proxy_url}", "{p}"] {
+            assert!(
+                !line.contains(raw_interp),
+                "P0 regression in net/ws.rs:{}: unredacted URL interpolation `{raw_interp}` forbidden (use `redact_url_for_log`): {}",
+                idx + 1,
+                line.trim()
+            );
+        }
+        if line.contains("format!(") {
+            for raw_arg in [", url)", ", proxy_url)", ", p)"] {
+                assert!(
+                    !line.contains(raw_arg),
+                    "P0 regression in net/ws.rs:{}: unredacted URL arg `{raw_arg}` in format! forbidden (use `redact_url_for_log`): {}",
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
+    }
+
+    // 4) `core/types.rs` `ShutdownBarrier` must not use `Ordering::Relaxed` on
+    //    shutdown flag or inflight counter.
+    let types_raw = fs::read_to_string(src_dir.join("core/types.rs")).expect("read core/types.rs");
+    let types_prod = strip_line_comments(&strip_test_code(&types_raw));
+    let sb_start = types_prod
+        .find("pub struct ShutdownBarrier")
+        .expect("ShutdownBarrier must exist in core/types.rs");
+    let sb_section = &types_prod[sb_start..];
+    assert!(
+        sb_section.contains("impl Drop for InflightGuard")
+            && sb_section.contains("impl ShutdownBarrier"),
+        "expected InflightGuard Drop and ShutdownBarrier impl in core/types.rs"
+    );
+    let sb_compact: String = sb_section.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !sb_compact.contains("Ordering::Relaxed") && !sb_compact.contains("::Relaxed"),
+        "P0 regression in core/types.rs ShutdownBarrier: `Ordering::Relaxed` is forbidden on shutdown flag or inflight counter"
+    );
+    assert!(
+        sb_compact.contains("Ordering::SeqCst"),
+        "P0 regression in core/types.rs ShutdownBarrier: expected strong atomic ordering (`SeqCst`)"
+    );
+
+    // 5) Defensive invariant check for `pub(crate)` `CoolDown` and `to_ms` in `venues/common.rs`.
+    let common_raw =
+        fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
+    let common_prod = strip_line_comments(&strip_test_code(&common_raw));
+    let common_compact: String = common_prod.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        common_compact.contains("prev_until.max(new_until)")
+            && common_compact.contains("ifprev_rl&&!new_rl{prev_code}"),
+        "regression in venues/common.rs CoolDown::note: must preserve monotonic window and active 418/429 code"
+    );
+    for threshold in [
+        "100_000_000_000_000_000",
+        "100_000_000_000_000",
+        "100_000_000_000",
+    ] {
+        assert!(
+            common_prod.contains(threshold),
+            "regression in venues/common.rs to_ms: missing unit threshold {threshold}"
+        );
+    }
+    assert!(
+        common_raw.contains("fn cooldown_never_shortens_or_downgrades_active_429")
+            && common_raw.contains("fn prop_to_ms_normalizes_all_four_unix_units_2020_to_2100"),
+        "regression in venues/common.rs: CoolDown and to_ms unit/proptest coverage must remain present"
+    );
+}

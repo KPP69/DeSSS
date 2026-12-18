@@ -444,6 +444,56 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    const ALL_PHASES: [RotationPhase; 7] = [
+        RotationPhase::Idle,
+        RotationPhase::Opening,
+        RotationPhase::Holding,
+        RotationPhase::Closing,
+        RotationPhase::Reconciling,
+        RotationPhase::Paused,
+        RotationPhase::Cooldown,
+    ];
+
+    fn populated_state(phase: RotationPhase) -> RotationState {
+        RotationState {
+            phase,
+            active_symbol: Some("ETH".into()),
+            direction: Some(DirectionChoice::LongAShortB),
+            anchor_px: Some(3_000.0),
+            safe_leverage: Some(10.0),
+            target_qty: Some(1.0),
+            opened_at_ms: Some(10_000),
+            wait_started_ms: Some(9_000),
+            resume_at_ms: Some(50_000),
+            last_reason: Some("prev".into()),
+            cycle_count: 3,
+        }
+    }
+
+    fn hedged_legs(mark_px: f64) -> ObservedLegs {
+        ObservedLegs {
+            qty_a: 1.0,
+            qty_b: -1.0,
+            unrealized_pnl_usd: 0.0,
+            mark_px,
+            est_round_trip_cost_usd: 0.0,
+        }
+    }
+
+    fn sample_corridor(anchor: f64) -> CorridorPlan {
+        CorridorPlan {
+            safe_leverage: 10.0,
+            corridor_fraction: 0.05,
+            corridor_pct: 5.0,
+            close_trigger_fraction: 0.02,
+            upper_liq_px: anchor * 1.05,
+            lower_liq_px: anchor * 0.95,
+            upper_close_px: anchor * 1.02,
+            lower_close_px: anchor * 0.98,
+            meets_min_corridor: true,
+        }
+    }
+
     #[test]
     fn full_happy_cycle_idle_open_hold_close_cooldown_idle() {
         let params = RotationParams::default();
@@ -563,6 +613,858 @@ mod tests {
         assert_eq!(s_pause.resume_at_ms, Some(20_000 + 30 * 60_000));
     }
 
+    #[test]
+    fn phase_labels_are_all_distinct_and_non_empty() {
+        let labels: Vec<&str> = ALL_PHASES.iter().map(|p| p.label_cn()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "扫描中",
+                "建仓中",
+                "持仓监控",
+                "平仓中",
+                "单腿修复",
+                "暂停保护",
+                "冷却中"
+            ]
+        );
+    }
+
+    #[test]
+    fn observed_legs_both_flat_exact_boundaries() {
+        let flat = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        assert!(flat.both_flat(0.01));
+
+        let below_eps = ObservedLegs {
+            qty_a: 0.009999,
+            qty_b: -0.009999,
+            ..Default::default()
+        };
+        assert!(below_eps.both_flat(0.01));
+
+        // Exact boundary `== eps` must NOT be flat (kills `<` -> `<=`).
+        assert!(!ObservedLegs {
+            qty_a: 0.01,
+            qty_b: 0.0,
+            ..Default::default()
+        }
+        .both_flat(0.01));
+        assert!(!ObservedLegs {
+            qty_a: 0.0,
+            qty_b: -0.01,
+            ..Default::default()
+        }
+        .both_flat(0.01));
+
+        // Zero/negative step_size falls back to 1e-9 floor.
+        assert!(ObservedLegs {
+            qty_a: 0.5e-9,
+            qty_b: -0.5e-9,
+            ..Default::default()
+        }
+        .both_flat(0.0));
+        assert!(!ObservedLegs {
+            qty_a: 1e-9,
+            qty_b: 0.0,
+            ..Default::default()
+        }
+        .both_flat(-1.0));
+    }
+
+    #[test]
+    fn observed_legs_is_hedged_exact_boundaries() {
+        // Sub-eps legs are not hedged.
+        assert!(!ObservedLegs {
+            qty_a: 0.009,
+            qty_b: -0.009,
+            ..Default::default()
+        }
+        .is_hedged(0.01));
+        assert!(ObservedLegs {
+            qty_a: 0.01,
+            qty_b: -0.01,
+            ..Default::default()
+        }
+        .is_hedged(0.01));
+
+        // Same-sign legs are NEVER hedged.
+        assert!(!ObservedLegs {
+            qty_a: 1.0,
+            qty_b: 1.0,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+        assert!(!ObservedLegs {
+            qty_a: -1.0,
+            qty_b: -1.0,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+
+        // Exact HEDGED_SIZE_TOLERANCE (2%): diff / max_q == 0.02 -> hedged; 0.0201 -> unhedged.
+        assert!(ObservedLegs {
+            qty_a: 100.0,
+            qty_b: -98.0,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+        assert!(!ObservedLegs {
+            qty_a: 100.0,
+            qty_b: -97.99,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+        // Symmetric swap.
+        assert!(ObservedLegs {
+            qty_a: -98.0,
+            qty_b: 100.0,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+        assert!(!ObservedLegs {
+            qty_a: -97.99,
+            qty_b: 100.0,
+            ..Default::default()
+        }
+        .is_hedged(0.001));
+    }
+
+    #[test]
+    fn exhaustive_transition_matrix_invalid_events_are_strict_noops() {
+        let params = RotationParams::default();
+
+        for &phase in &ALL_PHASES {
+            let st = populated_state(phase);
+
+            // CandidateSelected only valid in Idle.
+            if phase != RotationPhase::Idle {
+                let (next, cmds) = step(
+                    &st,
+                    RotationEvent::CandidateSelected {
+                        now_ms: 100_000,
+                        symbol: "SOL".into(),
+                        direction: DirectionChoice::ShortALongB,
+                        anchor_px: 200.0,
+                        safe_leverage: 5.0,
+                        target_qty: 10.0,
+                    },
+                    &params,
+                );
+                assert_eq!(next, st, "CandidateSelected must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+
+            // OpenCompleted only valid in Opening.
+            if phase != RotationPhase::Opening {
+                let (next, cmds) = step(
+                    &st,
+                    RotationEvent::OpenCompleted {
+                        now_ms: 100_000,
+                        anchor_px: 3_100.0,
+                        filled_qty: 2.0,
+                    },
+                    &params,
+                );
+                assert_eq!(next, st, "OpenCompleted must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+
+            // OpenAborted only valid in Opening.
+            if phase != RotationPhase::Opening {
+                let (next, cmds) = step(
+                    &st,
+                    RotationEvent::OpenAborted {
+                        now_ms: 100_000,
+                        reason: "aborted".into(),
+                    },
+                    &params,
+                );
+                assert_eq!(next, st, "OpenAborted must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+
+            // HoldingTick only valid in Holding.
+            if phase != RotationPhase::Holding {
+                let (next, cmds) = step(
+                    &st,
+                    RotationEvent::HoldingTick {
+                        now_ms: 9_999_999,
+                        legs: ObservedLegs::default(),
+                        step_size: 0.001,
+                        corridor: Some(sample_corridor(3_000.0)),
+                        current_net_apr_pct: Some(-100.0),
+                        better_candidate_available: true,
+                    },
+                    &params,
+                );
+                assert_eq!(next, st, "HoldingTick must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+
+            // CloseCompleted only valid in Closing.
+            if phase != RotationPhase::Closing {
+                let (next, cmds) = step(
+                    &st,
+                    RotationEvent::CloseCompleted {
+                        now_ms: 100_000,
+                        reason: "done".into(),
+                    },
+                    &params,
+                );
+                assert_eq!(next, st, "CloseCompleted must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+
+            // TimerTick only acts in Paused or Cooldown.
+            if !matches!(phase, RotationPhase::Paused | RotationPhase::Cooldown) {
+                let (next, cmds) = step(&st, RotationEvent::TimerTick { now_ms: 9_999_999 }, &params);
+                assert_eq!(next, st, "TimerTick must be no-op in {phase:?}");
+                assert!(cmds.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn trading_bound_hit_from_every_state_pauses_exact_30_min_and_preserves_fields() {
+        let params = RotationParams::default();
+        let now_ms = 1_234_567i64;
+        let expected_until = now_ms + TRADING_BOUND_PAUSE_MINUTES * 60_000;
+        assert_eq!(expected_until - now_ms, 1_800_000);
+
+        for &phase in &ALL_PHASES {
+            let st = populated_state(phase);
+            let (next, cmds) = step(
+                &st,
+                RotationEvent::TradingBoundHit {
+                    now_ms,
+                    reason: "arcus bound".into(),
+                },
+                &params,
+            );
+            assert_eq!(next.phase, RotationPhase::Paused);
+            assert_eq!(next.resume_at_ms, Some(expected_until));
+            assert_eq!(next.last_reason.as_deref(), Some("arcus bound"));
+            // Preserves active position metadata & cycle_count.
+            assert_eq!(next.active_symbol, st.active_symbol);
+            assert_eq!(next.direction, st.direction);
+            assert_eq!(next.anchor_px, st.anchor_px);
+            assert_eq!(next.safe_leverage, st.safe_leverage);
+            assert_eq!(next.target_qty, st.target_qty);
+            assert_eq!(next.opened_at_ms, st.opened_at_ms);
+            assert_eq!(next.cycle_count, st.cycle_count);
+            assert_eq!(cmds.len(), 1);
+            match &cmds[0] {
+                RotationCommand::Log(msg) => {
+                    assert!(msg.contains("30"));
+                    assert!(msg.contains("arcus bound"));
+                }
+                other => panic!("expected Log command, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn paused_and_cooldown_timer_tick_exact_expiry_boundaries() {
+        let params = RotationParams::default();
+        let until = 2_000_000i64;
+
+        for phase in [RotationPhase::Paused, RotationPhase::Cooldown] {
+            let mut st = populated_state(phase);
+            st.resume_at_ms = Some(until);
+
+            // now < until (until - 1): stays in phase, resume_at_ms untouched.
+            let (s_before, c_before) =
+                step(&st, RotationEvent::TimerTick { now_ms: until - 1 }, &params);
+            assert_eq!(s_before, st);
+            assert!(c_before.is_empty());
+
+            // now == until: expires into Idle (kills `>=` -> `>`).
+            let (s_exact, c_exact) =
+                step(&st, RotationEvent::TimerTick { now_ms: until }, &params);
+            assert_eq!(s_exact.phase, RotationPhase::Idle);
+            assert_eq!(s_exact.resume_at_ms, None);
+            assert_eq!(s_exact.cycle_count, st.cycle_count);
+            assert_eq!(
+                s_exact.last_reason.as_deref(),
+                Some(format!("{}结束，恢复扫描", phase.label_cn()).as_str())
+            );
+            assert!(c_exact.is_empty());
+
+            // now > until (until + 1): also expires into Idle.
+            let (s_after, c_after) =
+                step(&st, RotationEvent::TimerTick { now_ms: until + 1 }, &params);
+            assert_eq!(s_after.phase, RotationPhase::Idle);
+            assert_eq!(s_after.resume_at_ms, None);
+            assert!(c_after.is_empty());
+
+            // resume_at_ms == None: transitions immediately to Idle.
+            let mut st_none = st.clone();
+            st_none.resume_at_ms = None;
+            let (s_none, c_none) = step(&st_none, RotationEvent::TimerTick { now_ms: 0 }, &params);
+            assert_eq!(s_none.phase, RotationPhase::Idle);
+            assert!(c_none.is_empty());
+        }
+    }
+
+    #[test]
+    fn imbalance_detected_from_every_state_and_reconcile_completed_clears_symbol() {
+        let params = RotationParams {
+            cooldown_seconds: 45.0,
+            ..Default::default()
+        };
+        for &phase in &ALL_PHASES {
+            let st = populated_state(phase);
+            let (rec, cmds) = step(
+                &st,
+                RotationEvent::ImbalanceDetected {
+                    now_ms: 500_000,
+                    reason: "orphan leg".into(),
+                },
+                &params,
+            );
+            assert_eq!(rec.phase, RotationPhase::Reconciling);
+            assert_eq!(rec.wait_started_ms, Some(500_000));
+            assert_eq!(rec.active_symbol, st.active_symbol);
+            assert_eq!(rec.cycle_count, st.cycle_count);
+            assert_eq!(
+                cmds,
+                vec![RotationCommand::ReconcileOrphan {
+                    reason: "orphan leg".into(),
+                }]
+            );
+
+            let (cd, cd_cmds) = step(
+                &rec,
+                RotationEvent::ReconcileCompleted {
+                    now_ms: 510_000,
+                    reason: "flattened".into(),
+                },
+                &params,
+            );
+            assert_eq!(cd.phase, RotationPhase::Cooldown);
+            assert!(cd.active_symbol.is_none());
+            assert!(cd.direction.is_none());
+            assert!(cd.anchor_px.is_none());
+            assert!(cd.target_qty.is_none());
+            assert!(cd.opened_at_ms.is_none());
+            assert_eq!(cd.cycle_count, st.cycle_count); // Reconcile does NOT increment cycle_count.
+            assert_eq!(cd.resume_at_ms, Some(510_000 + 45_000));
+            assert!(matches!(cd_cmds[0], RotationCommand::Log(_)));
+        }
+
+        // Negative cooldown_seconds clamps to 0.
+        let neg_params = RotationParams {
+            cooldown_seconds: -20.0,
+            ..Default::default()
+        };
+        let (cd_zero, _) = step(
+            &populated_state(RotationPhase::Reconciling),
+            RotationEvent::ReconcileCompleted {
+                now_ms: 100_000,
+                reason: "ok".into(),
+            },
+            &neg_params,
+        );
+        assert_eq!(cd_zero.resume_at_ms, Some(100_000));
+    }
+
+    #[test]
+    fn open_completed_and_open_aborted_field_updates_and_cooldown_floor() {
+        let opening = populated_state(RotationPhase::Opening);
+
+        // OpenCompleted with protect_orders == true emits SyncProtect.
+        let (hold_prot, c_prot) = step(
+            &opening,
+            RotationEvent::OpenCompleted {
+                now_ms: 20_000,
+                anchor_px: 3_050.0,
+                filled_qty: 0.95,
+            },
+            &RotationParams {
+                protect_orders: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hold_prot.phase, RotationPhase::Holding);
+        assert_eq!(hold_prot.active_symbol.as_deref(), Some("ETH"));
+        assert_eq!(hold_prot.anchor_px, Some(3_050.0));
+        assert_eq!(hold_prot.target_qty, Some(0.95));
+        assert_eq!(hold_prot.opened_at_ms, Some(20_000));
+        assert_eq!(hold_prot.wait_started_ms, None);
+        assert_eq!(hold_prot.cycle_count, opening.cycle_count);
+        assert_eq!(c_prot, vec![RotationCommand::SyncProtect]);
+
+        // OpenCompleted with protect_orders == false emits no commands.
+        let (_, c_noprot) = step(
+            &opening,
+            RotationEvent::OpenCompleted {
+                now_ms: 20_000,
+                anchor_px: 3_050.0,
+                filled_qty: 0.95,
+            },
+            &RotationParams {
+                protect_orders: false,
+                ..Default::default()
+            },
+        );
+        assert!(c_noprot.is_empty());
+
+        // OpenAborted enforces 10s minimum cooldown floor when cooldown_seconds < 10.
+        for (cd_sec, expected_ms) in [(0.0, 10_000), (5.0, 10_000), (10.0, 10_000), (60.0, 60_000)] {
+            let (aborted, cmds) = step(
+                &opening,
+                RotationEvent::OpenAborted {
+                    now_ms: 30_000,
+                    reason: "maker timeout".into(),
+                },
+                &RotationParams {
+                    cooldown_seconds: cd_sec,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(aborted.phase, RotationPhase::Cooldown);
+            assert!(aborted.active_symbol.is_none());
+            assert!(aborted.direction.is_none());
+            assert!(aborted.anchor_px.is_none());
+            assert!(aborted.target_qty.is_none());
+            assert!(aborted.wait_started_ms.is_none());
+            assert_eq!(aborted.cycle_count, opening.cycle_count);
+            assert_eq!(aborted.resume_at_ms, Some(30_000 + expected_ms));
+            assert!(matches!(cmds[0], RotationCommand::Log(_)));
+        }
+    }
+
+    #[test]
+    fn holding_tick_priority_order_and_both_flat_increments_cycle() {
+        let params = RotationParams {
+            cooldown_seconds: 30.0,
+            ..Default::default()
+        };
+        let holding = populated_state(RotationPhase::Holding);
+        let corridor = sample_corridor(3_000.0);
+
+        // 1. both_flat beats corridor breach & max_hold, clears symbol, increments cycle_count.
+        let (s_flat, c_flat) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 99_999_999,
+                legs: ObservedLegs {
+                    qty_a: 0.0,
+                    qty_b: 0.0,
+                    unrealized_pnl_usd: 0.0,
+                    mark_px: 5_000.0, // breaches corridor
+                    est_round_trip_cost_usd: 0.0,
+                },
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_net_apr_pct: Some(-10.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_flat.phase, RotationPhase::Cooldown);
+        assert!(s_flat.active_symbol.is_none());
+        assert!(s_flat.direction.is_none());
+        assert!(s_flat.anchor_px.is_none());
+        assert!(s_flat.target_qty.is_none());
+        assert!(s_flat.opened_at_ms.is_none());
+        assert_eq!(s_flat.cycle_count, holding.cycle_count + 1);
+        assert_eq!(s_flat.resume_at_ms, Some(99_999_999 + 30_000));
+        assert!(matches!(c_flat[0], RotationCommand::RecordCycle { .. }));
+
+        // 2. Unhedged beats corridor breach & max_hold, preserves symbol, does NOT increment cycle_count.
+        let (s_imb, c_imb) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 99_999_999,
+                legs: ObservedLegs {
+                    qty_a: 1.0,
+                    qty_b: -0.5,
+                    unrealized_pnl_usd: 0.0,
+                    mark_px: 5_000.0,
+                    est_round_trip_cost_usd: 0.0,
+                },
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_net_apr_pct: Some(-10.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_imb.phase, RotationPhase::Reconciling);
+        assert_eq!(s_imb.active_symbol, holding.active_symbol);
+        assert_eq!(s_imb.cycle_count, holding.cycle_count);
+        assert!(matches!(c_imb[0], RotationCommand::ReconcileOrphan { .. }));
+
+        // 3. Corridor breach beats max_hold (urgent: true vs urgent: false).
+        let (s_corr, c_corr) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 99_999_999,
+                legs: hedged_legs(corridor.upper_close_px),
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_net_apr_pct: Some(-10.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_corr.phase, RotationPhase::Closing);
+        assert_eq!(s_corr.active_symbol, holding.active_symbol);
+        assert_eq!(s_corr.cycle_count, holding.cycle_count);
+        assert!(matches!(
+            c_corr[0],
+            RotationCommand::StartClose { urgent: true, .. }
+        ));
+    }
+
+    #[test]
+    fn holding_tick_corridor_breach_exact_upper_and_lower_boundaries() {
+        let params = RotationParams::default();
+        let holding = populated_state(RotationPhase::Holding);
+        let corridor = sample_corridor(3_000.0); // [2940.0, 3060.0]
+
+        // Strictly inside -> stays Holding.
+        let (s_in, c_in) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 20_000,
+                legs: hedged_legs(3_059.99),
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_in.phase, RotationPhase::Holding);
+        assert_eq!(c_in, vec![RotationCommand::SyncProtect]);
+
+        // Exact upper_close_px and lower_close_px -> urgent close.
+        for px in [corridor.upper_close_px, corridor.lower_close_px] {
+            let (s_br, c_br) = step(
+                &holding,
+                RotationEvent::HoldingTick {
+                    now_ms: 20_000,
+                    legs: hedged_legs(px),
+                    step_size: 0.001,
+                    corridor: Some(corridor),
+                    current_net_apr_pct: Some(50.0),
+                    better_candidate_available: false,
+                },
+                &params,
+            );
+            assert_eq!(s_br.phase, RotationPhase::Closing);
+            assert_eq!(s_br.wait_started_ms, Some(20_000));
+            assert!(matches!(
+                c_br[0],
+                RotationCommand::StartClose { urgent: true, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn holding_tick_max_hold_exact_boundary_and_clock_skew() {
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 120.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+        let max_hold_ms = 120 * 60_000;
+
+        // 1 second before max_hold -> stays Holding.
+        let (s_before, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + max_hold_ms - 1_000,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_before.phase, RotationPhase::Holding);
+
+        // Exact max_hold -> Closing (urgent: false).
+        let (s_exact, c_exact) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + max_hold_ms,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_exact.phase, RotationPhase::Closing);
+        assert!(matches!(
+            c_exact[0],
+            RotationCommand::StartClose { urgent: false, .. }
+        ));
+
+        // Clock skew (now_ms < opened_at_ms) or opened_at_ms == None -> held_sec == 0 -> stays Holding.
+        let (s_skew, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 5_000,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(-50.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_skew.phase, RotationPhase::Holding);
+
+        let mut no_open_ts = holding.clone();
+        no_open_ts.opened_at_ms = None;
+        let (s_none_ts, _) = step(
+            &no_open_ts,
+            RotationEvent::HoldingTick {
+                now_ms: 99_999_999,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(-50.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_none_ts.phase, RotationPhase::Holding);
+    }
+
+    #[test]
+    fn holding_tick_take_profit_exact_hold_and_net_floating_boundaries() {
+        let params = RotationParams {
+            take_profit_min_usd: 10.0,
+            tp_buffer_bps: 5.0, // 5 bps of notional
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // Use negative qty_a (-2.0) at mark 5_000.0 -> notional = 10_000.0 (kills removing `.abs()`).
+        // buffer_usd = 10_000.0 * (5.0 / 10_000.0) = 5.0 USD.
+        // est_round_trip_cost_usd = 3.0 USD.
+        // To hit net_floating == 10.0 exactly: unrealized_pnl_usd = 18.0 USD.
+        let tp_legs = |pnl: f64| ObservedLegs {
+            qty_a: -2.0,
+            qty_b: 2.0,
+            unrealized_pnl_usd: pnl,
+            mark_px: 5_000.0,
+            est_round_trip_cost_usd: 3.0,
+        };
+
+        // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
+        let (s_early, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + (TAKE_PROFIT_MIN_HOLD_SEC - 1) * 1_000,
+                legs: tp_legs(100.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_early.phase, RotationPhase::Holding);
+
+        // held_sec == 120, net_floating == 9.999 (< 10.0) -> does NOT trigger.
+        let (s_below, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: tp_legs(17.999),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_below.phase, RotationPhase::Holding);
+
+        // held_sec == 120, net_floating == 10.0 (exact) -> triggers Closing (urgent: false).
+        let (s_hit, c_hit) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: tp_legs(18.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_hit.phase, RotationPhase::Closing);
+        assert!(matches!(
+            c_hit[0],
+            RotationCommand::StartClose { urgent: false, .. }
+        ));
+
+        // Disabled when take_profit_min_usd == 0.0.
+        let disabled = RotationParams {
+            take_profit_min_usd: 0.0,
+            ..params
+        };
+        let (s_dis, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: tp_legs(500.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(50.0),
+                better_candidate_available: false,
+            },
+            &disabled,
+        );
+        assert_eq!(s_dis.phase, RotationPhase::Holding);
+    }
+
+    #[test]
+    fn holding_tick_min_hold_apr_and_better_candidate_exact_boundaries() {
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 120.0,
+            min_apr_pct: 15.0,
+            protect_orders: false,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+        let min_hold_ms = 60 * 60_000;
+
+        // 1s before min_hold -> stays Holding even with low APR and better candidate.
+        let (s_early, c_early) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms - 1_000,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(0.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_early.phase, RotationPhase::Holding);
+        assert!(c_early.is_empty()); // protect_orders == false
+
+        // At exact min_hold with apr == min_apr_pct (not strictly `<`) and no better candidate -> stays Holding.
+        let (s_eq, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(15.0),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_eq.phase, RotationPhase::Holding);
+
+        // At exact min_hold with apr == None and no better candidate -> stays Holding.
+        let (s_none, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: None,
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_none.phase, RotationPhase::Holding);
+
+        // At exact min_hold with apr < min_apr_pct -> closes with APR reason.
+        let (s_apr, c_apr) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(14.99),
+                better_candidate_available: false,
+            },
+            &params,
+        );
+        assert_eq!(s_apr.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_apr[0],
+            RotationCommand::StartClose { reason, urgent: false } if reason.contains("净年化")
+        ));
+
+        // At exact min_hold with healthy APR but better_candidate_available == true -> closes with better-candidate reason.
+        let (s_bet, c_bet) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_net_apr_pct: Some(40.0),
+                better_candidate_available: true,
+            },
+            &params,
+        );
+        assert_eq!(s_bet.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_bet[0],
+            RotationCommand::StartClose { reason, urgent: false } if reason.contains("更优标的")
+        ));
+    }
+
+    #[test]
+    fn close_completed_clears_all_position_fields_and_increments_cycle() {
+        let closing = populated_state(RotationPhase::Closing);
+        let (cd, cmds) = step(
+            &closing,
+            RotationEvent::CloseCompleted {
+                now_ms: 800_000,
+                reason: "cycle done".into(),
+            },
+            &RotationParams {
+                cooldown_seconds: 90.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cd.phase, RotationPhase::Cooldown);
+        assert!(cd.active_symbol.is_none());
+        assert!(cd.direction.is_none());
+        assert!(cd.anchor_px.is_none());
+        assert!(cd.target_qty.is_none());
+        assert!(cd.opened_at_ms.is_none());
+        assert!(cd.wait_started_ms.is_none());
+        assert_eq!(cd.cycle_count, closing.cycle_count + 1);
+        assert_eq!(cd.resume_at_ms, Some(800_000 + 90_000));
+        assert_eq!(cd.last_reason.as_deref(), Some("cycle done"));
+        assert_eq!(
+            cmds,
+            vec![RotationCommand::RecordCycle {
+                reason: "cycle done".into(),
+            }]
+        );
+    }
+
     proptest! {
         #[test]
         fn cycle_count_is_monotonically_non_decreasing_and_idle_clears_symbol(
@@ -601,6 +1503,161 @@ mod tests {
                 }
                 state = next;
             }
+        }
+
+        #[test]
+        fn strong_oracle_cycle_count_and_cooldown_invariants_across_all_events(
+            steps in prop::collection::vec((0u8..11u8, 1_000i64..2_500_000i64), 1..60),
+        ) {
+            let params = RotationParams::default();
+            let mut state = RotationState::default();
+            let mut now = 1_000_000i64;
+
+            for (code, dt) in steps {
+                now += dt;
+                let prev = state.clone();
+                let (ev, is_close_completed, is_flat_holding_tick, is_trading_bound, is_imbalance) = match code {
+                    0 => (
+                        RotationEvent::CandidateSelected {
+                            now_ms: now,
+                            symbol: "BTC".into(),
+                            direction: DirectionChoice::LongAShortB,
+                            anchor_px: 100_000.0,
+                            safe_leverage: 10.0,
+                            target_qty: 0.1,
+                        },
+                        false, false, false, false,
+                    ),
+                    1 => (
+                        RotationEvent::OpenCompleted {
+                            now_ms: now,
+                            anchor_px: 100_000.0,
+                            filled_qty: 0.1,
+                        },
+                        false, false, false, false,
+                    ),
+                    2 => (
+                        RotationEvent::OpenAborted { now_ms: now, reason: "abort".into() },
+                        false, false, false, false,
+                    ),
+                    3 => (
+                        RotationEvent::CloseCompleted { now_ms: now, reason: "done".into() },
+                        true, false, false, false,
+                    ),
+                    4 => (
+                        RotationEvent::ImbalanceDetected { now_ms: now, reason: "imb".into() },
+                        false, false, false, true,
+                    ),
+                    5 => (
+                        RotationEvent::ReconcileCompleted { now_ms: now, reason: "ok".into() },
+                        false, false, false, false,
+                    ),
+                    6 => (
+                        RotationEvent::TradingBoundHit { now_ms: now, reason: "bound".into() },
+                        false, false, true, false,
+                    ),
+                    7 => (
+                        RotationEvent::HoldingTick {
+                            now_ms: now,
+                            legs: ObservedLegs::default(), // both flat
+                            step_size: 0.001,
+                            corridor: None,
+                            current_net_apr_pct: Some(50.0),
+                            better_candidate_available: false,
+                        },
+                        false, true, false, false,
+                    ),
+                    8 => (
+                        RotationEvent::HoldingTick {
+                            now_ms: now,
+                            legs: ObservedLegs {
+                                qty_a: 0.1,
+                                qty_b: -0.1,
+                                unrealized_pnl_usd: 0.0,
+                                mark_px: 100_000.0,
+                                est_round_trip_cost_usd: 1.0,
+                            },
+                            step_size: 0.001,
+                            corridor: None,
+                            current_net_apr_pct: Some(50.0),
+                            better_candidate_available: false,
+                        },
+                        false, false, false, false,
+                    ),
+                    9 => (
+                        RotationEvent::HoldingTick {
+                            now_ms: now,
+                            legs: ObservedLegs {
+                                qty_a: 0.1,
+                                qty_b: 0.0,
+                                unrealized_pnl_usd: 0.0,
+                                mark_px: 100_000.0,
+                                est_round_trip_cost_usd: 1.0,
+                            },
+                            step_size: 0.001,
+                            corridor: None,
+                            current_net_apr_pct: Some(50.0),
+                            better_candidate_available: false,
+                        },
+                        false, false, false, false,
+                    ),
+                    _ => (
+                        RotationEvent::TimerTick { now_ms: now },
+                        false, false, false, false,
+                    ),
+                };
+
+                let (next, cmds) = step(&prev, ev, &params);
+
+                let expected_inc = (prev.phase == RotationPhase::Closing && is_close_completed)
+                    || (prev.phase == RotationPhase::Holding && is_flat_holding_tick);
+                prop_assert_eq!(
+                    next.cycle_count,
+                    prev.cycle_count + u64::from(expected_inc)
+                );
+
+                if next.phase == RotationPhase::Cooldown {
+                    prop_assert!(next.active_symbol.is_none());
+                }
+                if is_trading_bound {
+                    prop_assert_eq!(next.phase, RotationPhase::Paused);
+                    prop_assert_eq!(next.resume_at_ms, Some(now + TRADING_BOUND_PAUSE_MINUTES * 60_000));
+                }
+                if is_imbalance {
+                    prop_assert_eq!(next.phase, RotationPhase::Reconciling);
+                    let has_reconcile = matches!(cmds.first(), Some(RotationCommand::ReconcileOrphan { .. }));
+                    prop_assert!(has_reconcile);
+                }
+
+                state = next;
+            }
+        }
+
+        #[test]
+        fn observed_legs_invariants_mutual_exclusion_and_symmetry(
+            qty_a in -1_000.0f64..1_000.0f64,
+            qty_b in -1_000.0f64..1_000.0f64,
+            step_size in -1.0f64..1.0f64,
+        ) {
+            let legs = ObservedLegs {
+                qty_a,
+                qty_b,
+                ..Default::default()
+            };
+            let swapped = ObservedLegs {
+                qty_a: qty_b,
+                qty_b: qty_a,
+                ..Default::default()
+            };
+            let negated = ObservedLegs {
+                qty_a: -qty_a,
+                qty_b: -qty_b,
+                ..Default::default()
+            };
+            prop_assert!(!(legs.both_flat(step_size) && legs.is_hedged(step_size)));
+            prop_assert_eq!(legs.both_flat(step_size), swapped.both_flat(step_size));
+            prop_assert_eq!(legs.is_hedged(step_size), swapped.is_hedged(step_size));
+            prop_assert_eq!(legs.is_hedged(step_size), negated.is_hedged(step_size));
         }
     }
 }
