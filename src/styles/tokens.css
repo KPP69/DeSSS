@@ -1,14 +1,14 @@
 /**
  * DeUn design tokens — two themes, one variable scheme.
  *
- * Dark (default, Matte Carbon / 柔炭哑光):
- *   #15171A bg, #1B1E22 panel, #22262B elevated, #2E333A borders,
- *   soft warm-silver text (#AEB1AC, anti-glare 7.0–7.7:1 on panels),
- *   matte slate-teal accent (#6098A6), muted sage/terracotta up/down.
+ * Dark (default, Warm Obsidian / 温润深墨):
+ *   #121417 bg-2, #16181C bg, #1D2026 panel, #252931 elevated, #323742 borders,
+ *   crisp anti-glare ivory text (#B6BCC4, 7.6–8.5:1 on panels within [6.8, 8.8]),
+ *   desaturated slate-teal accent (#6CB2C4), muted jade/rose up/down.
  *
- * Warm (Soft Stone Mist / 柔雾石纸):
- *   #DFE0DC bg, #E8E9E6 panel, #EFEFED elevated (zero pure white glare, zero yellow cast),
- *   soft graphite ink (#32363A), deep slate-teal accent (#2E6270).
+ * Warm (Warm Paper / 暖光宣纸):
+ *   #E2E0D9 bg-2, #ECEAE4 bg, #F2F0EB panel, #E8E6DF nested (relLum <= 0.872, zero pure white glare),
+ *   warm charcoal ink (#23262A), grounded deep slate-teal accent (#256677).
  * All text/surface pairs pass >= WCAG AA 4.5:1.
  */
 
@@ -34,78 +34,78 @@
   --ds-z-tooltip: 70;
 }
 
-/* ---- Default / Dark theme (Matte Carbon / 柔炭哑光) ---- */
+/* ---- Default / Dark theme (Warm Obsidian / 温润深墨) ---- */
 :root,
 :root[data-theme="dark"] {
-  --ds-bg-2: 17 19 22;
-  --ds-bg: 21 23 26;
-  --ds-panel: 27 30 34;
-  --ds-panel-2: 34 38 43;
-  --ds-line: 46 51 58;
-  --ds-line-strong: 60 67 76;
-  --ds-control-line: 74 82 92;
-  --ds-text-1: 174 177 172;
-  --ds-text-2: 144 149 154;
-  --ds-text-3: 136 141 147;
-  --ds-accent: 96 152 166;
-  --ds-accent-hover: 110 165 178;
-  --ds-accent-soft: 96 152 166;
-  --ds-accent-contrast: 18 23 25;
-  --ds-up: 84 162 130;
-  --ds-up-soft: 84 162 130;
-  --ds-down: 208 114 122;
-  --ds-down-hover: 218 128 136;
-  --ds-down-soft: 208 114 122;
+  --ds-bg-2: 18 20 23;
+  --ds-bg: 22 24 28;
+  --ds-panel: 29 32 38;
+  --ds-panel-2: 37 41 49;
+  --ds-line: 50 55 66;
+  --ds-line-strong: 66 73 86;
+  --ds-control-line: 82 91 106;
+  --ds-text-1: 182 188 196;
+  --ds-text-2: 160 168 180;
+  --ds-text-3: 140 148 162;
+  --ds-accent: 108 178 196;
+  --ds-accent-hover: 124 191 208;
+  --ds-accent-soft: 108 178 196;
+  --ds-accent-contrast: 18 23 26;
+  --ds-up: 94 194 154;
+  --ds-up-soft: 94 194 154;
+  --ds-down: 223 125 133;
+  --ds-down-hover: 232 140 148;
+  --ds-down-soft: 223 125 133;
   --ds-down-contrast: 26 15 17;
-  --ds-warn: 194 152 86;
-  --ds-warn-soft: 194 152 86;
-  --ds-info: 114 156 196;
-  --ds-info-soft: 114 156 196;
+  --ds-warn: 214 170 96;
+  --ds-warn-soft: 214 170 96;
+  --ds-info: 126 170 212;
+  --ds-info-soft: 126 170 212;
   --ds-overlay: 8 10 12;
-  --ds-focus-ring: 96 152 166;
-  --ds-hover: 32 36 41;
-  --ds-hover-strong: 40 45 51;
-  --ds-active: 48 54 62;
-  --ds-text-disabled: 100 106 114;
-  --ds-bg-disabled: 29 33 38;
+  --ds-focus-ring: 108 178 196;
+  --ds-hover: 36 40 48;
+  --ds-hover-strong: 44 49 59;
+  --ds-active: 54 60 72;
+  --ds-text-disabled: 102 109 120;
+  --ds-bg-disabled: 31 35 42;
   --ds-shadow-card: none;
   --ds-shadow-popover: 0 8px 24px -4px rgb(0 0 0 / 0.48), 0 2px 6px -1px rgb(0 0 0 / 0.32);
   --ds-shadow-modal: 0 20px 48px -12px rgb(0 0 0 / 0.68), 0 4px 12px -2px rgb(0 0 0 / 0.38);
 }
 
-/* ---- Light / Stone theme (Soft Stone Mist / 柔雾石纸) ---- */
+/* ---- Light / Warm theme (Warm Paper / 暖光宣纸) ---- */
 :root[data-theme="warm"] {
-  --ds-bg-2: 213 215 210;
-  --ds-bg: 223 224 220;
-  --ds-panel: 232 233 230;
-  --ds-panel-2: 239 239 237;
-  --ds-line: 198 200 194;
-  --ds-line-strong: 176 179 173;
-  --ds-control-line: 148 152 146;
-  --ds-text-1: 50 54 58;
-  --ds-text-2: 84 89 94;
-  --ds-text-3: 94 99 104;
-  --ds-accent: 46 98 112;
-  --ds-accent-hover: 38 84 96;
-  --ds-accent-soft: 46 98 112;
-  --ds-accent-contrast: 238 239 237;
-  --ds-up: 42 114 84;
-  --ds-up-soft: 42 114 84;
-  --ds-down: 164 68 66;
-  --ds-down-hover: 146 56 54;
-  --ds-down-soft: 164 68 66;
-  --ds-down-contrast: 240 238 237;
-  --ds-warn: 138 94 28;
-  --ds-warn-soft: 138 94 28;
-  --ds-info: 54 98 140;
-  --ds-info-soft: 54 98 140;
+  --ds-bg-2: 226 224 217;
+  --ds-bg: 236 234 228;
+  --ds-panel: 242 240 235;
+  --ds-panel-2: 232 230 223;
+  --ds-line: 213 210 200;
+  --ds-line-strong: 192 188 176;
+  --ds-control-line: 162 158 146;
+  --ds-text-1: 35 38 42;
+  --ds-text-2: 78 84 92;
+  --ds-text-3: 93 99 107;
+  --ds-accent: 37 102 119;
+  --ds-accent-hover: 29 86 101;
+  --ds-accent-soft: 37 102 119;
+  --ds-accent-contrast: 244 243 239;
+  --ds-up: 26 104 72;
+  --ds-up-soft: 26 104 72;
+  --ds-down: 162 56 54;
+  --ds-down-hover: 142 46 44;
+  --ds-down-soft: 162 56 54;
+  --ds-down-contrast: 246 244 242;
+  --ds-warn: 128 84 16;
+  --ds-warn-soft: 128 84 16;
+  --ds-info: 46 96 144;
+  --ds-info-soft: 46 96 144;
   --ds-overlay: 28 31 34;
-  --ds-focus-ring: 46 98 112;
-  --ds-hover: 224 226 221;
-  --ds-hover-strong: 215 218 212;
-  --ds-active: 205 208 202;
-  --ds-text-disabled: 134 138 133;
-  --ds-bg-disabled: 217 218 214;
+  --ds-focus-ring: 37 102 119;
+  --ds-hover: 229 227 220;
+  --ds-hover-strong: 220 217 209;
+  --ds-active: 211 208 199;
+  --ds-text-disabled: 138 141 136;
+  --ds-bg-disabled: 228 226 220;
   --ds-shadow-card: 0 1px 2px rgb(28 31 34 / 0.05);
   --ds-shadow-popover: 0 8px 24px -4px rgb(28 31 34 / 0.14), 0 2px 6px -1px rgb(28 31 34 / 0.08);
   --ds-shadow-modal: 0 20px 48px -12px rgb(28 31 34 / 0.22), 0 4px 12px -2px rgb(28 31 34 / 0.10);

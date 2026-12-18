@@ -24,6 +24,10 @@ pub const TAKE_PROFIT_MIN_HOLD_SEC: i64 = 120;
 /// Pause duration (minutes) when a venue returns a trading price-bound error.
 pub const TRADING_BOUND_PAUSE_MINUTES: i64 = 30;
 
+/// Window before the next funding settlement during which non-urgent closes are deferred
+/// while the held position has positive carry (`5` minutes).
+pub const SETTLEMENT_DEFER_WINDOW_MS: i64 = 5 * 60_000;
+
 /// 7-state lifecycle for one rotation strategy instance.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +78,10 @@ pub struct RotationState {
     pub resume_at_ms: Option<i64>,
     pub last_reason: Option<String>,
     pub cycle_count: u64,
+    #[serde(default)]
+    pub accrued_funding_usd: f64,
+    #[serde(default)]
+    pub last_funding_bucket: Option<i64>,
 }
 
 /// Live position summary observed from both legs.
@@ -89,6 +97,8 @@ pub struct ObservedLegs {
     pub mark_px: f64,
     /// Estimated round-trip execution cost in USD (fees + depth).
     pub est_round_trip_cost_usd: f64,
+    /// Accrued funding PnL (USD) accumulated during the current holding cycle.
+    pub accrued_funding_usd: f64,
 }
 
 impl ObservedLegs {
@@ -132,14 +142,16 @@ pub enum RotationEvent {
     },
     /// Open execution aborted with both legs flat (no fill or clean rollback).
     OpenAborted { now_ms: i64, reason: String },
-    /// Periodic holding tick with live positions, corridor plan, and current net APR.
+    /// Periodic holding tick with live positions, corridor plan, and current APR / funding state.
     HoldingTick {
         now_ms: i64,
         legs: ObservedLegs,
         step_size: f64,
         corridor: Option<CorridorPlan>,
+        current_gross_apr_pct: Option<f64>,
         current_net_apr_pct: Option<f64>,
-        better_candidate_available: bool,
+        next_funding_time_ms: Option<i64>,
+        switch_migration_justified: bool,
     },
     /// Close execution finished and both legs are flat.
     CloseCompleted { now_ms: i64, reason: String },
@@ -209,6 +221,8 @@ pub fn step(
             next.anchor_px = None;
             next.target_qty = None;
             next.opened_at_ms = None;
+            next.accrued_funding_usd = 0.0;
+            next.last_funding_bucket = None;
             next.resume_at_ms = Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
             next.last_reason = Some(reason.clone());
             cmds.push(RotationCommand::Log(format!("单腿修复完成，进入冷却: {reason}")));
@@ -245,6 +259,8 @@ pub fn step(
                 next.safe_leverage = Some(safe_leverage);
                 next.target_qty = Some(target_qty);
                 next.wait_started_ms = Some(now_ms);
+                next.accrued_funding_usd = 0.0;
+                next.last_funding_bucket = None;
                 next.last_reason = Some(format!("锁定最优标的 {symbol} ({})", direction.label_cn()));
                 cmds.push(RotationCommand::StartOpen {
                     symbol,
@@ -266,6 +282,8 @@ pub fn step(
                 next.target_qty = Some(filled_qty);
                 next.opened_at_ms = Some(now_ms);
                 next.wait_started_ms = None;
+                next.accrued_funding_usd = 0.0;
+                next.last_funding_bucket = None;
                 next.last_reason = Some("双腿建仓完成，进入持仓监控".into());
                 if params.protect_orders {
                     cmds.push(RotationCommand::SyncProtect);
@@ -281,6 +299,8 @@ pub fn step(
                 next.anchor_px = None;
                 next.target_qty = None;
                 next.wait_started_ms = None;
+                next.accrued_funding_usd = 0.0;
+                next.last_funding_bucket = None;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(10.0) * 1000.0) as i64);
                 next.last_reason = Some(reason.clone());
@@ -293,8 +313,10 @@ pub fn step(
             legs,
             step_size,
             corridor,
+            current_gross_apr_pct,
             current_net_apr_pct,
-            better_candidate_available,
+            next_funding_time_ms,
+            switch_migration_justified,
         } => {
             if next.phase != RotationPhase::Holding {
                 return (next, cmds);
@@ -307,6 +329,8 @@ pub fn step(
                 next.anchor_px = None;
                 next.target_qty = None;
                 next.opened_at_ms = None;
+                next.accrued_funding_usd = 0.0;
+                next.last_funding_bucket = None;
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -335,7 +359,7 @@ pub fn step(
             let min_hold_sec = (params.hold_minutes * 60.0) as i64;
             let max_hold_sec = (params.hold_minutes_max * 60.0) as i64;
 
-            // 2. Urgent corridor breach exit.
+            // 2. Urgent corridor breach exit (bypasses settlement defer & min_hold).
             if let Some(plan) = corridor {
                 if crate::strategy::rotation::corridor::is_close_corridor_breached(
                     legs.mark_px,
@@ -356,7 +380,85 @@ pub fn step(
                 }
             }
 
-            // 3. Max hold timeout exit.
+            // 3. Funding reversal fast-exit (bypasses min_hold_sec).
+            if current_gross_apr_pct.is_some_and(|g| g < 0.0) {
+                next.phase = RotationPhase::Closing;
+                next.wait_started_ms = Some(now_ms);
+                let reason = "实时费率差反转倒贴，提前平仓避险".to_string();
+                next.last_reason = Some(reason.clone());
+                cmds.push(RotationCommand::StartClose {
+                    reason,
+                    urgent: false,
+                });
+                return (next, cmds);
+            }
+
+            // 4. Settlement-aware defer for positive carry within 5m of next funding settlement.
+            if current_gross_apr_pct.is_some_and(|g| g > 0.0)
+                && next_funding_time_ms
+                    .is_some_and(|nft| nft > now_ms && (nft - now_ms) <= SETTLEMENT_DEFER_WINDOW_MS)
+            {
+                if params.protect_orders {
+                    cmds.push(RotationCommand::SyncProtect);
+                }
+                return (next, cmds);
+            }
+
+            // 5. Real net PnL including accrued funding and round-trip execution cost.
+            let notional = legs.qty_a.abs() * legs.mark_px;
+            let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
+            let real_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                - legs.est_round_trip_cost_usd
+                - buffer_usd;
+
+            // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s).
+            if params.take_profit_min_usd > 0.0
+                && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
+                && real_net_pnl >= params.take_profit_min_usd
+            {
+                next.phase = RotationPhase::Closing;
+                next.wait_started_ms = Some(now_ms);
+                let reason = format!(
+                    "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
+                    real_net_pnl, params.take_profit_min_usd
+                );
+                next.last_reason = Some(reason.clone());
+                cmds.push(RotationCommand::StartClose {
+                    reason,
+                    urgent: false,
+                });
+                return (next, cmds);
+            }
+
+            // 7. Min hold elapsed + funding degraded or migration-justified candidate (breakeven gated).
+            if held_sec >= min_hold_sec {
+                let apr_dropped = current_net_apr_pct
+                    .map(|apr| apr < params.min_apr_pct)
+                    .unwrap_or(false);
+                if apr_dropped && real_net_pnl >= 0.0 {
+                    next.phase = RotationPhase::Closing;
+                    next.wait_started_ms = Some(now_ms);
+                    let reason = "已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string();
+                    next.last_reason = Some(reason.clone());
+                    cmds.push(RotationCommand::StartClose {
+                        reason,
+                        urgent: false,
+                    });
+                    return (next, cmds);
+                } else if switch_migration_justified && real_net_pnl >= 0.0 {
+                    next.phase = RotationPhase::Closing;
+                    next.wait_started_ms = Some(now_ms);
+                    let reason = "已满最短持仓且发现迁移回本更优标的，保本轮换".to_string();
+                    next.last_reason = Some(reason.clone());
+                    cmds.push(RotationCommand::StartClose {
+                        reason,
+                        urgent: false,
+                    });
+                    return (next, cmds);
+                }
+            }
+
+            // 8. Max hold hard cap exit.
             if held_sec >= max_hold_sec {
                 next.phase = RotationPhase::Closing;
                 next.wait_started_ms = Some(now_ms);
@@ -369,50 +471,7 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 4. Early floating take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s).
-            if params.take_profit_min_usd > 0.0 && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC {
-                let notional = legs.qty_a.abs() * legs.mark_px;
-                let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
-                let net_floating = legs.unrealized_pnl_usd - legs.est_round_trip_cost_usd - buffer_usd;
-                if net_floating >= params.take_profit_min_usd {
-                    next.phase = RotationPhase::Closing;
-                    next.wait_started_ms = Some(now_ms);
-                    let reason = format!(
-                        "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
-                        net_floating, params.take_profit_min_usd
-                    );
-                    next.last_reason = Some(reason.clone());
-                    cmds.push(RotationCommand::StartClose {
-                        reason,
-                        urgent: false,
-                    });
-                    return (next, cmds);
-                }
-            }
-
-            // 5. Min hold elapsed + funding degraded or better candidate available.
-            if held_sec >= min_hold_sec {
-                let apr_dropped = current_net_apr_pct
-                    .map(|apr| apr < params.min_apr_pct)
-                    .unwrap_or(false);
-                if apr_dropped || better_candidate_available {
-                    next.phase = RotationPhase::Closing;
-                    next.wait_started_ms = Some(now_ms);
-                    let reason = if apr_dropped {
-                        "已满最短持仓且净年化低于门槛，轮换平仓".to_string()
-                    } else {
-                        "已满最短持仓且发现更优标的，轮换平仓".to_string()
-                    };
-                    next.last_reason = Some(reason.clone());
-                    cmds.push(RotationCommand::StartClose {
-                        reason,
-                        urgent: false,
-                    });
-                    return (next, cmds);
-                }
-            }
-
-            // 6. Otherwise stay Holding and keep protective orders synced.
+            // 9. Otherwise stay Holding and keep protective orders synced.
             if params.protect_orders {
                 cmds.push(RotationCommand::SyncProtect);
             }
@@ -427,6 +486,8 @@ pub fn step(
                 next.target_qty = None;
                 next.opened_at_ms = None;
                 next.wait_started_ms = None;
+                next.accrued_funding_usd = 0.0;
+                next.last_funding_bucket = None;
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -467,6 +528,8 @@ mod tests {
             resume_at_ms: Some(50_000),
             last_reason: Some("prev".into()),
             cycle_count: 3,
+            accrued_funding_usd: 1.25,
+            last_funding_bucket: Some(472_222),
         }
     }
 
@@ -477,6 +540,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             mark_px,
             est_round_trip_cost_usd: 0.0,
+            accrued_funding_usd: 0.0,
         }
     }
 
@@ -537,12 +601,15 @@ mod tests {
                     qty_b: -0.1,
                     unrealized_pnl_usd: 5.0,
                     mark_px: 100_100.0,
+                    accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                 },
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -589,12 +656,15 @@ mod tests {
                     qty_b: 0.0,
                     unrealized_pnl_usd: 0.0,
                     mark_px: 3000.0,
+                    accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                 },
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(20.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -796,8 +866,10 @@ mod tests {
                         legs: ObservedLegs::default(),
                         step_size: 0.001,
                         corridor: Some(sample_corridor(3_000.0)),
-                        current_net_apr_pct: Some(-100.0),
-                        better_candidate_available: true,
+                        current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(-100.0),
+                        next_funding_time_ms: None,
+                switch_migration_justified: true,
                     },
                     &params,
                 );
@@ -1057,12 +1129,15 @@ mod tests {
                     qty_b: 0.0,
                     unrealized_pnl_usd: 0.0,
                     mark_px: 5_000.0, // breaches corridor
+                    accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                 },
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1086,12 +1161,15 @@ mod tests {
                     qty_b: -0.5,
                     unrealized_pnl_usd: 0.0,
                     mark_px: 5_000.0,
+                    accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                 },
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1108,8 +1186,10 @@ mod tests {
                 legs: hedged_legs(corridor.upper_close_px),
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1136,8 +1216,10 @@ mod tests {
                 legs: hedged_legs(3_059.99),
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1153,8 +1235,10 @@ mod tests {
                     legs: hedged_legs(px),
                     step_size: 0.001,
                     corridor: Some(corridor),
-                    current_net_apr_pct: Some(50.0),
-                    better_candidate_available: false,
+                    current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                    next_funding_time_ms: None,
+                switch_migration_justified: false,
                 },
                 &params,
             );
@@ -1186,8 +1270,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1201,8 +1287,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1220,8 +1308,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-50.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1236,8 +1326,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-50.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1263,7 +1355,8 @@ mod tests {
             qty_b: 2.0,
             unrealized_pnl_usd: pnl,
             mark_px: 5_000.0,
-            est_round_trip_cost_usd: 3.0,
+            accrued_funding_usd: 0.0,
+                    est_round_trip_cost_usd: 3.0,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -1274,8 +1367,10 @@ mod tests {
                 legs: tp_legs(100.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1289,8 +1384,10 @@ mod tests {
                 legs: tp_legs(17.999),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1304,8 +1401,10 @@ mod tests {
                 legs: tp_legs(18.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1327,8 +1426,10 @@ mod tests {
                 legs: tp_legs(500.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &disabled,
         );
@@ -1356,8 +1457,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(0.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1372,8 +1475,10 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(15.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1387,23 +1492,46 @@ mod tests {
                 legs: hedged_legs(3_000.0),
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: None,
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
         assert_eq!(s_none.phase, RotationPhase::Holding);
 
-        // At exact min_hold with apr < min_apr_pct -> closes with APR reason.
+        // At exact min_hold with apr < min_apr_pct and real_net_pnl < 0 -> stays Holding (breakeven gate).
+        let (s_apr_loss, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + min_hold_ms,
+                legs: hedged_legs(3_000.0), // buffer_usd = 1.5 => real_net_pnl = -1.5 < 0
+                step_size: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(14.99),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_apr_loss.phase, RotationPhase::Holding);
+
+        // At exact min_hold with apr < min_apr_pct and real_net_pnl >= 0 -> closes with APR reason.
+        let mut be_legs = hedged_legs(3_000.0);
+        be_legs.accrued_funding_usd = 1.5; // covers tp_buffer_bps (5 bps of 3000 = 1.5)
         let (s_apr, c_apr) = step(
             &holding,
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
-                legs: hedged_legs(3_000.0),
+                legs: be_legs,
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(14.99),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
             &params,
         );
@@ -1413,16 +1541,18 @@ mod tests {
             RotationCommand::StartClose { reason, urgent: false } if reason.contains("净年化")
         ));
 
-        // At exact min_hold with healthy APR but better_candidate_available == true -> closes with better-candidate reason.
+        // At exact min_hold with healthy APR and switch_migration_justified == true & breakeven -> closes with better-candidate reason.
         let (s_bet, c_bet) = step(
             &holding,
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
-                legs: hedged_legs(3_000.0),
+                legs: be_legs,
                 step_size: 0.001,
                 corridor: None,
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(40.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
             &params,
         );
@@ -1463,6 +1593,255 @@ mod tests {
                 reason: "cycle done".into(),
             }]
         );
+    }
+
+    #[test]
+    fn holding_tick_est_round_trip_cost_blocks_false_take_profit_and_accrued_funding_counts() {
+        let params = RotationParams {
+            take_profit_min_usd: 10.0,
+            tp_buffer_bps: 5.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // Notional = 10_000, buffer = 5.0, est_round_trip_cost = 12.0.
+        // Without accrued funding: unrealized = 20.0 => real_net_pnl = 20 - 12 - 5 = 3.0 < 10.0 (no false TP!).
+        let (s_no_tp, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: ObservedLegs {
+                    qty_a: 2.0,
+                    qty_b: -2.0,
+                    unrealized_pnl_usd: 20.0,
+                    mark_px: 5_000.0,
+                    est_round_trip_cost_usd: 12.0,
+                    accrued_funding_usd: 0.0,
+                },
+                step_size: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_no_tp.phase, RotationPhase::Holding);
+
+        // With accrued_funding_usd = 7.0 => real_net_pnl = 20 + 7 - 12 - 5 = 10.0 >= 10.0 => triggers TP.
+        let (s_tp, c_tp) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: ObservedLegs {
+                    qty_a: 2.0,
+                    qty_b: -2.0,
+                    unrealized_pnl_usd: 20.0,
+                    mark_px: 5_000.0,
+                    est_round_trip_cost_usd: 12.0,
+                    accrued_funding_usd: 7.0,
+                },
+                step_size: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_tp.phase, RotationPhase::Closing);
+        assert!(matches!(c_tp[0], RotationCommand::StartClose { urgent: false, .. }));
+    }
+
+    #[test]
+    fn holding_tick_negative_gross_apr_fast_exits_bypassing_min_hold_and_settlement_defer() {
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 240.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // Only 10 seconds held (< min_hold_sec) and 2 minutes before settlement,
+        // but gross APR reversed negative -> MUST close immediately to avoid paying funding!
+        let now = 20_000;
+        let (s_rev, c_rev) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: hedged_legs(3_000.0),
+                step_size: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(-12.5),
+                current_net_apr_pct: Some(-20.0),
+                next_funding_time_ms: Some(now + 2 * 60_000),
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_rev.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_rev[0],
+            RotationCommand::StartClose { reason, urgent: false }
+            if reason == "实时费率差反转倒贴，提前平仓避险"
+        ));
+    }
+
+    #[test]
+    fn holding_tick_settlement_defer_holds_positive_carry_within_5m_but_never_blocks_urgent_corridor() {
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 120.0,
+            take_profit_min_usd: 10.0,
+            protect_orders: true,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+        let corridor = sample_corridor(3_000.0);
+
+        // Past max_hold AND huge profit, positive carry, 2m before settlement -> DEFERRED!
+        let now = 10_000 + 130 * 60_000;
+        let mut profitable_legs = hedged_legs(3_000.0);
+        profitable_legs.unrealized_pnl_usd = 100.0;
+        let (s_def, c_def) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: profitable_legs,
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(40.0),
+                current_net_apr_pct: Some(30.0),
+                next_funding_time_ms: Some(now + 2 * 60_000),
+                switch_migration_justified: true,
+            },
+            &params,
+        );
+        assert_eq!(s_def.phase, RotationPhase::Holding);
+        assert_eq!(c_def, vec![RotationCommand::SyncProtect]);
+
+        // Exact boundary: 5m + 1ms away -> NOT deferred, triggers close.
+        let (s_outside, c_outside) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: profitable_legs,
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(40.0),
+                current_net_apr_pct: Some(30.0),
+                next_funding_time_ms: Some(now + SETTLEMENT_DEFER_WINDOW_MS + 1),
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_outside.phase, RotationPhase::Closing);
+        assert!(matches!(c_outside[0], RotationCommand::StartClose { urgent: false, .. }));
+
+        // Urgent corridor breach inside 5m window -> MUST NOT defer (urgent: true).
+        let (s_urg, c_urg) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: hedged_legs(corridor.upper_close_px),
+                step_size: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(40.0),
+                current_net_apr_pct: Some(30.0),
+                next_funding_time_ms: Some(now + 2 * 60_000),
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_urg.phase, RotationPhase::Closing);
+        assert!(matches!(c_urg[0], RotationCommand::StartClose { urgent: true, .. }));
+    }
+
+    #[test]
+    fn accrued_funding_fields_reset_on_lifecycle_transitions() {
+        let params = RotationParams::default();
+
+        let (s_cand, _) = step(
+            &populated_state(RotationPhase::Idle),
+            RotationEvent::CandidateSelected {
+                now_ms: 1_000,
+                symbol: "BTC".into(),
+                direction: DirectionChoice::LongAShortB,
+                anchor_px: 100_000.0,
+                safe_leverage: 10.0,
+                target_qty: 0.1,
+            },
+            &params,
+        );
+        assert_eq!(s_cand.accrued_funding_usd, 0.0);
+        assert_eq!(s_cand.last_funding_bucket, None);
+
+        let (s_open, _) = step(
+            &populated_state(RotationPhase::Opening),
+            RotationEvent::OpenCompleted {
+                now_ms: 2_000,
+                anchor_px: 100_000.0,
+                filled_qty: 0.1,
+            },
+            &params,
+        );
+        assert_eq!(s_open.accrued_funding_usd, 0.0);
+        assert_eq!(s_open.last_funding_bucket, None);
+
+        let (s_abort, _) = step(
+            &populated_state(RotationPhase::Opening),
+            RotationEvent::OpenAborted {
+                now_ms: 2_000,
+                reason: "abort".into(),
+            },
+            &params,
+        );
+        assert_eq!(s_abort.accrued_funding_usd, 0.0);
+        assert_eq!(s_abort.last_funding_bucket, None);
+
+        let (s_close, _) = step(
+            &populated_state(RotationPhase::Closing),
+            RotationEvent::CloseCompleted {
+                now_ms: 3_000,
+                reason: "done".into(),
+            },
+            &params,
+        );
+        assert_eq!(s_close.accrued_funding_usd, 0.0);
+        assert_eq!(s_close.last_funding_bucket, None);
+
+        let (s_rec, _) = step(
+            &populated_state(RotationPhase::Reconciling),
+            RotationEvent::ReconcileCompleted {
+                now_ms: 4_000,
+                reason: "flat".into(),
+            },
+            &params,
+        );
+        assert_eq!(s_rec.accrued_funding_usd, 0.0);
+        assert_eq!(s_rec.last_funding_bucket, None);
+
+        let (s_flat, _) = step(
+            &populated_state(RotationPhase::Holding),
+            RotationEvent::HoldingTick {
+                now_ms: 5_000,
+                legs: ObservedLegs::default(),
+                step_size: 0.001,
+                corridor: None,
+                current_gross_apr_pct: None,
+                current_net_apr_pct: None,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_flat.accrued_funding_usd, 0.0);
+        assert_eq!(s_flat.last_funding_bucket, None);
     }
 
     proptest! {
@@ -1562,8 +1941,10 @@ mod tests {
                             legs: ObservedLegs::default(), // both flat
                             step_size: 0.001,
                             corridor: None,
-                            current_net_apr_pct: Some(50.0),
-                            better_candidate_available: false,
+                            current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                            next_funding_time_ms: None,
+                switch_migration_justified: false,
                         },
                         false, true, false, false,
                     ),
@@ -1575,12 +1956,15 @@ mod tests {
                                 qty_b: -0.1,
                                 unrealized_pnl_usd: 0.0,
                                 mark_px: 100_000.0,
-                                est_round_trip_cost_usd: 1.0,
+                                accrued_funding_usd: 0.0,
+                    est_round_trip_cost_usd: 1.0,
                             },
                             step_size: 0.001,
                             corridor: None,
+                            current_gross_apr_pct: Some(50.0),
                             current_net_apr_pct: Some(50.0),
-                            better_candidate_available: false,
+                            next_funding_time_ms: None,
+                            switch_migration_justified: false,
                         },
                         false, false, false, false,
                     ),
@@ -1592,12 +1976,15 @@ mod tests {
                                 qty_b: 0.0,
                                 unrealized_pnl_usd: 0.0,
                                 mark_px: 100_000.0,
-                                est_round_trip_cost_usd: 1.0,
+                                accrued_funding_usd: 0.0,
+                    est_round_trip_cost_usd: 1.0,
                             },
                             step_size: 0.001,
                             corridor: None,
+                            current_gross_apr_pct: Some(50.0),
                             current_net_apr_pct: Some(50.0),
-                            better_candidate_available: false,
+                            next_funding_time_ms: None,
+                            switch_migration_justified: false,
                         },
                         false, false, false, false,
                     ),

@@ -36,9 +36,11 @@ pub struct RotationSignalRow {
     // Column 1 (Funding)
     pub rate_a_1h_bps: f64,
     pub rate_b_1h_bps: f64,
+    pub gross_spread_1h_bps: f64,
     pub gross_apr_pct: f64,
     pub net_apr_pct: f64,
     pub next_apr_pct: Option<f64>,
+    pub next_funding_time_ms: Option<i64>,
     pub round_trip_fee_bps: f64,
     pub breakeven_hours: Option<f64>,
     pub floor_rate_warning: bool,
@@ -107,6 +109,7 @@ pub fn analyze_rotation_signals(
 
     let mut rows = Vec::new();
     let pool_limit = params.auto_pool_size.max(1) as usize;
+    let eval_hold_minutes = params.hold_minutes_max.max(params.hold_minutes);
 
     for inst_a in list_a {
         let base = inst_a.base_symbol.to_uppercase();
@@ -133,7 +136,7 @@ pub fn analyze_rotation_signals(
             &leg_a_in,
             &leg_b_in,
             params.maker_leg_mode.into(),
-            params.hold_minutes,
+            eval_hold_minutes,
         ) else {
             continue;
         };
@@ -200,9 +203,18 @@ pub fn analyze_rotation_signals(
 
         let net_apr = dec_to_f64(fev.net_apr_pct);
         let gross_apr = dec_to_f64(fev.gross_apr_pct);
+        let gross_spread_1h_bps = dec_to_f64(fev.gross_spread_1h) * 10_000.0;
         let be_hours = fev.breakeven_hours.map(dec_to_f64);
+        let next_funding_time_ms = [inst_a.next_funding_time, inst_b.next_funding_time]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now_ms)
+            .min();
 
         let mut block_reasons = Vec::new();
+        if gross_apr <= 0.0 {
+            block_reasons.push("毛年化 ≤ 0%，无正向费率差".to_string());
+        }
         if net_apr < params.min_apr_pct {
             block_reasons.push(format!(
                 "净年化 {:.1}% < 门槛 {:.1}%",
@@ -266,9 +278,11 @@ pub fn analyze_rotation_signals(
             rank_score,
             rate_a_1h_bps: dec_to_f64(fev.rate_a_1h) * 10_000.0,
             rate_b_1h_bps: dec_to_f64(fev.rate_b_1h) * 10_000.0,
+            gross_spread_1h_bps,
             gross_apr_pct: gross_apr,
             net_apr_pct: net_apr,
             next_apr_pct: fev.next_apr_pct.map(dec_to_f64),
+            next_funding_time_ms,
             round_trip_fee_bps: dec_to_f64(fev.round_trip_fee_bps),
             breakeven_hours: be_hours,
             floor_rate_warning: fev.floor_rate_warning,
@@ -390,5 +404,55 @@ mod tests {
         assert_eq!(syms, vec!["BTC", "ETH"]);
         assert!(report.tradable_count >= 1);
         assert!(report.best_symbol.is_some());
+    }
+
+    #[test]
+    fn analyze_rotation_signals_amortizes_over_hold_max_and_populates_spread_and_next_funding() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus.clone());
+
+        let mut btc_a = sample_market("hyperliquid", "BTC", "BTC", 100_000.0, 0.0002);
+        btc_a.next_funding_time = Some(1_700_003_600_000);
+        let mut btc_b = sample_market("arcus", "BTC-USD", "BTC", 100_000.0, -0.0001);
+        btc_b.next_funding_time = Some(1_700_001_800_000); // earlier
+
+        let mut flat_a = sample_market("hyperliquid", "FLAT", "FLAT", 10.0, 0.0001);
+        flat_a.next_funding_time = Some(1_699_999_995_000); // stale past (< now_ms), must be ignored
+        let mut flat_b = sample_market("arcus", "FLAT-USD", "FLAT", 10.0, 0.0001);
+        flat_b.next_funding_time = Some(1_700_005_000_000);
+
+        catalog.store("hyperliquid", vec![btc_a, flat_a]);
+        catalog.store("arcus", vec![btc_b, flat_b]);
+
+        // Short hold_minutes (60m) vs longer hold_minutes_max (480m = 8h):
+        // gross spread = 0.0003/h = 3.0 bps/h => gross APR = 262.8%.
+        // round-trip fee = 12 bps; over 60m fee APR = 1051.2% (would falsely block),
+        // over 480m fee APR = 131.4% => net APR = +131.4% (tradable!).
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 480.0,
+            min_apr_pct: 20.0,
+            ..Default::default()
+        };
+        let report = analyze_rotation_signals(
+            &catalog,
+            &bus,
+            "hyperliquid",
+            "arcus",
+            &params,
+            Some((0.00045, 0.00015)),
+            Some((0.00045, 0.00015)),
+            1_700_000_000_000,
+        );
+
+        let btc = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC row");
+        assert!(btc.tradable, "expected BTC tradable with hold_minutes_max amortization, blocks={:?}", btc.block_reasons);
+        assert!((btc.gross_spread_1h_bps - 3.0).abs() < 1e-6);
+        assert_eq!(btc.next_funding_time_ms, Some(1_700_001_800_000));
+
+        let flat = report.rows.iter().find(|r| r.symbol == "FLAT").expect("FLAT row");
+        assert!(!flat.tradable);
+        assert!(flat.block_reasons.iter().any(|r| r.contains("毛年化 ≤ 0%")));
+        assert_eq!(flat.next_funding_time_ms, Some(1_700_005_000_000));
     }
 }

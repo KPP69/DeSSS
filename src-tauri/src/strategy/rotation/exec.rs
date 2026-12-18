@@ -18,12 +18,12 @@ use crate::strategy::rotation::corridor::{
 use crate::strategy::rotation::maker::{
     execute_two_leg, LegExecSpec, TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
 };
-use crate::strategy::rotation::params::RotationParams;
+use crate::strategy::rotation::params::{MakerLegMode, RotationParams};
 use crate::strategy::rotation::protect::{
     plan_protect_sync, ExistingProtectOrder, ProtectAction, ProtectLegInput,
     PROTECT_TRIGGER_SLIPPAGE_BPS,
 };
-use crate::strategy::rotation::signal::analyze_rotation_signals;
+use crate::strategy::rotation::signal::{analyze_rotation_signals, RotationSignalRow};
 use crate::strategy::rotation::state_machine::{
     step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase, RotationState,
 };
@@ -134,21 +134,54 @@ pub async fn tick_rotation_strategy(
                 fees_b,
                 ts,
             );
+
+            // Pre-warm BasisMidlineRing for Top-10 candidates even before any row becomes tradable.
+            {
+                let mut rings = lock_recover(&cache.rings);
+                for row in report.rows.iter().take(10) {
+                    if let Some(b) = row.basis_bps {
+                        let key = format!("{}:{}", inst.id, row.symbol);
+                        let ring = rings
+                            .entry(key)
+                            .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
+                        ring.push(ts, b);
+                    }
+                }
+            }
+
+            // Subscribe Top-5 candidates' public orderbooks (non-blocking, idempotent).
+            {
+                let owner = format!("strategy:{}", inst.id);
+                let mut wanted_keys = Vec::with_capacity(10);
+                for row in report.rows.iter().take(5) {
+                    wanted_keys.push((inst.leg_a.exchange_id.clone(), row.leg_a_symbol.clone()));
+                    wanted_keys.push((inst.leg_b.exchange_id.clone(), row.leg_b_symbol.clone()));
+                }
+                deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+            }
+
             let Some(best) = report.rows.iter().find(|r| r.tradable) else {
                 update_stats_note(deps, &inst.id, "暂无满足门槛的可交易标的", ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             };
 
-            // Feed rolling basis ring for the candidate symbol.
+            // Evaluate rolling basis ring for the candidate symbol (push only if outside Top-10).
+            let best_in_top10 = report
+                .rows
+                .iter()
+                .take(10)
+                .any(|r| r.symbol == best.symbol);
             let ring_key = format!("{}:{}", inst.id, best.symbol);
             let timing_decision = {
                 let mut rings = lock_recover(&cache.rings);
                 let ring = rings
                     .entry(ring_key)
                     .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
-                if let Some(b) = best.basis_bps {
-                    ring.push(ts, b);
+                if !best_in_top10 {
+                    if let Some(b) = best.basis_bps {
+                        ring.push(ts, b);
+                    }
                 }
                 let dir_long_a = best.direction == "longAShortB";
                 ring.evaluate_entry(
@@ -328,7 +361,14 @@ pub async fn tick_rotation_strategy(
                 return;
             };
             let (sym_a, sym_b) = resolve_leg_symbols(inst, &base_sym);
-            let legs = observe_legs(deps, inst, &sym_a, &sym_b);
+            let owner = format!("strategy:{}", inst.id);
+            deps.exec.streams.replace_wanted_for(
+                &owner,
+                vec![
+                    (inst.leg_a.exchange_id.clone(), sym_a.clone()),
+                    (inst.leg_b.exchange_id.clone(), sym_b.clone()),
+                ],
+            );
             let step_size = deps
                 .exec
                 .catalog
@@ -336,7 +376,7 @@ pub async fn tick_rotation_strategy(
                 .and_then(|i| i.step_size)
                 .unwrap_or(0.0001);
 
-            // Live signal refresh for current APR, better candidate detection, and basis ring feed.
+            // Live signal refresh for current APR, migration payback detection, and basis ring feed.
             let report = analyze_rotation_signals(
                 &deps.exec.catalog,
                 &deps.exec.bus,
@@ -351,16 +391,51 @@ pub async fn tick_rotation_strategy(
                 .rows
                 .iter()
                 .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
-            let current_net_apr_pct = cur_row.map(|r| r.net_apr_pct);
-            let better_candidate_available = report
-                .rows
-                .iter()
-                .find(|r| r.tradable)
-                .map(|best| {
-                    !best.symbol.eq_ignore_ascii_case(&base_sym)
-                        && best.net_apr_pct > current_net_apr_pct.unwrap_or(f64::NEG_INFINITY) + 5.0
-                })
-                .unwrap_or(false);
+            let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
+                fallback_round_trip_fee_bps(
+                    params.maker_leg_mode,
+                    (taker_a, maker_a),
+                    (taker_b, maker_b),
+                )
+            });
+            let depth_cost_bps = cur_row.and_then(|r| r.depth_cost_bps);
+            let mut legs = observe_legs(
+                deps,
+                inst,
+                &sym_a,
+                &sym_b,
+                rt_fee_bps,
+                depth_cost_bps,
+                state.accrued_funding_usd,
+            );
+
+            // Hourly accrued funding accounting (idempotent per 1h bucket, signed for held direction).
+            let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+            accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
+            legs.accrued_funding_usd = state.accrued_funding_usd;
+
+            let current_gross_apr_pct = cur_row.map(|r| {
+                if direction_matches(state.direction, &r.direction) {
+                    r.gross_apr_pct
+                } else {
+                    -r.gross_apr_pct
+                }
+            });
+            let current_net_apr_pct = cur_row.map(|r| {
+                if direction_matches(state.direction, &r.direction) {
+                    r.net_apr_pct
+                } else {
+                    -r.gross_apr_pct
+                }
+            });
+            let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
+            let switch_migration_justified = is_switch_migration_justified(
+                &base_sym,
+                state.direction,
+                cur_row,
+                &report.rows,
+                params.hold_minutes_max,
+            );
 
             // Feed basis midline ring while holding so exit timing gate is warm when needed.
             if let Some(b) = cur_row.and_then(|r| r.basis_bps) {
@@ -390,8 +465,10 @@ pub async fn tick_rotation_strategy(
                     legs,
                     step_size,
                     corridor,
+                    current_gross_apr_pct,
                     current_net_apr_pct,
-                    better_candidate_available,
+                    next_funding_time_ms,
+                    switch_migration_justified,
                 },
                 &params,
             );
@@ -480,6 +557,14 @@ pub async fn tick_rotation_strategy(
         RotationPhase::Closing => {
             if let Some(base_sym) = state.active_symbol.clone() {
                 let (sym_a, sym_b) = resolve_leg_symbols(inst, &base_sym);
+                let owner = format!("strategy:{}", inst.id);
+                deps.exec.streams.replace_wanted_for(
+                    &owner,
+                    vec![
+                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
+                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
+                    ],
+                );
                 let reason = state
                     .last_reason
                     .clone()
@@ -539,6 +624,14 @@ pub async fn tick_rotation_strategy(
         RotationPhase::Reconciling => {
             if let Some(base_sym) = state.active_symbol.clone() {
                 let (sym_a, sym_b) = resolve_leg_symbols(inst, &base_sym);
+                let owner = format!("strategy:{}", inst.id);
+                deps.exec.streams.replace_wanted_for(
+                    &owner,
+                    vec![
+                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
+                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
+                    ],
+                );
                 let reason = state
                     .last_reason
                     .clone()
@@ -554,7 +647,7 @@ pub async fn tick_rotation_strategy(
         RotationPhase::Opening => {
             if let Some(base_sym) = state.active_symbol.clone() {
                 let (sym_a, sym_b) = resolve_leg_symbols(inst, &base_sym);
-                let legs = observe_legs(deps, inst, &sym_a, &sym_b);
+                let legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
                 let step_size = deps
                     .exec
                     .catalog
@@ -589,11 +682,123 @@ pub async fn tick_rotation_strategy(
     }
 }
 
+fn position_notional_usd(qty_a: f64, qty_b: f64, mark_px: f64) -> f64 {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return 0.0;
+    }
+    let qa = qty_a.abs();
+    let qb = qty_b.abs();
+    let qty = if qa > 0.0 && qb > 0.0 {
+        qa.min(qb)
+    } else {
+        qa.max(qb)
+    };
+    qty * mark_px
+}
+
+fn fallback_round_trip_fee_bps(
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+) -> f64 {
+    let (taker_a, maker_a) = fees_a;
+    let (taker_b, maker_b) = fees_b;
+    let one_way = match mode {
+        MakerLegMode::None => taker_a + taker_b,
+        MakerLegMode::LegA => maker_a + taker_b,
+        MakerLegMode::LegB => taker_a + maker_b,
+        MakerLegMode::AutoLowFee => (maker_a + taker_b).min(taker_a + maker_b),
+    };
+    (2.0 * one_way * 10_000.0).max(0.0)
+}
+
+fn compute_est_round_trip_cost_usd(
+    qty_a: f64,
+    qty_b: f64,
+    mark_px: f64,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+) -> f64 {
+    let notional = position_notional_usd(qty_a, qty_b, mark_px);
+    let total_bps =
+        round_trip_fee_bps.max(0.0) + depth_cost_bps.unwrap_or(0.0).max(0.0);
+    notional * (total_bps / 10_000.0)
+}
+
+fn direction_matches(state_dir: Option<DirectionChoice>, row_dir: &str) -> bool {
+    match state_dir {
+        Some(DirectionChoice::LongAShortB) => row_dir == "longAShortB",
+        Some(DirectionChoice::ShortALongB) => row_dir == "shortALongB",
+        None => true,
+    }
+}
+
+fn accrue_hourly_funding(
+    state: &mut RotationState,
+    ts: i64,
+    notional_usd: f64,
+    mark_px: f64,
+    cur_row: Option<&RotationSignalRow>,
+) {
+    let cur_bucket = ts / 3_600_000;
+    let Some(last_bucket) = state.last_funding_bucket else {
+        state.last_funding_bucket = Some(cur_bucket);
+        return;
+    };
+    if cur_bucket <= last_bucket {
+        return;
+    }
+    if let Some(row) = cur_row {
+        if mark_px.is_finite() && mark_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0 {
+            let hours = (cur_bucket - last_bucket).min(24) as f64;
+            let sign = if direction_matches(state.direction, &row.direction) {
+                1.0
+            } else {
+                -1.0
+            };
+            let delta = notional_usd * (row.gross_spread_1h_bps / 10_000.0) * hours * sign;
+            if delta.is_finite() {
+                state.accrued_funding_usd += delta;
+            }
+            state.last_funding_bucket = Some(cur_bucket);
+        }
+    }
+}
+
+fn is_switch_migration_justified(
+    base_sym: &str,
+    state_dir: Option<DirectionChoice>,
+    cur_row: Option<&RotationSignalRow>,
+    rows: &[RotationSignalRow],
+    hold_minutes_max: f64,
+) -> bool {
+    let Some(best) = rows
+        .iter()
+        .find(|r| r.tradable && !r.symbol.eq_ignore_ascii_case(base_sym))
+    else {
+        return false;
+    };
+    let cur_spread_1h_bps = cur_row
+        .map(|r| {
+            if direction_matches(state_dir, &r.direction) {
+                r.gross_spread_1h_bps
+            } else {
+                -r.gross_spread_1h_bps
+            }
+        })
+        .unwrap_or(0.0);
+    let gain_1h_bps = best.gross_spread_1h_bps - cur_spread_1h_bps;
+    gain_1h_bps > 0.0 && gain_1h_bps * (hold_minutes_max / 60.0) >= best.round_trip_fee_bps
+}
+
 fn observe_legs(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     sym_a: &str,
     sym_b: &str,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+    accrued_funding_usd: f64,
 ) -> ObservedLegs {
     let live_states = deps.exec.sync.live_states();
     let find_pos = |acc_id: &str, sym: &str| {
@@ -633,12 +838,20 @@ fn observe_legs(
         .or_else(|| deps.exec.catalog.get_quote_px(&inst.leg_a.exchange_id, sym_a))
         .unwrap_or(0.0);
 
+    let est_round_trip_cost_usd = compute_est_round_trip_cost_usd(
+        qty_a,
+        qty_b,
+        mark_px,
+        round_trip_fee_bps,
+        depth_cost_bps,
+    );
     ObservedLegs {
         qty_a,
         qty_b,
         unrealized_pnl_usd: upnl,
         mark_px,
-        est_round_trip_cost_usd: 0.0,
+        est_round_trip_cost_usd,
+        accrued_funding_usd,
     }
 }
 
@@ -711,7 +924,7 @@ async fn run_close(
     reason: &str,
     urgent: bool,
 ) {
-    let legs = observe_legs(deps, inst, sym_a, sym_b);
+    let legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
     let step_a = deps
         .exec
         .catalog
@@ -808,7 +1021,7 @@ async fn run_close(
 
     match outcome {
         TwoLegOutcome::Hedged { filled_qty, .. } => {
-            let post_legs = observe_legs(deps, inst, sym_a, sym_b);
+            let post_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
             let post_flat = legs_both_flat(post_legs, step_a, step_b);
             let now = now_ms();
             match decide_close_hedged(close_qty, filled_qty, post_flat) {
@@ -885,7 +1098,7 @@ async fn run_reconcile(
     sym_b: &str,
     reason: &str,
 ) {
-    let legs = observe_legs(deps, inst, sym_a, sym_b);
+    let legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
     let origin = format!("strategy:{}:reconcile", inst.id);
     if legs.qty_a.abs() > 0.0 {
         let orig_side = if legs.qty_a > 0.0 { "buy" } else { "sell" };
@@ -947,7 +1160,7 @@ async fn sync_protect_orders(
     else {
         return;
     };
-    let legs = observe_legs(deps, inst, &sym_a, &sym_b);
+    let legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
 
     for (leg_ref, sym, qty) in [
         (&inst.leg_a, sym_a.as_str(), legs.qty_a),
@@ -1234,6 +1447,8 @@ mod tests {
             resume_at_ms: None,
             last_reason: Some("closing".into()),
             cycle_count: 0,
+            accrued_funding_usd: 0.0,
+            last_funding_bucket: None,
         }
     }
 
@@ -1374,5 +1589,132 @@ mod tests {
         assert_eq!(read_updated_at(&db, "rot-dirty"), 4_000);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_signal_row(
+        symbol: &str,
+        direction: &str,
+        tradable: bool,
+        gross_spread_1h_bps: f64,
+        round_trip_fee_bps: f64,
+    ) -> RotationSignalRow {
+        RotationSignalRow {
+            symbol: symbol.into(),
+            leg_a_symbol: symbol.into(),
+            leg_b_symbol: format!("{symbol}-USD"),
+            direction: direction.into(),
+            direction_label: "多A空B".into(),
+            tradable,
+            block_reasons: vec![],
+            rank_score: 100.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: gross_spread_1h_bps,
+            gross_spread_1h_bps,
+            gross_apr_pct: gross_spread_1h_bps * 87.6,
+            net_apr_pct: gross_spread_1h_bps * 87.6,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps,
+            breakeven_hours: None,
+            floor_rate_warning: false,
+            mark_px: 100.0,
+            safe_leverage: 10.0,
+            corridor_pct: 5.0,
+            close_corridor_pct: 2.0,
+            upper_liq_px: 105.0,
+            lower_liq_px: 95.0,
+            target_notional_usd: 1_000.0,
+            target_qty: 10.0,
+            basis_bps: Some(0.0),
+            depth_cost_bps: Some(2.0),
+            volume_24h_usd: Some(1_000_000.0),
+            maker_leg_label: "自动低费腿".into(),
+        }
+    }
+
+    #[test]
+    fn compute_est_round_trip_cost_uses_min_hedged_notional_and_includes_depth() {
+        // Hedged: min(1.0, 1.05) * 10_000 = 10_000 USD; (12 + 3) bps = 15 USD.
+        let cost = compute_est_round_trip_cost_usd(1.0, -1.05, 10_000.0, 12.0, Some(3.0));
+        assert!((cost - 15.0).abs() < 1e-9);
+
+        // Single leg: max(1.0, 0.0) * 10_000 = 10_000 USD; 12 bps = 12 USD.
+        let single = compute_est_round_trip_cost_usd(1.0, 0.0, 10_000.0, 12.0, None);
+        assert!((single - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accrue_hourly_funding_is_idempotent_per_bucket_and_respects_direction_sign() {
+        let mut st = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        let row_pos = sample_signal_row("BTC", "longAShortB", true, 2.0, 12.0);
+        let row_neg = sample_signal_row("BTC", "shortALongB", true, 3.0, 12.0);
+
+        let hour0 = 100 * 3_600_000;
+        // First tick initializes bucket without retroactive credit.
+        accrue_hourly_funding(&mut st, hour0 + 10_000, 10_000.0, 100.0, Some(&row_pos));
+        assert_eq!(st.last_funding_bucket, Some(100));
+        assert!((st.accrued_funding_usd - 0.0).abs() < 1e-9);
+
+        // Repeated tick in the same hour bucket is a strict no-op.
+        accrue_hourly_funding(&mut st, hour0 + 1_800_000, 10_000.0, 100.0, Some(&row_pos));
+        assert!((st.accrued_funding_usd - 0.0).abs() < 1e-9);
+
+        // Next hour bucket (+1h): +10_000 * (2 / 10_000) * 1 = +2.0 USD.
+        accrue_hourly_funding(&mut st, hour0 + 3_600_000, 10_000.0, 100.0, Some(&row_pos));
+        assert_eq!(st.last_funding_bucket, Some(101));
+        assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
+
+        // Same bucket 101 again -> idempotent.
+        accrue_hourly_funding(&mut st, hour0 + 3_700_000, 10_000.0, 100.0, Some(&row_pos));
+        assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
+
+        // Opposite direction in bucket 103 (+2h): -10_000 * (3 / 10_000) * 2 = -6.0 USD => net -4.0 USD.
+        accrue_hourly_funding(
+            &mut st,
+            hour0 + 3 * 3_600_000,
+            10_000.0,
+            100.0,
+            Some(&row_neg),
+        );
+        assert_eq!(st.last_funding_bucket, Some(103));
+        assert!((st.accrued_funding_usd - (-4.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn switch_migration_payback_rejects_apr_noise_and_accepts_payback_positive_candidate() {
+        let cur = sample_signal_row("BTC", "longAShortB", true, 1.0, 12.0);
+        // +5% APR noise = +0.057 bps/h; over 2h = 0.114 bps << 12 bps fee -> MUST reject.
+        let noise = sample_signal_row("ETH", "longAShortB", true, 1.057, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[noise],
+            120.0,
+        ));
+
+        // +5.99 bps/h over 2h = 11.98 bps < 12.0 bps -> reject.
+        let just_short = sample_signal_row("ETH", "longAShortB", true, 6.99, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[just_short],
+            120.0,
+        ));
+
+        // +6.0 bps/h over 2h = 12.0 bps >= 12.0 bps -> accept!
+        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 7.0, 12.0);
+        assert!(is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[payback_ok],
+            120.0,
+        ));
     }
 }

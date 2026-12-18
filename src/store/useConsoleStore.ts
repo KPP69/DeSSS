@@ -32,7 +32,6 @@ export type ConsoleLevelFilter = "all" | "warn" | "error";
 
 type ConsoleFilterOptions = {
   filter: ConsoleLevelFilter;
-  sourceFilter: string;
   showDebug: boolean;
 };
 
@@ -125,12 +124,11 @@ export function filterConsoleLogs<T extends LogEntry>(
   logs: T[],
   opts: ConsoleFilterOptions,
 ): T[] {
-  const { filter, sourceFilter, showDebug } = opts;
+  const { filter, showDebug } = opts;
   return logs.filter((l) => {
     if (l.level === "debug" && !showDebug) return false;
     if (filter === "warn" && l.level !== "warn" && l.level !== "error") return false;
     if (filter === "error" && l.level !== "error") return false;
-    if (sourceFilter !== "all" && l.source !== sourceFilter) return false;
     return true;
   });
 }
@@ -157,7 +155,6 @@ export function errorCount(logs: readonly LogEntry[]): number {
 type S = {
   logs: ConsoleLogItem[];
   filter: ConsoleLevelFilter;
-  sourceFilter: string;
   showDebug: boolean;
   /** Error logs that arrived while the drawer was closed. */
   unreadErrorCount: number;
@@ -169,7 +166,6 @@ type S = {
   /** Merge snapshot logs (newest first), deduping lines already present. */
   addLogs: (ls: LogEntry[]) => void;
   setFilter: (f: ConsoleLevelFilter) => void;
-  setSourceFilter: (src: string) => void;
   setShowDebug: (show: boolean) => void;
   setConsoleOpen: (open: boolean) => void;
   setConsoleHeight: (height: number) => void;
@@ -179,7 +175,6 @@ type S = {
 export const useConsoleStore = create<S>((set) => ({
   logs: [],
   filter: "all",
-  sourceFilter: "all",
   showDebug: false,
   unreadErrorCount: 0,
   consoleOpen: false,
@@ -230,8 +225,6 @@ export const useConsoleStore = create<S>((set) => ({
       return { logs: nextLogs };
     }),
   setFilter: (filter) => set((s) => (s.filter === filter ? s : { filter })),
-  setSourceFilter: (sourceFilter) =>
-    set((s) => (s.sourceFilter === sourceFilter ? s : { sourceFilter })),
   setShowDebug: (showDebug) => set((s) => (s.showDebug === showDebug ? s : { showDebug })),
   setConsoleOpen: (open) =>
     set((s) => {

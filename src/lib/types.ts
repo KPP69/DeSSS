@@ -365,9 +365,11 @@ export type RotationSignalRow = {
   rankScore: number;
   rateA1hBps: number;
   rateB1hBps: number;
+  grossSpread1hBps: number;
   grossAprPct: number;
   netAprPct: number;
   nextAprPct: number | null;
+  nextFundingTimeMs: number | null;
   roundTripFeeBps: number;
   breakevenHours: number | null;
   floorRateWarning: boolean;

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Icon, SegmentedControl, SelectDropdown, UnstyledButton } from "./ui";
+import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
 import {
   CONSOLE_HEIGHT_KEY,
@@ -13,15 +13,6 @@ import {
   type ConsoleLogItem,
 } from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
-
-const SOURCE_OPTIONS = [
-  { value: "all", label: "全部模块" },
-  { value: "策略", label: "策略" },
-  { value: "委托", label: "委托" },
-  { value: "账户", label: "账户" },
-  { value: "行情", label: "行情" },
-  { value: "系统", label: "系统" },
-];
 
 function levelLabel(level: string): string {
   if (level === "error") return "错误";
@@ -88,7 +79,7 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
 
   return (
     <div
-      className={`group flex items-baseline gap-2 px-3 py-1.5 text-xs leading-snug border-b border-ds-line/50 ${rowBg}`}
+      className={`group flex items-baseline gap-2 px-3 py-2 text-[13px] leading-relaxed border-b border-ds-line/50 ${rowBg}`}
     >
       <span className="font-mono num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
       <span className={`shrink-0 w-11 flex items-center gap-1.5 ${lvlCls}`}>
@@ -113,8 +104,6 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const logs = useConsoleStore((s) => s.logs);
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
-  const sourceFilter = useConsoleStore((s) => s.sourceFilter);
-  const setSourceFilter = useConsoleStore((s) => s.setSourceFilter);
   const showDebug = useConsoleStore((s) => s.showDebug);
   const setShowDebug = useConsoleStore((s) => s.setShowDebug);
   const clear = useConsoleStore((s) => s.clear);
@@ -158,18 +147,13 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     );
   };
 
-  const scopedLogs = useMemo(
-    () => (sourceFilter === "all" ? logs : logs.filter((l) => l.source === sourceFilter)),
-    [logs, sourceFilter],
-  );
-
   const shown = useMemo(
-    () => filterConsoleLogs(logs, { filter, sourceFilter, showDebug }),
-    [logs, filter, sourceFilter, showDebug],
+    () => filterConsoleLogs(logs, { filter, showDebug }),
+    [logs, filter, showDebug],
   );
 
-  const warnings = useMemo(() => warnCount(scopedLogs), [scopedLogs]);
-  const errors = useMemo(() => errorCount(scopedLogs), [scopedLogs]);
+  const warnings = useMemo(() => warnCount(logs), [logs]);
+  const errors = useMemo(() => errorCount(logs), [logs]);
 
   const copyAll = async () => {
     if (shown.length === 0) return;
@@ -195,9 +179,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
         ? "当前筛选条件下暂无错误日志"
         : filter === "warn"
           ? "当前筛选条件下暂无异常日志"
-          : sourceFilter !== "all"
-            ? `「${sourceFilter}」模块暂无匹配日志`
-            : "当前筛选条件下暂无日志（可开启「调试」查看底层连接日志）";
+          : "当前筛选条件下暂无日志（可开启「调试」查看底层连接日志）";
 
   return (
     <div
@@ -222,14 +204,6 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           value={filter}
           onChange={(v) => setFilter(v as ConsoleLevelFilter)}
         />
-        <div className="w-28 shrink-0">
-          <SelectDropdown
-            options={SOURCE_OPTIONS}
-            value={sourceFilter}
-            onChange={setSourceFilter}
-            placeholder="全部模块"
-          />
-        </div>
         <div className="flex-1" />
         <Button
           variant={showDebug ? "secondary" : "ghost"}

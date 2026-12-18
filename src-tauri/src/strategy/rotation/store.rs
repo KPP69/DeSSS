@@ -214,6 +214,8 @@ mod tests {
             resume_at_ms: None,
             last_reason: Some("双腿建仓完成".into()),
             cycle_count: 3,
+            accrued_funding_usd: 0.0,
+            last_funding_bucket: None,
         };
         save_rotation_state(&engine, "rot-1", &state, false, 1_700_000_001_000).unwrap();
         let loaded = load_rotation_state(&engine, "rot-1");

@@ -347,6 +347,7 @@ fn build_event_alphabet(
         qty_b: -0.1,
         unrealized_pnl_usd: 0.0,
         mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
     };
     let breached_legs = ObservedLegs {
@@ -354,6 +355,7 @@ fn build_event_alphabet(
         qty_b: -0.1,
         unrealized_pnl_usd: 0.0,
         mark_px: 103_000.0, // > upper_close_px (102_500)
+        accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
     };
     let tp_legs = ObservedLegs {
@@ -361,6 +363,7 @@ fn build_event_alphabet(
         qty_b: -0.1,
         unrealized_pnl_usd: 50.0,
         mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
     };
     let imbalanced_legs = ObservedLegs {
@@ -368,6 +371,7 @@ fn build_event_alphabet(
         qty_b: 0.0,
         unrealized_pnl_usd: 0.0,
         mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
     };
 
@@ -405,8 +409,10 @@ fn build_event_alphabet(
                 legs: ObservedLegs::default(),
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (
@@ -416,8 +422,10 @@ fn build_event_alphabet(
                 legs: imbalanced_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (
@@ -427,8 +435,10 @@ fn build_event_alphabet(
                 legs: breached_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (
@@ -438,8 +448,10 @@ fn build_event_alphabet(
                 legs: hedged_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (
@@ -449,8 +461,10 @@ fn build_event_alphabet(
                 legs: tp_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (
@@ -460,8 +474,10 @@ fn build_event_alphabet(
                 legs: hedged_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: true,
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
             },
         ),
         (
@@ -471,8 +487,10 @@ fn build_event_alphabet(
                 legs: hedged_legs,
                 step_size: 0.001,
                 corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
-                better_candidate_available: false,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
             },
         ),
         (

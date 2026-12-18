@@ -17,7 +17,6 @@ describe("useConsoleStore & filterConsoleLogs", () => {
     useConsoleStore.setState({
       logs: [],
       filter: "all",
-      sourceFilter: "all",
       showDebug: false,
       unreadErrorCount: 0,
       consoleOpen: false,
@@ -34,20 +33,18 @@ describe("useConsoleStore & filterConsoleLogs", () => {
 
     const hidden = filterConsoleLogs(sample, {
       filter: "all",
-      sourceFilter: "all",
       showDebug: false,
     });
     expect(hidden.map((l) => l.level)).toEqual(["info", "warn", "error"]);
 
     const shown = filterConsoleLogs(sample, {
       filter: "all",
-      sourceFilter: "all",
       showDebug: true,
     });
     expect(shown.map((l) => l.level)).toEqual(["debug", "info", "warn", "error"]);
   });
 
-  it("combines level filter (all / warn / error) with module sourceFilter", () => {
+  it("filters by level (all / warn / error) and counts warnings and errors", () => {
     const sample = [
       entry("error", "策略", "e1", 5),
       entry("warn", "策略", "w1", 4),
@@ -57,33 +54,19 @@ describe("useConsoleStore & filterConsoleLogs", () => {
     ];
 
     expect(
-      filterConsoleLogs(sample, { filter: "warn", sourceFilter: "策略", showDebug: true }).map(
-        (l) => l.message,
-      ),
-    ).toEqual(["e1", "w1"]);
+      filterConsoleLogs(sample, { filter: "warn", showDebug: true }).map((l) => l.message),
+    ).toEqual(["e1", "w1", "e2"]);
 
     expect(
-      filterConsoleLogs(sample, { filter: "error", sourceFilter: "策略", showDebug: true }).map(
-        (l) => l.message,
-      ),
-    ).toEqual(["e1"]);
+      filterConsoleLogs(sample, { filter: "error", showDebug: true }).map((l) => l.message),
+    ).toEqual(["e1", "e2"]);
 
     expect(
-      filterConsoleLogs(sample, { filter: "error", sourceFilter: "all", showDebug: false }).map(
-        (l) => l.message,
-      ),
+      filterConsoleLogs(sample, { filter: "error", showDebug: false }).map((l) => l.message),
     ).toEqual(["e1", "e2"]);
 
     expect(warnCount(sample)).toBe(3);
     expect(errorCount(sample)).toBe(2);
-
-    const strategyScoped = sample.filter((l) => l.source === "策略");
-    expect(warnCount(strategyScoped)).toBe(2);
-    expect(errorCount(strategyScoped)).toBe(1);
-
-    const accountScoped = sample.filter((l) => l.source === "账户");
-    expect(warnCount(accountScoped)).toBe(1);
-    expect(errorCount(accountScoped)).toBe(1);
   });
 
   it("assigns strictly increasing stable seq keys on addLog and addLogs", () => {
