@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
   closePrice,
+  fetchOpenOrdersSafe,
   mergeRestOpenOrders,
+  orderMapKey,
   validateProtect,
   type PositionRow,
 } from "../useTradingData";
@@ -67,6 +69,17 @@ describe("useTradingData pure helper property tests", () => {
     );
   });
 
+  it("P0-3b: validateProtect rejects non-finite inputs (Infinity, -Infinity, 1e309, NaN)", () => {
+    for (const side of ["long", "short"] as const) {
+      for (const bad of ["Infinity", "-Infinity", "+Infinity", "1e309", "NaN"]) {
+        const tpErr = validateProtect(side, 50_000, bad, "");
+        expect(tpErr.tp, `side=${side} tp=${bad}`).toBeTruthy();
+        const slErr = validateProtect(side, 50_000, "", bad);
+        expect(slErr.sl, `side=${side} sl=${bad}`).toBeTruthy();
+      }
+    }
+  });
+
   it("closePrice gives 20 bps passive-crossing margin (long <= bestBid, short >= bestAsk)", () => {
     fc.assert(
       fc.property(
@@ -129,7 +142,7 @@ describe("useTradingData pure helper property tests", () => {
             updatedAt: terminalAt,
           });
 
-          const key = keyByClientId ? cid : oid;
+          const key = orderMapKey("acc-1", keyByClientId ? cid : oid);
           const wsTerminalAt = new Map<string, number>([[key, terminalAt]]);
           const wsLatestByKey = new Map<string, OrderInfo>([[key, wsTerminalOrder]]);
 
@@ -144,6 +157,86 @@ describe("useTradingData pure helper property tests", () => {
         },
       ),
     );
+  });
+
+  it("P0-3b: mergeRestOpenOrders scopes wsTerminalAt and wsLatestByKey by accountId so identical sequential orderIds across accounts never collide", () => {
+    const sharedOid = "1001";
+    const pollStartedAt = 20_000;
+    const acc1Terminal = makeOrder({
+      accountId: "acc-1",
+      clientOrderId: "cid-a1",
+      orderId: sharedOid,
+      status: "filled",
+      updatedAt: 25_000,
+    });
+    const acc2Open = makeOrder({
+      accountId: "acc-2",
+      clientOrderId: "cid-a2",
+      orderId: sharedOid,
+      status: "open",
+      updatedAt: 19_000,
+    });
+
+    const wsTerminalAt = new Map<string, number>([
+      [orderMapKey("acc-1", sharedOid), 25_000],
+      [orderMapKey("acc-1", "cid-a1"), 25_000],
+    ]);
+    const wsLatestByKey = new Map<string, OrderInfo>([
+      [orderMapKey("acc-1", sharedOid), acc1Terminal],
+      [orderMapKey("acc-1", "cid-a1"), acc1Terminal],
+    ]);
+
+    const merged = mergeRestOpenOrders(
+      [],
+      [acc2Open],
+      wsTerminalAt,
+      wsLatestByKey,
+      pollStartedAt,
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].accountId).toBe("acc-2");
+    expect(merged[0].orderId).toBe(sharedOid);
+  });
+
+  it("P0-3b: fetchOpenOrdersSafe isolates per-account HTTP 429 failures and mergeRestOpenOrders preserves prior open orders for failed accounts", async () => {
+    const acc1PrevOrder = makeOrder({
+      accountId: "acc-1",
+      clientOrderId: "cid-1",
+      orderId: "oid-1",
+      status: "open",
+      updatedAt: 10_000,
+    });
+    const acc2FreshOrder = makeOrder({
+      accountId: "acc-2",
+      clientOrderId: "cid-2",
+      orderId: "oid-2",
+      status: "open",
+      updatedAt: 20_000,
+    });
+
+    const { open, failedAccountIds } = await fetchOpenOrdersSafe(
+      ["acc-1", "acc-2"],
+      async (id) => {
+        if (id === "acc-1") throw new Error("HTTP 429 Too Many Requests");
+        return [acc2FreshOrder];
+      },
+    );
+
+    expect(open).toEqual([acc2FreshOrder]);
+    expect(failedAccountIds.has("acc-1")).toBe(true);
+    expect(failedAccountIds.has("acc-2")).toBe(false);
+
+    const merged = mergeRestOpenOrders(
+      [acc1PrevOrder],
+      open,
+      new Map(),
+      new Map(),
+      21_000,
+      failedAccountIds,
+    );
+    expect(merged).toHaveLength(2);
+    expect(merged.some((o) => o.accountId === "acc-1" && o.orderId === "oid-1")).toBe(true);
+    expect(merged.some((o) => o.accountId === "acc-2" && o.orderId === "oid-2")).toBe(true);
   });
 
   it("mergeRestOpenOrders never overwrites an open order with an older updatedAt than live WS state", () => {
@@ -176,7 +269,7 @@ describe("useTradingData pure helper property tests", () => {
             updatedAt: wsUpdatedAt,
           });
 
-          const wsLatestByKey = new Map<string, OrderInfo>([[cid, newerWsOrder]]);
+          const wsLatestByKey = new Map<string, OrderInfo>([[orderMapKey("acc-1", cid), newerWsOrder]]);
           const merged = mergeRestOpenOrders(
             [newerWsOrder],
             [staleRestOrder],
@@ -237,7 +330,7 @@ describe("useTradingData pure helper property tests", () => {
                 status: "pending",
                 updatedAt: s.updatedAt - 1,
               });
-              wsLatestByKey.set(cid, olderWs);
+              wsLatestByKey.set(orderMapKey("acc-1", cid), olderWs);
             }
           }
 

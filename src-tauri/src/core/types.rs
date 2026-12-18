@@ -508,7 +508,7 @@ impl Drop for InflightGuard<'_> {
         if self
             .barrier
             .inflight
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
             == 1
         {
             self.barrier.notify.notify_waiters();
@@ -526,12 +526,12 @@ impl ShutdownBarrier {
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn request_stop(&self) {
         self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
@@ -540,11 +540,11 @@ impl ShutdownBarrier {
             return None;
         }
         self.inflight
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.is_stopping() {
             if self
                 .inflight
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
                 == 1
             {
                 self.notify.notify_waiters();
@@ -560,7 +560,7 @@ impl ShutdownBarrier {
                 let notified = self.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                if self.inflight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                     return;
                 }
                 notified.await;

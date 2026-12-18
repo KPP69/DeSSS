@@ -83,11 +83,31 @@ fn build_shared_client() -> reqwest::Client {
                 b = b.proxy(p);
             }
             Err(e) => {
-                tracing::warn!("[proxy] ignoring invalid proxy url {url}: {e}");
+                let safe_url = redact_url_for_log(&url);
+                tracing::warn!("[proxy] ignoring invalid proxy url {safe_url}: {e}");
             }
         }
     }
     b.build().unwrap_or_default()
+}
+
+/// Redact credentials (`userinfo@`) and query/fragment (`?...`, `#...`) from
+/// a single URL before writing it to logs or error messages.
+pub fn redact_url_for_log(url: &str) -> String {
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let (prefix, rest) = match without_qf.find("://") {
+        Some(idx) => (&without_qf[..idx + 3], &without_qf[idx + 3..]),
+        None => ("", without_qf),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let clean_authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    format!("{prefix}{clean_authority}{path}")
 }
 
 /// Cut the query string off every URL inside `text`: `https://h/p?a=b`
@@ -230,5 +250,23 @@ mod tests {
             redact_url_query("没有 URL，只有问号？"),
             "没有 URL，只有问号？"
         );
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_and_query() {
+        let proxy = redact_url_for_log("http://alice:secret@127.0.0.1:7897");
+        assert_eq!(proxy, "http://127.0.0.1:7897");
+        assert!(!proxy.contains("secret"));
+        assert!(!proxy.contains("alice"));
+
+        let ws = redact_url_for_log("wss://host/ws?token=abc");
+        assert_eq!(ws, "wss://host/ws");
+        assert!(!ws.contains("abc"));
+        assert!(!ws.contains("token"));
+
+        let combined = redact_url_for_log("wss://alice:p@ss@host:443/ws/@chan?token=abc#frag");
+        assert_eq!(combined, "wss://host:443/ws/@chan");
+        assert!(!combined.contains("p@ss"));
+        assert!(!combined.contains("abc"));
     }
 }

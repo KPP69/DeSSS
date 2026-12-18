@@ -1,7 +1,7 @@
 //! Strategy 1 (`spread`) Auto-mode pool recording, 3-gate qualification, and
 //! 3-tier deterministic candidate ranking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
@@ -23,6 +23,83 @@ pub(crate) struct ResolvedSpreadAuto {
 
 pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
     format!("{inst_id}|{pair_key}")
+}
+
+fn origin_matches_strategy(order_origin: &str, inst_id: &str) -> bool {
+    let prefix = format!("strategy:{inst_id}");
+    order_origin == prefix
+        || order_origin
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Decide whether an unlocked Auto-mode candidate pair with existing account
+/// positions should be recovered and locked by this strategy instance.
+///
+/// - Never lock a candidate if either `(account_id, symbol)` is already claimed
+///   by another enabled strategy or in-flight Auto lease.
+/// - Both legs non-flat (`!flat_a && !flat_b`): allow recovery lock.
+/// - Only one leg non-flat (`!flat_a ^ !flat_b`): allow recovery lock ONLY when
+///   `has_strategy_order(open_account, open_symbol)` confirms this strategy
+///   owns an order/record on that leg, preventing hijacking of manual positions.
+#[allow(clippy::too_many_arguments)]
+fn should_recover_auto_candidate<F>(
+    claimed: &HashSet<(String, String)>,
+    account_a: &str,
+    symbol_a: &str,
+    flat_a: bool,
+    account_b: &str,
+    symbol_b: &str,
+    flat_b: bool,
+    has_strategy_order: F,
+) -> bool
+where
+    F: FnOnce(&str, &str) -> bool,
+{
+    if claimed.contains(&(account_a.to_string(), symbol_a.to_string()))
+        || claimed.contains(&(account_b.to_string(), symbol_b.to_string()))
+    {
+        return false;
+    }
+    if flat_a && flat_b {
+        return false;
+    }
+    if !flat_a && !flat_b {
+        return true;
+    }
+    let (open_account, open_symbol) = if !flat_a {
+        (account_a, symbol_a)
+    } else {
+        (account_b, symbol_b)
+    };
+    has_strategy_order(open_account, open_symbol)
+}
+
+fn strategy_owns_leg_order(
+    deps: &RunnerDeps,
+    inst_id: &str,
+    account_id: &str,
+    symbol: &str,
+    base_symbol: &str,
+) -> bool {
+    if deps.exec.orders.list().iter().any(|o| {
+        o.account_id == account_id && o.symbol == symbol && origin_matches_strategy(&o.origin, inst_id)
+    }) {
+        return true;
+    }
+    if deps.db.load_order_history(200).iter().any(|o| {
+        o.account_id == account_id && o.symbol == symbol && origin_matches_strategy(&o.origin, inst_id)
+    }) {
+        return true;
+    }
+    deps.db
+        .list_strategy_records(50)
+        .map(|recs| {
+            recs.iter().any(|r| {
+                r.strategy_id == inst_id && (r.symbol == symbol || r.symbol == base_symbol)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn cached_auto_pool_hit(
@@ -530,6 +607,7 @@ pub(crate) fn resolve_auto(
     // Guard against async `Unresolved` fills escaping the auto lock.
     // Only rank the full catalog when either account actually holds a non-zero
     // position so flat hot-path ticks stay O(1) via the 15s `auto_pool_cache`.
+    let claimed = runtime::claimed_account_symbols(deps, &inst.id);
     let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
@@ -556,8 +634,18 @@ pub(crate) fn resolve_auto(
                     .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
                     .and_then(|i| i.step_size)
                     .unwrap_or(0.0);
-                !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
-                    || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
+                let flat_a = is_flat(net_qty(live_a, &cand.symbol_a), step_a);
+                let flat_b = is_flat(net_qty(live_b, &cand.symbol_b), step_b);
+                should_recover_auto_candidate(
+                    &claimed,
+                    &inst.leg_a.account_id,
+                    &cand.symbol_a,
+                    flat_a,
+                    &inst.leg_b.account_id,
+                    &cand.symbol_b,
+                    flat_b,
+                    |acc, sym| strategy_owns_leg_order(deps, &inst.id, acc, sym, &cand.base_symbol),
+                )
             }) {
                 let pk = format!(
                     "{}|{}|{}|{}",
@@ -596,7 +684,6 @@ pub(crate) fn resolve_auto(
         }
     }
 
-    let claimed = runtime::claimed_account_symbols(deps, &inst.id);
     let pool = sync_auto_spread_pool_and_sample(
         deps,
         inst,
@@ -918,4 +1005,116 @@ pub(crate) fn resolve_auto(
     }
     skip(deps, inst, &note);
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_skips_symbol_claimed_by_other_strategy() {
+        let mut claimed_a = HashSet::new();
+        claimed_a.insert(("acc-a".to_string(), "BTC".to_string()));
+        assert!(!should_recover_auto_candidate(
+            &claimed_a,
+            "acc-a",
+            "BTC",
+            false,
+            "acc-b",
+            "io:BTC",
+            false,
+            |_, _| true,
+        ));
+
+        let mut claimed_b = HashSet::new();
+        claimed_b.insert(("acc-b".to_string(), "io:BTC".to_string()));
+        assert!(!should_recover_auto_candidate(
+            &claimed_b,
+            "acc-a",
+            "BTC",
+            false,
+            "acc-b",
+            "io:BTC",
+            true,
+            |_, _| true,
+        ));
+    }
+
+    #[test]
+    fn recovery_skips_manual_single_leg_position_without_strategy_order() {
+        let claimed = HashSet::new();
+        assert!(!should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            false,
+            "acc-b",
+            "io:BTC",
+            true,
+            |_, _| false,
+        ));
+        assert!(!should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            true,
+            "acc-b",
+            "io:BTC",
+            false,
+            |_, _| false,
+        ));
+        assert!(!origin_matches_strategy("manual", "strat-1"));
+        assert!(!origin_matches_strategy("strategy:strat-10", "strat-1"));
+    }
+
+    #[test]
+    fn recovery_allows_dual_leg_and_strategy_owned_single_leg_positions() {
+        let claimed = HashSet::new();
+        // Both legs flat -> nothing to recover.
+        assert!(!should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            true,
+            "acc-b",
+            "io:BTC",
+            true,
+            |_, _| true,
+        ));
+        // Both legs non-flat -> recover without needing order lookup.
+        assert!(should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            false,
+            "acc-b",
+            "io:BTC",
+            false,
+            |_, _| false,
+        ));
+        // Single-leg non-flat on leg A owned by strategy -> recover.
+        assert!(should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            false,
+            "acc-b",
+            "io:BTC",
+            true,
+            |acc, sym| acc == "acc-a" && sym == "BTC",
+        ));
+        // Single-leg non-flat on leg B owned by strategy -> recover.
+        assert!(should_recover_auto_candidate(
+            &claimed,
+            "acc-a",
+            "BTC",
+            true,
+            "acc-b",
+            "io:BTC",
+            false,
+            |acc, sym| acc == "acc-b" && sym == "io:BTC",
+        ));
+        assert!(origin_matches_strategy("strategy:strat-1", "strat-1"));
+        assert!(origin_matches_strategy("strategy:strat-1:rescue", "strat-1"));
+    }
 }

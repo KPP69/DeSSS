@@ -94,8 +94,8 @@ pub fn analyze_rotation_signals(
     fees_b: Option<(f64, f64)>,
     now_ms: i64,
 ) -> RotationSignalReport {
-    let list_a = catalog.search("", &[exchange_a.to_string()]);
-    let list_b = catalog.search("", &[exchange_b.to_string()]);
+    let list_a = catalog.list_exchange(exchange_a);
+    let list_b = catalog.list_exchange(exchange_b);
 
     let map_b: HashMap<String, MarketInfo> = list_b
         .into_iter()
@@ -306,5 +306,89 @@ pub fn analyze_rotation_signals(
         best_symbol,
         generated_at_ms: now_ms,
         rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_market(
+        exchange_id: &str,
+        symbol: &str,
+        base_symbol: &str,
+        mark_px: f64,
+        funding_rate_raw: f64,
+    ) -> MarketInfo {
+        MarketInfo {
+            exchange_id: exchange_id.into(),
+            symbol: symbol.into(),
+            base_symbol: base_symbol.into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(20.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(mark_px),
+            mark_px: Some(mark_px),
+            index_px: Some(mark_px),
+            funding_rate_raw: Some(funding_rate_raw),
+            funding_interval_hours: Some(1.0),
+            funding_1h: Some(funding_rate_raw),
+            funding_apr: Some(funding_rate_raw * 24.0 * 365.0 * 100.0),
+            next_funding_time: None,
+            volume_24h_usd: Some(5_000_000.0),
+            open_interest_usd: Some(1_000_000.0),
+            change_24h: None,
+            quote_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
+        }
+    }
+
+    #[test]
+    fn analyze_rotation_signals_returns_common_symbols_from_populated_catalog() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus.clone());
+
+        catalog.store(
+            "hyperliquid",
+            vec![
+                sample_market("hyperliquid", "BTC", "BTC", 100_000.0, 0.0010),
+                sample_market("hyperliquid", "ETH", "ETH", 3_000.0, -0.0001),
+                sample_market("hyperliquid", "SOL", "SOL", 200.0, 0.0005),
+            ],
+        );
+        catalog.store(
+            "arcus",
+            vec![
+                sample_market("arcus", "BTC-USD", "BTC", 100_010.0, -0.0010),
+                sample_market("arcus", "ETH-USD", "ETH", 3_001.0, 0.0004),
+            ],
+        );
+
+        let params = RotationParams::default();
+        let report = analyze_rotation_signals(
+            &catalog,
+            &bus,
+            "hyperliquid",
+            "arcus",
+            &params,
+            Some((0.00045, 0.00015)),
+            Some((0.00045, 0.00015)),
+            1_700_000_000_000,
+        );
+
+        assert_eq!(report.total_common, 2);
+        assert_eq!(report.rows.len(), 2);
+        let mut syms: Vec<&str> = report.rows.iter().map(|r| r.symbol.as_str()).collect();
+        syms.sort_unstable();
+        assert_eq!(syms, vec!["BTC", "ETH"]);
+        assert!(report.tradable_count >= 1);
+        assert!(report.best_symbol.is_some());
     }
 }

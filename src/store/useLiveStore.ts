@@ -12,6 +12,37 @@ const LIVE_FLUSH_MS = 100;
 /** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
 export const MAX_ORDER_QUEUE = 200;
 
+export function isTerminalOrderStatus(st: string): boolean {
+  return (
+    st === "filled" ||
+    st === "canceled" ||
+    st === "failed" ||
+    st === "rejected" ||
+    st === "expired"
+  );
+}
+
+/**
+ * Monotonic order update guard:
+ * - Never allow a non-terminal status to overwrite an already-terminal order.
+ * - Never allow a strictly older `updatedAt` (when both > 0) to overwrite a newer snapshot,
+ *   unless transitioning from non-terminal to terminal.
+ */
+export function shouldAcceptOrderUpdate(
+  prev: OrderInfo | undefined,
+  next: OrderInfo,
+): boolean {
+  if (!prev) return true;
+  const prevTerminal = isTerminalOrderStatus(prev.status);
+  const nextTerminal = isTerminalOrderStatus(next.status);
+  if (prevTerminal && !nextTerminal) return false;
+  if (prev.updatedAt > 0 && next.updatedAt > 0 && next.updatedAt < prev.updatedAt) {
+    if (!prevTerminal && nextTerminal) return true;
+    return false;
+  }
+  return true;
+}
+
 /** H16: match two OrderInfo records within the same account by clientOrderId or orderId. */
 export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
   if (a.accountId && b.accountId && a.accountId !== b.accountId) return false;
@@ -21,18 +52,18 @@ export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
   );
 }
 
-/** Monotonic timestamp guard: ignore out-of-order older snapshots for the same account. */
+/** Monotonic timestamp guard: ignore out-of-order older or delayed ts <= 0 snapshots for the same account. */
 export function mergeLiveUpdate(
   prev: AccountLive | undefined,
   next: AccountLive,
 ): AccountLive {
-  if (prev != null && prev.ts > 0 && next.ts > 0 && next.ts < prev.ts) {
+  if (prev != null && prev.ts > 0 && (next.ts <= 0 || next.ts < prev.ts)) {
     return prev;
   }
   return next;
 }
 
-/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
+/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame without bumping ts. */
 export function mergeBookUpdate(
   prev: OrderBook | undefined,
   next: OrderBook,
@@ -46,7 +77,7 @@ export function mergeBookUpdate(
     prev != null &&
     (prev.bids.length > 0 || prev.asks.length > 0)
   ) {
-    return { ...prev, ts: next.ts };
+    return prev;
   }
   return next;
 }
@@ -144,11 +175,14 @@ export const useLiveStore = create<S>((set) => {
     },
     pushOrderUpdate: (o) =>
       set((s) => {
+        const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
+        if (idx >= 0 && !shouldAcceptOrderUpdate(s.orderUpdateQueue[idx], o)) {
+          return s;
+        }
         const isFill =
           o.status === "filled" ||
           o.status === "partially_filled" ||
           ((o.status === "canceled" || o.status === "expired") && o.filledQuantity > 0);
-        const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
         let next: OrderInfo[];
         if (idx >= 0) {
           next = [...s.orderUpdateQueue];

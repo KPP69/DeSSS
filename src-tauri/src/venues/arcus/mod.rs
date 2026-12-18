@@ -274,13 +274,7 @@ impl Venue for ArcusVenue {
             .or_else(|| v.get("serverTime"))
             .and_then(|x| x.as_i64())
         {
-            return Ok(if ts > 1_000_000_000_000_000 {
-                ts / 1_000_000
-            } else if ts > 1_000_000_000_000 {
-                ts
-            } else {
-                ts * 1000
-            });
+            return Ok(crate::venues::common::to_ms(ts));
         }
         crate::venues::common::fetch_http_date_ms(http, &format!("{ARCUS_REST_URL}/v1/time")).await
     }

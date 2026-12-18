@@ -12,7 +12,7 @@ use super::order::map_order_error;
 use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -33,12 +33,14 @@ fn parse_side(side: &Value, size: f64) -> &'static str {
     }
 }
 
-/// Parse one `Position` object (shared by `/v1/account`,
-/// `/v1/positions` and the WS `positions` snapshot).
-pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
-    let size = f64_from(&p["size"]);
+/// Strictly parse one `Position` object: returns `Err` when `size` is
+/// non-finite or unparseable so a corrupt payload never silently drops a live position.
+pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
+    let Some(size) = parse_finite_f64(&p["size"]) else {
+        return Err(format!("Arcus 持仓数量格式异常：size={}", p["size"]));
+    };
     if size == 0.0 {
-        return None;
+        return Ok(None);
     }
     let liq = crate::core::market::opt_f64(&p["liquidationPrice"]).filter(|v| *v > 0.0);
     let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
@@ -46,7 +48,7 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         .as_str()
         .map(|m| m.eq_ignore_ascii_case("ISOLATED"));
     let leverage = crate::core::market::opt_f64(&p["leverage"]).filter(|v| *v > 0.0);
-    Some(LivePosition {
+    Ok(Some(LivePosition {
         symbol: p["marketDisplayName"].as_str().unwrap_or("").to_string(),
         side: parse_side(&p["side"], size).to_string(),
         qty: size.abs(),
@@ -57,7 +59,13 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         margin_used,
         is_isolated,
         leverage,
-    })
+    }))
+}
+
+/// Parse one `Position` object (shared by `/v1/account`,
+/// `/v1/positions` and the WS `positions` snapshot).
+pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
+    try_parse_position(p).ok().flatten()
 }
 
 /// Parse a `/v1/account` payload into
@@ -73,7 +81,7 @@ fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String
     let mut positions = Vec::new();
     if let Some(map) = v["positions"].as_object() {
         for p in map.values() {
-            if let Some(pos) = parse_position(p) {
+            if let Some(pos) = try_parse_position(p)? {
                 positions.push(pos);
             }
         }
@@ -161,6 +169,9 @@ impl ArcusAdapter {
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
+                if !force && self.reconcile.in_grace(&self.account_id) {
+                    return;
+                }
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.orders.note_snapshot(&self.account_id, started);
@@ -655,6 +666,29 @@ mod tests {
     fn account_parse_rejects_unexpected_shape() {
         let v = serde_json::json!({"code": 403, "msg": "forbidden"});
         assert!(parse_account(&v).is_err());
+    }
+
+    #[test]
+    fn account_parse_rejects_unparseable_or_non_finite_position_size() {
+        for bad_size in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1,000"),
+            serde_json::Value::Null,
+        ] {
+            let v = serde_json::json!({
+                "equity": "1000",
+                "freeCollateral": "900",
+                "netDeposits": "1000",
+                "positions": {
+                    "1": {"marketDisplayName": "BTC-USD", "side": "LONG", "size": bad_size}
+                }
+            });
+            assert!(
+                parse_account(&v).is_err(),
+                "bad position size must error instead of silently dropping position"
+            );
+        }
     }
 
     #[test]

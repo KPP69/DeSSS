@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
+  AccountView,
   AutoPoolAnalysis,
   CommonSymbolRank,
   PremiumAnalysis,
@@ -17,6 +18,18 @@ import { useVenueSchemas } from "./useVenueSchemas";
 import { useAccountStore } from "../store/useAccountStore";
 import { useVenueStore } from "../store/useVenueStore";
 import { toast } from "../store/useToastStore";
+
+/** Resolve round-trip taker fees in bps with independent per-leg fallback. */
+export function resolveStrategyFeesBps(
+  v: { legA: Pick<StrategyView["legA"], "accountId">; legB: Pick<StrategyView["legB"], "accountId">; params: Pick<StrategyView["params"], "feeBpsA" | "feeBpsB"> },
+  accounts: readonly Pick<AccountView, "id" | "takerFeePct">[],
+): number {
+  const accA = accounts.find((a) => a.id === v.legA.accountId);
+  const accB = accounts.find((a) => a.id === v.legB.accountId);
+  const feeBpsA = accA?.takerFeePct != null ? accA.takerFeePct * 100 : v.params.feeBpsA;
+  const feeBpsB = accB?.takerFeePct != null ? accB.takerFeePct * 100 : v.params.feeBpsB;
+  return feeBpsA + feeBpsB;
+}
 
 export function useStrategies() {
   const list = useInvoke(() => api.listStrategies(), []);
@@ -166,12 +179,7 @@ export function useStrategies() {
         return { mode: "auto", pool };
       }
       const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
-      const accA = accounts.find((a) => a.id === v.legA.accountId);
-      const accB = accounts.find((a) => a.id === v.legB.accountId);
-      const feesBps =
-        accA || accB
-          ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
-          : v.params.feeBpsA + v.params.feeBpsB;
+      const feesBps = resolveStrategyFeesBps(v, accounts);
       const result = await api.analyzePremium(pairKey, 24, feesBps);
       return { mode: "manual", result };
     } catch (e) {

@@ -100,6 +100,78 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     );
   });
 
+  it("P0-3b: pushOrderUpdate & applyOrderUpdates enforce terminal-status and updatedAt monotonicity", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<OrderStatus>("filled", "canceled", "rejected", "expired", "failed"),
+        fc.constantFrom<OrderStatus>("pending", "submitted", "open", "partially_filled"),
+        fc.integer({ min: 1000, max: 100_000 }),
+        fc.integer({ min: -500, max: 500 }),
+        (termStatus, activeStatus, termTs, delta) => {
+          const terminalOrder = mkOrder({
+            clientOrderId: "cid-mono",
+            orderId: "oid-mono",
+            status: termStatus,
+            updatedAt: termTs,
+          });
+          const lateActiveOrder = mkOrder({
+            clientOrderId: "cid-mono",
+            orderId: "oid-mono",
+            status: activeStatus,
+            updatedAt: Math.max(1, termTs + delta),
+          });
+
+          // 1) pushOrderUpdate must never overwrite terminal with non-terminal
+          useLiveStore.getState().drainOrderUpdates();
+          useLiveStore.getState().pushOrderUpdate(terminalOrder);
+          useLiveStore.getState().pushOrderUpdate(lateActiveOrder);
+          const drained = useLiveStore.getState().drainOrderUpdates();
+          expect(drained).toHaveLength(1);
+          expect(drained[0].status).toBe(termStatus);
+
+          // 2) applyOrderUpdates must never overwrite terminal record or resurrect into openOrders
+          const s1 = applyOrderUpdates([], [], [terminalOrder]);
+          expect(s1.records).toHaveLength(1);
+          expect(s1.openOrders).toHaveLength(0);
+
+          const s2 = applyOrderUpdates(s1.records, s1.openOrders, [lateActiveOrder]);
+          expect(s2.records).toHaveLength(1);
+          expect(s2.records[0].status).toBe(termStatus);
+          expect(s2.openOrders).toHaveLength(0);
+        },
+      ),
+      { numRuns: 50 },
+    );
+
+    // 3) Older updatedAt non-terminal must not overwrite newer non-terminal
+    const newerOpen = mkOrder({
+      clientOrderId: "cid-ts",
+      orderId: "oid-ts",
+      status: "partially_filled",
+      filledQuantity: 0.05,
+      updatedAt: 5000,
+    });
+    const olderSubmitted = mkOrder({
+      clientOrderId: "cid-ts",
+      orderId: "oid-ts",
+      status: "submitted",
+      filledQuantity: 0,
+      updatedAt: 4000,
+    });
+
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().pushOrderUpdate(newerOpen);
+    useLiveStore.getState().pushOrderUpdate(olderSubmitted);
+    const drainedTs = useLiveStore.getState().drainOrderUpdates();
+    expect(drainedTs).toHaveLength(1);
+    expect(drainedTs[0].status).toBe("partially_filled");
+    expect(drainedTs[0].updatedAt).toBe(5000);
+
+    const applied = applyOrderUpdates([newerOpen], [newerOpen], [olderSubmitted]);
+    expect(applied.records[0].status).toBe("partially_filled");
+    expect(applied.openOrders[0].status).toBe("partially_filled");
+  });
+
   it("H17/P11: queue stays bounded at MAX_ORDER_QUEUE and preserves sawFill flag across overflow", () => {
     useLiveStore.getState().drainOrderUpdates();
     useLiveStore.getState().consumeOrderFillFlag();

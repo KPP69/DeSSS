@@ -67,6 +67,9 @@ let lastVaultErrorLogged: string | null = null;
 const connectTried = new Set<string>();
 
 export const useAccountStore = create<AccountState>((set, get) => {
+  /** Monotonic generation counter to drop stale in-flight fetchAll() responses. */
+  let fetchGen = 0;
+
   /** Connect every credentialed account that is not already live.
    * Runs after the list + live hydration; also after create/update
    * (they reload the list). */
@@ -86,12 +89,14 @@ export const useAccountStore = create<AccountState>((set, get) => {
     error: null,
     listError: null,
     fetchAll: async () => {
+      const gen = ++fetchGen;
       set({ loading: true });
       try {
         const [accounts, vaultError] = await Promise.all([
           api.listAccounts(),
           api.getVaultStatus().catch(() => null),
         ]);
+        if (gen !== fetchGen) return;
         if (vaultError && vaultError !== lastVaultErrorLogged) {
           lastVaultErrorLogged = vaultError;
           consoleError(
@@ -102,8 +107,10 @@ export const useAccountStore = create<AccountState>((set, get) => {
         }
         set({ accounts, error: null, listError: null, loading: false });
         await get().hydrateLive();
+        if (gen !== fetchGen) return;
         autoConnect();
       } catch (e) {
+        if (gen !== fetchGen) return;
         consoleError(`加载账户列表失败：${errText(e)}`);
         set({ loading: false, listError: errText(e) });
       }
@@ -132,8 +139,10 @@ export const useAccountStore = create<AccountState>((set, get) => {
     remove: async (id) => {
       try {
         await api.deleteAccount(id);
+        ++fetchGen;
         connectTried.delete(id);
         useLiveStore.getState().removeLive(id);
+        set((s) => ({ accounts: s.accounts.filter((a) => a.id !== id) }));
         await get().fetchAll();
         return true;
       } catch (e) {

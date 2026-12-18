@@ -1027,7 +1027,26 @@ mod prop_tests {
                         now,
                     ),
                 );
-                m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
+                m.insert(
+                    "acc-b".into(),
+                    testkit::live_account(
+                        "acc-b",
+                        "entropy",
+                        vec![LivePosition {
+                            symbol: "io:BTC".into(),
+                            side: "short".into(),
+                            qty,
+                            entry_price: 90000.0,
+                            mark_price: 90000.0,
+                            unrealized_pnl: 0.0,
+                            liquidation_price: None,
+                            margin_used: None,
+                            is_isolated: None,
+                            leverage: None,
+                        }],
+                        now,
+                    ),
+                );
             }
 
             let mut s_inst = env.instance.clone();

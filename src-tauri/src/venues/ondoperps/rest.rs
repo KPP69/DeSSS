@@ -11,7 +11,7 @@ use super::order::map_read_error;
 use super::{OndoPerpsAdapter, Snapshot, ONDOPERPS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::f64_from;
+use crate::core::util::{f64_from, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -39,15 +39,21 @@ pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
     Ok((equity, available, unrealized))
 }
 
-/// Parse one Ondo Perps position object (shared by `GET /v1/perps/positions` and WS `positionsPerps`).
-pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
-    let raw_qty = f64_from(&p["netQuantity"]);
+/// Strictly parse one Ondo Perps position object: returns `Err` when `netQuantity`
+/// is non-finite or unparseable so a corrupt payload never silently drops a live position.
+pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
+    let Some(raw_qty) = parse_finite_f64(&p["netQuantity"]) else {
+        return Err(format!(
+            "Ondo Perps 持仓数量格式异常：netQuantity={}",
+            p["netQuantity"]
+        ));
+    };
     if raw_qty == 0.0 {
-        return None;
+        return Ok(None);
     }
     let symbol = p["market"].as_str().unwrap_or("").to_string();
     if symbol.is_empty() {
-        return None;
+        return Ok(None);
     }
     let side = match p["direction"].as_str().map(|s| s.to_ascii_lowercase()) {
         Some(s) if s == "long" => "long",
@@ -68,7 +74,7 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         .as_str()
         .map(|m| m.eq_ignore_ascii_case("ISOLATED"));
     let leverage = crate::core::market::opt_f64(&p["leverage"]).filter(|v| *v > 0.0);
-    Some(LivePosition {
+    Ok(Some(LivePosition {
         symbol,
         side: side.to_string(),
         qty: raw_qty.abs(),
@@ -79,10 +85,30 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
         margin_used,
         is_isolated,
         leverage,
-    })
+    }))
+}
+
+/// Parse one Ondo Perps position object (shared by `GET /v1/perps/positions` and WS `positionsPerps`).
+pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
+    try_parse_position(p).ok().flatten()
+}
+
+/// Strictly parse `/v1/perps/positions` JSON: requires a JSON array and valid finite position sizes.
+pub(crate) fn parse_positions_response(v: &Value) -> Result<Vec<LivePosition>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "Ondo Perps 持仓响应格式异常（非数组）".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for p in arr {
+        if let Some(pos) = try_parse_position(p)? {
+            out.push(pos);
+        }
+    }
+    Ok(out)
 }
 
 /// Parse an array of Ondo Perps positions.
+#[cfg(test)]
 pub(crate) fn parse_positions(arr: &[Value]) -> Vec<LivePosition> {
     arr.iter().filter_map(parse_position).collect()
 }
@@ -261,10 +287,7 @@ impl OndoPerpsAdapter {
         )
         .map_err(|e| e.to_string())?;
         let (equity_usd, available_usd, pnl_usd) = parse_balance(&bal_res)?;
-        let positions = pos_res
-            .as_array()
-            .map(|arr| parse_positions(arr))
-            .unwrap_or_default();
+        let positions = parse_positions_response(&pos_res)?;
         Ok(Snapshot {
             equity_usd,
             available_usd,
@@ -288,6 +311,9 @@ impl OndoPerpsAdapter {
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
+                if !force && self.reconcile.in_grace(&self.account_id) {
+                    return;
+                }
                 *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.orders.note_snapshot(&self.account_id, started);
@@ -475,5 +501,27 @@ mod tests {
         assert_eq!(pos[0].entry_price, 225.0);
         assert_eq!(pos[0].mark_price, 227.5);
         assert_eq!(pos[0].unrealized_pnl, 25.0);
+    }
+
+    #[test]
+    fn positions_response_rejects_non_array_and_bad_sizes() {
+        assert!(parse_positions_response(&serde_json::json!({"error": "bad"})).is_err());
+        assert!(parse_positions_response(&serde_json::Value::Null).is_err());
+        for bad_qty in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1,000"),
+            serde_json::Value::Null,
+        ] {
+            let arr = serde_json::json!([{
+                "market": "AAPL-USD.P",
+                "direction": "long",
+                "netQuantity": bad_qty
+            }]);
+            assert!(
+                parse_positions_response(&arr).is_err(),
+                "invalid netQuantity must return Err instead of dropping position"
+            );
+        }
     }
 }

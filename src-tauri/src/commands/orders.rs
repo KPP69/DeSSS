@@ -18,6 +18,20 @@ fn exec_deps(state: &State<'_, Arc<AppState>>) -> crate::execution::ExecDeps {
     }
 }
 
+/// Validate and trim `account_id` and `symbol` consistently across order commands.
+/// Preserves symbol casing so the execution layer can match catalog rows verbatim.
+fn validate_account_and_symbol(account_id: &str, symbol: &str) -> Result<(String, String), String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("账户 ID 不能为空".to_string());
+    }
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
+        return Err("交易标的不能为空".to_string());
+    }
+    Ok((account_id.to_string(), symbol.to_string()))
+}
+
 /// Place one order. Returns the order record — Open / Filled /
 /// Unresolved are all Ok (Unresolved is a result the user must see,
 /// with the reason in `error`); definite failures are Err.
@@ -26,15 +40,16 @@ pub async fn place_order(
     state: State<'_, Arc<AppState>>,
     input: crate::core::types::PlaceOrderInput,
 ) -> Result<crate::core::types::OrderInfo, String> {
+    let (account_id, symbol) = validate_account_and_symbol(&input.account_id, &input.symbol)?;
     let deps = exec_deps(&state);
     crate::execution::place_order(
         &deps,
         crate::execution::PlaceIntent {
-            account_id: input.account_id,
+            account_id,
             // No case rewrite here either: the execution layer looks
             // the symbol up case-insensitively and uses the catalog
             // row's symbol verbatim downstream (rule 2.2).
-            symbol: input.symbol.trim().to_string(),
+            symbol,
             side: input.side,
             order_type: input.order_type,
             quantity: input.quantity,
@@ -65,8 +80,13 @@ pub async fn cancel_order(
     order_id: String,
     symbol: String,
 ) -> Result<crate::core::types::OrderInfo, String> {
+    let (account_id, symbol) = validate_account_and_symbol(&account_id, &symbol)?;
+    let order_id = order_id.trim();
+    if order_id.is_empty() {
+        return Err("订单号不能为空".to_string());
+    }
     let deps = exec_deps(&state);
-    crate::execution::cancel_order(&deps, &account_id, &order_id, &symbol).await
+    crate::execution::cancel_order(&deps, &account_id, order_id, &symbol).await
 }
 
 /// Live open orders from the exchange, merged with our records.
@@ -90,4 +110,29 @@ pub fn list_order_records(state: State<'_, Arc<AppState>>) -> Vec<crate::core::t
 #[tauri::command]
 pub fn list_order_fills(state: State<'_, Arc<AppState>>) -> Vec<crate::core::types::TradeInfo> {
     state.orders.list_fills()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_account_and_symbol;
+
+    #[test]
+    fn validate_account_and_symbol_trims_and_preserves_case() {
+        let (acc, sym) = validate_account_and_symbol("  acc-1  ", "  BTC-USDC \t")
+            .expect("valid inputs should pass");
+        assert_eq!(acc, "acc-1");
+        assert_eq!(sym, "BTC-USDC");
+    }
+
+    #[test]
+    fn validate_account_and_symbol_rejects_empty_account_id() {
+        let err = validate_account_and_symbol("   ", "BTC").unwrap_err();
+        assert!(err.contains("账户"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_account_and_symbol_rejects_empty_symbol() {
+        let err = validate_account_and_symbol("acc-1", " \n\t ").unwrap_err();
+        assert!(err.contains("标的"), "unexpected error: {err}");
+    }
 }

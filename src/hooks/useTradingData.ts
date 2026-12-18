@@ -6,29 +6,56 @@ import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
 import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
-import { sameOrder, useLiveStore } from "../store/useLiveStore";
+import {
+  isTerminalOrderStatus,
+  sameOrder,
+  shouldAcceptOrderUpdate,
+  useLiveStore,
+} from "../store/useLiveStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const isActiveOrderStatus = (st: string) =>
   st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
 
-const isTerminalOrderStatus = (st: string) =>
-  st === "filled" || st === "canceled" || st === "failed" || st === "rejected" || st === "expired";
+export function orderMapKey(accountId: string, id: string): string {
+  return `${accountId}:${id}`;
+}
 
 function lookupOrderMap<T>(
   map: ReadonlyMap<string, T>,
-  o: Pick<OrderInfo, "clientOrderId" | "orderId">,
+  o: Pick<OrderInfo, "accountId" | "clientOrderId" | "orderId">,
 ): T | undefined {
   if (o.clientOrderId) {
-    const byClient = map.get(o.clientOrderId);
+    const byClient = map.get(orderMapKey(o.accountId, o.clientOrderId));
     if (byClient !== undefined) return byClient;
   }
   if (o.orderId) {
-    const byOrder = map.get(o.orderId);
+    const byOrder = map.get(orderMapKey(o.accountId, o.orderId));
     if (byOrder !== undefined) return byOrder;
   }
   return undefined;
+}
+
+/**
+ * Fetch open orders per account in isolation so one account's HTTP 429 or
+ * transient failure never discards fresh open orders for healthy accounts.
+ */
+export async function fetchOpenOrdersSafe(
+  ids: readonly string[],
+  fetcher: (id: string) => Promise<OrderInfo[]> = (id) => api.listOpenOrders(id),
+): Promise<{ open: OrderInfo[]; failedAccountIds: Set<string> }> {
+  const failedAccountIds = new Set<string>();
+  const perAccount = await Promise.all(
+    ids.map((id) =>
+      fetcher(id).catch(() => {
+        failedAccountIds.add(id);
+        return null;
+      }),
+    ),
+  );
+  const open = perAccount.flatMap((list) => list ?? []);
+  return { open, failedAccountIds };
 }
 
 /**
@@ -42,6 +69,7 @@ export function mergeRestOpenOrders(
   wsTerminalAt: ReadonlyMap<string, number>,
   wsLatestByKey: ReadonlyMap<string, OrderInfo>,
   pollStartedAt: number,
+  failedAccountIds?: ReadonlySet<string>,
 ): OrderInfo[] {
   const merged: OrderInfo[] = [];
 
@@ -76,6 +104,17 @@ export function mergeRestOpenOrders(
     const terminalTs = lookupOrderMap(wsTerminalAt, prevOrder);
     if (terminalTs !== undefined && terminalTs >= pollStartedAt) continue;
     const wsOrder = lookupOrderMap(wsLatestByKey, prevOrder);
+    if (wsOrder && isTerminalOrderStatus(wsOrder.status) && wsOrder.updatedAt >= prevOrder.updatedAt) {
+      continue;
+    }
+    if (failedAccountIds?.has(prevOrder.accountId)) {
+      merged.push(
+        wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > prevOrder.updatedAt
+          ? wsOrder
+          : prevOrder,
+      );
+      continue;
+    }
     if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt >= pollStartedAt) {
       merged.unshift(wsOrder.updatedAt > prevOrder.updatedAt ? wsOrder : prevOrder);
     }
@@ -85,9 +124,9 @@ export function mergeRestOpenOrders(
 }
 
 /**
- * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer.
- * Prevents ghost duplicate records and stuck open orders when an order
- * transitions from `orderId: ""` (initial submitted) to a venue-assigned `orderId`.
+ * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer with
+ * terminal-status and `updatedAt` monotonicity.
+ * Prevents ghost duplicate records, stuck open orders, and terminal resurrection.
  */
 export function applyOrderUpdates(
   prevRecords: OrderInfo[],
@@ -98,6 +137,12 @@ export function applyOrderUpdates(
   let openOrders = prevOpenOrders;
   for (const o of batch) {
     const recIdx = records.findIndex((x) => sameOrder(x, o));
+    const openIdx = openOrders.findIndex((x) => sameOrder(x, o));
+    const existing =
+      recIdx >= 0 ? records[recIdx] : openIdx >= 0 ? openOrders[openIdx] : undefined;
+    if (!shouldAcceptOrderUpdate(existing, o)) {
+      continue;
+    }
     if (recIdx >= 0) {
       if (records === prevRecords) records = [...prevRecords];
       records[recIdx] = o;
@@ -273,7 +318,7 @@ export function validateProtect(
   const check = (raw: string, field: "tp" | "sl"): number | null => {
     if (raw.trim() === "") return null;
     const n = Number(raw);
-    if (!(n > 0)) {
+    if (!Number.isFinite(n) || !(n > 0)) {
       out[field] = `${field === "tp" ? "止盈" : "止损"}价必须是大于 0 的数字`;
       return null;
     }
@@ -320,13 +365,13 @@ export function useTradingData() {
     const ids = accounts
       .filter((a) => tradable.has(a.exchangeId))
       .map((a) => a.id);
-    const [open, records, fills, strategyRecords] = await Promise.all([
-      Promise.all(ids.map((id) => api.listOpenOrders(id))).then((l) => l.flat()),
+    const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
+      fetchOpenOrdersSafe(ids),
       api.listOrderRecords(),
       api.listOrderFills(),
       api.listStrategyRecords(200).catch(() => [] as StrategyRecord[]),
     ]);
-    return { open, records, fills, strategyRecords, startedAt };
+    return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
   }, [accounts, tradableKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
@@ -338,12 +383,20 @@ export function useTradingData() {
     if (!lists.data) return;
     const pollStartedAt = lists.data.startedAt || pollStartedAtRef.current;
     const restOpen = lists.data.open;
+    const failedAccountIds = lists.data.failedAccountIds;
     const restRecords = lists.data.records;
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
 
     setOpenOrders((prev) =>
-      mergeRestOpenOrders(prev, restOpen, wsTerminalAt, wsLatestByKey, pollStartedAt),
+      mergeRestOpenOrders(
+        prev,
+        restOpen,
+        wsTerminalAt,
+        wsLatestByKey,
+        pollStartedAt,
+        failedAccountIds,
+      ),
     );
     setRecords((prev) => {
       const merged = restRecords.map((r) => {
@@ -384,20 +437,31 @@ export function useTradingData() {
       const now = Date.now();
       const wsTerminalAt = wsTerminalAtRef.current;
       const wsLatestByKey = wsLatestByKeyRef.current;
+      const acceptedBatch: OrderInfo[] = [];
       for (const o of batch) {
-        const keys = [o.clientOrderId, o.orderId].filter(Boolean);
+        const existing = lookupOrderMap(wsLatestByKey, o);
+        const terminalTs = lookupOrderMap(wsTerminalAt, o);
+        if (terminalTs !== undefined && !isTerminalOrderStatus(o.status)) {
+          continue;
+        }
+        if (!shouldAcceptOrderUpdate(existing, o)) {
+          continue;
+        }
+        acceptedBatch.push(o);
+        const keys = [o.clientOrderId, o.orderId]
+          .filter(Boolean)
+          .map((id) => orderMapKey(o.accountId, id));
         for (const k of keys) {
-          const existing = wsLatestByKey.get(k);
-          if (!existing || o.updatedAt >= existing.updatedAt) {
-            wsLatestByKey.set(k, o);
-          }
+          wsLatestByKey.set(k, o);
           if (isTerminalOrderStatus(o.status)) {
             wsTerminalAt.set(k, Math.max(now, o.updatedAt));
           }
         }
       }
-      setRecords((prev) => applyOrderUpdates(prev, [], batch).records);
-      setOpenOrders((prev) => applyOrderUpdates([], prev, batch).openOrders);
+      if (acceptedBatch.length > 0) {
+        setRecords((prev) => applyOrderUpdates(prev, [], acceptedBatch).records);
+        setOpenOrders((prev) => applyOrderUpdates([], prev, acceptedBatch).openOrders);
+      }
     }
 
     if (sawFill || batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {

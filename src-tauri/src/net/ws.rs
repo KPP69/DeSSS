@@ -175,10 +175,11 @@ pub async fn connect_ws_tagged(
         Ok(v) => Ok(v),
         Err(e) => {
             if let Some(p) = &proxy {
+                let safe_proxy = super::redact_url_for_log(p);
                 bus.log(
                     "warn",
                     source,
-                    format!("[{tag}] 代理 {p} 连接失败：{e}，改用直连"),
+                    format!("[{tag}] 代理 {safe_proxy} 连接失败：{e}，改用直连"),
                 );
                 match connect_ws_with_proxy(url, None, timeout).await {
                     Ok(v) => {
@@ -241,32 +242,33 @@ pub async fn connect_ws_with_proxy(
     let (ws, resp) = tokio::time::timeout(rem, client_async(url, stream))
         .await
         .map_err(|_| "行情握手超时".to_string())?
-        .map_err(|e| format!("行情握手失败：{e}"))?;
+        .map_err(|e| format!("行情握手失败：{}", super::redact_url_query(&e.to_string())))?;
     Ok((ws, resp))
 }
 
 fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
+    let safe_url = || super::redact_url_for_log(url);
     let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("ws://") {
         (false, r)
     } else {
-        return Err(format!("不支持的行情地址：{url}"));
+        return Err(format!("不支持的行情地址：{}", safe_url()));
     };
     let hostport = rest.split(['/', '?']).next().unwrap_or("");
     let default_port = if tls { 443 } else { 80 };
     let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
         let (h, tail) = after_bracket
             .split_once(']')
-            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{url}"))?;
+            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{}", safe_url()))?;
         let p = if let Some(port_str) = tail.strip_prefix(':') {
             port_str
                 .parse::<u16>()
-                .map_err(|_| format!("行情地址端口无效：{url}"))?
+                .map_err(|_| format!("行情地址端口无效：{}", safe_url()))?
         } else if tail.is_empty() {
             default_port
         } else {
-            return Err(format!("行情地址无效：{url}"));
+            return Err(format!("行情地址无效：{}", safe_url()));
         };
         (h.to_string(), p)
     } else {
@@ -274,13 +276,13 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
             Some((h, p)) => (
                 h.to_string(),
                 p.parse::<u16>()
-                    .map_err(|_| format!("行情地址端口无效：{url}"))?,
+                    .map_err(|_| format!("行情地址端口无效：{}", safe_url()))?,
             ),
             None => (hostport.to_string(), default_port),
         }
     };
     if host.is_empty() {
-        return Err(format!("行情地址无效：{url}"));
+        return Err(format!("行情地址无效：{}", safe_url()));
     }
     Ok((host, port, tls))
 }
@@ -297,7 +299,10 @@ async fn connect_via_proxy(
     let (phost, pport) = super::proxy::parse_proxy_url(proxy_url)?;
     let stream = TcpStream::connect((phost.as_str(), pport))
         .await
-        .map_err(|e| format!("代理 TCP 连接失败（{proxy_url}）：{e:?}"))?;
+        .map_err(|e| {
+            let safe_proxy = super::redact_url_for_log(proxy_url);
+            format!("代理 TCP 连接失败（{safe_proxy}）：{e:?}")
+        })?;
     let mut reader = BufReader::new(stream);
     let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
     reader
@@ -594,6 +599,18 @@ mod tests {
         assert_eq!(format_delay(Duration::from_millis(500)), "0.5s");
         assert_eq!(format_delay(Duration::from_millis(1200)), "1s");
         assert_eq!(format_delay(Duration::from_secs(10)), "10s");
+    }
+
+    #[test]
+    fn parse_ws_url_redacts_credentials_and_query_in_errors() {
+        let err1 = parse_ws_url("http://alice:secret@127.0.0.1:7897").unwrap_err();
+        assert!(!err1.contains("secret"), "leaked password: {err1}");
+        assert!(!err1.contains("alice"), "leaked username: {err1}");
+        assert!(err1.contains("127.0.0.1:7897"));
+
+        let err2 = parse_ws_url("wss://host:badport/ws?token=abc").unwrap_err();
+        assert!(!err2.contains("abc"), "leaked query token: {err2}");
+        assert!(!err2.contains("token"), "leaked query key: {err2}");
     }
 }
 

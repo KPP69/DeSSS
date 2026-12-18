@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::{LighterAdapter, LighterNetwork, Snapshot};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::f64_from;
+use crate::core::util::{f64_from, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1050);
@@ -194,7 +194,7 @@ impl LighterAdapter {
         let Some(acc) = v["accounts"].as_array().and_then(|a| a.first()) else {
             return Err(format!("Lighter 账户 {} 不存在", self.account_index));
         };
-        let (equity, available, pnl, positions) = self.parse_account(acc);
+        let (equity, available, pnl, positions) = self.parse_account(acc)?;
         Ok(Snapshot {
             equity,
             available,
@@ -211,7 +211,7 @@ impl LighterAdapter {
     /// untrustworthy and PnL is `None`; no positions at all is a
     /// real zero (`Some(0.0)`). A future account-level field, if
     /// one ever appears, is ignored on purpose.
-    fn parse_account(&self, acc: &Value) -> (f64, f64, Option<f64>, Vec<LivePosition>) {
+    fn parse_account(&self, acc: &Value) -> Result<(f64, f64, Option<f64>, Vec<LivePosition>), String> {
         let equity = f64_from(&acc["total_asset_value"]);
         let available = f64_from(&acc["available_balance"]);
         let mut positions = Vec::new();
@@ -219,7 +219,9 @@ impl LighterAdapter {
         let mut pnl_known = true;
         if let Some(list) = acc["positions"].as_array() {
             for p in list {
-                let qty_raw = f64_from(&p["position"]);
+                let Some(qty_raw) = parse_finite_f64(&p["position"]) else {
+                    return Err(format!("Lighter 持仓数量格式异常：position={}", p["position"]));
+                };
                 if qty_raw == 0.0 {
                     continue;
                 }
@@ -276,7 +278,7 @@ impl LighterAdapter {
                 });
             }
         }
-        (equity, available, pnl_known.then_some(pnl_sum), positions)
+        Ok((equity, available, pnl_known.then_some(pnl_sum), positions))
     }
 
     pub(crate) async fn poll_account_force(&self) {
@@ -294,6 +296,9 @@ impl LighterAdapter {
         let started = Instant::now();
         match self.fetch_account().await {
             Ok(mut snap) => {
+                if !force && self.reconcile.in_grace(&self.account_id) {
+                    return;
+                }
                 // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
                 // cleared positions on intentional close), skip flash-0 stickiness.
                 let live_is_empty = crate::core::util::read_recover(&self.live)
@@ -797,7 +802,7 @@ mod tests {
                  "unrealized_pnl": -200.5}
             ]
         });
-        let (equity, available, pnl, positions) = test_adapter().parse_account(&acc);
+        let (equity, available, pnl, positions) = test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(equity, 1000.0);
         assert_eq!(available, 800.0);
         assert_eq!(pnl, Some(299.5));
@@ -818,7 +823,7 @@ mod tests {
                  "avg_entry_price": "3000", "position_value": "6000"}
             ]
         });
-        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        let (_, _, pnl, positions) = test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(pnl, None);
         assert_eq!(positions.len(), 2);
     }
@@ -830,8 +835,30 @@ mod tests {
             "available_balance": 500.0,
             "positions": []
         });
-        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        let (_, _, pnl, positions) = test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(pnl, Some(0.0));
         assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn parse_account_rejects_non_finite_or_malformed_position_size() {
+        for bad_pos in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1,000"),
+            serde_json::Value::Null,
+        ] {
+            let acc = serde_json::json!({
+                "total_asset_value": 1000.0,
+                "available_balance": 800.0,
+                "positions": [
+                    {"symbol": "BTC", "position": bad_pos, "sign": 1}
+                ]
+            });
+            assert!(
+                test_adapter().parse_account(&acc).is_err(),
+                "bad position size must return Err instead of silently dropping position"
+            );
+        }
     }
 }

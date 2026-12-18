@@ -46,19 +46,22 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Parse a JSON number or numeric string as a finite `f64`.
+/// Returns `None` for `null`, booleans, arrays/objects, non-finite values
+/// (`NaN`, `Infinity`, `-Infinity`, `inf`), or malformed strings (e.g. `"1,000"`, `""`).
+pub fn parse_finite_f64(v: &serde_json::Value) -> Option<f64> {
+    let raw = match v {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    raw.is_finite().then_some(raw)
+}
+
 /// A JSON number-or-numeric-string as f64; non-finite values ("NaN", "Infinity")
 /// and anything else read as 0.0 (H15).
 pub(crate) fn f64_from(v: &serde_json::Value) -> f64 {
-    let raw = match v {
-        serde_json::Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
-        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    if raw.is_finite() {
-        raw
-    } else {
-        0.0
-    }
+    parse_finite_f64(v).unwrap_or(0.0)
 }
 
 /// Human-readable exchange display name for console logs and UI, driven by
@@ -400,9 +403,38 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{f64_from, sanitize_console_message, sanitize_error};
+    use super::{f64_from, parse_finite_f64, sanitize_console_message, sanitize_error};
 
     proptest! {
+        #[test]
+        fn prop_parse_finite_f64_accepts_finite_and_rejects_invalid(
+            x in -1e12f64..1e12f64,
+            bad in prop_oneof![
+                Just(serde_json::json!("NaN")),
+                Just(serde_json::json!("-NaN")),
+                Just(serde_json::json!("Infinity")),
+                Just(serde_json::json!("-Infinity")),
+                Just(serde_json::json!("inf")),
+                Just(serde_json::json!("-inf")),
+                Just(serde_json::json!("1,000")),
+                Just(serde_json::json!("")),
+                Just(serde_json::json!("   ")),
+                Just(serde_json::json!("abc")),
+                Just(serde_json::Value::Null),
+                Just(serde_json::json!(true)),
+                Just(serde_json::json!([])),
+                Just(serde_json::json!({})),
+            ],
+        ) {
+            let from_num = parse_finite_f64(&serde_json::json!(x));
+            prop_assert!(from_num.is_some());
+            prop_assert!((from_num.unwrap() - x).abs() <= 1e-6 * x.abs().max(1.0));
+            let from_str = parse_finite_f64(&serde_json::json!(x.to_string()));
+            prop_assert!(from_str.is_some());
+            prop_assert!((from_str.unwrap() - x).abs() <= 1e-6 * x.abs().max(1.0));
+            prop_assert_eq!(parse_finite_f64(&bad), None);
+        }
+
         #[test]
         fn p24_f64_from_always_finite(
             raw in prop_oneof![

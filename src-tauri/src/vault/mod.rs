@@ -146,6 +146,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    // Best-effort parent directory fsync so the rename metadata survives power
+    // loss; ignore errors on filesystems / platforms where dir fsync is unsupported.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -153,35 +160,35 @@ fn write_key_file(path: &Path, key: &[u8; KEY_LEN]) -> VaultResult<()> {
     atomic_write(path, key)
 }
 
-fn read_key_file(path: &Path) -> VaultResult<[u8; KEY_LEN]> {
+fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> {
     let mut bytes = std::fs::read(path)?;
     if bytes.len() != KEY_LEN {
         let len = bytes.len();
         zeroize_bytes(&mut bytes);
         return Err(VaultError::InvalidKeyLength(len));
     }
-    let mut key = [0u8; KEY_LEN];
+    let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
     key.copy_from_slice(&bytes);
     zeroize_bytes(&mut bytes);
     Ok(key)
 }
 
-fn generate_key() -> [u8; KEY_LEN] {
-    let mut key = [0u8; KEY_LEN];
-    OsRng.fill_bytes(&mut key);
+fn generate_key() -> zeroize::Zeroizing<[u8; KEY_LEN]> {
+    let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+    OsRng.fill_bytes(&mut *key);
     key
 }
 
 /// Encrypted credential store keyed by account id.
 pub struct VaultStore {
     paths: PortablePaths,
-    key: [u8; KEY_LEN],
+    key: zeroize::Zeroizing<[u8; KEY_LEN]>,
     store: Mutex<HashMap<String, Value>>,
 }
 
 impl Drop for VaultStore {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.key);
+        zeroize_bytes(&mut *self.key);
         let map = match self.store.get_mut() {
             Ok(m) => m,
             Err(e) => e.into_inner(),

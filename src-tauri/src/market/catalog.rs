@@ -761,6 +761,21 @@ impl MarketCatalog {
         out
     }
 
+    /// Return all cached rows for a single exchange, sorted deterministically
+    /// by native `symbol`. Unlike [`Self::search`], this does not require a
+    /// non-empty query string and is intended for backend strategy scanners
+    /// while preserving `search("", ...)` returning `Vec::new()` for the Data page.
+    pub fn list_exchange(&self, exchange_id: &str) -> Vec<MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<MarketInfo> = data
+            .values()
+            .filter(|row| row.exchange_id == exchange_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        out
+    }
+
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
     /// exactly the rows a search returned (never for the whole market):
     /// true BBO for Hyperliquid/Entropy (`l2Book`), Lighter/RH
@@ -1584,5 +1599,33 @@ mod tests {
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));
         assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
+    }
+
+    #[test]
+    fn list_exchange_returns_sorted_rows_and_preserves_empty_search_contract() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let hl_eth = quote_row("ETH", 3_000.0, 1);
+        let hl_btc = quote_row("BTC", 100_000.0, 1);
+        catalog.store("hyperliquid", vec![hl_eth, hl_btc]);
+
+        let mut as_sol = quote_row("SOL-USD", 200.0, 1);
+        as_sol.exchange_id = "arcus".into();
+        as_sol.base_symbol = "SOL".into();
+        catalog.store("arcus", vec![as_sol]);
+
+        let hl_rows = catalog.list_exchange("hyperliquid");
+        assert_eq!(hl_rows.len(), 2);
+        assert_eq!(hl_rows[0].symbol, "BTC");
+        assert_eq!(hl_rows[1].symbol, "ETH");
+
+        let as_rows = catalog.list_exchange("arcus");
+        assert_eq!(as_rows.len(), 1);
+        assert_eq!(as_rows[0].symbol, "SOL-USD");
+
+        assert!(catalog.list_exchange("unknown").is_empty());
+        // Preserve Data page contract: empty search query still returns empty.
+        assert!(catalog
+            .search("", &["hyperliquid".to_string()])
+            .is_empty());
     }
 }

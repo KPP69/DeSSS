@@ -31,14 +31,16 @@ pub(crate) fn id_str(v: &Value) -> String {
         .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
 }
 
-/// Normalize a Unix timestamp (seconds, milliseconds, or microseconds) to ms.
+/// Normalize a Unix timestamp (seconds, milliseconds, microseconds, or nanoseconds) to ms.
 pub(crate) fn to_ms(ts: i64) -> i64 {
-    if ts > 100_000_000_000_000 {
-        ts / 1000
+    if ts > 100_000_000_000_000_000 {
+        ts / 1_000_000
+    } else if ts > 100_000_000_000_000 {
+        ts / 1_000
     } else if ts > 100_000_000_000 {
         ts
     } else {
-        ts * 1000
+        ts * 1_000
     }
 }
 
@@ -54,8 +56,19 @@ impl CoolDown {
     }
 
     pub(crate) fn note(&self, code: Option<i64>, secs: u64) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((Instant::now() + Duration::from_secs(secs), code));
+        let now = Instant::now();
+        let new_until = now + Duration::from_secs(secs);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (until, effective_code) = match *guard {
+            Some((prev_until, prev_code)) if now < prev_until => {
+                let prev_rl = matches!(prev_code, Some(418) | Some(429));
+                let new_rl = matches!(code, Some(418) | Some(429));
+                let kept_code = if prev_rl && !new_rl { prev_code } else { code };
+                (prev_until.max(new_until), kept_code)
+            }
+            _ => (new_until, code),
+        };
+        *guard = Some((until, effective_code));
     }
 
     pub(crate) fn check(&self, venue_name: &str) -> VenueResult<()> {
@@ -177,9 +190,14 @@ impl AccountWsState {
 type PendingRpcMap = HashMap<String, oneshot::Sender<Result<Value, String>>>;
 
 #[derive(Default)]
+struct WsRpcInner {
+    tx: Option<mpsc::UnboundedSender<String>>,
+    pending: PendingRpcMap,
+}
+
+#[derive(Default)]
 pub(crate) struct WsRpcHub {
-    tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    pending: Arc<Mutex<PendingRpcMap>>,
+    inner: Arc<Mutex<WsRpcInner>>,
 }
 
 /// Handle returned by [`WsRpcHub::enqueue`] after a signed frame is placed into
@@ -188,14 +206,15 @@ pub(crate) struct WsRpcHub {
 pub(crate) struct WsRpcWaiter {
     id: String,
     resp_rx: oneshot::Receiver<Result<Value, String>>,
-    pending: Arc<Mutex<PendingRpcMap>>,
+    inner: Arc<Mutex<WsRpcInner>>,
 }
 
 impl Drop for WsRpcWaiter {
     fn drop(&mut self) {
-        self.pending
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .pending
             .remove(&self.id);
     }
 }
@@ -218,24 +237,25 @@ impl WsRpcHub {
 
     /// Attach a fresh WS outbound channel when a private WS session connects.
     pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).tx = Some(tx);
     }
 
     /// Detach on disconnect and fail all in-flight RPC waiters immediately so
     /// callers can fall back or reconcile without waiting for timeout.
     pub(crate) fn detach(&self, reason: &str) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, waiter) in map.drain() {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tx = None;
+        for (_, waiter) in guard.pending.drain() {
             let _ = waiter.send(Err(reason.to_string()));
         }
     }
 
     /// True when an outbound WS channel is currently attached.
     pub(crate) fn is_connected(&self) -> bool {
-        self.tx
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .tx
             .as_ref()
             .is_some_and(|t| !t.is_closed())
     }
@@ -244,9 +264,10 @@ impl WsRpcHub {
     /// Returns `true` if a waiter matched.
     pub(crate) fn resolve(&self, id: &str, payload: Value) -> bool {
         let waiter = self
-            .pending
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .pending
             .remove(id);
         if let Some(w) = waiter {
             let _ = w.send(Ok(payload));
@@ -257,31 +278,22 @@ impl WsRpcHub {
     }
 
     /// Synchronously enqueue one JSON frame onto the FIFO WS outbound channel
-    /// and register its response waiter without awaiting network RTT.
+    /// and register its response waiter atomically under one lock so `detach()`
+    /// cannot interleave and strand a waiter until timeout.
     pub(crate) fn enqueue(&self, id: String, frame: String) -> Result<WsRpcWaiter, WsRpcErr> {
-        let tx = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let Some(tx) = tx else {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.tx.as_ref() else {
             return Err(WsRpcErr::NotConnected);
         };
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), resp_tx);
         if tx.send(frame).is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
             return Err(WsRpcErr::NotConnected);
         }
+        guard.pending.insert(id.clone(), resp_tx);
         Ok(WsRpcWaiter {
             id,
             resp_rx,
-            pending: Arc::clone(&self.pending),
+            inner: Arc::clone(&self.inner),
         })
     }
 
@@ -440,6 +452,70 @@ mod tests {
             .await
             .expect("loop exits promptly on stop")
             .expect("task clean");
+    }
+
+    #[test]
+    fn cooldown_never_shortens_or_downgrades_active_429() {
+        let cd = CoolDown::new();
+        cd.note(Some(429), 120);
+        let until_429 = cd.state.lock().unwrap().unwrap().0;
+
+        // A shorter 500 must neither shorten the window nor downgrade 429 -> Rejected.
+        cd.note(Some(500), 10);
+        let (until_after, code_after) = cd.state.lock().unwrap().unwrap();
+        assert!(until_after >= until_429, "cooldown must not be shortened");
+        assert_eq!(code_after, Some(429), "active 429 must not downgrade to 500");
+        assert!(matches!(
+            cd.check("TestVenue"),
+            Err(VenueError::RateLimited { code: Some(429), .. })
+        ));
+
+        // A longer 500 extends the window while still preserving RateLimited (429).
+        cd.note(Some(500), 180);
+        let (until_ext, code_ext) = cd.state.lock().unwrap().unwrap();
+        assert!(until_ext > until_429, "longer cooldown must extend until");
+        assert_eq!(code_ext, Some(429));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ws_rpc_hub_enqueue_and_detach_never_strand_waiter() {
+        for i in 0..64 {
+            let hub = Arc::new(WsRpcHub::new());
+            let (tx, _rx) = mpsc::unbounded_channel();
+            hub.attach(tx);
+            let h1 = Arc::clone(&hub);
+            let h2 = Arc::clone(&hub);
+            let id = format!("req-{i}");
+            let t_enq = tokio::spawn(async move {
+                match h1.enqueue(id, "{}".into()) {
+                    Ok(waiter) => waiter.wait(Duration::from_secs(2)).await,
+                    Err(e) => Err(e),
+                }
+            });
+            let t_det = tokio::spawn(async move {
+                h2.detach("disconnect");
+            });
+            let (res, _) = tokio::join!(t_enq, t_det);
+            let err = res.unwrap().unwrap_err();
+            assert!(
+                matches!(err, WsRpcErr::NotConnected | WsRpcErr::Disconnected(_)),
+                "waiter must never be stranded until timeout, got {err:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_to_ms_normalizes_all_four_unix_units_2020_to_2100(
+            secs in 1_577_836_800i64..4_102_444_800i64,
+            sub_ms in 0i64..1_000i64,
+        ) {
+            let expected_ms = secs * 1_000 + sub_ms;
+            proptest::prop_assert_eq!(to_ms(secs), secs * 1_000);
+            proptest::prop_assert_eq!(to_ms(expected_ms), expected_ms);
+            proptest::prop_assert_eq!(to_ms(expected_ms * 1_000), expected_ms);
+            proptest::prop_assert_eq!(to_ms(expected_ms * 1_000_000), expected_ms);
+        }
     }
 }
 
@@ -822,10 +898,10 @@ mod ws_rpc_waiter_tests {
             let _waiter = hub
                 .enqueue("req-drop-1".to_string(), "{}".to_string())
                 .expect("enqueue ok");
-            assert_eq!(hub.pending.lock().unwrap().len(), 1);
+            assert_eq!(hub.inner.lock().unwrap().pending.len(), 1);
         }
         assert!(
-            hub.pending.lock().unwrap().is_empty(),
+            hub.inner.lock().unwrap().pending.is_empty(),
             "dropping WsRpcWaiter must remove its entry from pending"
         );
     }

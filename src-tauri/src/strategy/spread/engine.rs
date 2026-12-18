@@ -12,7 +12,7 @@ use crate::strategy::guard::{
 };
 #[cfg(test)]
 pub(crate) use crate::strategy::rescue::close_rescue_amounts;
-use crate::strategy::rescue::{self, PairSettlementPlan};
+use crate::strategy::rescue::{self, ExposureAnomaly, PairSettlementPlan};
 use crate::strategy::round_tracker::{fmt_num, record_round_close, record_round_open};
 use crate::strategy::runtime::{
     clear_skip, invalidate_strategy_cache, log,
@@ -166,6 +166,20 @@ fn net_edge_bps(
     edge.is_finite().then_some(edge)
 }
 
+/// Returns `true` when the two legs are in a single-leg or same-direction
+/// exposure anomaly that must block strategy signal evaluation and order
+/// placement (leaving `rescue` to settle the exposure).
+fn has_blocking_exposure_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f64) -> bool {
+    matches!(
+        rescue::detect_anomaly(net_a, step_a, net_b, step_b),
+        Some(
+            ExposureAnomaly::AZeroBOpen
+                | ExposureAnomaly::BZeroAOpen
+                | ExposureAnomaly::SameDirection
+        )
+    )
+}
+
 pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -242,6 +256,9 @@ pub(crate) async fn execute(
                 );
             }
         }
+    }
+    if has_blocking_exposure_anomaly(net, spec_a.step_size, net_b, spec_b.step_size) {
+        return skip(deps, inst, "持仓处于单边或同向异常态，阻断策略发单");
     }
     clear_skip(deps, inst);
     let intents = if let Some(pre) = precomputed_intents {
@@ -710,5 +727,24 @@ pub(crate) async fn execute(
     let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = stats.get_mut(&inst.id) {
         entry.last_error = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn anomaly_guard_blocks_single_leg_and_same_direction_only() {
+        // AZeroBOpen (net_a=0, net_b=-10)
+        assert!(has_blocking_exposure_anomaly(0.0, 0.01, -10.0, 0.01));
+        // BZeroAOpen (net_a=10, net_b=0)
+        assert!(has_blocking_exposure_anomaly(10.0, 0.01, 0.0, 0.01));
+        // SameDirection (+10, +10) and (-10, -10)
+        assert!(has_blocking_exposure_anomaly(10.0, 0.01, 10.0, 0.01));
+        assert!(has_blocking_exposure_anomaly(-10.0, 0.01, -10.0, 0.01));
+        // Flat (0, 0) and valid opposite-direction hedges are not blocked
+        assert!(!has_blocking_exposure_anomaly(0.0, 0.01, 0.0, 0.01));
+        assert!(!has_blocking_exposure_anomaly(10.0, 0.01, -10.0, 0.01));
+        assert!(!has_blocking_exposure_anomaly(10.0, 0.01, -8.0, 0.01));
     }
 }

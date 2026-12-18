@@ -15,7 +15,7 @@ use super::rest::{parse_balance, parse_position};
 use super::stream::ONDOPERPS_WS_URL;
 use super::OndoPerpsAdapter;
 use crate::core::types::{LivePosition, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
     id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing,
 };
@@ -94,6 +94,20 @@ pub(crate) fn replace_ws_positions(arr: &[Value]) -> Vec<LivePosition> {
     next
 }
 
+/// Stable 64-bit dedup key for Ondo Perps fills (whose `order_id` is 32-char hex).
+fn fill_dedup_key_u64(order_id: &str, trade_id: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in order_id
+        .bytes()
+        .chain(std::iter::once(b':'))
+        .chain(trade_id.bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// Merge incoming `positionsPerps` rows into existing positions by symbol:
 /// `netQuantity == 0` removes that symbol; non-zero upserts it; untouched symbols
 /// are preserved (for incremental `"update"` WS frames).
@@ -104,7 +118,10 @@ pub(crate) fn merge_ws_positions(existing: &[LivePosition], arr: &[Value]) -> Ve
         if sym.is_empty() {
             continue;
         }
-        if f64_from(&p["netQuantity"]).abs() == 0.0 {
+        let Some(qty) = parse_finite_f64(&p["netQuantity"]) else {
+            continue;
+        };
+        if qty.abs() == 0.0 {
             merged.retain(|x| x.symbol != sym);
         } else if let Some(next) = parse_position(p) {
             if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
@@ -215,7 +232,7 @@ impl OndoPerpsAdapter {
             "balancePerps" => self.on_balance_frame(data, recv),
             "positionsPerps" => self.on_positions_frame(data, is_snapshot, recv),
             "ordersPerps" => self.on_orders_frame(data),
-            "fillsPerps" => self.on_fills_frame(data),
+            "fillsPerps" => self.on_fills_frame(data, is_snapshot),
             _ => {}
         }
     }
@@ -233,8 +250,43 @@ impl OndoPerpsAdapter {
             snap.pnl_usd = pnl;
         }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.orders.note_snapshot(&self.account_id, recv);
-        self.publish_live("ws");
+        // Merge only balance fields into the existing `self.live` entry so
+        // balance-only frames never overwrite fresh fill-updated `live.positions`
+        // and never reset fill deduplication via `orders.note_snapshot`.
+        let published = {
+            let (ws_healthy, degraded) = {
+                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.is_healthy(), st.degraded)
+            };
+            let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+            let error = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+            let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+            let mut map = crate::core::util::write_recover(&self.live);
+            if let Some(entry) = map.get_mut(&self.account_id) {
+                entry.equity_usd = equity;
+                entry.available_usd = Some(available);
+                entry.pnl_usd = Some(pnl);
+                entry.status = status;
+                entry.latency_ms = latency_ms;
+                entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
+                entry.degraded = degraded;
+                entry.error = error;
+                entry.ts = now_ms();
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(live) = published {
+            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        } else {
+            self.publish_live("ws");
+        }
         self.maybe_log_first_frame(recv);
     }
 
@@ -276,7 +328,7 @@ impl OndoPerpsAdapter {
         }
     }
 
-    fn on_fills_frame(&self, data: &Value) {
+    fn on_fills_frame(&self, data: &Value, is_snapshot: bool) {
         let Some(arr) = data.as_array() else {
             return;
         };
@@ -284,6 +336,8 @@ impl OndoPerpsAdapter {
             return;
         }
         self.note_ws_frame();
+        let now = Instant::now();
+        let mut parsed_fills: Vec<TradeInfo> = Vec::with_capacity(arr.len());
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
         for f in arr {
             if let Some(fill) = parse_ws_fill(f, &self.id, &self.account_id, &|oid| {
@@ -291,6 +345,7 @@ impl OndoPerpsAdapter {
                     .get_by_account_oid(&self.account_id, oid)
                     .map(|o| o.client_order_id)
             }) {
+                parsed_fills.push(fill.clone());
                 match by_cloid
                     .iter_mut()
                     .find(|(c, _)| *c == fill.client_order_id)
@@ -302,6 +357,29 @@ impl OndoPerpsAdapter {
         }
         for (cloid, v) in by_cloid {
             self.orders.append_fills(&cloid, v);
+        }
+        if is_snapshot {
+            return;
+        }
+        let mut any_applied = false;
+        for f in &parsed_fills {
+            let dedup_id = fill_dedup_key_u64(&f.order_id, &f.trade_id);
+            let fresh =
+                self.orders
+                    .note_applied_fill(&self.account_id, dedup_id, f.quantity, f.timestamp);
+            if fresh && self.orders.fill_fresh(&self.account_id, now) {
+                any_applied = true;
+                if let Some(sync) = self.sync.as_deref() {
+                    if let Some(live) =
+                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, f.quantity, f.price)
+                    {
+                        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+                    }
+                }
+            }
+        }
+        if any_applied {
+            self.reconcile.note_fill(&self.account_id);
         }
     }
 
@@ -501,6 +579,82 @@ mod tests {
         assert!(merged.iter().any(|p| p.symbol == "AAPL-USD.P" && p.qty == 10.0));
         assert!(merged.iter().any(|p| p.symbol == "BTC-USD.P" && p.qty == 0.5));
         assert!(!merged.iter().any(|p| p.symbol == "NVDA-USD.P"));
+    }
+
+    #[test]
+    fn fills_update_live_and_grace_and_balance_preserves_positions() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-ondo-1".into(),
+            signer,
+            crate::bus::EventBus::new(16),
+            live.clone(),
+            orders,
+            reconcile.clone(),
+        )
+        .with_sync(sync);
+
+        // Seed initial flat live entry & healthy WS state.
+        adapter.ws_state.lock().unwrap().on_connect(Instant::now());
+        adapter.ws_state.lock().unwrap().degraded = false;
+        adapter.publish_live("ws");
+        assert!(!reconcile.in_grace("acc-ondo-1"));
+
+        // Live fill arrives -> applies to live.positions and activates grace window.
+        let fill_frame = serde_json::json!([{
+            "id": "fill_101",
+            "orderId": "197ec08e001658690721be129e7fa595",
+            "clientOrderId": "cloid-101",
+            "market": "AAPL-USD.P",
+            "price": "227.50",
+            "size": "3.0",
+            "side": "buy",
+            "fee": "0.10",
+            "time": "2026-12-10T12:30:00Z"
+        }]);
+        adapter.on_fills_frame(&fill_frame, false);
+        assert!(reconcile.in_grace("acc-ondo-1"));
+        {
+            let map = live.read().unwrap();
+            let pos = &map.get("acc-ondo-1").unwrap().positions;
+            assert_eq!(pos.len(), 1);
+            assert_eq!(pos[0].symbol, "AAPL-USD.P");
+            assert!((pos[0].qty - 3.0).abs() < 1e-9);
+        }
+
+        // Balance-only frame must update equity/available/pnl WITHOUT wiping live.positions
+        // and WITHOUT resetting fill dedup via `orders.note_snapshot`.
+        let bal_frame = serde_json::json!({
+            "walletBalance": "5000.00",
+            "unrealizedPnl": "25.00",
+            "marginBalance": "5025.00",
+            "availableMargin": "4200.00"
+        });
+        adapter.on_balance_frame(&bal_frame, Instant::now());
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-ondo-1").unwrap();
+            assert!((entry.equity_usd - 5025.0).abs() < 1e-9);
+            assert_eq!(entry.available_usd, Some(4200.0));
+            assert_eq!(entry.pnl_usd, Some(25.0));
+            assert_eq!(entry.positions.len(), 1, "balance frame must preserve live positions");
+            assert!((entry.positions[0].qty - 3.0).abs() < 1e-9);
+        }
+
+        // Replaying the same fill must still be deduplicated (proving balance frame didn't reset dedup).
+        adapter.on_fills_frame(&fill_frame, false);
+        {
+            let map = live.read().unwrap();
+            let pos = &map.get("acc-ondo-1").unwrap().positions;
+            assert!((pos[0].qty - 3.0).abs() < 1e-9, "replayed fill must be deduplicated");
+        }
     }
 
     proptest::proptest! {

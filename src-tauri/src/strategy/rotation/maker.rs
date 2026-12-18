@@ -287,41 +287,39 @@ async fn execute_maker_then_taker(
         };
     }
 
-    // 4. Roll back unhedged Maker excess via ORPHAN_SLIPPAGE_STEPS.
+    // 4. On CLOSE paths (`reduce_only`), never roll back the already-reduced/flat
+    //    Maker leg; transition directly to `Reconciling` so the remaining open leg closes.
+    //    On OPEN paths, roll back unhedged Maker excess via `ORPHAN_SLIPPAGE_STEPS`.
     let excess = (filled_maker - filled_taker).max(0.0);
-    let rollback = execution::flatten_leg_with_steps(
-        exec,
-        &maker_leg.account_id,
-        &maker_leg.exchange_id,
-        &maker_leg.symbol,
-        &maker_leg.side,
+    resolve_asymmetric_fill(
+        maker_leg.reduce_only,
         excess,
-        maker_leg.mark_px,
-        &format!("{origin}:orphan"),
-        ORPHAN_SLIPPAGE_STEPS,
+        filled_taker,
+        (maker_leg.mark_px + taker_leg.mark_px) * 0.5,
+        format!(
+            "平仓双腿成交不对称 (Maker={:.6}, Taker={:.6})，交由单腿修复平掉剩余持仓",
+            filled_maker, filled_taker
+        ),
+        format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
+        format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
+        "Maker 孤儿腿回滚失败",
+        |qty| async move {
+            execution::flatten_leg_with_steps(
+                exec,
+                &maker_leg.account_id,
+                &maker_leg.exchange_id,
+                &maker_leg.symbol,
+                &maker_leg.side,
+                qty,
+                maker_leg.mark_px,
+                &format!("{origin}:orphan"),
+                ORPHAN_SLIPPAGE_STEPS,
+            )
+            .await
+            .map(|o| o.filled_quantity)
+        },
     )
-    .await;
-
-    match rollback {
-        Ok(o) if o.filled_quantity >= excess * 0.98 => {
-            if filled_taker <= 0.0 {
-                TwoLegOutcome::RolledBack {
-                    reason: format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
-                }
-            } else {
-                TwoLegOutcome::Hedged {
-                    filled_qty: filled_taker,
-                    avg_px: (maker_leg.mark_px + taker_leg.mark_px) * 0.5,
-                }
-            }
-        }
-        Ok(_) => TwoLegOutcome::Imbalanced {
-            reason: format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
-        },
-        Err(e) => TwoLegOutcome::Imbalanced {
-            reason: format!("Maker 孤儿腿回滚失败: {e}"),
-        },
-    }
+    .await
 }
 
 async fn execute_dual_ioc(
@@ -412,37 +410,86 @@ async fn execute_dual_ioc(
         (leg_b, filled_b - filled_a)
     };
 
-    let rollback = execution::flatten_leg_with_steps(
-        exec,
-        &excess_leg.account_id,
-        &excess_leg.exchange_id,
-        &excess_leg.symbol,
-        &excess_leg.side,
+    resolve_asymmetric_fill(
+        excess_leg.reduce_only,
         excess_qty,
-        excess_leg.mark_px,
-        &format!("{origin}:orphan"),
-        ORPHAN_SLIPPAGE_STEPS,
+        filled_a.min(filled_b),
+        (leg_a.mark_px + leg_b.mark_px) * 0.5,
+        format!(
+            "双腿平仓成交不对称 (A={:.6}, B={:.6}, 差额={:.6})，交由单腿修复平掉剩余持仓",
+            filled_a, filled_b, excess_qty
+        ),
+        format!("单腿成交已自动回滚 ({:.6})", excess_qty),
+        format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
+        "孤儿腿回滚失败",
+        |qty| async move {
+            execution::flatten_leg_with_steps(
+                exec,
+                &excess_leg.account_id,
+                &excess_leg.exchange_id,
+                &excess_leg.symbol,
+                &excess_leg.side,
+                qty,
+                excess_leg.mark_px,
+                &format!("{origin}:orphan"),
+                ORPHAN_SLIPPAGE_STEPS,
+            )
+            .await
+            .map(|o| o.filled_quantity)
+        },
     )
-    .await;
+    .await
+}
 
-    match rollback {
-        Ok(o) if o.filled_quantity >= excess_qty * 0.98 => {
-            if filled_a.min(filled_b) <= 0.0 {
+/// Resolve an asymmetric two-leg fill.
+///
+/// - On CLOSE paths (`reduce_only == true`), the over-filled leg is already
+///   reduced/flat, so issuing `flatten_leg_with_steps` on it would send
+///   `reduce_only: true` to a flat leg and fail every slippage step. Return
+///   `TwoLegOutcome::Imbalanced` immediately so the FSM transitions to
+///   `Reconciling` to close the remaining open leg.
+/// - On OPEN paths (`reduce_only == false`), roll back the excess on the
+///   over-filled leg via `rollback_fn`.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_asymmetric_fill<F, Fut>(
+    reduce_only: bool,
+    excess_qty: f64,
+    hedged_qty: f64,
+    avg_px: f64,
+    close_imbalance_reason: String,
+    rollback_ok_reason: String,
+    rollback_partial_reason: String,
+    rollback_err_prefix: &str,
+    rollback_fn: F,
+) -> TwoLegOutcome
+where
+    F: FnOnce(f64) -> Fut,
+    Fut: std::future::Future<Output = Result<f64, String>>,
+{
+    if reduce_only {
+        return TwoLegOutcome::Imbalanced {
+            reason: close_imbalance_reason,
+        };
+    }
+
+    match rollback_fn(excess_qty).await {
+        Ok(rolled_qty) if rolled_qty >= excess_qty * 0.98 => {
+            if hedged_qty <= 0.0 {
                 TwoLegOutcome::RolledBack {
-                    reason: format!("单腿成交已自动回滚 ({:.6})", excess_qty),
+                    reason: rollback_ok_reason,
                 }
             } else {
                 TwoLegOutcome::Hedged {
-                    filled_qty: filled_a.min(filled_b),
-                    avg_px: (leg_a.mark_px + leg_b.mark_px) * 0.5,
+                    filled_qty: hedged_qty,
+                    avg_px,
                 }
             }
         }
         Ok(_) => TwoLegOutcome::Imbalanced {
-            reason: format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
+            reason: rollback_partial_reason,
         },
         Err(e) => TwoLegOutcome::Imbalanced {
-            reason: format!("孤儿腿回滚失败: {e}"),
+            reason: format!("{rollback_err_prefix}: {e}"),
         },
     }
 }
@@ -465,6 +512,86 @@ mod tests {
         assert_eq!(*ORPHAN_SLIPPAGE_STEPS.last().unwrap(), 150.0);
         for w in ORPHAN_SLIPPAGE_STEPS.windows(2) {
             assert!(w[1] > w[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn close_path_asymmetry_returns_imbalanced_without_rollback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = rollback_calls.clone();
+
+        let outcome = resolve_asymmetric_fill(
+            true,
+            1.0,
+            0.0,
+            100.0,
+            "close asymmetry".to_string(),
+            "rolled back".to_string(),
+            "partial".to_string(),
+            "err",
+            move |_qty| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(1.0)
+            },
+        )
+        .await;
+
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(outcome, TwoLegOutcome::Imbalanced { .. }));
+    }
+
+    #[tokio::test]
+    async fn open_path_asymmetry_still_invokes_rollback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = rollback_calls.clone();
+
+        let outcome = resolve_asymmetric_fill(
+            false,
+            1.0,
+            0.0,
+            100.0,
+            "close asymmetry".to_string(),
+            "rolled back".to_string(),
+            "partial".to_string(),
+            "err",
+            move |qty| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(qty)
+            },
+        )
+        .await;
+
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, TwoLegOutcome::RolledBack { .. }));
+    }
+
+    #[tokio::test]
+    async fn open_path_partial_hedge_rollback_returns_hedged_for_matched_qty() {
+        let outcome = resolve_asymmetric_fill(
+            false,
+            0.4,
+            0.6,
+            100.0,
+            "close asymmetry".to_string(),
+            "rolled back".to_string(),
+            "partial".to_string(),
+            "err",
+            |qty| async move { Ok(qty) },
+        )
+        .await;
+
+        match outcome {
+            TwoLegOutcome::Hedged { filled_qty, avg_px } => {
+                assert!((filled_qty - 0.6).abs() < 1e-9);
+                assert!((avg_px - 100.0).abs() < 1e-9);
+            }
+            other => panic!("expected Hedged, got {other:?}"),
         }
     }
 }

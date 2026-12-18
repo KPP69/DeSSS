@@ -512,10 +512,17 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Clone the `SyncSender` while holding `order_writer` and immediately drop
+    /// the mutex guard so a full channel never stalls or deadlocks other callers.
+    fn order_writer_tx(&self) -> std::sync::mpsc::SyncSender<OrderWriteCmd> {
+        let guard = crate::core::util::lock_recover(&self.order_writer);
+        guard.clone()
+    }
+
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking background writer thread (never stalls order hot paths).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
-        let tx = crate::core::util::lock_recover(&self.order_writer);
+        let tx = self.order_writer_tx();
         if let Err(e) = tx.send(OrderWriteCmd::Save(Box::new(o.clone()))) {
             tracing::warn!(
                 "[order_history] failed to enqueue order {}: {e}",
@@ -534,7 +541,7 @@ impl DataEngine {
         if fills.is_empty() {
             return;
         }
-        let tx = crate::core::util::lock_recover(&self.order_writer);
+        let tx = self.order_writer_tx();
         if let Err(e) = tx.send(OrderWriteCmd::SaveFills {
             cloid: cloid.to_string(),
             replace_local,
@@ -568,14 +575,8 @@ impl DataEngine {
     /// Propagates writer/transaction errors instead of silently succeeding.
     pub fn flush_order_history(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        let send_res = self
-            .order_writer
-            .lock()
-            .unwrap_or_else(|e| {
-                tracing::warn!("[order_writer] mutex poisoned; recovering");
-                e.into_inner()
-            })
-            .send(OrderWriteCmd::Flush(ack_tx));
+        let tx = self.order_writer_tx();
+        let send_res = tx.send(OrderWriteCmd::Flush(ack_tx));
         if let Err(e) = send_res {
             let msg = format!("异步订单写入通道已关闭：{e}");
             tracing::error!("[order_history] {msg}");

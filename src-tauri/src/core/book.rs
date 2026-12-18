@@ -39,19 +39,30 @@ impl Side {
                 .copied()
                 .filter(|&(p, q)| p.is_finite() && p > 0.0 && q.is_finite() && q > 0.0),
         );
-        // Fast-path: exchange L2 snapshots normally arrive pre-sorted; skip
-        // O(N log N) sort when already in best-first order.
-        let already_sorted = if self.desc {
+        // Fast-path: exchange L2 snapshots normally arrive strictly sorted with
+        // unique prices; skip O(N log N) sort + dedup when already strictly ordered.
+        let strictly_sorted = if self.desc {
             self.levels
                 .windows(2)
-                .all(|w| w[0].0.total_cmp(&w[1].0).is_ge())
+                .all(|w| w[0].0.total_cmp(&w[1].0).is_gt())
         } else {
             self.levels
                 .windows(2)
-                .all(|w| w[0].0.total_cmp(&w[1].0).is_le())
+                .all(|w| w[0].0.total_cmp(&w[1].0).is_lt())
         };
-        if !already_sorted {
+        if !strictly_sorted {
+            // `Vec::sort_by` is a stable sort, so duplicate prices remain in
+            // input order; `dedup_by` keeps the last valid non-zero level for
+            // each price so later zero-qty deletions cannot expose ghost levels.
             self.sort();
+            self.levels.dedup_by(|later, earlier| {
+                if earlier.0.total_cmp(&later.0).is_eq() {
+                    earlier.1 = later.1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
         if self.levels.len() > MAX_BOOK_LEVELS {
             self.levels.truncate(MAX_BOOK_LEVELS);
@@ -177,25 +188,42 @@ impl BookState {
             SyncState::AwaitingSnapshot => return Ok(()),
             SyncState::Synced { last_nonce } => last_nonce,
         };
-        if let (Some(begin), Some(prev)) = (begin_nonce, last_nonce) {
-            if begin != prev {
-                return Err(BookGap::NonceGap {
-                    expected: prev,
-                    got: begin,
-                });
+        match (begin_nonce, last_nonce) {
+            (Some(begin), Some(prev)) => {
+                if begin != prev {
+                    return Err(BookGap::NonceGap {
+                        expected: prev,
+                        got: begin,
+                    });
+                }
             }
+            (None, Some(prev)) => {
+                if let Some(end) = nonce {
+                    return Err(BookGap::NonceGap {
+                        expected: prev,
+                        got: end,
+                    });
+                }
+            }
+            _ => {}
         }
-        self.bids.apply(bids);
-        self.asks.apply(asks);
-        if nonce.is_some() {
-            self.sync = SyncState::Synced { last_nonce: nonce };
-        }
+        // Apply onto cloned candidate sides first so a rejected `BookGap::Crossed`
+        // leaves the existing book and `last_nonce` completely untouched.
+        let mut next_bids = self.bids.clone();
+        let mut next_asks = self.asks.clone();
+        next_bids.apply(bids);
+        next_asks.apply(asks);
         if let (Some(&(best_bid, _)), Some(&(best_ask, _))) =
-            (self.bids.levels.first(), self.asks.levels.first())
+            (next_bids.levels.first(), next_asks.levels.first())
         {
             if best_bid >= best_ask {
                 return Err(BookGap::Crossed { best_bid, best_ask });
             }
+        }
+        self.bids = next_bids;
+        self.asks = next_asks;
+        if nonce.is_some() {
+            self.sync = SyncState::Synced { last_nonce: nonce };
         }
         Ok(())
     }
@@ -468,6 +496,87 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn snapshot_deduplicates_identical_prices_keeping_last_valid_nonzero() {
+        let mut b = state();
+        b.apply_snapshot(
+            &[
+                (100.0, 1.0),
+                (100.0, 4.5),
+                (100.0, 0.0),
+                (99.0, 2.0),
+                (99.0, 3.0),
+            ],
+            &[(101.0, 2.0), (101.0, 6.0), (102.0, 1.5)],
+        );
+        let book = b.to_book("hl", "BTC", 10, 0);
+        assert_eq!(book.bids.len(), 2);
+        assert_eq!((book.bids[0].0, book.bids[0].1), (100.0, 4.5));
+        assert_eq!((book.bids[1].0, book.bids[1].1), (99.0, 3.0));
+        assert_eq!(book.asks.len(), 2);
+        assert_eq!((book.asks[0].0, book.asks[0].1), (101.0, 6.0));
+        assert_eq!((book.asks[1].0, book.asks[1].1), (102.0, 1.5));
+
+        // Deleting 100.0 and 101.0 must not expose any ghost duplicate level.
+        b.apply_delta(&[(100.0, 0.0)], &[(101.0, 0.0)], None, None)
+            .expect("delete");
+        let after = b.to_book("hl", "BTC", 10, 0);
+        assert_eq!(after.bids.len(), 1);
+        assert_eq!(after.bids[0].0, 99.0);
+        assert_eq!(after.asks.len(), 1);
+        assert_eq!(after.asks[0].0, 102.0);
+    }
+
+    #[test]
+    fn delta_rejects_missing_begin_nonce_when_synced_with_nonce() {
+        let mut b = state();
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        let err = b
+            .apply_delta(&[(99.0, 2.0)], &[], None, Some(15))
+            .expect_err("missing begin_nonce must not silently advance last_nonce");
+        assert_eq!(
+            err,
+            BookGap::NonceGap {
+                expected: 10,
+                got: 15,
+            }
+        );
+        // Book and nonce baseline (10) must remain intact.
+        let snap = b.to_book("li", "BTC", 10, 0);
+        assert_eq!(snap.bids.len(), 1);
+        assert_eq!(snap.bids[0].0, 100.0);
+        assert!(b
+            .apply_delta(&[(99.0, 2.0)], &[], Some(10), Some(11))
+            .is_ok());
+    }
+
+    #[test]
+    fn delta_crossed_error_leaves_book_and_nonce_untouched() {
+        let mut b = state();
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        let err = b
+            .apply_delta(&[(99.0, 5.0)], &[(99.5, 2.0)], Some(10), Some(11))
+            .expect_err("crossed delta must fail");
+        assert_eq!(
+            err,
+            BookGap::Crossed {
+                best_bid: 100.0,
+                best_ask: 99.5,
+            }
+        );
+        // Existing levels must be completely unchanged.
+        let snap = b.to_book("li", "BTC", 10, 0);
+        assert_eq!(snap.bids.len(), 1);
+        assert_eq!((snap.bids[0].0, snap.bids[0].1), (100.0, 1.0));
+        assert_eq!(snap.asks.len(), 1);
+        assert_eq!((snap.asks[0].0, snap.asks[0].1), (101.0, 1.0));
+        // Baseline nonce must still be 10, not 11.
+        assert!(b.apply_delta(&[], &[], Some(11), Some(12)).is_err());
+        assert!(b
+            .apply_delta(&[(99.0, 5.0)], &[], Some(10), Some(11))
+            .is_ok());
+    }
 }
 
 
@@ -553,6 +662,29 @@ mod prop_tests {
                 matches!(res, Err(BookGap::Crossed { .. })),
                 "contiguous delta crossing best_bid >= best_ask must return BookGap::Crossed, got {res:?}"
             );
+            // Atomic rollback invariant: crossed delta leaves book and nonce untouched.
+            let after = st.to_book("lighter", "BTC", 500, 1000);
+            prop_assert_eq!(after.bids.len(), snap.bids.len());
+            prop_assert_eq!(after.bids[0].0, snap.bids[0].0);
+            prop_assert!(st.apply_delta(&[], &[], Some(nonce), Some(nonce + 1)).is_ok());
+        }
+
+        #[test]
+        fn prop_snapshot_dedup_ensures_strictly_unique_prices(
+            bid_ticks in prop::collection::vec((1u32..=20, 0.01f64..100.0), 0..40),
+            ask_ticks in prop::collection::vec((21u32..=40, 0.01f64..100.0), 0..40),
+        ) {
+            let bids: Vec<(f64, f64)> = bid_ticks.into_iter().map(|(p, q)| (p as f64, q)).collect();
+            let asks: Vec<(f64, f64)> = ask_ticks.into_iter().map(|(p, q)| (p as f64, q)).collect();
+            let mut st = BookState::new();
+            st.apply_snapshot(&bids, &asks);
+            let out = st.to_book("hl", "BTC", 100, 1);
+            for w in out.bids.windows(2) {
+                prop_assert!(w[0].0 > w[1].0, "duplicate or unsorted bid prices: {} vs {}", w[0].0, w[1].0);
+            }
+            for w in out.asks.windows(2) {
+                prop_assert!(w[0].0 < w[1].0, "duplicate or unsorted ask prices: {} vs {}", w[0].0, w[1].0);
+            }
         }
     }
 }

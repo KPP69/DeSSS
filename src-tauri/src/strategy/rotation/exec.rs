@@ -703,19 +703,51 @@ async fn run_close(
     urgent: bool,
 ) {
     let legs = observe_legs(deps, inst, sym_a, sym_b);
+    let step_a = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_a.exchange_id, sym_a)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0001);
+    let step_b = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_b.exchange_id, sym_b)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0001);
     let close_qty = legs.qty_a.abs().min(legs.qty_b.abs());
     if close_qty <= 0.0 {
-        let _ = strategy::update_active_symbol(&deps.db, &inst.id, None, None, None);
-        let (s_next, _) = step(
-            state,
-            RotationEvent::CloseCompleted {
-                now_ms: now_ms(),
-                reason: reason.to_string(),
-            },
-            params,
-        );
-        *state = s_next;
-        persist_and_cache(deps, cache, inst, state, now_ms());
+        let now = now_ms();
+        match decide_zero_close_qty(legs, step_a, step_b) {
+            ZeroCloseQtyDecision::CompleteClose => {
+                let _ = strategy::update_active_symbol(&deps.db, &inst.id, None, None, None);
+                let (s_next, _) = step(
+                    state,
+                    RotationEvent::CloseCompleted {
+                        now_ms: now,
+                        reason: reason.to_string(),
+                    },
+                    params,
+                );
+                *state = s_next;
+            }
+            ZeroCloseQtyDecision::ImbalanceDetected => {
+                let imb_reason = format!(
+                    "平仓前检测到单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
+                    legs.qty_a, legs.qty_b
+                );
+                let (s_next, _) = step(
+                    state,
+                    RotationEvent::ImbalanceDetected {
+                        now_ms: now,
+                        reason: imb_reason,
+                    },
+                    params,
+                );
+                *state = s_next;
+            }
+        }
+        persist_and_cache(deps, cache, inst, state, now);
         return;
     }
 
@@ -766,28 +798,45 @@ async fn run_close(
     .await;
 
     match outcome {
-        TwoLegOutcome::Hedged { .. } => {
-            let _ = strategy::update_active_symbol(&deps.db, &inst.id, None, None, None);
-            let _ = record_rotation_cycle(
-                &deps.db,
-                &inst.id,
-                base_sym,
-                state.direction.map(|d| d.label_cn()).unwrap_or("-"),
-                reason,
-                urgent,
-                inst.record_only,
-                None,
-                now_ms(),
-            );
-            let (s_next, _) = step(
-                state,
-                RotationEvent::CloseCompleted {
-                    now_ms: now_ms(),
-                    reason: reason.to_string(),
-                },
-                params,
-            );
-            *state = s_next;
+        TwoLegOutcome::Hedged { filled_qty, .. } => {
+            let post_legs = observe_legs(deps, inst, sym_a, sym_b);
+            let post_flat = legs_both_flat(post_legs, step_a, step_b);
+            let now = now_ms();
+            match decide_close_hedged(close_qty, filled_qty, post_flat) {
+                CloseHedgedDecision::CompleteClose => {
+                    let _ = strategy::update_active_symbol(&deps.db, &inst.id, None, None, None);
+                    let _ = record_rotation_cycle(
+                        &deps.db,
+                        &inst.id,
+                        base_sym,
+                        state.direction.map(|d| d.label_cn()).unwrap_or("-"),
+                        reason,
+                        urgent,
+                        inst.record_only,
+                        None,
+                        now,
+                    );
+                    let (s_next, _) = step(
+                        state,
+                        RotationEvent::CloseCompleted {
+                            now_ms: now,
+                            reason: reason.to_string(),
+                        },
+                        params,
+                    );
+                    *state = s_next;
+                }
+                CloseHedgedDecision::ContinueClosing => {
+                    let note = format!(
+                        "平仓部分成交 ({:.6}/{:.6})，保持平仓状态等待下一轮继续平仓",
+                        filled_qty, close_qty
+                    );
+                    state.phase = RotationPhase::Closing;
+                    state.last_reason = Some(note.clone());
+                    deps.exec.bus.log("info", "策略", note.clone());
+                    update_stats_note(deps, &inst.id, &note, now);
+                }
+            }
         }
         TwoLegOutcome::TradingBound { reason } => {
             let (s_next, _) = step(
@@ -1064,9 +1113,158 @@ fn update_stats_phase(deps: &RunnerDeps, id: &str, state: &RotationState, ts: i6
     }
 }
 
+/// Minimum filled fraction of `close_qty` required to consider a close complete
+/// without keeping `RotationPhase::Closing` for the next tick.
+const CLOSE_COMPLETE_FILL_RATIO: f64 = 0.98;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroCloseQtyDecision {
+    CompleteClose,
+    ImbalanceDetected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseHedgedDecision {
+    CompleteClose,
+    ContinueClosing,
+}
+
+/// True when both legs are flat relative to their respective venue step sizes.
+fn legs_both_flat(legs: ObservedLegs, step_a: f64, step_b: f64) -> bool {
+    let eps_a = step_a.max(1e-9);
+    let eps_b = step_b.max(1e-9);
+    legs.qty_a.abs() < eps_a && legs.qty_b.abs() < eps_b
+}
+
+/// Decide how `run_close` should proceed when `close_qty <= 0.0`.
+fn decide_zero_close_qty(legs: ObservedLegs, step_a: f64, step_b: f64) -> ZeroCloseQtyDecision {
+    if legs_both_flat(legs, step_a, step_b) {
+        ZeroCloseQtyDecision::CompleteClose
+    } else {
+        ZeroCloseQtyDecision::ImbalanceDetected
+    }
+}
+
+/// Decide whether a hedged close fill completed the close or must keep `Closing`.
+fn decide_close_hedged(
+    close_qty: f64,
+    filled_qty: f64,
+    post_legs_both_flat: bool,
+) -> CloseHedgedDecision {
+    if filled_qty >= close_qty * CLOSE_COMPLETE_FILL_RATIO || post_legs_both_flat {
+        CloseHedgedDecision::CompleteClose
+    } else {
+        CloseHedgedDecision::ContinueClosing
+    }
+}
+
 fn update_stats_note(deps: &RunnerDeps, id: &str, note: &str, ts: i64) {
     let mut map = lock_recover(&deps.stats);
     let st = map.entry(id.to_string()).or_default();
     st.last_eval_ms = Some(ts);
     st.status_note = Some(note.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closing_state() -> RotationState {
+        RotationState {
+            phase: RotationPhase::Closing,
+            active_symbol: Some("BTC".into()),
+            direction: Some(DirectionChoice::LongAShortB),
+            anchor_px: Some(100_000.0),
+            safe_leverage: Some(5.0),
+            target_qty: Some(1.0),
+            opened_at_ms: Some(1_000),
+            wait_started_ms: Some(2_000),
+            resume_at_ms: None,
+            last_reason: Some("closing".into()),
+            cycle_count: 0,
+        }
+    }
+
+    #[test]
+    fn zero_close_qty_with_one_open_leg_triggers_imbalance_and_preserves_active_symbol() {
+        let legs = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(legs, 0.001, 0.001),
+            ZeroCloseQtyDecision::ImbalanceDetected
+        );
+
+        let params = RotationParams::default();
+        let st = closing_state();
+        let (next, _) = step(
+            &st,
+            RotationEvent::ImbalanceDetected {
+                now_ms: 3_000,
+                reason: "orphan leg".into(),
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Reconciling);
+        assert_eq!(next.active_symbol.as_deref(), Some("BTC"));
+    }
+
+    #[test]
+    fn partial_close_fill_does_not_complete_close() {
+        assert_eq!(
+            decide_close_hedged(10.0, 1.0, false),
+            CloseHedgedDecision::ContinueClosing
+        );
+        assert_eq!(
+            decide_close_hedged(10.0, 9.79, false),
+            CloseHedgedDecision::ContinueClosing
+        );
+        assert_eq!(
+            decide_close_hedged(10.0, 9.8, false),
+            CloseHedgedDecision::CompleteClose
+        );
+        assert_eq!(
+            decide_close_hedged(10.0, 1.0, true),
+            CloseHedgedDecision::CompleteClose
+        );
+    }
+
+    #[test]
+    fn zero_close_qty_when_both_flat_completes_close_cleanly() {
+        let legs = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(legs, 0.001, 0.001),
+            ZeroCloseQtyDecision::CompleteClose
+        );
+
+        // Sub-step dust on each leg is treated as flat using per-leg step sizes.
+        let dust = ObservedLegs {
+            qty_a: 0.0005,
+            qty_b: -0.005,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(dust, 0.001, 0.01),
+            ZeroCloseQtyDecision::CompleteClose
+        );
+
+        let params = RotationParams::default();
+        let st = closing_state();
+        let (next, _) = step(
+            &st,
+            RotationEvent::CloseCompleted {
+                now_ms: 3_000,
+                reason: "done".into(),
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Cooldown);
+        assert_eq!(next.active_symbol, None);
+    }
 }

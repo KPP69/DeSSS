@@ -46,7 +46,7 @@ use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
 use crate::core::types::{AccountLive, LivePosition};
-use crate::core::util::{f64_from, live_status, now_ms};
+use crate::core::util::{f64_from, live_status, now_ms, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
 /// One spot balance row from `spotClearinghouseState`.
@@ -193,6 +193,66 @@ pub(crate) fn apply_flash0_stickiness(
     }
 }
 
+/// Strictly parse one `clearinghouseState` object for REST polling:
+/// returns `Err` when any position's `szi` is non-finite or unparseable so
+/// corrupt payloads never silently drop live positions.
+pub(crate) fn try_parse_clearinghouse_state(v: &Value) -> Result<Snapshot, String> {
+    let margin = &v["marginSummary"];
+    let equity = f64_from(&margin["accountValue"]);
+    let margin_used = f64_from(&margin["totalMarginUsed"]);
+    let withdrawable = f64_from(&v["withdrawable"]);
+    let mut positions = Vec::new();
+    let mut pnl = 0.0;
+    if let Some(list) = v["assetPositions"].as_array() {
+        for item in list {
+            let p = &item["position"];
+            if p.is_null() {
+                continue;
+            }
+            let Some(szi) = parse_finite_f64(&p["szi"]) else {
+                return Err(format!(
+                    "Hyperliquid 持仓数量格式异常：coin={} szi={}",
+                    p["coin"], p["szi"]
+                ));
+            };
+            if szi == 0.0 {
+                continue;
+            }
+            let upnl = f64_from(&p["unrealizedPnl"]);
+            pnl += upnl;
+            let liq_px = crate::core::market::opt_f64(&p["liquidationPx"]).filter(|v| *v > 0.0);
+            let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
+            let is_isolated = p["leverage"]["type"]
+                .as_str()
+                .map(|t| t.eq_ignore_ascii_case("isolated"));
+            let leverage = crate::core::market::opt_f64(&p["leverage"]["value"]).filter(|v| *v > 0.0);
+            positions.push(LivePosition {
+                symbol: p["coin"].as_str().unwrap_or("").to_string(),
+                side: if szi >= 0.0 {
+                    "long".to_string()
+                } else {
+                    "short".to_string()
+                },
+                qty: szi.abs(),
+                entry_price: f64_from(&p["entryPx"]),
+                mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
+                unrealized_pnl: upnl,
+                liquidation_price: liq_px,
+                margin_used,
+                is_isolated,
+                leverage,
+            });
+        }
+    }
+    Ok(Snapshot {
+        equity_usd: equity,
+        available_usd: withdrawable,
+        margin_used_usd: margin_used,
+        pnl_usd: pnl,
+        positions,
+    })
+}
+
 /// Parse one `clearinghouseState` object (REST response or WS
 /// `clearinghouseState` frame — the shapes are identical) into a
 /// snapshot. Pure, so the account WS reuses it.
@@ -209,7 +269,9 @@ pub(crate) fn parse_clearinghouse_state(v: &Value) -> Snapshot {
             if p.is_null() {
                 continue;
             }
-            let szi = f64_from(&p["szi"]);
+            let Some(szi) = parse_finite_f64(&p["szi"]) else {
+                continue;
+            };
             if szi == 0.0 {
                 continue;
             }
@@ -379,7 +441,7 @@ impl HyperliquidAdapter {
             .json()
             .await
             .map_err(|e| format!("账户响应解析失败：{e}"))?;
-        Ok(parse_clearinghouse_state(&v))
+        try_parse_clearinghouse_state(&v)
     }
 
     /// One REST read of spotClearinghouseState (mainnet only; the dex
@@ -498,19 +560,23 @@ impl HyperliquidAdapter {
                 self.log("warn", format!("[REST] {} 现货账户读取失败，暂用永续仓位：{e}", self.account_tag()));
             }
         }
-        wallet_snap_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                addr_key,
-                CachedWalletState {
-                    fetched_at: Instant::now(),
-                    main: main_snap,
-                    io: io_ok,
-                    spot: spot_ok,
-                    merged: snap.clone(),
-                },
-            );
+        // Never poison the shared wallet cache with a partial snapshot when the
+        // `io` (Entropy) leg failed to load.
+        if io_ok.is_some() {
+            wallet_snap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    addr_key,
+                    CachedWalletState {
+                        fetched_at: Instant::now(),
+                        main: main_snap,
+                        io: io_ok,
+                        spot: spot_ok,
+                        merged: snap.clone(),
+                    },
+                );
+        }
         Ok(snap)
     }
 
@@ -529,6 +595,11 @@ impl HyperliquidAdapter {
         let started = Instant::now();
         match self.fetch_account_state_with_force(force).await {
             Ok(mut snap) => {
+                // Post-await grace recheck: if a fill landed while this REST
+                // request was in flight, never overwrite the fresh post-fill live state.
+                if !force && self.reconcile.in_grace(&self.account_id) {
+                    return;
+                }
                 let live_is_empty = crate::core::util::read_recover(&self.live)
                     .get(&self.account_id)
                     .map(|l| l.positions.is_empty())
@@ -848,6 +919,28 @@ mod tests {
         let soon = check_extra_agents_expiry(&agents, "0xbbb", now).unwrap();
         assert!(soon.contains("过期"));
         assert!(check_extra_agents_expiry(&agents, "0xccc", now).is_none());
+    }
+
+    #[test]
+    fn try_parse_clearinghouse_rejects_non_finite_or_malformed_szi() {
+        for bad_szi in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1,000"),
+            serde_json::Value::Null,
+        ] {
+            let v = serde_json::json!({
+                "marginSummary": {"accountValue": "1000", "totalMarginUsed": "100"},
+                "withdrawable": "900",
+                "assetPositions": [
+                    {"position": {"coin": "BTC", "szi": bad_szi, "entryPx": "90000", "positionValue": "9000", "unrealizedPnl": "0"}}
+                ]
+            });
+            assert!(
+                try_parse_clearinghouse_state(&v).is_err(),
+                "bad szi must return Err instead of silently dropping live position"
+            );
+        }
     }
 }
 

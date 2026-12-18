@@ -121,6 +121,31 @@ pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
     }
 }
 
+/// Reject an HTTP 200 order acknowledgement whose payload status is `"rejected"`.
+pub(crate) fn check_ack_rejected(
+    res: &Value,
+    status: OrderStatus,
+    err_hint: Option<&str>,
+) -> VenueResult<()> {
+    if status != OrderStatus::Rejected {
+        return Ok(());
+    }
+    let reason = err_hint
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            res.get("rejectReason")
+                .or_else(|| res.get("cancelReason"))
+                .or_else(|| res.get("error"))
+                .or_else(|| res.get("message"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "Ondo Perps 订单被拒（status=rejected）".to_string());
+    Err(VenueError::rejected(reason))
+}
+
 /// Format an order identifier for Ondo's `{orderID}` path parameter:
 /// Ondo internal IDs are 32-char lowercase hex strings; anything else (UUID with `-`,
 /// `0x`-prefixed cloid, or custom clientOrderId) uses the `client:{id}` prefix.
@@ -374,6 +399,12 @@ impl OndoPerpsAdapter {
                 is_buy,
                 tpsl_tag,
             );
+            if aligned_trig <= Decimal::ZERO {
+                return Err(VenueError::rejected(format!(
+                    "触发价 {trigger_px} 对齐步长 {} 后无效（<= 0）",
+                    prec.tick_size
+                )));
+            }
             let trig_str = format_decimal(aligned_trig);
             // Closing a long requires selling; closing a short requires buying.
             let position_direction = if is_buy { "short" } else { "long" };
@@ -404,6 +435,8 @@ impl OndoPerpsAdapter {
                 return Err(map_write_error(status, &resp_body));
             }
             let res = v.get("result").unwrap_or(&Value::Null);
+            let stop_status = map_order_status(res["status"].as_str().unwrap_or("open"), 0.0);
+            check_ack_rejected(res, stop_status, None)?;
             let order_id = id_str(&res["orderId"]);
             return Ok(Order {
                 order_id: if order_id.is_empty() {
@@ -425,7 +458,7 @@ impl OndoPerpsAdapter {
                 tpsl: req.tpsl,
                 filled_quantity: 0.0,
                 average_fill_price: None,
-                reduce_only: false,
+                reduce_only: req.reduce_only,
                 is_position_tpsl: false,
             });
         }
@@ -496,6 +529,7 @@ impl OndoPerpsAdapter {
         }
         let res = v.get("result").unwrap_or(&Value::Null);
         let mut info = self.parse_order_object(res);
+        check_ack_rejected(res, info.status, info.error.as_deref())?;
         if info.client_order_id.is_empty() {
             info.client_order_id = cloid;
         }
@@ -755,6 +789,22 @@ mod tests {
             r#"{"success":false,"error":"rate limit"}"#,
         );
         assert!(matches!(rate, VenueError::RateLimited { .. }));
+    }
+
+    #[test]
+    fn http_200_rejected_order_ack_returns_venue_error_rejected() {
+        let res = serde_json::json!({
+            "orderId": "3f1c2b9a7d4e4f6a8b0c1d2e3f4a5b6c",
+            "status": "rejected",
+            "rejectReason": "post_only_would_cross"
+        });
+        let st = map_order_status(res["status"].as_str().unwrap(), 0.0);
+        assert_eq!(st, OrderStatus::Rejected);
+        let err = check_ack_rejected(&res, st, None).unwrap_err();
+        assert!(matches!(err, VenueError::Rejected { .. }));
+        assert!(err.to_string().contains("post_only_would_cross"));
+
+        assert!(check_ack_rejected(&serde_json::json!({"status": "open"}), OrderStatus::Open, None).is_ok());
     }
 
     proptest::proptest! {
