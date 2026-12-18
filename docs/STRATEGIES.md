@@ -1,12 +1,13 @@
 # DeUn 量化策略引擎文档
 
-> 对应源码：`src-tauri/src/strategy/`（核心引擎在 `src-tauri/src/strategy/spread/`，救援闭环在 `src-tauri/src/strategy/rescue/`）。  
+> 对应源码：`src-tauri/src/strategy/`（核心引擎在 `src-tauri/src/strategy/spread/` 与 `src-tauri/src/strategy/rotation/`，救援闭环在 `src-tauri/src/strategy/rescue/`）。  
 > **运行时约束**：每个账户仅可参加一个策略（跨模式与启停状态强互斥）；断连或降级期间绝不解锁自动锁标；不自动停用策略与错误分类单一真源由 `src-tauri/tests/gates.rs` 自动门禁守门。
 
 ## 一、运行模式（`kind = "spread"`）
 
 - **手动模式（`mode = "manual"`）**：用户指定双所共同标的，统一走 24h 标定录制、2h vs 24h 防漂移闸门与上下轨门槛校验。空仓不达门槛或处于中枢漂移时跳过开仓并在状态文案提示（如 `中枢漂移 X.Xbps`）；**持仓态遇漂移或不达标时置 `close_only = true` 阻断趋势加仓，但平仓路径绝不受阻断**。
 - **自动模式（`mode = "auto"`）**：按 `autoPoolSize`（`1..=200`，填 `0` 按上限 `200`）对双所共有标的进行全池并发永久录制（不驱逐已入池标的，仅补录新上线标的）。空仓时按 50/50 综合排序自上而下选取首个通过上下轨门槛且未漂移的标的并回填参数；开仓成交即锁定 `active_symbol`，直至双腿仓位归零后自动解锁换标。编辑策略变更 `mode`、账户或标的时，后端自动释放旧流订阅并清除旧尘仓内存状态。
+  - **自动恢复与敞口异常守卫**：`src-tauri/src/strategy/spread/auto_pool.rs` 恢复锁标时**绝不劫持无主单腿手动仓位或已被其他策略占用的标的**；`src-tauri/src/strategy/spread/engine.rs` 在信号评估前先执行敞口异常守卫，发现敞口异常优先走修复闭环而不盲目开仓。
 
 ## 二、录制与 24h 标定计算顺序
 
@@ -65,11 +66,12 @@
 - `src-tauri/src/strategy/funding.rs`：纯 `Decimal` 资金费率标准化（1h/4h/8h，单期 `|rate| <= 5%` 异常值拦截）、多空方向自动选择、下期预测费率保守取小、Maker/Taker 双边手续费摊销、回本时长与地板费率预警，以及「信号数据」综合最优评分 `composite_rank_score`。
 - `src-tauri/src/strategy/rotation/corridor.rs`：双腿强平走廊 `x_cross`、安全整数杠杆 `L_safe`（含 `0.95` 安全系数与 `5 bps` 开仓缓冲）及安全 Rebase 守卫。
 - `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断）与超时放行择时门控。
-- `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐）。
-- `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单。
-- `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`）；永不因异常或修复自动停用策略，触发交易所价格边界保护时自动暂停 `30` 分钟。
+- `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐），结合 `src-tauri/src/execution/hedge.rs` 护栏校验方向序。
+- `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单；**平仓路径不对称时绝不走 `reduce_only` 反向回滚**，避免减仓单误判重开或锁死。
+- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；状态持久化采用脏标记（dirty-flag）+ `spawn_blocking` 异步写入 `rotation_state`，避免阻塞异步调度热路径。
+- `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`），已纳入 `src-tauri/tests/formal_invariants.rs` 有界 BFS 穷举验证；永不因异常或修复自动停用策略，触发交易所价格边界保护时自动暂停 `30` 分钟。
 - `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`（崩溃重启恢复）与 `rotation_cycles`（周期台账）。
-- `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`）。
+- `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
 
 ### 2. 默认参数（`RotationParams` / `DEFAULT_ROTATION_PARAMS`）
 | 字段 | 默认值 | 说明 |

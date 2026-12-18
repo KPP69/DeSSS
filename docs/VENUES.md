@@ -19,8 +19,9 @@
 ## 二、统一架构与传输契约
 
 - **写路径与实时推送**：由 `VenueCapabilities.ws_trading` 决定交易写路径（前 5 所走私有 WS，Ondo Perps 走 REST）；6 所全部接入私有 WS 实时推送订单、成交与持仓（统一复用 `src-tauri/src/venues/common.rs` 的 `PrivateWsHandler` + `run_private_ws_loop`）；主动查单与权威持仓同步统一走 REST。
+- **解析与并发加固**：全所仓位数量统一经 `parse_finite_f64` 校验（拒收 `NaN` / 无穷大，阻断异常持仓污染）；`to_ms` 统一支持秒、毫秒、微秒与纳秒（ns）四级 Unix 时间戳归一；`src-tauri/src/net/ws.rs` 中 `WsRpcHub` 采用统一锁保护请求映射与写入，消除并发竞态。
 - **心跳与重连**：公/私 WS 统一 **20s** 心跳（HL / Entropy 发 JSON `{"method":"ping"}`，Ondo Perps 发 JSON `{"op":"ping"}`，Lighter / Arcus 发协议层 `Ping` 并被动回复应用层 ping）；私有 WS **30s** 无帧标降级、**50s** 静默强制断线；公共 WS **45s** 读静默断线；重连退避 `0.5s → 1s → 2s → 4s → 10s`；任意入站帧刷新 `alive_ts`。
-- **统一对账（`src-tauri/src/reconcile/mod.rs`）**：私有 WS 健康时每 **20s** 全量校对一次；断线时切换 **1s** REST 账户接管（Lighter 遵守 **1.05s** 串行门禁防 429）并每 5 轮同步挂单与未决单；WS 重连（`force = true`）穿透宽限期立即校对，交易唤醒原生合并为宽限期后 1 次权威 REST 同步。
+- **统一对账（`src-tauri/src/reconcile/mod.rs`）**：私有 WS 健康时每 **20s** 全量校对一次；断线时切换 **1s** REST 账户接管（Lighter 遵守 **1.05s** 串行门禁防 429）并每 5 轮同步挂单与未决单；WS 重连（`force = true`）穿透宽限期立即校对，交易唤醒原生合并为宽限期后 1 次权威 REST 同步。内置 `reconcile::SyncWatermark` 按账户单调快照水位守卫，且在 `await` 返回后执行二次 `in_grace` 宽限期复核（post-await recheck），防止过期 REST 快照覆盖较新的 WS 成交与持仓态。
 - **代理热生效与写安全（`src-tauri/src/net/mod.rs`）**：HTTP 客户端统一经 `shared_http_client()` 读取全局代理，修改代理后自动重建生效；所有写请求走 `send_write`（单次发送、30s 超时、绝不重试）。
 - **`NaN` 安全底线**：REST 超时、断连或 5xx 一律视为未知（`NaN`），绝不清零持仓或猜成交；置 `degraded = true` 阻断开仓与盲目补平，鉴权失败触发通道熔断。
 
@@ -53,7 +54,7 @@
 
 - **接口与频道**：REST `https://api.ondoperps.xyz`，WS `wss://api.ondoperps.xyz/ws`；公共目录合并 `GET /v1/markets` 与 `GET /v1/perps/contracts`，公共盘口订阅 `depthBooksPerps`；私有 WS 订阅 `balancePerps`、`positionsPerps`、`ordersPerps`、`fillsPerps`；交易走 REST（`/v1/perps/orders`、`/v1/perps/stop_order` 市价触发、`/v1/perps/leverage`）。
 - **认证与时钟校准**：REST 携带 `ONDO-KEY-ID`（保留 `ondoKeyId_` 前缀）、`ONDO-TIMESTAMP`（毫秒）、`ONDO-SIGN`（`HMAC-SHA256(api_secret, ts + METHOD + pathAndQuery + body)` 小写 hex）；私有 WS 登录发签名 `login`。服务端拒绝超前 >1s 的时间戳（允许滞后 10s），进程级维护 `CLOCK_OFFSET_MS`：从 HTTP `Date` 响应头校准（`-500ms` 偏置，偏差 >600ms 更新），遇 `timestamp_too_far` 时解析 `current time unixMilli` 毫秒级校准。
-- **协议与防坑**：凭证校验非空且日志仅打印掩码 `mask_key_id`；`precision_cache` 缓存 `quoteIncrement` / `baseIncrement`；HTTP 429 走 `common::CoolDown` 冷却保护。
+- **协议与防坑**：凭证校验非空且日志仅打印掩码 `mask_key_id`；`precision_cache` 缓存 `quoteIncrement` / `baseIncrement`；HTTP 429 走 `common::CoolDown` 冷却保护；已加固余额（`balancePerps`/REST）与成交（`fillsPerps`）解析，并显式识别 HTTP `200` 响应体内的业务拒单字段（避免静默当作成功）。
 
 ## 四、新增交易所 5 步清单
 

@@ -1206,7 +1206,14 @@ pub async fn place_position_tpsl_pair(
     sl_intent: PlaceIntent,
     tp_intent: PlaceIntent,
 ) -> Result<(OrderInfo, OrderInfo), String> {
-    hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, None)?;
+    let reference_px = deps.sync.get_live(&sl_intent.account_id).and_then(|live| {
+        live.positions
+            .iter()
+            .find(|p| p.symbol == sl_intent.symbol)
+            .map(|p| p.mark_price)
+            .filter(|px| px.is_finite() && *px > 0.0)
+    });
+    hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
     let adapter = deps
         .sync
         .adapter(&sl_intent.account_id)

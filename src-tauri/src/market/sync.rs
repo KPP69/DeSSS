@@ -247,6 +247,7 @@ impl SyncManager {
 
     pub fn remove(&self, account_id: &str) -> Option<Arc<dyn ExchangeAdapter>> {
         self.invalidate_leverage_account(account_id);
+        self.reconcile.remove_account(account_id);
         crate::core::util::lock_recover(&self.running).remove(account_id)
     }
 
@@ -266,6 +267,7 @@ impl SyncManager {
     }
 
     pub fn remove_live(&self, account_id: &str) {
+        self.reconcile.remove_account(account_id);
         crate::core::util::write_recover(&self.live).remove(account_id);
     }
 }
