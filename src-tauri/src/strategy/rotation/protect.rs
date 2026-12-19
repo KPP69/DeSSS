@@ -135,19 +135,34 @@ pub fn compute_protect_targets(input: &ProtectLegInput) -> Option<ProtectTargets
     };
 
     let is_buy_close = close_side == "buy";
-    let sl_aligned = if tick > 0.0 {
-        align_trigger_price(to_decimal(raw_sl), to_decimal(tick), is_buy_close, "sl")
-            .to_f64()
-            .unwrap_or(raw_sl)
+    let (sl_aligned, tp_aligned) = if tick > 0.0 {
+        let tick_dec = to_decimal(tick);
+        let mark_dec = to_decimal(mark);
+        let mut sl_dec = align_trigger_price(to_decimal(raw_sl), tick_dec, is_buy_close, "sl");
+        let mut tp_dec = align_trigger_price(to_decimal(raw_tp), tick_dec, is_buy_close, "tp");
+        // Enforce strict inequality with mark_px on coarse-tick symbols (tick / mark >= PROTECT_MIN_GAP)
+        // so aligned triggers never land on or across mark_px and fire instantaneously.
+        if input.is_long {
+            if sl_dec >= mark_dec {
+                sl_dec -= tick_dec;
+            }
+            if tp_dec <= mark_dec {
+                tp_dec += tick_dec;
+            }
+        } else {
+            if sl_dec <= mark_dec {
+                sl_dec += tick_dec;
+            }
+            if tp_dec >= mark_dec {
+                tp_dec -= tick_dec;
+            }
+        }
+        (
+            sl_dec.to_f64().unwrap_or(raw_sl),
+            tp_dec.to_f64().unwrap_or(raw_tp),
+        )
     } else {
-        raw_sl
-    };
-    let tp_aligned = if tick > 0.0 {
-        align_trigger_price(to_decimal(raw_tp), to_decimal(tick), is_buy_close, "tp")
-            .to_f64()
-            .unwrap_or(raw_tp)
-    } else {
-        raw_tp
+        (raw_sl, raw_tp)
     };
 
     if !sl_aligned.is_finite()
@@ -372,5 +387,55 @@ mod tests {
             ];
             prop_assert_eq!(plan_protect_sync(&input, &existing), Some(ProtectAction::NoOp));
         }
+    }
+
+    #[test]
+    fn coarse_tick_enforces_strict_inequality_with_mark_px() {
+        // mark = 100.0, tick = 0.5 (tick / mark = 0.005 >= 0.002).
+        // Without strict-inequality stepping, raw_sl = 99.8 rounds up to 100.0 and raw_tp = 100.2 rounds down to 100.0.
+        let long_input = ProtectLegInput {
+            is_long: true,
+            quantity: 1.0,
+            mark_px: 100.0,
+            tick_size: 0.5,
+            corridor_upper_px: 100.1,
+            corridor_lower_px: 99.9,
+            native_liq_px: None,
+            liq_buffer_pct: 1.0,
+            caps: caps(false, false),
+        };
+        let long_t = compute_protect_targets(&long_input).unwrap();
+        assert_eq!(long_t.close_side, "sell");
+        assert!(
+            long_t.sl_trigger_px < 100.0,
+            "Long SL must be strictly < mark_px, got {}",
+            long_t.sl_trigger_px
+        );
+        assert!(
+            long_t.tp_trigger_px > 100.0,
+            "Long TP must be strictly > mark_px, got {}",
+            long_t.tp_trigger_px
+        );
+        assert_eq!(long_t.sl_trigger_px, 99.5);
+        assert_eq!(long_t.tp_trigger_px, 100.5);
+
+        let short_input = ProtectLegInput {
+            is_long: false,
+            ..long_input
+        };
+        let short_t = compute_protect_targets(&short_input).unwrap();
+        assert_eq!(short_t.close_side, "buy");
+        assert!(
+            short_t.sl_trigger_px > 100.0,
+            "Short SL must be strictly > mark_px, got {}",
+            short_t.sl_trigger_px
+        );
+        assert!(
+            short_t.tp_trigger_px < 100.0,
+            "Short TP must be strictly < mark_px, got {}",
+            short_t.tp_trigger_px
+        );
+        assert_eq!(short_t.sl_trigger_px, 100.5);
+        assert_eq!(short_t.tp_trigger_px, 99.5);
     }
 }

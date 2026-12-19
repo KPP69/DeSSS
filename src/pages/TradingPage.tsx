@@ -63,7 +63,10 @@ export default function TradingPage() {
     for (const f of data.fills) {
       if (f.timestamp >= startMs) {
         volume += Math.abs(f.price * f.quantity);
-        if (f.fee != null) fees += Math.abs(f.fee);
+        const cur = (f.feeCurrency ?? "").trim().toUpperCase();
+        if (f.fee != null && (cur === "" || cur === "USD" || cur === "USDC" || cur === "USDT" || cur === "USDG")) {
+          fees += Math.abs(f.fee);
+        }
         fillCount++;
       }
     }
@@ -118,7 +121,7 @@ export default function TradingPage() {
           onProtect={setProtectTarget}
           onCloseStrategy={data.closeStrategy}
           closingStrategyId={data.closingStrategyId}
-          cancelingId={data.cancelingId}
+          cancelingIds={data.cancelingIds}
           onCancelOrder={(o) => void data.cancel(o)}
         />
       )}
@@ -132,7 +135,7 @@ export default function TradingPage() {
           onRetry={data.refresh}
           labelOf={data.labelOf}
           venueName={data.venueName}
-          cancelingId={data.cancelingId}
+          cancelingIds={data.cancelingIds}
           onCancel={data.cancel}
         />
       )}

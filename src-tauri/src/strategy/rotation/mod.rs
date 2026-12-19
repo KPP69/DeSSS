@@ -13,6 +13,6 @@ pub mod state_machine;
 pub mod store;
 pub mod timing;
 
-pub use exec::{tick_rotation_strategy, RotationRuntimeCache};
+pub(crate) use exec::{tick_rotation_strategy, RotationRuntimeCache};
 pub use params::{MakerLegMode, RotationParams, SaveRotationStrategyInput};
 pub use signal::{analyze_rotation_signals, RotationSignalReport, RotationSignalRow};

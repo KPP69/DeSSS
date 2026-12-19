@@ -115,18 +115,19 @@ describe("Strategy form real validation property tests", () => {
     );
   });
 
-  it("validateSpreadForm enforces maxConsecutiveFailures as a non-negative integer", () => {
+  it("validateSpreadForm enforces maxConsecutiveFailures as a u32 integer [0, 0xffff_ffff]", () => {
     fc.assert(
       fc.property(
         fc.oneof(
           fc.integer({ min: -20, max: 100 }),
+          fc.constantFrom(0xffff_ffff, 0x1_0000_0000, 5_000_000_000),
           fc.double({ min: 0.05, max: 20, noNaN: true, noDefaultInfinity: true }).filter((n) => !Number.isInteger(n)),
         ),
         (failures) => {
           const form = mkForm({ mode: "auto" });
           form.params.maxConsecutiveFailures = String(failures);
           const res = validateSpreadForm(form, null, null, null);
-          const valid = Number.isInteger(failures) && failures >= 0;
+          const valid = Number.isInteger(failures) && failures >= 0 && failures <= 0xffff_ffff;
           expect(res.ok).toBe(valid);
           if (!res.ok) expect(res.errors.maxConsecutiveFailures).toBeTruthy();
         },
@@ -219,7 +220,8 @@ describe("Strategy form real validation property tests", () => {
     expect(DEFAULT_PARAMS.autoPoolSize).toBe(200);
     expect(DEFAULT_PARAMS.upperBps).toBe(10);
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
-    expect(DEFAULT_PARAMS.legSlippageBps).toBe(20);
+    expect(DEFAULT_PARAMS.persistSec).toBe(1);
+    expect(DEFAULT_PARAMS.legSlippageBps).toBe(15);
     expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
     expect(DEFAULT_PARAMS.autoMinUpperBps).toBe(4);
     expect(DEFAULT_PARAMS.autoMinLowerBps).toBe(4);
@@ -360,5 +362,31 @@ describe("validateRotationForm property invariants", () => {
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("validateRotationForm enforces minAprPct in [-1000, 100_000]", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+    for (const [val, expectedOk] of [
+      [-1000, true],
+      [0, true],
+      [100_000, true],
+      [-1000.1, false],
+      [100_000.1, false],
+    ] as const) {
+      const res = validateRotationForm({
+        id: null,
+        legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+        legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+        params: { ...base, minAprPct: String(val) },
+        makerLegMode: "AutoLowFee",
+        protectOrders: true,
+        enabled: true,
+        recordOnly: false,
+      });
+      expect(res.ok).toBe(expectedOk);
+      if (!res.ok) expect(res.errors.minAprPct).toBeTruthy();
+    }
   });
 });

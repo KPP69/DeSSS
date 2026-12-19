@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct AutoPoolCacheEntry {
     pub ts_ms: i64,
+    pub exchange_a: String,
+    pub exchange_b: String,
     pub extra_pair: Option<(String, String)>,
     pub auto_pool_size: usize,
     pub max_price_diff_bps_bits: u64,

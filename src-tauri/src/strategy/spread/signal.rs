@@ -16,7 +16,7 @@
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
-use crate::core::precision::{align_down, align_qty_pair, align_up, is_flat, lcm_decimal, to_decimal};
+use crate::core::precision::{align_down, align_qty_pair, align_up, lcm_decimal, to_decimal};
 
 pub use crate::strategy::guard::{BookSnapshot, MarketSpec};
 use crate::strategy::SpreadParams;
@@ -61,6 +61,13 @@ pub const STALE_MS: i64 = 10_000;
 
 /// Closing target sits halfway between midline (0.0) and the opposite band (1.0).
 pub const CLOSE_BAND_RATIO: f64 = 0.5;
+
+/// Unified flatness predicate shared by signal evaluation and engine execution:
+/// sub-1-step dust (`|qty| < step`) cannot be closed by even a single step and
+/// counts as flat.
+pub(crate) fn is_flat_pos(qty: f64, step: f64) -> bool {
+    crate::core::precision::is_order_flat(qty, step)
+}
 
 
 
@@ -300,9 +307,9 @@ pub fn evaluate_detailed(
     // Sub-1-step dust on leg A (`|net_qty| < spec_a.step_size`) cannot be closed
     // by even a single step on A and counts as flat (never uses `max(step_a, step_b)`
     // so asymmetric step pairs like 0.01 vs 1.0 are not falsely treated as flat).
-    let is_flat_pos = is_flat(net_qty, spec_a.step_size) || net_qty.abs() < spec_a.step_size;
-    let sell_is_closing = !is_flat_pos && net_qty > 0.0;
-    let buy_is_closing = !is_flat_pos && net_qty < 0.0;
+    let flat_pos = is_flat_pos(net_qty, spec_a.step_size);
+    let sell_is_closing = !flat_pos && net_qty > 0.0;
+    let buy_is_closing = !flat_pos && net_qty < 0.0;
     let eff_upper = if sell_is_closing {
         p.upper_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
@@ -322,11 +329,15 @@ pub fn evaluate_detailed(
     // closing direction first so a saturated adding direction can never shadow
     // a valid close signal.
     let can_add = !p.close_only && pos_usd + 1e-6 < max_pos_usd;
-    let dir = if is_flat_pos {
-        if sell_ok {
-            Some(Dir::SellA)
-        } else if buy_ok {
-            Some(Dir::BuyA)
+    let dir = if flat_pos {
+        if !p.close_only {
+            if sell_ok {
+                Some(Dir::SellA)
+            } else if buy_ok {
+                Some(Dir::BuyA)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -381,7 +392,7 @@ pub fn evaluate_detailed(
     // I-6: Price notional caps off the conservative upper bound of walked prices
     // (`max(worst_px, best_bid)` on bid-sweeping legs, `worst_px` on ask-sweeping
     // legs) so multi-level sweeps can never exceed `margin * leverage`.
-    let is_closing = !is_flat_pos
+    let is_closing = !flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let raw_qty = if is_closing {
         // Closing orders are never truncated by `cap_a`/`cap_b` (whose base qty
@@ -592,6 +603,23 @@ mod tests {
         testkit::params()
     }
 
+
+    #[test]
+    fn close_only_never_opens_when_flat_or_sub_step_dust() {
+        let (a, b) = wide_books(1000);
+        let mut p = params();
+        p.close_only = true;
+        let sp = spec(0.01, Some(10.0));
+        let mut st = SpreadState::default();
+        // Sub-1-step dust (`net_qty = 0.007 < step = 0.01`) is treated as flat_pos
+        // and must NEVER open a new position when `close_only == true`.
+        assert!(evaluate(&a, &b, &sp, &sp, &p, &mut st, 0.007, 1000).is_none());
+        assert!(evaluate(&a, &b, &sp, &sp, &p, &mut st, -0.007, 1000).is_none());
+        assert!(evaluate(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).is_none());
+        // Control: disabling `close_only` fires on the exact same inputs.
+        p.close_only = false;
+        assert!(evaluate(&a, &b, &sp, &sp, &p, &mut st, 0.007, 1000).is_some());
+    }
 
     #[test]
     fn fires_above_threshold_flat_book() {
@@ -1003,23 +1031,34 @@ mod tests {
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_20() {
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_15() {
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 20 bps uniformly
+        p.leg_slippage_bps = 0.0; // falls back to 15 bps uniformly
         let mut st_close = SpreadState::default();
         let close_intents =
             evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_close, 1.0, 1000)
                 .expect("closing fires");
-        assert!((close_intents[0].price - 91000.0 * 0.9980).abs() < 1e-9);
-        assert!((close_intents[1].price - 90000.0 * 1.0020).abs() < 1e-9);
+        assert!((close_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
+        assert!((close_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
 
         let mut st_open = SpreadState::default();
         let open_intents =
             evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_open, 0.0, 1000)
                 .expect("opening fires");
-        assert!((open_intents[0].price - 91000.0 * 0.9980).abs() < 1e-9);
-        assert!((open_intents[1].price - 90000.0 * 1.0020).abs() < 1e-9);
+        assert!((open_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
+    }
+
+    #[test]
+    fn is_flat_pos_treats_sub_step_dust_as_flat() {
+        assert!(is_flat_pos(0.0, 0.01));
+        assert!(is_flat_pos(0.0099, 0.01));
+        assert!(is_flat_pos(-0.0099, 0.01));
+        assert!(!is_flat_pos(0.01, 0.01));
+        assert!(!is_flat_pos(-0.01, 0.01));
+        assert!(is_flat_pos(1e-13, 0.0));
+        assert!(!is_flat_pos(1e-6, 0.0));
     }
 
     #[test]

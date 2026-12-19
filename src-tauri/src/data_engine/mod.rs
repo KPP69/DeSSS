@@ -69,23 +69,50 @@ impl OrderWriteCmd {
     }
 }
 
+pub(crate) type AccountFeesCache = (u64, Option<std::collections::HashMap<String, (f64, f64)>>);
+
 pub struct DataEngine {
     pub conn: Mutex<Connection>,
     pub paths: PortablePaths,
     /// Dedicated background writer for `order_history` so terminal-order
     /// persistence never stalls order execution hot paths.
     order_writer: Mutex<std::sync::mpsc::SyncSender<OrderWriteCmd>>,
-    pub(crate) account_fees_cache: Mutex<Option<std::collections::HashMap<String, (f64, f64)>>>,
+    pub(crate) account_fees_cache: Mutex<AccountFeesCache>,
     #[cfg(test)]
     writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
     #[cfg(test)]
     writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
 }
 
-fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn collect_batch_cloids(batch: &[OrderWriteCmd], out: &mut Vec<String>) {
+    for cmd in batch {
+        match cmd {
+            OrderWriteCmd::Save(o) => out.push(o.client_order_id.clone()),
+            OrderWriteCmd::SaveFills { cloid, .. } => out.push(cloid.clone()),
+            OrderWriteCmd::Batch(cmds) => collect_batch_cloids(cmds, out),
+            OrderWriteCmd::Flush(_) => {}
+        }
+    }
+}
+
+fn execute_order_write_batch_once(
+    conn: &mut Connection,
+    batch: &[OrderWriteCmd],
+) -> Result<(), (String, bool)> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("开启事务失败：{e}"))?;
+        .map_err(|e| (format!("开启事务失败：{e}"), is_sqlite_busy_or_locked(&e)))?;
     {
         let mut save_stmt = tx
             .prepare_cached(
@@ -98,12 +125,22 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                    updated_at = excluded.updated_at,
                    payload_json = excluded.payload_json",
             )
-            .map_err(|e| format!("预编译 order_history 写入失败：{e}"))?;
+            .map_err(|e| {
+                (
+                    format!("预编译 order_history 写入失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut del_local = tx
             .prepare_cached(
                 "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
             )
-            .map_err(|e| format!("预编译 trade_fills 删除失败：{e}"))?;
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 删除失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut ins_fill = tx
             .prepare_cached(
                 "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
@@ -114,18 +151,23 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                    timestamp = excluded.timestamp,
                    payload_json = excluded.payload_json",
             )
-            .map_err(|e| format!("预编译 trade_fills 写入失败：{e}"))?;
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 写入失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
 
         fn apply_cmd(
             cmd: &OrderWriteCmd,
             save_stmt: &mut rusqlite::CachedStatement<'_>,
             del_local: &mut rusqlite::CachedStatement<'_>,
             ins_fill: &mut rusqlite::CachedStatement<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<(), (String, bool)> {
             match cmd {
                 OrderWriteCmd::Save(o) => {
                     let payload = serde_json::to_string(o.as_ref())
-                        .map_err(|e| format!("序列化订单 {} 失败：{e}", o.client_order_id))?;
+                        .map_err(|e| (format!("序列化订单 {} 失败：{e}", o.client_order_id), false))?;
                     save_stmt
                         .execute(params![
                             o.client_order_id,
@@ -135,7 +177,12 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                             o.updated_at,
                             payload
                         ])
-                        .map_err(|e| format!("写入 order_history({}) 失败：{e}", o.client_order_id))?;
+                        .map_err(|e| {
+                            (
+                                format!("写入 order_history({}) 失败：{e}", o.client_order_id),
+                                is_sqlite_busy_or_locked(&e),
+                            )
+                        })?;
                 }
                 OrderWriteCmd::SaveFills {
                     cloid,
@@ -143,13 +190,16 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                     fills,
                 } => {
                     if *replace_local {
-                        del_local
-                            .execute(params![cloid])
-                            .map_err(|e| format!("清理本地成交({cloid})失败：{e}"))?;
+                        del_local.execute(params![cloid]).map_err(|e| {
+                            (
+                                format!("清理本地成交({cloid})失败：{e}"),
+                                is_sqlite_busy_or_locked(&e),
+                            )
+                        })?;
                     }
                     for f in fills {
                         let payload = serde_json::to_string(f)
-                            .map_err(|e| format!("序列化成交 {} 失败：{e}", f.trade_id))?;
+                            .map_err(|e| (format!("序列化成交 {} 失败：{e}", f.trade_id), false))?;
                         ins_fill
                             .execute(params![
                                 f.trade_id,
@@ -158,7 +208,12 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                                 f.timestamp,
                                 payload
                             ])
-                            .map_err(|e| format!("写入 trade_fills({}) 失败：{e}", f.trade_id))?;
+                            .map_err(|e| {
+                                (
+                                    format!("写入 trade_fills({}) 失败：{e}", f.trade_id),
+                                    is_sqlite_busy_or_locked(&e),
+                                )
+                            })?;
                     }
                 }
                 OrderWriteCmd::Batch(cmds) => {
@@ -175,23 +230,57 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
             apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut ins_fill)?;
         }
     }
-    tx.commit().map_err(|e| format!("提交事务失败：{e}"))
+    tx.commit()
+        .map_err(|e| (format!("提交事务失败：{e}"), is_sqlite_busy_or_locked(&e)))
+}
+
+const ORDER_WRITE_MAX_RETRIES: u32 = 3;
+const ORDER_WRITE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
+    let mut attempt = 0u32;
+    loop {
+        match execute_order_write_batch_once(conn, batch) {
+            Ok(()) => return Ok(()),
+            Err((msg, retryable)) if retryable && attempt < ORDER_WRITE_MAX_RETRIES => {
+                attempt += 1;
+                tracing::warn!(
+                    "[order_history] transient SQLite busy/locked (retry {attempt}/{ORDER_WRITE_MAX_RETRIES}): {msg}"
+                );
+                std::thread::sleep(ORDER_WRITE_RETRY_BACKOFF);
+            }
+            Err((msg, _)) => {
+                let mut cloids = Vec::new();
+                collect_batch_cloids(batch, &mut cloids);
+                if !cloids.is_empty() {
+                    tracing::error!(
+                        "[order_history] dropping {} order/fill write(s) client_order_ids={:?}: {msg}",
+                        cloids.len(),
+                        cloids
+                    );
+                }
+                return Err(msg);
+            }
+        }
+    }
 }
 
 fn spawn_order_history_writer(
     db_path: std::path::PathBuf,
     #[cfg(test)] writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
     #[cfg(test)] writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
-) -> std::sync::mpsc::SyncSender<OrderWriteCmd> {
+) -> Result<std::sync::mpsc::SyncSender<OrderWriteCmd>, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<OrderWriteCmd>(ORDER_WRITER_CHANNEL_CAPACITY);
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     match std::thread::Builder::new()
         .name("deun-order-history".into())
         .spawn(move || {
             let mut conn = match Connection::open(&db_path) {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::error!("[order_history] failed to open writer db: {e}");
+                    let msg = format!("[order_history] failed to open writer db: {e}");
+                    tracing::error!("{msg}");
+                    let _ = ready_tx.send(Err(msg));
                     return;
                 }
             };
@@ -201,9 +290,12 @@ fn spawn_order_history_writer(
                  PRAGMA synchronous=NORMAL;
                  PRAGMA foreign_keys=ON;",
             ) {
-                tracing::error!("[order_history] failed to configure writer pragmas: {e}");
+                let msg = format!("[order_history] failed to configure writer pragmas: {e}");
+                tracing::error!("{msg}");
+                let _ = ready_tx.send(Err(msg));
+                return;
             }
-            let _ = ready_tx.send(());
+            let _ = ready_tx.send(Ok(()));
             let mut batch: Vec<OrderWriteCmd> = Vec::with_capacity(32);
             let mut pending_err: Option<String> = None;
             while let Ok(first) = rx.recv() {
@@ -246,16 +338,21 @@ fn spawn_order_history_writer(
             }
         })
     {
-        Ok(_) => {
-            if let Err(e) = ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                tracing::warn!("[order_history] writer startup handshake failed: {e}");
+        Ok(_) => match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(tx),
+            Ok(Err(e)) => Err(e),
+            Err(e) => {
+                let msg = format!("[order_history] writer startup handshake failed: {e}");
+                tracing::error!("{msg}");
+                Err(msg)
             }
-        }
+        },
         Err(e) => {
-            tracing::error!("[order_history] failed to spawn writer thread: {e}");
+            let msg = format!("[order_history] failed to spawn writer thread: {e}");
+            tracing::error!("{msg}");
+            Err(msg)
         }
     }
-    tx
 }
 
 const LATEST_SCHEMA_VERSION: i64 = 1;
@@ -449,12 +546,12 @@ impl DataEngine {
             std::sync::Arc::clone(&writer_started),
             #[cfg(test)]
             std::sync::Arc::clone(&writer_batches),
-        ));
+        )?);
         Ok(Self {
             conn: Mutex::new(conn),
             paths,
             order_writer,
-            account_fees_cache: Mutex::new(None),
+            account_fees_cache: Mutex::new((0, None)),
             #[cfg(test)]
             writer_started,
             #[cfg(test)]
@@ -464,6 +561,14 @@ impl DataEngine {
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Checkpoint and truncate the SQLite WAL file without panicking.
+    pub fn checkpoint_wal(&self) {
+        let conn = self.lock();
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            tracing::warn!("[data_engine] wal_checkpoint(TRUNCATE) failed: {e}");
+        }
     }
 
     /// Run `f` inside one SQLite transaction on the engine's
@@ -521,17 +626,33 @@ impl DataEngine {
 
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking background writer thread (never stalls order hot paths).
+    /// On a full or disconnected channel, logs at error level and falls back
+    /// to a synchronous write via `self.conn` so no order is silently dropped.
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
         let tx = self.order_writer_tx();
-        if let Err(e) = tx.send(OrderWriteCmd::Save(Box::new(o.clone()))) {
-            tracing::warn!(
-                "[order_history] failed to enqueue order {}: {e}",
+        let cmd = OrderWriteCmd::Save(Box::new(o.clone()));
+        if let Err(err) = tx.try_send(cmd) {
+            let (reason, failed_cmd) = match err {
+                std::sync::mpsc::TrySendError::Full(c) => ("channel full", c),
+                std::sync::mpsc::TrySendError::Disconnected(c) => ("channel disconnected", c),
+            };
+            tracing::error!(
+                "[order_history] writer {reason} for order {}; falling back to sync write",
                 o.client_order_id
             );
+            let mut conn = self.lock();
+            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                tracing::error!(
+                    "[order_history] sync fallback failed for order {}: {e}",
+                    o.client_order_id
+                );
+            }
         }
     }
 
     /// Persist trade fills asynchronously via the shared background writer.
+    /// On a full or disconnected channel, logs at error level and falls back
+    /// to a synchronous write via `self.conn` so no fill is silently dropped.
     pub fn save_trade_fills(
         &self,
         cloid: &str,
@@ -542,12 +663,25 @@ impl DataEngine {
             return;
         }
         let tx = self.order_writer_tx();
-        if let Err(e) = tx.send(OrderWriteCmd::SaveFills {
+        let cmd = OrderWriteCmd::SaveFills {
             cloid: cloid.to_string(),
             replace_local,
             fills: fills.to_vec(),
-        }) {
-            tracing::warn!("[order_history] failed to enqueue fills for {cloid}: {e}");
+        };
+        if let Err(err) = tx.try_send(cmd) {
+            let (reason, failed_cmd) = match err {
+                std::sync::mpsc::TrySendError::Full(c) => ("channel full", c),
+                std::sync::mpsc::TrySendError::Disconnected(c) => ("channel disconnected", c),
+            };
+            tracing::error!(
+                "[order_history] writer {reason} for fills ({cloid}); falling back to sync write"
+            );
+            let mut conn = self.lock();
+            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                tracing::error!(
+                    "[order_history] sync fallback failed for fills ({cloid}): {e}"
+                );
+            }
         }
     }
 
@@ -574,15 +708,34 @@ impl DataEngine {
     /// have landed in SQLite (H3: also invoked on graceful `RunEvent::Exit`).
     /// Propagates writer/transaction errors instead of silently succeeding.
     pub fn flush_order_history(&self) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let tx = self.order_writer_tx();
-        let send_res = tx.send(OrderWriteCmd::Flush(ack_tx));
-        if let Err(e) = send_res {
-            let msg = format!("异步订单写入通道已关闭：{e}");
-            tracing::error!("[order_history] {msg}");
-            return Err(msg);
+        let mut cmd = OrderWriteCmd::Flush(ack_tx);
+        loop {
+            match tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        let msg = "等待订单落库 Flush 通道入队超时（写入队列已满）".to_string();
+                        tracing::error!("[order_history] {msg}");
+                        return Err(msg);
+                    }
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(10).min(deadline - now),
+                    );
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    let msg = "异步订单写入通道已关闭".to_string();
+                    tracing::error!("[order_history] {msg}");
+                    return Err(msg);
+                }
+            }
         }
-        match ack_rx.recv_timeout(std::time::Duration::from_secs(6)) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match ack_rx.recv_timeout(remaining) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 tracing::error!("[order_history] flush reported write failure: {e}");
@@ -981,6 +1134,99 @@ mod writer_tx_tests {
             db.flush_order_history().is_ok(),
             "Flush after schema recovery and clean write must return Ok(())"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_fails_fast_when_db_unopenable() {
+        let dir = std::env::temp_dir().join(format!("deun-writer-badpath-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        // SQLite cannot open a directory path as a database file.
+        let started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let res = spawn_order_history_writer(dir.clone(), started, batches);
+        assert!(res.is_err(), "writer must fail fast when SQLite cannot open db_path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_falls_back_sync_when_writer_disconnected() {
+        let dir = std::env::temp_dir().join(format!("deun-writer-fallback-{}", uuid::Uuid::new_v4()));
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.join("data"),
+            db_path: dir.join("data").join("deun.db"),
+            log_dir: dir.join("data").join("logs"),
+            vault_key_path: dir.join("data").join("vault.key"),
+            vault_enc_path: dir.join("data").join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+
+        // Replace writer sender with a disconnected channel.
+        let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel(1);
+        drop(dead_rx);
+        *db.order_writer.lock().expect("writer lock") = dead_tx;
+
+        let order = OrderInfo {
+            order_id: "oid-fb".into(),
+            client_order_id: "cloid-fallback-1".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Filled,
+            price: Some(60000.0),
+            quantity: 0.1,
+            filled_quantity: 0.1,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(60000.0),
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 2000,
+            updated_at: 2000,
+            reduce_only: false,
+            is_position_tpsl: false,
+        };
+        let fill = TradeInfo {
+            trade_id: "t-fb-1".into(),
+            order_id: "oid-fb".into(),
+            client_order_id: "cloid-fallback-1".into(),
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: 60000.0,
+            quantity: 0.1,
+            fee: Some(0.01),
+            fee_currency: Some("USD".into()),
+            timestamp: 2000,
+        };
+
+        db.save_order_history(&order);
+        db.save_trade_fills(&order.client_order_id, false, std::slice::from_ref(&fill));
+
+        let order_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM order_history WHERE id = ?1",
+                params![order.client_order_id],
+                |r| r.get(0),
+            )
+            .expect("count order_history");
+        let fill_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM trade_fills WHERE trade_id = ?1",
+                params![fill.trade_id],
+                |r| r.get(0),
+            )
+            .expect("count trade_fills");
+        assert_eq!(order_count, 1, "order must be persisted via sync fallback");
+        assert_eq!(fill_count, 1, "fill must be persisted via sync fallback");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

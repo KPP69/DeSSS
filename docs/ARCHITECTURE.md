@@ -79,5 +79,5 @@ reconcile/ (SyncWatermark + 20s/1s)-+       |
 - **自动化门禁与形式化验证**：所有结构、写路径、日志来源、TLS、P0 回归（`p0_regression_static_gates_hold`）、文档路径与 UI 纪律均由 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 自动守门；状态机、盘口与并发不变量由 `src-tauri/tests/formal_invariants.rs` 提供有界穷举模型检验与 `#[cfg(kani)]` 符号证明钩子。
 
 ### 费率对冲轮换与 SQLite Schema 迁移
-- 支持两类量化策略：`spread`（价差均值回归）与 `rotation`（费率对冲轮换），统一通过 `src-tauri/src/strategy/runtime/mod.rs` 定时驱动，共暴露 **35** 个 Tauri IPC 命令（新增 `save_rotation_strategy` 与 `analyze_rotation_signals`）。
+- 支持两类量化策略：`spread`（价差均值回归）与 `rotation`（费率对冲轮换），统一通过 `src-tauri/src/strategy/runtime/mod.rs` 定时驱动，共暴露 **36** 个 Tauri IPC 命令（新增 `save_rotation_strategy` 与 `analyze_rotation_signals`）。
 - `src-tauri/src/data_engine/mod.rs` 引入基于 `PRAGMA user_version` 的幂等 WAL 迁移（v1 新增 `instruments.maintenance_margin_fraction`、`rotation_state` 与 `rotation_cycles`）。

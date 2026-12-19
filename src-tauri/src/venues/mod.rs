@@ -315,6 +315,11 @@ pub trait ExchangeAdapter: Send + Sync {
     /// override it to notify their loop.
     fn wake_sync(&self) {}
 
+    /// Signal the private account WebSocket loop to close its current socket
+    /// and reconnect immediately (e.g. after a proxy configuration change).
+    /// Default is a no-op; adapters with a private WS override it.
+    fn trigger_ws_reconnect(&self) {}
+
     /// Query authoritative positions directly from the exchange REST API
     /// (bypassing local WS cache). Returns `Ok(None)` only for unit-test
     /// stubs without a REST endpoint; real venue adapters MUST override this.

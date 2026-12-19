@@ -33,10 +33,10 @@ pub struct SpreadGuard {
     strikes: HashMap<(String, String), u32>,
     /// Per-symbol cooldown expiry after reaching `COOLDOWN_STRIKE_THRESHOLD`.
     symbol_cooldown_until: HashMap<(String, String), i64>,
-    /// Last book frame timestamp (`max(book_a.ts, book_b.ts)`) when an order
+    /// Last per-leg book frame timestamps `(book_a.ts, book_b.ts)` when an order
     /// pair was sent for `(inst_id, pair_key)`, preventing stale-book refires
-    /// without blocking other symbols in Auto mode.
-    last_send_book_ts: HashMap<(String, String), i64>,
+    /// without stalling when one venue is quiet or blocking other symbols in Auto mode.
+    last_send_book_ts: HashMap<(String, String), (i64, i64)>,
 }
 
 impl SpreadGuard {
@@ -170,14 +170,14 @@ impl SpreadGuard {
             .map(|until| until - now_ms)
     }
 
-    /// Record the book frame timestamp when an order pair is sent for `(inst_id, pair_key)`.
-    pub fn record_send_book_ts(&mut self, inst_id: &str, pair_key: &str, book_ts: i64) {
+    /// Record per-leg book frame timestamps `(ts_a, ts_b)` when an order pair is sent for `(inst_id, pair_key)`.
+    pub fn record_send_book_ts(&mut self, inst_id: &str, pair_key: &str, ts_a: i64, ts_b: i64) {
         self.last_send_book_ts
-            .insert((inst_id.to_string(), pair_key.to_string()), book_ts);
+            .insert((inst_id.to_string(), pair_key.to_string()), (ts_a, ts_b));
     }
 
-    /// Last sent book frame timestamp for `(inst_id, pair_key)`.
-    pub fn last_send_book_ts(&self, inst_id: &str, pair_key: &str) -> Option<i64> {
+    /// Last sent per-leg book frame timestamps `(ts_a, ts_b)` for `(inst_id, pair_key)`.
+    pub fn last_send_book_ts(&self, inst_id: &str, pair_key: &str) -> Option<(i64, i64)> {
         self.last_send_book_ts
             .get(&(inst_id.to_string(), pair_key.to_string()))
             .copied()
@@ -343,16 +343,18 @@ mod prop_tests {
 
         #[test]
         fn prop_spread_guard_last_send_book_ts_isolated_across_pairs(
-            ts_a in 1_000i64..10_000_000,
-            ts_b in 1_000i64..10_000_000,
+            ts_a1 in 1_000i64..10_000_000,
+            ts_b1 in 1_000i64..10_000_000,
+            ts_a2 in 1_000i64..10_000_000,
+            ts_b2 in 1_000i64..10_000_000,
         ) {
             let mut g = SpreadGuard::default();
-            g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a);
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+            g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a1, ts_b1);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some((ts_a1, ts_b1)));
             prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), None);
-            g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_b);
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some(ts_b));
+            g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_a2, ts_b2);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some((ts_a1, ts_b1)));
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some((ts_a2, ts_b2)));
         }
 
         #[test]

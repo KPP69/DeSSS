@@ -129,6 +129,8 @@ pub struct HyperliquidAdapter {
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic WS RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
+    /// Shared 418/429/5xx cool-down gate for REST requests.
+    pub(crate) cool_down: crate::venues::common::CoolDown,
 }
 
 /// Cached `meta` universe for one dex: symbol order IS the asset
@@ -196,6 +198,7 @@ impl HyperliquidAdapter {
             empty_pos_streak: Mutex::new(0),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
+            cool_down: crate::venues::common::CoolDown::new(),
         }
     }
 
@@ -216,6 +219,19 @@ impl HyperliquidAdapter {
 pub struct HyperliquidVenue {
     id: &'static str,
     dex: Option<&'static str>,
+}
+
+static ACTIVE_HL_ADAPTERS: std::sync::OnceLock<Mutex<HashMap<String, (String, String)>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn active_hl_adapters() -> &'static Mutex<HashMap<String, (String, String)>> {
+    ACTIVE_HL_ADAPTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl Drop for HyperliquidAdapter {
+    fn drop(&mut self) {
+        crate::core::util::lock_recover(active_hl_adapters()).remove(&self.account_id);
+    }
 }
 
 pub static HYPERLIQUID: HyperliquidVenue = HyperliquidVenue {
@@ -376,6 +392,9 @@ impl Venue for HyperliquidVenue {
         }
         if ask.is_some() {
             row.ask_px = ask;
+        }
+        if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
+            row.mid_px = Some((b + a) / 2.0);
         }
         Ok(())
     }

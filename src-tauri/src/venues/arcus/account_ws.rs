@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::rest::parse_position;
+use super::rest::{parse_position, try_parse_position};
 use super::{ArcusAdapter, Snapshot};
 use crate::core::types::{Order, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
     id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
 };
@@ -35,16 +35,28 @@ pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
     let equity_usd = f64_from(eq_val);
     let available_usd = f64_from(&contents["freeCollateral"]);
     let pnl_usd = equity_usd - f64_from(&contents["netDeposits"]);
+    let is_snapshot = contents
+        .get("isSnapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let mut positions = Vec::new();
     if let Some(map) = contents["positions"].as_object() {
         for p in map.values() {
-            if let Some(pos) = parse_position(p) {
+            if is_snapshot {
+                if let Some(pos) = try_parse_position(p).ok()? {
+                    positions.push(pos);
+                }
+            } else if let Some(pos) = parse_position(p) {
                 positions.push(pos);
             }
         }
     } else if let Some(arr) = contents["positions"].as_array() {
         for p in arr {
-            if let Some(pos) = parse_position(p) {
+            if is_snapshot {
+                if let Some(pos) = try_parse_position(p).ok()? {
+                    positions.push(pos);
+                }
+            } else if let Some(pos) = parse_position(p) {
                 positions.push(pos);
             }
         }
@@ -181,52 +193,152 @@ impl ArcusAdapter {
     }
 
     fn on_account_frame(&self, contents: &Value, recv: Instant) {
-        let Some(mut snap) = parse_ws_account_contents(contents) else {
+        let Some(snap) = parse_ws_account_contents(contents) else {
             return;
         };
         self.note_ws_frame();
-        {
-            let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            let has_positions = contents
-                .get("positions")
-                .and_then(|v| v.as_object())
-                .is_some();
-            let is_snapshot = contents
-                .get("isSnapshot")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if !has_positions {
-                snap.positions = cur.positions.clone();
-            } else if !is_snapshot {
-                let mut merged = cur.positions.clone();
-                if let Some(map) = contents["positions"].as_object() {
-                    for p in map.values() {
+        let has_positions = contents
+            .get("positions")
+            .is_some_and(|v| v.is_object() || v.is_array());
+        let is_snapshot = contents
+            .get("isSnapshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let (equity, available, pnl) = (snap.equity_usd, snap.available_usd, snap.pnl_usd);
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        let source = if ws_healthy { "ws" } else { "rest" }.to_string();
+
+        if has_positions {
+            let live = {
+                let mut map = crate::core::util::write_recover(&self.live);
+                if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                    return;
+                }
+                let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let positions = if !is_snapshot {
+                    let mut merged = map
+                        .get(&self.account_id)
+                        .map(|e| e.positions.clone())
+                        .unwrap_or_else(|| cur.positions.clone());
+                    let mut prune_zero = |p: &Value| {
                         let sym = p["marketDisplayName"]
                             .as_str()
                             .or_else(|| p["market"].as_str())
                             .unwrap_or("");
-                        if sym.is_empty() {
-                            continue;
-                        }
-                        if f64_from(&p["size"]).abs() == 0.0 {
+                        if !sym.is_empty()
+                            && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
+                        {
                             merged.retain(|x| x.symbol != sym);
                         }
+                    };
+                    if let Some(pos_map) = contents["positions"].as_object() {
+                        for p in pos_map.values() {
+                            prune_zero(p);
+                        }
+                    } else if let Some(arr) = contents["positions"].as_array() {
+                        for p in arr {
+                            prune_zero(p);
+                        }
                     }
-                }
-                for next in snap.positions {
-                    if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
-                        *slot = next;
-                    } else {
-                        merged.push(next);
+                    for next in snap.positions {
+                        if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
+                            *slot = next;
+                        } else {
+                            merged.push(next);
+                        }
                     }
+                    merged
+                } else {
+                    snap.positions
+                };
+                cur.equity_usd = equity;
+                cur.available_usd = available;
+                cur.pnl_usd = pnl;
+                cur.positions = positions.clone();
+                drop(cur);
+
+                let status = crate::core::util::live_status(ok, false).to_string();
+                let live = crate::core::types::AccountLive {
+                    account_id: self.account_id.clone(),
+                    adapter_id: self.id.clone(),
+                    wallet_key: None,
+                    status,
+                    latency_ms,
+                    equity_usd: equity,
+                    available_usd: Some(available),
+                    pnl_usd: Some(pnl),
+                    currency: "USDG".to_string(),
+                    positions,
+                    source,
+                    degraded,
+                    error: None,
+                    ts: now_ms(),
+                };
+                map.insert(self.account_id.clone(), live.clone());
+                live
+            };
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.orders.note_snapshot(&self.account_id, recv);
+            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        } else {
+            // Balance-only account frame: patch balance/status fields in place so
+            // fresh fill-derived `live.positions` are never overwritten by `self.snapshot`.
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let live = {
+                let mut map = crate::core::util::write_recover(&self.live);
+                if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
                 }
-                snap.positions = merged;
-            }
-            *cur = snap;
+                let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                cur.equity_usd = equity;
+                cur.available_usd = available;
+                cur.pnl_usd = pnl;
+                let fallback_positions = cur.positions.clone();
+                drop(cur);
+
+                let status = crate::core::util::live_status(ok, false).to_string();
+                if let Some(entry) = map.get_mut(&self.account_id) {
+                    entry.equity_usd = equity;
+                    entry.available_usd = Some(available);
+                    entry.pnl_usd = Some(pnl);
+                    entry.status = status;
+                    entry.latency_ms = latency_ms;
+                    entry.source = source;
+                    entry.degraded = degraded;
+                    entry.error = None;
+                    entry.ts = now_ms();
+                    entry.clone()
+                } else {
+                    let live = crate::core::types::AccountLive {
+                        account_id: self.account_id.clone(),
+                        adapter_id: self.id.clone(),
+                        wallet_key: None,
+                        status,
+                        latency_ms,
+                        equity_usd: equity,
+                        available_usd: Some(available),
+                        pnl_usd: Some(pnl),
+                        currency: "USDG".to_string(),
+                        positions: fallback_positions,
+                        source,
+                        degraded,
+                        error: None,
+                        ts: now_ms(),
+                    };
+                    map.insert(self.account_id.clone(), live.clone());
+                    live
+                }
+            };
+            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         }
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.orders.note_snapshot(&self.account_id, recv);
-        self.publish_live("ws");
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = st.session.as_mut() {
             if sess.first_frame_ms.is_none() {
@@ -314,7 +426,33 @@ impl ArcusAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
-            self.publish_live("ws");
+            let error = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(true, error.is_some()).to_string();
+            let updated = {
+                let mut map = crate::core::util::write_recover(&self.live);
+                if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if let Some(entry) = map.get_mut(&self.account_id) {
+                    entry.degraded = false;
+                    entry.status = status;
+                    entry.source = "ws".to_string();
+                    entry.error = error;
+                    entry.ts = now_ms();
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(live) = updated {
+                self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            } else {
+                self.publish_live("ws");
+            }
             self.log("info", format!("[私有 WS] {} 数据已恢复", self.account_tag()));
         }
     }
@@ -340,6 +478,17 @@ impl crate::venues::common::AccountWsLifecycle for ArcusAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+    fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(
+            self.ws_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconnect_notify(),
+        )
+    }
+    fn ws_patch_live_status(&self, source: &'static str) {
+        self.patch_live_status(Some(source));
     }
 }
 
@@ -443,5 +592,289 @@ mod tests {
         assert_eq!(trade.client_order_id, "c1");
         assert_eq!(trade.side, "sell");
         assert!((trade.price - 50000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn on_account_frame_handles_array_positions_and_advances_watermark() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let reconcile = Arc::new(ReconcileState::new());
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-arr".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            reconcile.clone(),
+        );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let earlier = Instant::now();
+        let recv1 = earlier + Duration::from_millis(5);
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": true,
+                "accountEquity": "1000.0",
+                "freeCollateral": "900.0",
+                "netDeposits": "1000.0",
+                "positions": [
+                    {
+                        "marketDisplayName": "BTC-USD",
+                        "side": "LONG",
+                        "size": "0.1",
+                        "averageEntryPrice": "90000",
+                        "markPx": "90100",
+                        "unrealizedPnl": "10"
+                    }
+                ]
+            }),
+            recv1,
+        );
+        assert!(!reconcile.accept_snapshot("acc-arcus-arr", earlier));
+        assert!(reconcile.accept_snapshot("acc-arcus-arr", recv1 + Duration::from_millis(1)));
+        assert_eq!(adapter.snapshot.lock().unwrap().positions.len(), 1);
+
+        // Incremental array delta closing BTC-USD removes it.
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": false,
+                "accountEquity": "1010.0",
+                "freeCollateral": "1010.0",
+                "netDeposits": "1000.0",
+                "positions": [
+                    { "marketDisplayName": "BTC-USD", "size": "0" }
+                ]
+            }),
+            recv1 + Duration::from_millis(10),
+        );
+        assert!(adapter.snapshot.lock().unwrap().positions.is_empty());
+    }
+
+    #[test]
+    fn balance_only_account_frame_and_degraded_recovery_preserve_live_positions() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::core::types::{AccountLive, LivePosition};
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-bal".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            live.clone(),
+            orders.clone(),
+            reconcile,
+        );
+
+        // Seed `live` with a fill-derived position while `adapter.snapshot` remains empty.
+        live.write().unwrap().insert(
+            "acc-arcus-bal".to_string(),
+            AccountLive {
+                account_id: "acc-arcus-bal".to_string(),
+                adapter_id: "arcus".to_string(),
+                wallet_key: None,
+                status: "degraded".to_string(),
+                latency_ms: None,
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDG".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC-USD".to_string(),
+                    side: "long".to_string(),
+                    qty: 0.2,
+                    entry_price: 90000.0,
+                    mark_price: 90500.0,
+                    unrealized_pnl: 100.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                source: "rest".to_string(),
+                degraded: true,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = true;
+        }
+
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Degraded recovery via `note_ws_frame()` must patch status/degraded/source in place
+        // without wiping fill-derived `live.positions`.
+        adapter.note_ws_frame();
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-arcus-bal").unwrap();
+            assert!(!entry.degraded);
+            assert_eq!(entry.source, "ws");
+            assert_eq!(entry.status, "connected");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.2).abs() < 1e-12);
+        }
+
+        // Balance-only `on_account_frame` (no `positions` field) must patch equity/available/pnl
+        // in place, preserve `live.positions`, and NOT advance `orders.last_snapshot_at`.
+        let before = Instant::now();
+        let recv = before + Duration::from_millis(100);
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "accountEquity": "10250.0",
+                "freeCollateral": "8250.0",
+                "netDeposits": "10000.0"
+            }),
+            recv,
+        );
+        assert!(
+            orders.fill_fresh("acc-arcus-bal", before),
+            "balance-only frame must not advance orders.last_snapshot_at"
+        );
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-arcus-bal").unwrap();
+            assert!((entry.equity_usd - 10250.0).abs() < 1e-9);
+            assert_eq!(entry.available_usd, Some(8250.0));
+            assert_eq!(entry.pnl_usd, Some(250.0));
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.2).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn incremental_ws_update_preserves_fill_derived_position_and_ignores_corrupt_size() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::core::types::{AccountLive, LivePosition};
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-inc".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            live.clone(),
+            orders,
+            reconcile.clone(),
+        );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Seed `live` with a fill-derived BTC-USD position while `adapter.snapshot` is empty.
+        live.write().unwrap().insert(
+            "acc-arcus-inc".to_string(),
+            AccountLive {
+                account_id: "acc-arcus-inc".to_string(),
+                adapter_id: "arcus".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDG".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC-USD".to_string(),
+                    side: "long".to_string(),
+                    qty: 0.2,
+                    entry_price: 90000.0,
+                    mark_price: 90500.0,
+                    unrealized_pnl: 100.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+
+        let t1 = Instant::now() + Duration::from_millis(10);
+        // Incremental update adds ETH-USD and includes corrupt/missing/NaN size rows for BTC-USD.
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": false,
+                "accountEquity": "10100.0",
+                "freeCollateral": "8100.0",
+                "netDeposits": "10000.0",
+                "positions": [
+                    { "marketDisplayName": "BTC-USD" },
+                    { "marketDisplayName": "BTC-USD", "size": "NaN" },
+                    {
+                        "marketDisplayName": "ETH-USD",
+                        "side": "SHORT",
+                        "size": "-1.5",
+                        "averageEntryPrice": "3000",
+                        "markPx": "2950",
+                        "unrealizedPnl": "75"
+                    }
+                ]
+            }),
+            t1,
+        );
+        {
+            let map = live.read().unwrap();
+            let pos = &map.get("acc-arcus-inc").unwrap().positions;
+            assert_eq!(pos.len(), 2, "fill-derived BTC-USD must survive incremental update");
+            assert!(pos.iter().any(|p| p.symbol == "BTC-USD" && (p.qty - 0.2).abs() < 1e-12));
+            assert!(pos.iter().any(|p| p.symbol == "ETH-USD" && (p.qty - 1.5).abs() < 1e-12));
+            let snap_pos = &adapter.snapshot.lock().unwrap().positions;
+            assert_eq!(snap_pos.len(), 2, "snapshot must mirror merged live positions");
+        }
+
+        // Corrupt full snapshot with NaN size must be rejected without wiping live positions.
+        let t2 = t1 + Duration::from_millis(10);
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": true,
+                "accountEquity": "10100.0",
+                "freeCollateral": "8100.0",
+                "netDeposits": "10000.0",
+                "positions": [
+                    { "marketDisplayName": "BTC-USD", "size": "NaN" }
+                ]
+            }),
+            t2,
+        );
+        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 2);
+
+        // Stale full snapshot older than watermark `t1` must be rejected by accept_snapshot.
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": true,
+                "accountEquity": "10000.0",
+                "freeCollateral": "10000.0",
+                "netDeposits": "10000.0",
+                "positions": []
+            }),
+            t1 - Duration::from_millis(5),
+        );
+        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 2);
     }
 }

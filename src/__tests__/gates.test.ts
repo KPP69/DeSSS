@@ -20,11 +20,19 @@ describe("Frontend repo-wide static & design gates", () => {
       "orphan_flatten",
       "manual",
       "manual_strategy_close",
+      "corridor_breach",
+      "negative_funding",
+      "take_profit",
+      "breakeven_decay",
+      "migration_switch",
+      "max_hold",
+      "external_flat",
+      "imbalance_reconcile",
     ];
-    const knownKinds = ["spread"];
+    const knownKinds = ["spread", "rotation"];
     fc.assert(
       fc.property(
-        fc.constantFrom("manual", "external", "strategy:abcdef123456"),
+        fc.constantFrom("manual", "external", "strategy:abcdef123456", "protect:abcdef123456", "rescue:abcdef123456"),
         fc.constantFrom(...knownReasons),
         fc.constantFrom(...knownKinds),
         (origin, reason, kind) => {
@@ -389,7 +397,7 @@ describe("Frontend repo-wide static & design gates", () => {
       sortedRegisteredCmds,
       "generate_handler![] commands must match Rust #[tauri::command] 1-to-1",
     ).toEqual(sortedRustCmds);
-    expect(sortedTsCmds.length).toBe(35);
+    expect(sortedTsCmds.length).toBe(36);
 
     const sortedTsEvents = [...tsEvents].sort();
     const sortedRustEvents = [...rustEvents].sort();
@@ -397,5 +405,46 @@ describe("Frontend repo-wide static & design gates", () => {
       sortedRustEvents,
     );
     expect(sortedTsEvents.length).toBe(5);
+  });
+
+  it("static_p1_p2_frontend_regression_gates: P1/P2 fixes, spread defaults sync, and safe formatting stay intact", () => {
+    const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const read = (rel: string): string => readFileSync(join(repoRoot, rel), "utf8");
+
+    const accStore = read("src/store/useAccountStore.ts");
+    expect(accStore).toContain("useLiveStore.getState().removeLive(id)");
+
+    const liveStore = read("src/store/useLiveStore.ts");
+    const hydrateIdx = liveStore.indexOf("hydrateLiveBatch:");
+    const removeIdx = liveStore.indexOf("removeLive:", hydrateIdx);
+    const hydrateBody = liveStore.slice(hydrateIdx, removeIdx);
+    expect(hydrateBody).not.toContain("if (list.length === 0) return;");
+
+    const protModal = read("src/components/trading/ProtectionModal.tsx");
+    expect(protModal).toContain("selectReplaceableProtectionOrders");
+    expect(protModal).toContain("isCancelConfirmed");
+
+    const closeConfirm = read("src/components/trading/CloseConfirm.tsx");
+    expect(closeConfirm).toContain("classifyCloseOutcome");
+
+    const tradingHook = read("src/hooks/useTradingData.ts");
+    expect(tradingHook).toContain("deriveVisiblePositions");
+    expect(tradingHook).toContain("cancelingIds");
+    expect(tradingHook).not.toContain("cancelingId,");
+
+    const rotView = read("src/components/strategy/rotation/RotationSignalView.tsx");
+    const jsxStart = rotView.indexOf("export default function RotationSignalView");
+    const jsxBody = rotView.slice(jsxStart);
+    expect(jsxBody).not.toContain(".toFixed(");
+    expect(jsxBody).not.toContain(".toPrecision(");
+
+    const typesTs = read("src/lib/types.ts");
+    expect(typesTs).toContain("persistSec: 1,");
+    expect(typesTs).toContain("legSlippageBps: 15,");
+    expect(typesTs).toContain("hedgeSlippageBps: 20,");
+
+    const docsStrats = read("docs/STRATEGIES.md");
+    expect(docsStrats).toContain("persistSec`（默认 `1s`）");
+    expect(docsStrats).toContain("legSlippageBps`（默认 `15.0 bps`）");
   });
 });

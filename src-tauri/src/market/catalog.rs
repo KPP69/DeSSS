@@ -258,6 +258,30 @@ impl MarketCatalog {
         data.values().any(|row| row.exchange_id == exchange_id)
     }
 
+    /// Return the subset of `exchanges` that currently have 0 cached instruments in `self.data`.
+    pub fn empty_exchanges(&self, exchanges: &[&str]) -> Vec<String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let present: std::collections::HashSet<&str> =
+            data.keys().map(|(ex, _)| ex.as_str()).collect();
+        exchanges
+            .iter()
+            .filter(|&&ex| !present.contains(ex))
+            .map(|&ex| ex.to_string())
+            .collect()
+    }
+
+    /// Clear both catalog (`ERROR_BACKOFF`) and quote (`QUOTE_ERROR_BACKOFF`) error backoffs.
+    pub fn clear_error_backoffs(&self) {
+        self.error_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.quote_error_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// The latest refresh failure for one exchange, if its most recent
     /// attempt failed (a success clears it). Lets callers — and tests —
     /// tell "a load was attempted but failed" apart from "never tried".
@@ -566,6 +590,16 @@ impl MarketCatalog {
                     row.funding_rate_raw = Some(v);
                     changed = true;
                 }
+                if row.next_funding_rate != u.next_funding_rate {
+                    row.next_funding_rate = u.next_funding_rate;
+                    changed = true;
+                }
+                moved = true;
+            } else if let Some(v) = u.next_funding_rate {
+                if row.next_funding_rate != Some(v) {
+                    row.next_funding_rate = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_1h {
@@ -865,21 +899,40 @@ impl MarketCatalog {
     }
 
     pub async fn merge_enriched(&self, rows: Vec<MarketInfo>) -> bool {
+        type EnrichSnapshot = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+        let before: HashMap<(String, String), EnrichSnapshot> = rows
+            .iter()
+            .map(|r| {
+                (
+                    (r.exchange_id.clone(), r.symbol.clone()),
+                    (r.bid_px, r.ask_px, r.mid_px, r.open_interest_usd),
+                )
+            })
+            .collect();
         let enriched = self.enrich_rows(rows).await;
         let mut changed = false;
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         for row in enriched {
-            if let Some(cur) = data.get_mut(&(row.exchange_id.clone(), row.symbol.clone())) {
-                if cur.bid_px != row.bid_px
-                    || cur.ask_px != row.ask_px
-                    || cur.mid_px != row.mid_px
-                    || cur.open_interest_usd != row.open_interest_usd
-                {
+            let key = (row.exchange_id.clone(), row.symbol.clone());
+            let Some(&(old_bid, old_ask, old_mid, old_oi)) = before.get(&key) else {
+                continue;
+            };
+            if let Some(cur) = data.get_mut(&key) {
+                if row.bid_px != old_bid && cur.bid_px != row.bid_px {
                     cur.bid_px = row.bid_px;
+                    changed = true;
+                }
+                if row.ask_px != old_ask && cur.ask_px != row.ask_px {
                     cur.ask_px = row.ask_px;
+                    changed = true;
+                }
+                if row.mid_px != old_mid && cur.mid_px != row.mid_px {
                     cur.mid_px = row.mid_px;
+                    changed = true;
+                }
+                if row.open_interest_usd != old_oi && cur.open_interest_usd != row.open_interest_usd
+                {
                     cur.open_interest_usd = row.open_interest_usd;
-                    cur.updated_at = row.updated_at;
                     changed = true;
                 }
             }
@@ -1738,5 +1791,117 @@ mod tests {
         );
         assert_eq!(repeated, 0);
         assert_eq!(catalog.catalog_version(), v0 + 1);
+    }
+
+    #[test]
+    fn apply_quotes_merges_next_funding_rate() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        catalog.store(
+            "hyperliquid",
+            vec![quote_row("BTC", 58033.0, 1_700_000_000_000)],
+        );
+        let v0 = catalog.catalog_version();
+
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: Some(0.000015),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_050_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc[0].quote_at, Some(1_700_000_050_000));
+
+        // Identical next_funding_rate refreshes quote_at (moved = true) without bumping version.
+        let repeated = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: Some(0.000015),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_060_000,
+        );
+        assert_eq!(repeated, 0);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc2 = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc2[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc2[0].quote_at, Some(1_700_000_060_000));
+
+        // None leaves stored next_funding_rate untouched.
+        let cleared = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_070_000,
+        );
+        assert_eq!(cleared, 0);
+        let btc3 = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc3[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc3[0].quote_at, Some(1_700_000_060_000));
+    }
+
+    #[test]
+    fn apply_quotes_clears_stale_next_funding_rate_on_fresh_funding_update() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mut row = quote_row("BTC", 58033.0, 1_700_000_000_000);
+        row.next_funding_rate = Some(0.00002);
+        catalog.store("hyperliquid", vec![row]);
+        let v0 = catalog.catalog_version();
+
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: Some(0.0000069845),
+                next_funding_rate: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_080_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].next_funding_rate, None);
+        assert_eq!(btc[0].quote_at, Some(1_700_000_080_000));
     }
 }

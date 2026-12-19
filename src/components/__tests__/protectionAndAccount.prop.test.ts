@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { parseQty } from "../trading/ProtectionModal";
+import { isCancelConfirmed, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
+import { classifyCloseOutcome } from "../trading/CloseConfirm";
+import { fmtFixed, fmtPct1, fmtPrec } from "../strategy/rotation/RotationSignalView";
 import {
   bookFresh,
   protectionFor,
@@ -334,5 +336,63 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
       ),
       { numRuns: 100 },
     );
+  });
+
+  it("selectReplaceableProtectionOrders selects manual/external triggers and skips protect:* into skippedProtected", () => {
+    const orders: OrderInfo[] = [
+      mkOrder({ orderId: "m1", origin: "manual", triggerPx: 110 }),
+      mkOrder({ orderId: "e1", origin: "external", triggerPx: 90 }),
+      mkOrder({ orderId: "p1", origin: "protect:strat123", triggerPx: 85 }),
+      mkOrder({ orderId: "s1", origin: "strategy:strat123", triggerPx: 120 }),
+      mkOrder({ orderId: "no-trig", origin: "manual", triggerPx: null }),
+      mkOrder({ orderId: "other-sym", origin: "manual", symbol: "ETH", triggerPx: 3000 }),
+      mkOrder({ orderId: "other-acc", origin: "external", accountId: "acc-2", triggerPx: 110 }),
+    ];
+    const { replaceable, skippedProtected } = selectReplaceableProtectionOrders("acc-1", "BTC", orders);
+    expect(replaceable.map((o) => o.orderId)).toEqual(["m1", "e1"]);
+    expect(skippedProtected.map((o) => o.orderId)).toEqual(["p1", "s1"]);
+  });
+
+  it("isCancelConfirmed returns true iff error is absent and status is canceled/filled/expired", () => {
+    expect(isCancelConfirmed({ error: null, status: "canceled" })).toBe(true);
+    expect(isCancelConfirmed({ error: null, status: "filled" })).toBe(true);
+    expect(isCancelConfirmed({ error: null, status: "expired" })).toBe(true);
+    expect(isCancelConfirmed({ error: "boom", status: "canceled" })).toBe(false);
+    expect(isCancelConfirmed({ error: null, status: "open" })).toBe(false);
+    expect(isCancelConfirmed({ error: null, status: "unresolved" })).toBe(false);
+    expect(isCancelConfirmed({ error: null, status: "rejected" })).toBe(false);
+    expect(isCancelConfirmed({ error: null, status: "failed" })).toBe(false);
+  });
+
+  it("classifyCloseOutcome distinguishes error, 0-fill/partial-fill warn, and full-fill ok", () => {
+    expect(
+      classifyCloseOutcome({ error: "bad", status: "filled", filledQuantity: 1, quantity: 1 }, 1).kind,
+    ).toBe("error");
+    for (const st of ["unresolved", "rejected", "failed"] as const) {
+      expect(
+        classifyCloseOutcome({ error: null, status: st, filledQuantity: 0, quantity: 1 }, 1).kind,
+      ).toBe("error");
+    }
+    expect(
+      classifyCloseOutcome({ error: null, status: "canceled", filledQuantity: 0, quantity: 1 }, 1).kind,
+    ).toBe("warn");
+    expect(
+      classifyCloseOutcome({ error: null, status: "canceled", filledQuantity: 0.4, quantity: 1 }, 1).kind,
+    ).toBe("warn");
+    expect(
+      classifyCloseOutcome({ error: null, status: "filled", filledQuantity: 1, quantity: 1 }, 1).kind,
+    ).toBe("ok");
+  });
+
+  it("RotationSignalView fmtFixed / fmtPct1 / fmtPrec never throw on null, NaN, or Infinity", () => {
+    for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(fmtFixed(bad, 2, "%")).toBe("—");
+      expect(fmtPct1(bad)).toBe("—");
+      expect(fmtPrec(bad, 4)).toBe("—");
+    }
+    expect(fmtFixed(12.345, 2, "%")).toBe("12.35%");
+    expect(fmtFixed(3.5, 2, "%", "±")).toBe("±3.50%");
+    expect(fmtPct1(12.34)).toBe("12.3%");
+    expect(fmtPrec(0.012345, 4)).toBe("0.01235");
   });
 });

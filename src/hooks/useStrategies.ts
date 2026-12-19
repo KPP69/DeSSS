@@ -135,12 +135,17 @@ export function useStrategies() {
     }
   };
 
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const remove = async (v: StrategyView) => {
+    if (deletingId) return;
+    setDeletingId(v.id);
     try {
       await api.deleteStrategy(v.id);
       list.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeletingId(null);
     }
   };
 

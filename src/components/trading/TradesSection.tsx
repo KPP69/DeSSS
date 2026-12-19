@@ -31,8 +31,8 @@ export default function TradesSection({
 
   const originByOrder = new Map<string, string>();
   for (const o of records) {
-    if (o.orderId) originByOrder.set(o.orderId, o.origin);
-    if (o.clientOrderId) originByOrder.set(o.clientOrderId, o.origin);
+    if (o.orderId) originByOrder.set(`${o.accountId}:${o.orderId}`, o.origin);
+    if (o.clientOrderId) originByOrder.set(`${o.accountId}:${o.clientOrderId}`, o.origin);
   }
   const sorted = [...fills].sort((a, b) => b.timestamp - a.timestamp);
 
@@ -44,7 +44,9 @@ export default function TradesSection({
       minWidth={860}
       colWidths={["12%", "18%", "10%", "10%", "10%", "10%", "15%", "15%"]}
       rows={sorted.map((f) => {
-        const origin = originByOrder.get(f.orderId) ?? originByOrder.get(f.clientOrderId);
+        const origin =
+          originByOrder.get(`${f.accountId}:${f.orderId}`) ??
+          originByOrder.get(`${f.accountId}:${f.clientOrderId}`);
         return [
           <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(f.timestamp)}</span>,
           <AccountCell

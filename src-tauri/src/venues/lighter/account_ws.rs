@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::rest::u64_from;
 use super::LighterAdapter;
 use crate::core::types::{LivePosition, Order, TradeInfo};
-use crate::core::util::{f64_from, now_ms};
+use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
     id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
 };
@@ -42,22 +43,23 @@ pub(crate) fn merge_ws_positions(
     positions_val: &Value,
     symbol_for: &dyn Fn(u64) -> String,
     is_snapshot: bool,
-) -> Option<f64> {
+) -> Option<Option<f64>> {
     if is_snapshot {
-        let (positions, pnl) = parse_ws_positions(positions_val, symbol_for);
+        let (positions, pnl) = parse_ws_positions(positions_val, symbol_for)?;
         *existing = positions;
-        return pnl;
+        return Some(pnl);
     }
     let entries: Vec<(Option<&str>, &Value)> = if let Some(map) = positions_val.as_object() {
         map.iter().map(|(k, v)| (Some(k.as_str()), v)).collect()
     } else if let Some(arr) = positions_val.as_array() {
         arr.iter().map(|v| (None, v)).collect()
     } else {
-        return Some(existing.iter().map(|p| p.unrealized_pnl).sum());
+        return Some(Some(existing.iter().map(|p| p.unrealized_pnl).sum()));
     };
     if entries.is_empty() {
-        return Some(existing.iter().map(|p| p.unrealized_pnl).sum());
+        return Some(Some(existing.iter().map(|p| p.unrealized_pnl).sum()));
     }
+    let mut all_upnl_valid = true;
     for (key_opt, p) in entries {
         let symbol = p["symbol"]
             .as_str()
@@ -77,7 +79,9 @@ pub(crate) fn merge_ws_positions(
         if symbol.is_empty() {
             continue;
         }
-        let qty_raw = f64_from(&p["position"]);
+        let Some(qty_raw) = parse_finite_f64(&p["position"]) else {
+            continue;
+        };
         if qty_raw == 0.0 {
             existing.retain(|pos| pos.symbol != symbol);
             continue;
@@ -93,7 +97,13 @@ pub(crate) fn merge_ws_positions(
         } else {
             entry
         };
-        let upnl = f64_from(&p["unrealized_pnl"]);
+        let upnl = match parse_finite_f64(&p["unrealized_pnl"]) {
+            Some(v) => v,
+            None => {
+                all_upnl_valid = false;
+                0.0
+            }
+        };
         let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
         let imf_bps = crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
         let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
@@ -125,7 +135,11 @@ pub(crate) fn merge_ws_positions(
             existing.push(next);
         }
     }
-    Some(existing.iter().map(|p| p.unrealized_pnl).sum())
+    if all_upnl_valid {
+        Some(Some(existing.iter().map(|p| p.unrealized_pnl).sum()))
+    } else {
+        Some(None)
+    }
 }
 
 /// Parse a `user_stats` frame (`subscribed/user_stats` or `update/user_stats`)
@@ -139,17 +153,18 @@ pub(crate) fn parse_user_stats(v: &Value) -> Option<(f64, f64)> {
         .get("total_stats")
         .filter(|t| t.is_object())
         .unwrap_or(stats);
-    let equity = f64_from(&total["portfolio_value"]);
-    let available = f64_from(&total["available_balance"]);
+    let equity = parse_finite_f64(&total["portfolio_value"])?;
+    let available = parse_finite_f64(&total["available_balance"])?;
     Some((equity, available))
 }
 
 /// Parse a Lighter `account_all_positions` `positions` map (`{market_id: Position}`)
-/// into `(positions, Option<pnl_sum>)`.
+/// into `Some((positions, Option<pnl_sum>))`, or `None` if any position entry
+/// has a missing or non-finite `position` field.
 pub(crate) fn parse_ws_positions(
     positions_val: &Value,
     symbol_for: &dyn Fn(u64) -> String,
-) -> (Vec<LivePosition>, Option<f64>) {
+) -> Option<(Vec<LivePosition>, Option<f64>)> {
     let mut out = Vec::new();
     let mut pnl_sum = 0.0;
     let mut pnl_known = true;
@@ -158,10 +173,10 @@ pub(crate) fn parse_ws_positions(
     } else if let Some(arr) = positions_val.as_array() {
         arr.iter().collect()
     } else {
-        return (out, Some(0.0));
+        return Some((out, Some(0.0)));
     };
     for p in items {
-        let qty_raw = f64_from(&p["position"]);
+        let qty_raw = parse_finite_f64(&p["position"])?;
         if qty_raw == 0.0 {
             continue;
         }
@@ -226,7 +241,7 @@ pub(crate) fn parse_ws_positions(
             leverage,
         });
     }
-    (out, pnl_known.then_some(pnl_sum))
+    Some((out, pnl_known.then_some(pnl_sum)))
 }
 
 impl LighterAdapter {
@@ -327,13 +342,49 @@ impl LighterAdapter {
             return;
         };
         self.note_ws_frame();
-        {
-            let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.equity = equity;
-            snap.available = available;
-        }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.publish_live("ws");
+        let published = {
+            let (ws_healthy, degraded) = {
+                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.is_healthy(), st.degraded)
+            };
+            let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+            let error = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+            let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+            // Strict acyclic lock order: `live -> snapshot`, updating both atomically.
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            {
+                let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.equity = equity;
+                snap.available = available;
+            }
+            if let Some(entry) = map.get_mut(&self.account_id) {
+                entry.equity_usd = equity;
+                entry.available_usd = Some(available);
+                entry.status = status;
+                entry.latency_ms = latency_ms;
+                entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
+                entry.degraded = degraded;
+                entry.error = error;
+                entry.ts = now_ms();
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(live) = published {
+            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        } else {
+            self.publish_live("ws");
+        }
     }
 
     fn on_positions_frame(&self, v: &Value, recv: Instant, is_snapshot: bool) {
@@ -341,19 +392,60 @@ impl LighterAdapter {
             return;
         };
         self.note_ws_frame();
-        {
-            let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            let pnl = merge_ws_positions(
-                &mut snap.positions,
-                pos_val,
-                &|id| self.symbol_for(id),
-                is_snapshot,
-            );
-            snap.pnl = pnl;
-        }
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+        let status = crate::core::util::live_status(ok, false).to_string();
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        let published = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                return;
+            }
+            let (equity, available, pnl, positions) = {
+                let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pnl) = merge_ws_positions(
+                    &mut snap.positions,
+                    pos_val,
+                    &|id| self.symbol_for(id),
+                    is_snapshot,
+                ) else {
+                    return;
+                };
+                snap.pnl = pnl;
+                (snap.equity, snap.available, snap.pnl, snap.positions.clone())
+            };
+            self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
+            if is_snapshot || !positions.is_empty() {
+                *self.empty_pos_streak.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status,
+                latency_ms,
+                equity_usd: equity,
+                available_usd: Some(available),
+                pnl_usd: pnl,
+                currency: self.network.currency().to_string(),
+                positions,
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            live
+        };
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
-        self.publish_live("ws");
+        self.bus.publish(crate::bus::AppEvent::AccountLive(published));
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = st.session.as_mut() {
             if sess.first_frame_ms.is_none() {
@@ -440,20 +532,31 @@ impl LighterAdapter {
                     if qty <= 0.0 {
                         continue;
                     }
-                    let ask_acc = t["ask_account_id"].as_u64();
-                    let bid_acc = t["bid_account_id"].as_u64();
-                    let (side, order_id) = if ask_acc == Some(self.account_index) {
-                        ("sell", id_str(&t["ask_id"]))
+                    let ask_acc = u64_from(&t["ask_account_id"]);
+                    let bid_acc = u64_from(&t["bid_account_id"]);
+                    let (side, order_id, client_id_val) = if ask_acc == Some(self.account_index) {
+                        ("sell", id_str(&t["ask_id"]), t.get("ask_client_id"))
                     } else if bid_acc == Some(self.account_index) {
-                        ("buy", id_str(&t["bid_id"]))
+                        ("buy", id_str(&t["bid_id"]), t.get("bid_client_id"))
                     } else {
                         let is_ask = t["is_maker_ask"].as_bool().unwrap_or(false);
-                        (if is_ask { "sell" } else { "buy" }, id_str(&t["trade_id"]))
+                        (
+                            if is_ask { "sell" } else { "buy" },
+                            id_str(&t["trade_id"]),
+                            None,
+                        )
                     };
-                    let cloid = self
-                        .orders
-                        .get_by_account_oid(&self.account_id, &order_id)
-                        .map(|o| o.client_order_id)
+                    let cloid = client_id_val
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        })
+                        .and_then(|idx| self.cloid_for_client_index(idx))
+                        .or_else(|| {
+                            self.orders
+                                .get_by_account_oid(&self.account_id, &order_id)
+                                .map(|o| o.client_order_id)
+                        })
                         .unwrap_or_else(|| order_id.clone());
                     let symbol = t["symbol"]
                         .as_str()
@@ -493,7 +596,33 @@ impl LighterAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
-            self.publish_live("ws");
+            let error = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(true, error.is_some()).to_string();
+            let updated = {
+                let mut map = crate::core::util::write_recover(&self.live);
+                if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if let Some(entry) = map.get_mut(&self.account_id) {
+                    entry.degraded = false;
+                    entry.status = status;
+                    entry.source = "ws".to_string();
+                    entry.error = error;
+                    entry.ts = now_ms();
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(live) = updated {
+                self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            } else {
+                self.publish_live("ws");
+            }
             self.log("info", format!("[私有 WS] {} 数据已恢复", self.account_tag()));
         }
     }
@@ -519,6 +648,17 @@ impl crate::venues::common::AccountWsLifecycle for LighterAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+    fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(
+            self.ws_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconnect_notify(),
+        )
+    }
+    fn ws_patch_live_status(&self, source: &'static str) {
+        self.patch_live_status(Some(source));
     }
 }
 
@@ -623,7 +763,8 @@ mod tests {
             } else {
                 format!("M{id}")
             }
-        });
+        })
+        .expect("positions");
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].symbol, "BTC");
         assert_eq!(positions[0].side, "long");
@@ -831,6 +972,293 @@ mod tests {
         for i in 0..600i64 {
             adapter.remember_client_index(10_000 + i, &format!("0x{i:032x}"));
         }
-        assert!(adapter.client_index_to_cloid.lock().unwrap().len() <= 512);
+        assert_eq!(adapter.client_index_to_cloid.lock().unwrap().len(), 512);
+        // FIFO eviction: oldest entries (10_000..10_088) evicted, newest 512 retained.
+        assert!(adapter.cloid_for_client_index(10_000).is_none());
+        assert!(adapter.cloid_for_client_index(10_087).is_none());
+        assert_eq!(
+            adapter.cloid_for_client_index(10_088).as_deref(),
+            Some("0x00000000000000000000000000000058")
+        );
+        assert_eq!(
+            adapter.cloid_for_client_index(10_599).as_deref(),
+            Some("0x00000000000000000000000000000257")
+        );
+    }
+
+    #[test]
+    fn user_stats_frame_preserves_live_positions_and_positions_frame_updates_watermark() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::core::types::AccountLive;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::lighter::{LighterAdapter, LighterNetwork};
+        use crate::venues::lighter::sign::LighterSigner;
+
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = Arc::new(ReconcileState::new());
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 3, 1, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            1,
+            3,
+            signer,
+            "acc-lighter-stats".into(),
+            EventBus::new(16),
+            live.clone(),
+            orders,
+            reconcile.clone(),
+        );
+
+        // Seed `live` with a fresh fill-derived position while `snapshot.positions` is empty.
+        live.write().unwrap().insert(
+            "acc-lighter-stats".into(),
+            AccountLive {
+                account_id: "acc-lighter-stats".into(),
+                adapter_id: "lighter".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                equity_usd: 1000.0,
+                available_usd: Some(800.0),
+                pnl_usd: Some(12.0),
+                currency: "USDC".into(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: "long".into(),
+                    qty: 0.2,
+                    entry_price: 90000.0,
+                    mark_price: 90060.0,
+                    unrealized_pnl: 12.0,
+                    liquidation_price: None,
+                    margin_used: Some(1800.0),
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                latency_ms: Some(10),
+                source: "ws".into(),
+                degraded: false,
+                error: None,
+                ts: 1,
+            },
+        );
+
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.on_user_stats_frame(&serde_json::json!({
+            "stats": {
+                "portfolio_value": "1050.5",
+                "available_balance": "850.25"
+            }
+        }));
+        {
+            let guard = live.read().unwrap();
+            let entry = guard.get("acc-lighter-stats").expect("live entry");
+            assert_eq!(entry.equity_usd, 1050.5);
+            assert_eq!(entry.available_usd, Some(850.25));
+            assert_eq!(entry.positions.len(), 1);
+            assert_eq!(entry.positions[0].symbol, "BTC");
+        }
+
+        let earlier = Instant::now();
+        let recv = earlier + Duration::from_millis(5);
+        adapter.on_positions_frame(
+            &serde_json::json!({ "positions": {} }),
+            recv,
+            true,
+        );
+        assert!(!reconcile.accept_snapshot("acc-lighter-stats", earlier));
+        assert!(reconcile.accept_snapshot("acc-lighter-stats", recv + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn malformed_ws_positions_and_user_stats_are_rejected_safely() {
+        // Partial / missing / non-finite user_stats must return None.
+        assert!(parse_user_stats(&serde_json::json!({ "stats": {} })).is_none());
+        assert!(parse_user_stats(&serde_json::json!({
+            "stats": { "portfolio_value": "1000.0" }
+        }))
+        .is_none());
+        assert!(parse_user_stats(&serde_json::json!({
+            "stats": { "available_balance": "500.0" }
+        }))
+        .is_none());
+        assert!(parse_user_stats(&serde_json::json!({
+            "stats": { "portfolio_value": "NaN", "available_balance": "500.0" }
+        }))
+        .is_none());
+
+        let sym_fn = |id: u64| match id {
+            1 => "BTC".to_string(),
+            _ => format!("M{id}"),
+        };
+        let mut existing = vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.5,
+            entry_price: 60000.0,
+            mark_price: 61000.0,
+            unrealized_pnl: 500.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+        }];
+
+        // Snapshot with corrupt/missing position aborts without wiping existing positions.
+        let bad_snap = serde_json::json!({
+            "1": { "market_id": 1, "position": "not-a-number" }
+        });
+        assert!(parse_ws_positions(&bad_snap, &sym_fn).is_none());
+        assert!(merge_ws_positions(&mut existing, &bad_snap, &sym_fn, true).is_none());
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].symbol, "BTC");
+        assert!((existing[0].qty - 0.5).abs() < 1e-9);
+
+        // Incremental update with missing/corrupt position skips entry without deleting live position.
+        let bad_inc = serde_json::json!({
+            "1": { "market_id": 1 }
+        });
+        assert!(merge_ws_positions(&mut existing, &bad_inc, &sym_fn, false).is_some());
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].symbol, "BTC");
+        assert!((existing[0].qty - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn on_trades_frame_resolves_client_id_with_string_account_id() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::core::types::{OrderInfo, OrderStatus};
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::lighter::sign::{cloid_to_client_order_index, LighterSigner};
+        use crate::venues::lighter::{LighterAdapter, LighterNetwork};
+
+        let orders = Arc::new(OrderStore::new());
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            42,
+            4,
+            signer,
+            "acc-lighter-trade".into(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            orders.clone(),
+            Arc::new(ReconcileState::new()),
+        );
+
+        let ask_cloid = "0x00112233445566778899aabbccddeeff".to_string();
+        let ask_cidx = cloid_to_client_order_index(&ask_cloid).expect("ask_cidx");
+        adapter.remember_client_index(ask_cidx, &ask_cloid);
+        orders.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: ask_cloid.clone(),
+            exchange_id: "lighter".into(),
+            account_id: "acc-lighter-trade".into(),
+            symbol: "ETH".into(),
+            side: "sell".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(2500.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1,
+            updated_at: 1,
+            reduce_only: false,
+            is_position_tpsl: false,
+        });
+
+        let bid_cloid = "0x11223344556677889900aabbccddeeff".to_string();
+        let bid_cidx = cloid_to_client_order_index(&bid_cloid).expect("bid_cidx");
+        adapter.remember_client_index(bid_cidx, &bid_cloid);
+        orders.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: bid_cloid.clone(),
+            exchange_id: "lighter".into(),
+            account_id: "acc-lighter-trade".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(60000.0),
+            quantity: 0.5,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.5,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 2,
+            updated_at: 2,
+            reduce_only: false,
+            is_position_tpsl: false,
+        });
+
+        let frame = serde_json::json!({
+            "type": "update/account_all_trades",
+            "trades": {
+                "0": [{
+                    "trade_id": 1001,
+                    "ask_account_id": "42",
+                    "bid_account_id": "99",
+                    "ask_id": 5001,
+                    "bid_id": 5002,
+                    "ask_client_id": ask_cidx,
+                    "bid_client_id": 777,
+                    "symbol": "ETH",
+                    "price": "2500.0",
+                    "size": "0.25",
+                    "timestamp": 1700000000
+                }],
+                "1": [{
+                    "trade_id": 1002,
+                    "ask_account_id": "88",
+                    "bid_account_id": 42,
+                    "ask_id": 6001,
+                    "bid_id": 6002,
+                    "ask_client_id": 888,
+                    "bid_client_id": bid_cidx.to_string(),
+                    "symbol": "BTC",
+                    "price": "60000.0",
+                    "size": "0.1",
+                    "timestamp": 1700000001
+                }]
+            }
+        });
+        adapter.on_trades_frame(&frame);
+
+        let all_fills = orders.list_fills();
+        let ask_fill = all_fills
+            .iter()
+            .find(|f| f.client_order_id == ask_cloid)
+            .expect("ask fill correlated via ask_client_id");
+        assert!((ask_fill.quantity - 0.25).abs() < 1e-9);
+        assert_eq!(ask_fill.side, "sell");
+        let ask_stored = orders.get(&ask_cloid).expect("ask_stored");
+        assert_eq!(ask_stored.average_fill_price, Some(2500.0));
+
+        let bid_fill = all_fills
+            .iter()
+            .find(|f| f.client_order_id == bid_cloid)
+            .expect("bid fill correlated via bid_client_id");
+        assert!((bid_fill.quantity - 0.1).abs() < 1e-9);
+        assert_eq!(bid_fill.side, "buy");
+        let bid_stored = orders.get(&bid_cloid).expect("bid_stored");
+        assert_eq!(bid_stored.average_fill_price, Some(60000.0));
     }
 }

@@ -81,6 +81,12 @@ export function validateRotationForm(
   ) {
     errors.basisWindowHours = "需在 0.5 ~ 48 小时之间";
   }
+  if (
+    !errors.minAprPct &&
+    (parsed.minAprPct < -1000 || parsed.minAprPct > 100_000)
+  ) {
+    errors.minAprPct = "需在 -1000% ~ 100000% 之间";
+  }
   if (!errors.holdMinutes && parsed.holdMinutes < 1) {
     errors.holdMinutes = "需 ≥ 1 分钟";
   }

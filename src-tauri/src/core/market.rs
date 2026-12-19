@@ -36,16 +36,16 @@ pub struct MarketInfo {
     pub mid_px: Option<f64>,
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
+    /// Raw funding rate, always expressed per `funding_interval_hours`
+    /// (each venue parser normalizes any non-matching wire quote period, such as
+    /// Lighter's 8h-equivalent wire rate, into the settlement interval).
     pub funding_rate_raw: Option<f64>,
     #[serde(default)]
     pub next_funding_rate: Option<f64>,
     /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus/Ondo Perps.
     /// `None` means the period could not be confirmed — then `funding_1h` and
-    /// `funding_apr` are `None` too.
-    /// Note the two Lighter numbers differ by design: the published `rate`
-    /// is an 8h-equivalent quote, so funding_1h = raw / 8, while the venue
-    /// settles hourly (interval 1h). Never derive funding_1h from this
-    /// field alone — each parser applies its venue's quote period.
+    /// `funding_apr` are `None` too. `funding_rate_raw` is always per
+    /// `funding_interval_hours`.
     pub funding_interval_hours: Option<f64>,
     /// Funding rate normalized to one hour (raw / interval).
     pub funding_1h: Option<f64>,
@@ -253,15 +253,12 @@ pub fn next_hour_utc_ms(now_ms: i64) -> i64 {
     (now_ms / 3_600_000 + 1) * 3_600_000
 }
 
-/// A JSON number-or-numeric-string as f64; missing / non-numeric reads as
-/// None (unlike `f64_from`, which defaults to 0.0 — wrong for optional
-/// market fields, where absence must stay absent).
+/// A JSON number-or-numeric-string as a finite `f64`; missing, non-numeric, or
+/// non-finite (`"NaN"`, `"Infinity"`, `"-Infinity"`) reads as `None` (unlike
+/// `f64_from`, which defaults to 0.0 — wrong for optional market fields, where
+/// absence must stay absent).
 pub(crate) fn opt_f64(v: &serde_json::Value) -> Option<f64> {
-    match v {
-        serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
+    crate::core::util::parse_finite_f64(v)
 }
 
 fn opt_str(v: &serde_json::Value) -> Option<&str> {
@@ -413,5 +410,26 @@ mod tests {
             let (ins, quote) = row.split();
             assert_eq!(MarketInfo::assemble(&ins, &quote), row);
         }
+    }
+
+    #[test]
+    fn opt_f64_rejects_nan_and_infinity_strings() {
+        for bad in [
+            serde_json::json!("NaN"),
+            serde_json::json!("nan"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("-Infinity"),
+            serde_json::json!("inf"),
+            serde_json::json!("-inf"),
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            assert_eq!(opt_f64(&bad), None, "expected None for {bad:?}");
+        }
+        assert_eq!(opt_f64(&serde_json::json!("  123.45  ")), Some(123.45));
+        assert_eq!(opt_f64(&serde_json::json!(42.5)), Some(42.5));
+        assert_eq!(opt_f64(&serde_json::json!("-0.0001")), Some(-0.0001));
     }
 }

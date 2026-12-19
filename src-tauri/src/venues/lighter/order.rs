@@ -102,11 +102,17 @@ pub(crate) fn resolve_lighter_trigger(
 
 /// Process-wide monotonic nonce tracker keyed by `(chain_id, account_index, api_key_index)`.
 /// Prevents back-to-back writes from reusing nonce `K` while the sequencer mempool lags.
-type NonceCache = HashMap<(u64, u64, i32), i64>;
+type NonceKey = (u64, u64, i32);
+type NonceCache = HashMap<NonceKey, i64>;
 static LAST_NONCES: OnceLock<Mutex<NonceCache>> = OnceLock::new();
+static TOUCHED_NONCE_KEYS: OnceLock<Mutex<std::collections::HashSet<NonceKey>>> = OnceLock::new();
 
-fn last_nonces() -> &'static Mutex<HashMap<(u64, u64, i32), i64>> {
+fn last_nonces() -> &'static Mutex<HashMap<NonceKey, i64>> {
     LAST_NONCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn touched_nonce_keys() -> &'static Mutex<std::collections::HashSet<NonceKey>> {
+    TOUCHED_NONCE_KEYS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
 /// Monotonic nonce progression: never reuse or regress below `last + 1`.
@@ -134,7 +140,11 @@ where
 
 /// True when Lighter rejected a tx specifically for an invalid/stale nonce.
 fn is_invalid_nonce_err(err: &VenueError) -> bool {
-    matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
+    matches!(
+        err,
+        VenueError::Rejected { code, msg }
+            if *code == Some(21104) || msg.to_ascii_lowercase().contains("invalid nonce")
+    )
 }
 
 /// Parsed status of a Lighter transaction from `GET /api/v1/tx?by=hash`.
@@ -210,7 +220,10 @@ fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
 /// without ever overwriting an in-flight nonce.
 pub(crate) fn prewarm_nonce_if_absent(key: (u64, u64, i32), fetched: i64) -> bool {
     let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
-    if map.contains_key(&key) {
+    let touched = touched_nonce_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.contains_key(&key) || touched.contains(&key) {
         return false;
     }
     map.insert(key, fetched.saturating_sub(1));
@@ -290,7 +303,7 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         .to_string();
     let code = v.get("code").and_then(|c| c.as_i64());
     match status.as_u16() {
-        429 => VenueError::RateLimited {
+        418 | 429 => VenueError::RateLimited {
             code,
             msg: if msg.is_empty() {
                 "请求过于频繁".to_string()
@@ -364,16 +377,10 @@ impl LighterAdapter {
         if cloid.is_empty() {
             return;
         }
-        let mut map = self
-            .client_index_to_cloid
+        self.client_index_to_cloid
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if map.len() >= 512 && !map.contains_key(&client_order_index) {
-            if let Some(evict) = map.keys().next().copied() {
-                map.remove(&evict);
-            }
-        }
-        map.insert(client_order_index, cloid.to_string());
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(client_order_index, cloid.to_string());
     }
 
     pub(crate) fn cloid_for_client_index(&self, client_order_index: i64) -> Option<String> {
@@ -385,26 +392,44 @@ impl LighterAdapter {
     }
 
     async fn allocate_nonce(&self) -> VenueResult<i64> {
-        let last = last_nonces()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.nonce_key())
-            .copied();
+        let key = self.nonce_key();
+        let last = {
+            let map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+            touched_nonce_keys()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
+            map.get(&key).copied()
+        };
         allocate_nonce_with(last, || self.next_nonce()).await
     }
 
     fn record_nonce(&self, nonce: i64) {
-        last_nonces()
+        let key = self.nonce_key();
+        let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+        touched_nonce_keys()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.nonce_key(), nonce);
+            .insert(key);
+        map.insert(key, nonce);
     }
 
     fn reset_nonce(&self) {
-        last_nonces()
+        let key = self.nonce_key();
+        let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+        touched_nonce_keys()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.nonce_key());
+            .insert(key);
+        map.remove(&key);
+    }
+
+    fn clear_nonce_if(&self, nonce: i64) {
+        let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+        let key = self.nonce_key();
+        if map.get(&key).copied() == Some(nonce) {
+            map.remove(&key);
+        }
     }
 
     /// One order object → the canonical record. `cloid` is the
@@ -447,16 +472,19 @@ impl LighterAdapter {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| id_str(&v["order_id"])),
             client_order_id: if cloid.is_empty() {
-                v["client_order_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        v.get("client_order_index")
-                            .and_then(|n| n.as_u64())
-                            .map(|n| n.to_string())
-                            .unwrap_or_default()
+                let cidx = v.get("client_order_index").and_then(|n| {
+                    n.as_i64()
+                        .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
+                });
+                cidx.and_then(|idx| self.cloid_for_client_index(idx))
+                    .or_else(|| {
+                        v["client_order_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
                     })
+                    .or_else(|| cidx.map(|n| n.to_string()))
+                    .unwrap_or_default()
             } else {
                 cloid.to_string()
             },
@@ -552,7 +580,7 @@ impl LighterAdapter {
                 )))
             }
         };
-        if req.quantity <= 0.0 {
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         let cloid = req.client_order_id.clone().unwrap_or_default();
@@ -566,6 +594,9 @@ impl LighterAdapter {
         check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
             .map_err(VenueError::rejected)?;
+        if base_amount <= 0 {
+            return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
+        }
 
         let (order_type, time_in_force, order_expiry, price, trigger_price_int, reduce_only) =
             if let Some(tp) = req.trigger_px {
@@ -618,40 +649,47 @@ impl LighterAdapter {
 
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
         // place/cancel calls never collide on the same nonce.
-        let tx_hash = {
+        let (tx_hash, used_nonce) = {
             let _write_guard = self.write_lock.lock().await;
-            let nonce = self.allocate_nonce().await?;
-            let signed = self
-                .signer
-                .sign_create_order_async(
-                    precision.market_id as i64,
-                    client_order_index,
-                    base_amount,
-                    price_int,
-                    is_ask,
-                    order_type,
-                    time_in_force,
-                    reduce_only,
-                    trigger_price_int,
-                    order_expiry,
-                    nonce,
-                )
-                .await
-                .map_err(VenueError::rejected)?;
-            // sendTx returns only a tx_hash (queued, not executed). Save it so
-            // we can poll `/api/v1/tx` for execution/rejection status.
-            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(h) => {
-                    self.record_nonce(nonce);
-                    h
-                }
-                Err(e) => {
-                    if is_invalid_nonce_err(&e) {
-                        self.reset_nonce();
-                    } else if !e.pre_send() {
+            let mut attempt = 0u8;
+            loop {
+                let nonce = self.allocate_nonce().await?;
+                let signed = self
+                    .signer
+                    .sign_create_order_async(
+                        precision.market_id as i64,
+                        client_order_index,
+                        base_amount,
+                        price_int,
+                        is_ask,
+                        order_type,
+                        time_in_force,
+                        reduce_only,
+                        trigger_price_int,
+                        order_expiry,
+                        nonce,
+                    )
+                    .await
+                    .map_err(VenueError::rejected)?;
+                // sendTx returns only a tx_hash (queued, not executed). Save it so
+                // we can poll `/api/v1/tx` for execution/rejection status.
+                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                    Ok(h) => {
                         self.record_nonce(nonce);
+                        break (h, nonce);
                     }
-                    return Err(e);
+                    Err(e) => {
+                        if is_invalid_nonce_err(&e) {
+                            self.reset_nonce();
+                            if attempt == 0 {
+                                attempt = 1;
+                                continue;
+                            }
+                        } else if !e.pre_send() {
+                            self.record_nonce(nonce);
+                        }
+                        return Err(e);
+                    }
                 }
             }
         };
@@ -706,6 +744,7 @@ impl LighterAdapter {
                 if !tx_hash.is_empty() {
                     if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
                         if tx.status == 0 {
+                            self.clear_nonce_if(used_nonce);
                             let reason = tx
                                 .reason
                                 .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
@@ -757,7 +796,7 @@ impl LighterAdapter {
                 origin: String::new(),
                 created_at: now,
                 updated_at: now,
-                reduce_only: false,
+                reduce_only,
                 is_position_tpsl: false,
             });
             if !info.status.is_terminal() {
@@ -771,6 +810,7 @@ impl LighterAdapter {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
                 if tx.status == 0 {
+                    self.clear_nonce_if(used_nonce);
                     let reason = tx
                         .reason
                         .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
@@ -804,7 +844,7 @@ impl LighterAdapter {
             origin: String::new(),
             created_at: now,
             updated_at: now,
-            reduce_only: false,
+            reduce_only,
             is_position_tpsl: false,
         };
         Ok(Order::from(&info))
@@ -855,26 +895,33 @@ impl LighterAdapter {
         });
 
         let precision = self.market_precision(symbol).await?;
-        let cancel_tx_hash = {
+        let (cancel_tx_hash, cancel_nonce) = {
             let _write_guard = self.write_lock.lock().await;
-            let nonce = self.allocate_nonce().await?;
-            let signed = self
-                .signer
-                .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
-                .await
-                .map_err(VenueError::rejected)?;
-            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(h) => {
-                    self.record_nonce(nonce);
-                    h
-                }
-                Err(e) => {
-                    if is_invalid_nonce_err(&e) {
-                        self.reset_nonce();
-                    } else if !e.pre_send() {
+            let mut attempt = 0u8;
+            loop {
+                let nonce = self.allocate_nonce().await?;
+                let signed = self
+                    .signer
+                    .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
+                    .await
+                    .map_err(VenueError::rejected)?;
+                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                    Ok(h) => {
                         self.record_nonce(nonce);
+                        break (h, nonce);
                     }
-                    return Err(e);
+                    Err(e) => {
+                        if is_invalid_nonce_err(&e) {
+                            self.reset_nonce();
+                            if attempt == 0 {
+                                attempt = 1;
+                                continue;
+                            }
+                        } else if !e.pre_send() {
+                            self.record_nonce(nonce);
+                        }
+                        return Err(e);
+                    }
                 }
             }
         };
@@ -924,6 +971,7 @@ impl LighterAdapter {
                         break;
                     }
                     if tx.status == 0 {
+                        self.clear_nonce_if(cancel_nonce);
                         // Cancel tx rejected on sequencer (e.g. order already gone); let reconcile decide.
                         break;
                     }
@@ -946,21 +994,31 @@ impl LighterAdapter {
         let precision = self.market_precision(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
-            let nonce = self.allocate_nonce().await?;
-            let signed = self
-                .signer
-                .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
-                .await
-                .map_err(VenueError::rejected)?;
-            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                Ok(_) => self.record_nonce(nonce),
-                Err(e) => {
-                    if is_invalid_nonce_err(&e) {
-                        self.reset_nonce();
-                    } else if !e.pre_send() {
+            let mut attempt = 0u8;
+            loop {
+                let nonce = self.allocate_nonce().await?;
+                let signed = self
+                    .signer
+                    .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
+                    .await
+                    .map_err(VenueError::rejected)?;
+                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                    Ok(_) => {
                         self.record_nonce(nonce);
+                        break;
                     }
-                    return Err(e);
+                    Err(e) => {
+                        if is_invalid_nonce_err(&e) {
+                            self.reset_nonce();
+                            if attempt == 0 {
+                                attempt = 1;
+                                continue;
+                            }
+                        } else if !e.pre_send() {
+                            self.record_nonce(nonce);
+                        }
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -1132,7 +1190,8 @@ impl LighterAdapter {
     /// fee unit is not verified, so the fee is left `None` rather
     /// than a guessed number.
     pub(crate) async fn query_fills_lighter(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
-        let info = self
+        self.check_cool()?;
+        let mut info = self
             .orders
             .get(cloid)
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
@@ -1153,6 +1212,7 @@ impl LighterAdapter {
             ))
             .await?;
         let oid_str = oid.to_string();
+        info.order_id = oid_str.clone();
         let arr = v["trades"].as_array().cloned().unwrap_or_default();
         Ok(arr
             .iter()
@@ -1488,15 +1548,51 @@ mod tests {
         assert_eq!(next_monotonic_nonce(9, Some(10)), 11);
         // Server jumped ahead to 15 → use 15.
         assert_eq!(next_monotonic_nonce(15, Some(10)), 15);
-        // Invalid nonce detection triggers reset.
+        // Invalid nonce detection triggers reset (by code 21104 or message).
         assert!(is_invalid_nonce_err(&VenueError::Rejected {
             code: Some(21104),
             msg: "invalid nonce".to_string(),
+        }));
+        assert!(is_invalid_nonce_err(&VenueError::Rejected {
+            code: Some(21104),
+            msg: "nonce error".to_string(),
         }));
         assert!(!is_invalid_nonce_err(&VenueError::Rejected {
             code: Some(400),
             msg: "insufficient margin".to_string(),
         }));
+    }
+
+    #[test]
+    fn order_object_correlates_client_order_index_when_cloid_empty() {
+        let a = test_adapter();
+        let cloid = "0x00112233445566778899aabbccddeeff";
+        let cidx = sign::cloid_to_client_order_index(cloid).expect("cidx");
+        a.remember_client_index(cidx, cloid);
+        let v = serde_json::json!({
+            "order_index": 777,
+            "client_order_index": cidx,
+            "client_order_id": cidx.to_string(),
+            "market_index": 1,
+            "market_symbol": "BTC",
+            "initial_base_amount": "0.5",
+            "remaining_base_amount": "0.5",
+            "filled_base_amount": "0",
+            "filled_quote_amount": "0",
+            "price": "60000.0",
+            "is_ask": false,
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "status": "open",
+            "timestamp": 1795874665516i64
+        });
+        let info = a.parse_order_object(&v, "");
+        assert_eq!(info.client_order_id, cloid);
+        assert_eq!(info.order_id, "777");
+        // Also works with string-encoded client_order_index.
+        let mut vs = v.clone();
+        vs["client_order_index"] = serde_json::json!(cidx.to_string());
+        assert_eq!(a.parse_order_object(&vs, "").client_order_id, cloid);
     }
 
     #[test]

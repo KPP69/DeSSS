@@ -691,8 +691,18 @@ fn spread_params_defaults_match_frontend_types() {
     );
 
     // 2) Verify live Rust serde defaults on `SpreadParams` match `DEFAULT_PARAMS` in types.ts.
+    assert!(
+        (ts_defaults["persistSec"] - 1.0).abs() < 1e-9,
+        "DEFAULT_PARAMS.persistSec must be 1, got {}",
+        ts_defaults["persistSec"]
+    );
+    assert!(
+        (ts_defaults["legSlippageBps"] - 15.0).abs() < 1e-9,
+        "DEFAULT_PARAMS.legSlippageBps must be 15, got {}",
+        ts_defaults["legSlippageBps"]
+    );
     let rust_defaults: deun_lib::strategy::SpreadParams = serde_json::from_str(
-        r#"{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0.3,"takeFraction":0.5}"#,
+        r#"{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":1,"takeFraction":0.5}"#,
     )
     .expect("deserialize minimal SpreadParams with Rust serde defaults");
 

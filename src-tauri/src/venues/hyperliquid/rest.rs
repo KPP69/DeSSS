@@ -23,6 +23,14 @@ struct CachedWalletState {
     merged: Snapshot,
 }
 
+struct FetchedAccountState {
+    merged: Snapshot,
+    main: Snapshot,
+    io: Option<Snapshot>,
+    spot: Option<Vec<SpotBalance>>,
+    effective_ts: Instant,
+}
+
 static WALLET_SNAP_CACHE: OnceLock<Mutex<HashMap<String, CachedWalletState>>> = OnceLock::new();
 static WALLET_FETCH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
@@ -178,10 +186,11 @@ pub(crate) fn check_extra_agents_expiry(
 pub(crate) fn apply_flash0_stickiness(
     prev_positions: &[LivePosition],
     live_is_empty: bool,
+    force: bool,
     new_snap: &mut Snapshot,
     empty_streak: &mut u8,
 ) {
-    if !new_snap.positions.is_empty() || live_is_empty {
+    if force || !new_snap.positions.is_empty() || live_is_empty {
         *empty_streak = 0;
     } else if !prev_positions.is_empty() {
         *empty_streak = empty_streak.saturating_add(1);
@@ -314,7 +323,7 @@ impl HyperliquidAdapter {
     /// Latency is always one measured round-trip: the last REST request
     /// time. Frame staleness and wall-clock subtraction are never used —
     /// a stale frame timestamp is what made latency run away to 1.5M ms.
-    fn latency_ms(&self) -> Option<u64> {
+    pub(crate) fn latency_ms(&self) -> Option<u64> {
         crate::venues::common::latency_ms_from(&self.last_rest_rtt)
     }
 
@@ -331,7 +340,7 @@ impl HyperliquidAdapter {
     /// universe (`szDecimals`); None before the first order resolved
     /// an asset — no local fill can exist yet then, so nothing to
     /// compare.
-    fn step_for(&self, symbol: &str) -> Option<f64> {
+    pub(crate) fn step_for(&self, symbol: &str) -> Option<f64> {
         for slot in [&self.asset_meta, &self.main_asset_meta] {
             let m = slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = m.as_ref() {
@@ -344,16 +353,12 @@ impl HyperliquidAdapter {
     }
 
     pub(crate) fn publish_live(&self, source: &'static str) {
-        let snap = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let ws_healthy = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_healthy();
+        // Read connectivity/error state before acquiring `self.live.write()`
+        // so lock order stays strictly acyclic: `live -> {reconcile, empty_pos_streak, ws_legs, snapshot}`.
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
         let error = self
             .last_error
             .lock()
@@ -361,63 +366,106 @@ impl HyperliquidAdapter {
             .clone();
         let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
         let status = live_status(ok, error.is_some()).to_string();
+        let latency_ms = self.latency_ms();
+        let check_drift = !self.reconcile.in_grace(&self.account_id);
+        let (live, old_positions) = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+            let snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let old_positions = if check_drift {
+                map.get(&self.account_id).map(|old| old.positions.clone())
+            } else {
+                None
+            };
+            let live = AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: Some(self.address.to_lowercase()),
+                status,
+                latency_ms,
+                equity_usd: snap.equity_usd,
+                available_usd: Some(snap.available_usd),
+                pnl_usd: Some(snap.pnl_usd),
+                currency: "USDC".to_string(),
+                positions: snap.positions,
+                source: source.to_string(),
+                degraded,
+                error,
+                ts: now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            (live, old_positions)
+        };
         // D10 §6: flag drift bigger than one step (snapshot wins; log
-        // only, never block or retry). Compared against the live map's
-        // current estimate, before this replace overwrites it.
-        if !self.reconcile.in_grace(&self.account_id) {
-            let map = crate::core::util::read_recover(&self.live);
-            if let Some(old) = map.get(&self.account_id) {
-                let mut syms: Vec<&str> =
-                    snap.positions.iter().map(|p| p.symbol.as_str()).collect();
-                for q in &old.positions {
-                    if !syms.contains(&q.symbol.as_str()) {
-                        syms.push(&q.symbol);
-                    }
+        // only, never block or retry). Logged outside `self.live.write()`.
+        if let Some(old_ps) = old_positions {
+            let mut syms: Vec<&str> = live.positions.iter().map(|p| p.symbol.as_str()).collect();
+            for q in &old_ps {
+                if !syms.contains(&q.symbol.as_str()) {
+                    syms.push(&q.symbol);
                 }
-                for s in syms {
-                    let signed = |ps: &[LivePosition]| {
-                        ps.iter()
-                            .find(|p| p.symbol == s)
-                            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
-                            .unwrap_or(0.0)
-                    };
-                    let (o, n) = (signed(&old.positions), signed(&snap.positions));
-                    if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
-                        self.log(
-                            "warn",
-                            format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
-                        );
-                    }
+            }
+            for s in syms {
+                let signed = |ps: &[LivePosition]| {
+                    ps.iter()
+                        .find(|p| p.symbol == s)
+                        .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+                        .unwrap_or(0.0)
+                };
+                let (o, n) = (signed(&old_ps), signed(&live.positions));
+                if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
+                    self.log(
+                        "warn",
+                        format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
+                    );
                 }
             }
         }
-        let live = AccountLive {
-            account_id: self.account_id.clone(),
-            adapter_id: self.id.clone(),
-            wallet_key: Some(self.address.to_lowercase()),
-            status,
-            latency_ms: self.latency_ms(),
-            equity_usd: snap.equity_usd,
-            available_usd: Some(snap.available_usd),
-            pnl_usd: Some(snap.pnl_usd),
-            currency: "USDC".to_string(),
-            positions: snap.positions,
-            source: source.to_string(),
-            degraded: self
-                .ws_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .degraded,
-            error,
-            ts: now_ms(),
-        };
-        crate::core::util::write_recover(&self.live).insert(self.account_id.clone(), live.clone());
         self.bus.publish(AppEvent::AccountLive(live));
     }
 
-    /// REST state changed: record it and republish.
+    /// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
+    /// on `self.live` without overwriting fill-derived `entry.positions`.
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        if !crate::venues::common::patch_live_status_in_place(
+            &self.live,
+            &self.running,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            source,
+        ) {
+            self.publish_live(source.unwrap_or("rest"));
+        }
+    }
+
+    /// Signal the private WS loop to close its current socket and reconnect immediately.
+    pub(crate) fn trigger_ws_reconnect_hl(&self) {
+        let notify = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconnect_notify();
+        notify.notify_one();
+    }
+
+    /// REST state changed: record it and republish (error path patches in-place
+    /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            self.patch_live_status(None);
+            return;
+        }
         self.publish_live("rest");
     }
 
@@ -471,10 +519,14 @@ impl HyperliquidAdapter {
     /// main account). Because both the Hyperliquid and the Entropy
     /// adapters run this same aggregation, the two sides always show the
     /// same available balance and positions.
-    pub(crate) async fn fetch_account_state_with_force(
+    /// Fetch all legs without mutating `self.ws_legs`: callers must gate leg
+    /// updates behind `reconcile.accept_snapshot(..., effective_ts)` so stale
+    /// REST or shared-cache snapshots can never poison subsequent WS merges.
+    async fn fetch_account_state_raw(
         &self,
         force: bool,
-    ) -> Result<Snapshot, String> {
+        started: Instant,
+    ) -> Result<FetchedAccountState, String> {
         let addr_key = self.address.to_lowercase();
         if !force {
             if let Some(hit) = wallet_snap_cache()
@@ -484,15 +536,13 @@ impl HyperliquidAdapter {
                 .filter(|c| c.fetched_at.elapsed() < WALLET_SNAP_CACHE_TTL)
                 .cloned()
             {
-                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-                legs.main = Some(hit.main);
-                if let Some(io_snap) = hit.io {
-                    legs.io = Some(io_snap);
-                }
-                if let Some(rows) = hit.spot {
-                    legs.spot = Some(rows);
-                }
-                return Ok(hit.merged);
+                return Ok(FetchedAccountState {
+                    merged: hit.merged,
+                    main: hit.main,
+                    io: hit.io,
+                    spot: hit.spot,
+                    effective_ts: hit.fetched_at.min(started),
+                });
             }
         }
         let lock = wallet_fetch_lock(&addr_key);
@@ -505,15 +555,13 @@ impl HyperliquidAdapter {
                 .filter(|c| c.fetched_at.elapsed() < WALLET_SNAP_CACHE_TTL)
                 .cloned()
             {
-                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-                legs.main = Some(hit.main);
-                if let Some(io_snap) = hit.io {
-                    legs.io = Some(io_snap);
-                }
-                if let Some(rows) = hit.spot {
-                    legs.spot = Some(rows);
-                }
-                return Ok(hit.merged);
+                return Ok(FetchedAccountState {
+                    merged: hit.merged,
+                    main: hit.main,
+                    io: hit.io,
+                    spot: hit.spot,
+                    effective_ts: hit.fetched_at.min(started),
+                });
             }
         }
         let (main, io, spot) = tokio::join!(
@@ -523,30 +571,26 @@ impl HyperliquidAdapter {
         );
         let main_snap = main?;
         let mut snap = main_snap.clone();
-        // Keep the per-leg snapshots for the WS merge —
-        // a WS frame replaces one dex leg, the other legs stay as the
-        // last REST poll left them. A failed leg keeps its old value,
-        // never a zeroed one.
         let io_ok = io.as_ref().ok().cloned();
         let spot_ok = spot.as_ref().ok().cloned();
-        {
-            let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-            legs.main = Some(main_snap.clone());
-            if let Some(io_snap) = &io_ok {
-                legs.io = Some(io_snap.clone());
-            }
-            if let Some(rows) = &spot_ok {
-                legs.spot = Some(rows.clone());
-            }
-        }
         match io {
             Ok(io_snap) => snap = merge_perp(snap, io_snap),
             Err(e) => {
-                // Ensure an initial `io` REST failure does not block `main` WS publishing.
-                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-                legs.io.get_or_insert_with(Snapshot::default);
-                drop(legs);
-                self.log("warn", format!("[REST] {} Entropy 账户读取失败，暂用主盘：{e}", self.account_tag()));
+                // Preserve cached `io` leg on transient error so Entropy positions never
+                // vanish; do not mutate `ws_legs` before `accept_snapshot` passes.
+                let cached_io = self
+                    .ws_legs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .io
+                    .clone();
+                if let Some(cached_io) = cached_io {
+                    snap = merge_perp(snap, cached_io);
+                }
+                self.log(
+                    "warn",
+                    format!("[REST] {} Entropy 账户读取失败，保留缓存 Entropy 仓位：{e}", self.account_tag()),
+                );
             }
         }
         match spot {
@@ -557,31 +601,200 @@ impl HyperliquidAdapter {
                 snap = merge_spot(snap, &spot, &|_| None);
             }
             Err(e) => {
-                self.log("warn", format!("[REST] {} 现货账户读取失败，暂用永续仓位：{e}", self.account_tag()));
+                // Preserve cached `spot` leg on transient error so unified USDC / spot
+                // balances never vanish; do not mutate `ws_legs` before `accept_snapshot`.
+                let cached_spot = self
+                    .ws_legs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spot
+                    .clone();
+                if let Some(cached_spot) = cached_spot {
+                    snap = merge_spot(snap, &cached_spot, &|_| None);
+                }
+                self.log(
+                    "warn",
+                    format!(
+                        "[REST] {} 现货账户读取失败，保留缓存现货余额：{e}",
+                        self.account_tag()
+                    ),
+                );
             }
         }
         // Never poison the shared wallet cache with a partial snapshot when the
-        // `io` (Entropy) leg failed to load.
-        if io_ok.is_some() {
+        // `io` (Entropy) or `spot` leg failed to load.
+        if io_ok.is_some() && spot_ok.is_some() {
             wallet_snap_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     addr_key,
                     CachedWalletState {
-                        fetched_at: Instant::now(),
-                        main: main_snap,
-                        io: io_ok,
-                        spot: spot_ok,
+                        fetched_at: started,
+                        main: main_snap.clone(),
+                        io: io_ok.clone(),
+                        spot: spot_ok.clone(),
                         merged: snap.clone(),
                     },
                 );
         }
-        Ok(snap)
+        Ok(FetchedAccountState {
+            merged: snap,
+            main: main_snap,
+            io: io_ok,
+            spot: spot_ok,
+            effective_ts: started,
+        })
+    }
+
+    pub(crate) async fn fetch_account_state_with_force(
+        &self,
+        force: bool,
+    ) -> Result<Snapshot, String> {
+        self.fetch_account_state_raw(force, Instant::now())
+            .await
+            .map(|f| f.merged)
     }
 
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
+    }
+
+    fn apply_fetched_account_state(
+        &self,
+        fetched: FetchedAccountState,
+        force: bool,
+        started: Instant,
+    ) -> bool {
+        // Post-await grace recheck: if a fill landed while this REST
+        // request was in flight, never overwrite the fresh post-fill live state.
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let degraded = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded;
+        let mut snap = fetched.merged;
+        let (live, old_positions, check_drift) = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self
+                .reconcile
+                .accept_snapshot(&self.account_id, fetched.effective_ts)
+            {
+                drop(map);
+                crate::venues::common::record_rest_state(
+                    &self.rest_ok,
+                    &self.last_rest_rtt,
+                    true,
+                    Some(rtt),
+                );
+                return false;
+            }
+            let prev_positions = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .positions
+                .clone();
+            let old_positions = map.get(&self.account_id).map(|l| l.positions.clone());
+            let live_is_empty = old_positions
+                .as_ref()
+                .map(|ps| ps.is_empty())
+                .unwrap_or(false);
+            let check_drift = !self.reconcile.in_grace(&self.account_id);
+            {
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(
+                    &prev_positions,
+                    live_is_empty,
+                    force,
+                    &mut snap,
+                    &mut streak,
+                );
+            }
+            let live = AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: Some(self.address.to_lowercase()),
+                status: live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: snap.equity_usd,
+                available_usd: Some(snap.available_usd),
+                pnl_usd: Some(snap.pnl_usd),
+                currency: "USDC".to_string(),
+                positions: snap.positions.clone(),
+                source: "rest".to_string(),
+                degraded,
+                error: None,
+                ts: now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            // P2: update `ws_legs` and `snapshot` under `self.live.write()` (strict
+            // acyclic lock order `live -> {reconcile, empty_pos_streak, ws_legs, snapshot}`)
+            // so a newer WS snapshot can never be overwritten post-lock by stale REST state.
+            {
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                legs.main = Some(fetched.main);
+                if let Some(io_snap) = fetched.io {
+                    legs.io = Some(io_snap);
+                } else {
+                    legs.io.get_or_insert_with(Snapshot::default);
+                }
+                if let Some(rows) = fetched.spot {
+                    legs.spot = Some(rows);
+                }
+            }
+            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
+            (live, old_positions, check_drift)
+        };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::venues::common::record_rest_state(
+            &self.rest_ok,
+            &self.last_rest_rtt,
+            true,
+            Some(rtt),
+        );
+        // D10 §5: stamp snapshot receipt with effective snapshot time so fills
+        // executed while the REST poll was in flight are never dropped.
+        self.orders
+            .note_snapshot(&self.account_id, fetched.effective_ts);
+        if check_drift {
+            if let Some(old_ps) = old_positions {
+                let mut syms: Vec<&str> =
+                    snap.positions.iter().map(|p| p.symbol.as_str()).collect();
+                for q in &old_ps {
+                    if !syms.contains(&q.symbol.as_str()) {
+                        syms.push(&q.symbol);
+                    }
+                }
+                for s in syms {
+                    let signed = |ps: &[LivePosition]| {
+                        ps.iter()
+                            .find(|p| p.symbol == s)
+                            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+                            .unwrap_or(0.0)
+                    };
+                    let (o, n) = (signed(&old_ps), signed(&snap.positions));
+                    if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
+                        self.log(
+                            "warn",
+                            format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
+                        );
+                    }
+                }
+            }
+        }
+        self.bus.publish(AppEvent::AccountLive(live));
+        true
     }
 
     async fn poll_account_inner(&self, force: bool) {
@@ -593,31 +806,9 @@ impl HyperliquidAdapter {
         }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account_state_with_force(force).await {
-            Ok(mut snap) => {
-                // Post-await grace recheck: if a fill landed while this REST
-                // request was in flight, never overwrite the fresh post-fill live state.
-                if !force && self.reconcile.in_grace(&self.account_id) {
-                    return;
-                }
-                let live_is_empty = crate::core::util::read_recover(&self.live)
-                    .get(&self.account_id)
-                    .map(|l| l.positions.is_empty())
-                    .unwrap_or(false);
-                let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                let mut streak = self
-                    .empty_pos_streak
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                apply_flash0_stickiness(&guard.positions, live_is_empty, &mut snap, &mut streak);
-                *guard = snap;
-                drop(streak);
-                drop(guard);
-                // D10 §5: stamp snapshot receipt with request start time so fills
-                // executed while the REST poll was in flight are never dropped.
-                self.orders.note_snapshot(&self.account_id, started);
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.set_rest(true, Some(started.elapsed()));
+        match self.fetch_account_state_raw(force, started).await {
+            Ok(fetched) => {
+                self.apply_fetched_account_state(fetched, force, started);
             }
             Err(e) => {
                 self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
@@ -860,6 +1051,7 @@ mod tests {
             Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(crate::market::sync::SyncManager::new()),
         );
+        adapter.running.store(true, Ordering::SeqCst);
         adapter.publish_live("rest");
         assert_eq!(
             live.read()
@@ -888,12 +1080,12 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
-        apply_flash0_stickiness(&prev, false, &mut snap1, &mut streak);
+        apply_flash0_stickiness(&prev, false, false, &mut snap1, &mut streak);
         assert_eq!(streak, 1);
         assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
 
         let mut snap2 = Snapshot::default();
-        apply_flash0_stickiness(&snap1.positions, false, &mut snap2, &mut streak);
+        apply_flash0_stickiness(&snap1.positions, false, false, &mut snap2, &mut streak);
         assert_eq!(streak, 2);
         assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
 
@@ -901,9 +1093,16 @@ mod tests {
         // single empty REST snapshot confirms flat immediately without resurrecting.
         let mut streak3 = 0u8;
         let mut snap3 = Snapshot::default();
-        apply_flash0_stickiness(&prev, true, &mut snap3, &mut streak3);
+        apply_flash0_stickiness(&prev, true, false, &mut snap3, &mut streak3);
         assert_eq!(streak3, 0);
         assert!(snap3.positions.is_empty(), "intentional close must not be resurrected by flash-0");
+
+        // Forced baseline sync must reset streak and accept empty positions immediately.
+        let mut streak4 = 1u8;
+        let mut snap4 = Snapshot::default();
+        apply_flash0_stickiness(&prev, false, true, &mut snap4, &mut streak4);
+        assert_eq!(streak4, 0);
+        assert!(snap4.positions.is_empty(), "force=true must bypass flash-0 stickiness");
     }
 
     #[test]
@@ -940,6 +1139,202 @@ mod tests {
                 try_parse_clearinghouse_state(&v).is_err(),
                 "bad szi must return Err instead of silently dropping live position"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_snapshot_leaves_live_positions_and_ws_legs_untouched() {
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let reconcile = sync.reconcile_state();
+        let orders = Arc::new(crate::store::orders::OrderStore::new());
+        let addr = "0x000000000000000000000000000000000000cafe";
+        let adapter = HyperliquidAdapter::new(
+            "hyperliquid",
+            None,
+            addr.to_string(),
+            "acc-hl-stale".to_string(),
+            EventBus::new(16),
+            live.clone(),
+            reconcile.clone(),
+            None,
+            orders,
+            sync.clone(),
+        );
+
+        let fresh_pos = LivePosition {
+            symbol: "BTC".to_string(),
+            side: "long".to_string(),
+            qty: 0.5,
+            entry_price: 90000.0,
+            mark_price: 91000.0,
+            unrealized_pnl: 500.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        };
+        let ws_main = Snapshot {
+            equity_usd: 15000.0,
+            available_usd: 8000.0,
+            margin_used_usd: 4500.0,
+            pnl_usd: 500.0,
+            positions: vec![fresh_pos.clone()],
+        };
+        {
+            let mut legs = adapter.ws_legs.lock().unwrap();
+            legs.main = Some(ws_main.clone());
+        }
+        // Keep `self.snapshot` stale (empty) while `self.live` has the fresh fill-derived position.
+        live.write().unwrap().insert(
+            "acc-hl-stale".to_string(),
+            AccountLive {
+                account_id: "acc-hl-stale".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: Some(addr.to_string()),
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 15000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(500.0),
+                currency: "USDC".to_string(),
+                positions: vec![fresh_pos],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+
+        // Seed shared wallet cache with an older stale snapshot and verify cache hit
+        // does not mutate `ws_legs` and computes `effective_ts = hit.fetched_at.min(started)`.
+        let stale_ts = Instant::now();
+        let ws_ts = stale_ts + Duration::from_millis(50);
+        reconcile.note_ws_position_snapshot("acc-hl-stale", ws_ts);
+
+        let stale_snap = Snapshot {
+            equity_usd: 10000.0,
+            available_usd: 10000.0,
+            margin_used_usd: 0.0,
+            pnl_usd: 0.0,
+            positions: vec![],
+        };
+        wallet_snap_cache().lock().unwrap().insert(
+            addr.to_string(),
+            CachedWalletState {
+                fetched_at: stale_ts,
+                main: stale_snap.clone(),
+                io: Some(Snapshot::default()),
+                spot: Some(vec![]),
+                merged: stale_snap.clone(),
+            },
+        );
+
+        let started = ws_ts + Duration::from_millis(10);
+        let fetched = adapter
+            .fetch_account_state_raw(false, started)
+            .await
+            .expect("cache hit");
+        assert_eq!(fetched.effective_ts, stale_ts);
+        // `fetch_account_state_raw` must not have touched `ws_legs`.
+        assert_eq!(
+            adapter.ws_legs.lock().unwrap().main.as_ref().unwrap().positions.len(),
+            1
+        );
+
+        adapter.running.store(true, Ordering::SeqCst);
+        // Applying the rejected snapshot must record REST liveness/RTT without overwriting
+        // `live.positions` or `ws_legs`.
+        assert!(!adapter.apply_fetched_account_state(fetched, false, started));
+        assert!(adapter.rest_ok.load(Ordering::SeqCst));
+        assert!(adapter.last_rest_rtt.lock().unwrap().is_some());
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-hl-stale").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert_eq!(entry.positions[0].symbol, "BTC");
+            assert!((entry.positions[0].qty - 0.5).abs() < 1e-12);
+        }
+        {
+            let legs = adapter.ws_legs.lock().unwrap();
+            let main = legs.main.as_ref().unwrap();
+            assert_eq!(main.positions.len(), 1);
+            assert!((main.positions[0].qty - 0.5).abs() < 1e-12);
+        }
+        wallet_snap_cache().lock().unwrap().remove(addr);
+    }
+
+    #[test]
+    fn set_rest_error_and_ws_degraded_preserve_fill_derived_live_positions() {
+        use crate::venues::common::AccountWsLifecycle as _;
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let adapter = HyperliquidAdapter::new(
+            "hyperliquid",
+            None,
+            "0x000000000000000000000000000000000000beef".to_string(),
+            "acc-hl-patch".to_string(),
+            EventBus::new(16),
+            live.clone(),
+            sync.reconcile_state(),
+            None,
+            Arc::new(crate::store::orders::OrderStore::new()),
+            sync,
+        );
+        adapter.running.store(true, Ordering::SeqCst);
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = false;
+        }
+        live.write().unwrap().insert(
+            "acc-hl-patch".to_string(),
+            AccountLive {
+                account_id: "acc-hl-patch".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: Some("0x000000000000000000000000000000000000beef".to_string()),
+                status: "connected".to_string(),
+                latency_ms: Some(15),
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(100.0),
+                currency: "USDC".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".to_string(),
+                    side: "long".to_string(),
+                    qty: 0.25,
+                    entry_price: 90000.0,
+                    mark_price: 90400.0,
+                    unrealized_pnl: 100.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+        // `adapter.snapshot` is empty, while `live` has a fill-derived BTC position.
+        *adapter.last_error.lock().unwrap() = Some("timeout".to_string());
+        adapter.set_rest(false, None);
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-hl-patch").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.25).abs() < 1e-12);
+            assert_eq!(entry.error.as_deref(), Some("timeout"));
+        }
+        adapter.set_ws_degraded("WS 已断开");
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-hl-patch").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.25).abs() < 1e-12);
         }
     }
 }
@@ -1022,7 +1417,7 @@ mod prop_tests {
             }];
             let mut streak = 0u8;
             let mut snap = Snapshot::default();
-            apply_flash0_stickiness(&prev, live_is_empty, &mut snap, &mut streak);
+            apply_flash0_stickiness(&prev, live_is_empty, false, &mut snap, &mut streak);
             if live_is_empty {
                 prop_assert!(snap.positions.is_empty(), "C5: intentional close must stay flat");
                 prop_assert_eq!(streak, 0);

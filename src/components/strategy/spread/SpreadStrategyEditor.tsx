@@ -109,10 +109,19 @@ export default function SpreadStrategyEditor({
     setFieldErrors({});
     setFormWarning(null);
     const lev = draft.mode === "auto" ? "0" : draft.leverage;
+    const initialCollapsedLev = String(
+      Number(draft.params.leverageA) || Number(draft.params.leverageB) || 1,
+    );
+    const preserveAsymmetricLev =
+      draft.mode !== "auto" &&
+      draft.params.leverageA !== "" &&
+      draft.params.leverageB !== "" &&
+      draft.params.leverageA !== draft.params.leverageB &&
+      draft.leverage === initialCollapsedLev;
     const params: Record<keyof SpreadParams, string> = {
       ...draft.params,
-      leverageA: lev,
-      leverageB: lev,
+      leverageA: preserveAsymmetricLev ? draft.params.leverageA : lev,
+      leverageB: preserveAsymmetricLev ? draft.params.leverageB : lev,
     };
     const out = await save(
       {
@@ -412,7 +421,7 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="最大价差保护"
               unit="bps"
-              hint="两所实时价差超过此值拒绝开仓，防极端行情"
+              hint="两所实时价差超过此值拒绝开仓，0 按默认 500"
               value={draft.params.maxPriceDiffBps ?? ""}
               onChange={(v) => setParam("maxPriceDiffBps", v)}
               placeholder="默认 500"
@@ -445,7 +454,7 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="上轨门槛"
               unit="bps"
-              hint="筛选标的的 90 分位上轨净空间下限"
+              hint="筛选标的的 90 分位上轨净空间下限，0 按默认 4"
               value={draft.params.autoMinUpperBps ?? ""}
               onChange={(v) => setParam("autoMinUpperBps", v)}
               placeholder="默认 4"
@@ -454,7 +463,7 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="下轨门槛"
               unit="bps"
-              hint="筛选标的的 90 分位下轨净空间下限"
+              hint="筛选标的的 90 分位下轨净空间下限，0 按默认 4"
               value={draft.params.autoMinLowerBps ?? ""}
               onChange={(v) => setParam("autoMinLowerBps", v)}
               placeholder="默认 4"
@@ -472,7 +481,7 @@ export default function SpreadStrategyEditor({
               hint="信号连续满足该时长才下单防毛刺，0 为不等待"
               value={draft.params.persistSec}
               onChange={(v) => setParam("persistSec", v)}
-              placeholder="默认 0.3"
+              placeholder="默认 1"
               error={fieldErrors.persistSec}
             />
           </div>
@@ -482,16 +491,16 @@ export default function SpreadStrategyEditor({
             <EditorField
               label="滑点保护"
               unit="bps"
-              hint="双腿 IOC 限价下单允许的最大滑点"
+              hint="双腿 IOC 限价下单允许的最大滑点，0 按默认 15"
               value={draft.params.legSlippageBps ?? ""}
               onChange={(v) => setParam("legSlippageBps", v)}
-              placeholder="默认 20"
+              placeholder="默认 15"
               error={fieldErrors.legSlippageBps}
             />
             <EditorField
               label="补平滑点"
               unit="bps"
-              hint="单腿成交后敞口补平的起始滑点"
+              hint="单腿成交后敞口补平的起始滑点，0 按默认 20"
               value={draft.params.hedgeSlippageBps ?? ""}
               onChange={(v) => setParam("hedgeSlippageBps", v)}
               placeholder="默认 20"

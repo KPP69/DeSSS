@@ -62,7 +62,11 @@ pub(crate) fn set_strategy_orders_status(deps: &RunnerDeps, inst_id: &str, statu
     for mut o in deps.exec.orders.list() {
         if o.origin == origin && !o.status.is_terminal() {
             o.status = status;
-            deps.exec.orders.apply_query(&o);
+            if status == OrderStatus::Unresolved {
+                deps.exec.orders.test_overwrite_order(o);
+            } else {
+                deps.exec.orders.apply_query(&o);
+            }
         }
     }
 }
@@ -75,7 +79,7 @@ pub(crate) fn set_strategy_orders_unresolved_aged(deps: &RunnerDeps, inst_id: &s
         if o.origin == origin && !o.status.is_terminal() {
             o.status = OrderStatus::Unresolved;
             o.updated_at -= age_ms;
-            deps.exec.orders.apply_query(&o);
+            deps.exec.orders.test_overwrite_order(o);
         }
     }
 }
@@ -162,6 +166,8 @@ async fn inflight_order_blocks_the_next_fire() {
 async fn filled_or_canceled_order_unblocks_firing() {
     let now = now_ms();
     let h = harness(now).await;
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(
         h.fake_a
@@ -226,9 +232,9 @@ pub(crate) fn instance_enabled(deps: &RunnerDeps, inst_id: &str) -> bool {
 async fn fresh_unresolved_blocks_the_next_fire() {
     let now = now_ms();
     let h = harness(now).await;
-    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
-    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
-    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    // Keep order Unresolved after I4's best-effort cancel so the unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Unresolved);
@@ -266,9 +272,9 @@ async fn fresh_unresolved_blocks_the_next_fire() {
 async fn aged_unresolved_does_not_block() {
     let now = now_ms();
     let h = harness(now).await;
-    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
-    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
-    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    // Keep order Unresolved after I4's best-effort cancel so the unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     // 61s old: past the 60s cap, so the gate must let the round run.
@@ -589,6 +595,12 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
     fill_both(&h);
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 12.5);
     set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 7.5);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+    ));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
 
     let msg = close_strategy_positions_with_rounds(&h.deps.exec, &h.deps.db, &h.inst_id, None)
         .await
@@ -626,6 +638,12 @@ async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     record_round_open(&h.deps, &inst, "buy", 0.05, 90000.0, 90100.0, now);
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 50.0);
     set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 5.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+    ));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
 
     // Leg A closes, Leg B fails -> must return Err, preserve open_rounds, write 0 records.
     h.fake_b
@@ -656,6 +674,7 @@ async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     // Retry with only Leg B remaining -> succeeds and writes exactly 1 StrategyRecord.
     h.fake_b.fail_accounts.lock().unwrap().remove("acc-b");
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.0, 91000.0, 0.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(Vec::new()));
     close_strategy_positions_with_rounds(
         &h.deps.exec,
         &h.deps.db,
@@ -1209,6 +1228,12 @@ mod prop_tests {
             drop(guard);
         });
 
+        *env.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+            env.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+        ));
+        *env.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+            env.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+        ));
         let t0 = std::time::Instant::now();
         let res = close_strategy_positions_with_rounds(
             &env.exec,

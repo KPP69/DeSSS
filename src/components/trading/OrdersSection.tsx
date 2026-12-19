@@ -4,7 +4,7 @@ import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
-import { originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
+import { orderMapKey, originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
 
 export function AccountCell({
   accountId,
@@ -33,7 +33,7 @@ export default function OrdersSection({
   onRetry,
   labelOf,
   venueName,
-  cancelingId,
+  cancelingIds,
   onCancel,
 }: {
   openOrders: OrderInfo[];
@@ -43,7 +43,7 @@ export default function OrdersSection({
   onRetry: () => void;
   labelOf: (accountId: string) => string;
   venueName: (id: string) => string;
-  cancelingId: string | null;
+  cancelingIds: ReadonlySet<string>;
   onCancel: (o: OrderInfo) => void;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
@@ -95,10 +95,10 @@ export default function OrdersSection({
                   <Button
                     variant="ghost-danger"
                     size="sm"
-                    disabled={cancelingId === (o.orderId || o.clientOrderId)}
+                    disabled={cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId))}
                     onClick={() => setPendingCancel(o)}
                   >
-                    {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
+                    {cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId)) ? "撤单中…" : "撤单"}
                   </Button>
                 </span>,
               ])}

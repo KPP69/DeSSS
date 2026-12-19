@@ -182,10 +182,10 @@ pub fn is_close_corridor_breached(mark_px: f64, plan: &CorridorPlan) -> bool {
 
 /// Evaluate whether an open position's corridor anchor can safely Rebase to `current_mid_px`.
 ///
-/// Rebase is only permitted when:
+/// Rebase is fail-closed and only permitted when:
 /// 1. `|current_mid_px - anchor_px| / anchor_px >= REBASE_MIN_DELTA_PCT` (1%).
-/// 2. Neither leg's live liquidation price (if known) is closer than `min_corridor_pct`
-///    to `current_mid_px`.
+/// 2. BOTH legs report finite positive live liquidation prices (`Some(v)` with `v > 0.0`)
+///    and neither is closer than `min_corridor_pct` to `current_mid_px`.
 pub fn can_safely_rebase(
     anchor_px: f64,
     current_mid_px: f64,
@@ -204,13 +204,17 @@ pub fn can_safely_rebase(
     if drift < REBASE_MIN_DELTA_PCT {
         return false;
     }
+    let (Some(la), Some(lb)) = (liq_a, liq_b) else {
+        return false;
+    };
+    if !la.is_finite() || la <= 0.0 || !lb.is_finite() || lb <= 0.0 {
+        return false;
+    }
     let min_frac = (min_corridor_pct.max(0.5) / 100.0).min(0.80);
-    for liq in [liq_a, liq_b].into_iter().flatten() {
-        if liq.is_finite() && liq > 0.0 {
-            let dist = (current_mid_px - liq).abs() / current_mid_px;
-            if dist < min_frac {
-                return false;
-            }
+    for liq in [la, lb] {
+        let dist = (current_mid_px - liq).abs() / current_mid_px;
+        if dist < min_frac {
+            return false;
         }
     }
     true
@@ -246,6 +250,23 @@ mod tests {
         assert!(!can_safely_rebase(100.0, 100.5, Some(90.0), Some(110.0), 3.0));
         assert!(!can_safely_rebase(100.0, 102.0, Some(100.0), Some(115.0), 3.0));
         assert!(can_safely_rebase(100.0, 102.0, Some(95.0), Some(112.0), 3.0));
+    }
+
+    #[test]
+    fn rebase_fails_closed_when_either_liquidation_price_is_missing_or_invalid() {
+        // Missing liq on either or both legs must NEVER allow rebase.
+        assert!(!can_safely_rebase(100.0, 102.0, None, Some(112.0), 3.0));
+        assert!(!can_safely_rebase(100.0, 102.0, Some(95.0), None, 3.0));
+        assert!(!can_safely_rebase(100.0, 102.0, None, None, 3.0));
+        // Non-positive or non-finite liquidation prices must also fail closed.
+        for bad in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!can_safely_rebase(100.0, 102.0, Some(bad), Some(112.0), 3.0));
+            assert!(!can_safely_rebase(100.0, 102.0, Some(95.0), Some(bad), 3.0));
+        }
+        // Exact boundary: 3% of 100.0 = 3.0 => liq at 97.0 & 103.0 is safe; 97.01 is too close.
+        assert!(can_safely_rebase(98.0, 100.0, Some(97.0), Some(103.0), 3.0));
+        assert!(!can_safely_rebase(98.0, 100.0, Some(97.01), Some(103.0), 3.0));
+        assert!(!can_safely_rebase(98.0, 100.0, Some(97.0), Some(102.99), 3.0));
     }
 
     proptest! {

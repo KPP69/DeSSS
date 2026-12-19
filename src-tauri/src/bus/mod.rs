@@ -260,6 +260,14 @@ impl EventBus {
             .collect()
     }
 
+    /// Latest book per market as cloned `Arc<OrderBook>` handles without deep-copying levels.
+    pub fn snapshot_books_arc(&self) -> Vec<Arc<OrderBook>> {
+        crate::core::util::read_recover(&self.latest_books)
+            .values()
+            .flat_map(|by_sym| by_sym.values().cloned())
+            .collect()
+    }
+
     /// Recent log lines, newest first, for the runtime snapshot.
     pub fn snapshot_logs(&self) -> Vec<LogEntry> {
         crate::core::util::lock_recover(&self.recent_logs)

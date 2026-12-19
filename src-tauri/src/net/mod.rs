@@ -70,12 +70,13 @@ pub fn reset_http_client() {
 fn build_shared_client() -> reqwest::Client {
     install_crypto_provider();
     let mut b = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)
-        .tcp_keepalive(std::time::Duration::from_secs(60))
+        .tcp_keepalive(std::time::Duration::from_secs(20))
         .http2_keep_alive_interval(std::time::Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
-        .pool_idle_timeout(std::time::Duration::from_secs(75))
+        .pool_idle_timeout(std::time::Duration::from_secs(25))
         .user_agent("DeUn/0.1.0");
     if let Some(url) = proxy::resolve_proxy() {
         match reqwest::Proxy::all(&url) {
@@ -156,6 +157,9 @@ pub fn http_error(e: &reqwest::Error) -> String {
 /// source chain (a proxy-killed idle connection mid-send). Anything
 /// else (timeout, status, DNS, TLS) is not retried.
 pub fn is_retryable_http_error(e: &reqwest::Error) -> bool {
+    if e.is_timeout() || e.is_connect() || e.is_status() || e.is_decode() || e.is_builder() {
+        return false;
+    }
     if e.is_request() {
         return true;
     }

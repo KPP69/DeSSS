@@ -29,13 +29,13 @@
 
 ## 三、信号评估与深度核算（`src-tauri/src/strategy/spread/signal.rs`）
 
-1. **L1 快筛与持续确认**：校验双腿盘口未过期（各自 ≤ 10s，按 `max(盘口时间, alive_ts)`）且跨所价差未触发 `maxPriceDiffBps`（默认 `500 bps`）熔断；非空仓时**强制优先判定平仓方向**，永不被加仓信号遮蔽；信号需连续满足 `persistSec`（默认 `0.3s`）才进入深度核算。
+1. **L1 快筛与持续确认**：校验双腿盘口未过期（各自 ≤ 10s，按 `max(盘口时间, alive_ts)`）且跨所价差未触发 `maxPriceDiffBps`（默认 `500 bps`）熔断；非空仓时**强制优先判定平仓方向**，永不被加仓信号遮蔽；信号需连续满足 `persistSec`（默认 `1s`）才进入深度核算。
 2. **平仓固定 50% 对侧轨**：
    - 模块常量 `CLOSE_BAND_RATIO = 0.5`；
    - 开仓与加仓按 100% `upper_bps` / `lower_bps`（加仓额外叠加库存偏移 `inventoryScaleBps`）；
    - 平仓方向的 L1 触发线与深度遍历目标同步采用 `0.5 * upper_bps` / `0.5 * lower_bps`，且 `skew = 0.0`、下单强制带 `reduce_only = true`。
 3. **`walk_depth` 乘法扣费与步长对齐**：双指针遍历两所订单簿，按乘法扣双边费率累计满足目标净空间的深度并乘以 `takeFraction`；开仓/加仓受 `总仓上限 = margin × min(lev_a, lev_b)` 与 `单笔上限 = 总仓上限 × orderSliceFrac` 约束，双腿数量经 `align_qty` 对齐至双所步长最小公倍数（`lcm`）；平仓内置防残仓尾差保护（部分平仓确保双边剩余均 ≥ `min_notional`，否则等待深度足够一次全平）与残仓全平放行。
-4. **实际 `qty` 边际价设 IOC 保护价**：经 `marginal_px_for_qty(levels, qty)` 取得实际吃满 `qty` 触及的最深一档价格作为基准，叠加 `legSlippageBps`（默认 `20.0 bps`）生成双腿 IOC 限价，避免按全深度最差价导致滑点过宽。
+4. **实际 `qty` 边际价设 IOC 保护价**：经 `marginal_px_for_qty(levels, qty)` 取得实际吃满 `qty` 触及的最深一档价格作为基准，叠加 `legSlippageBps`（默认 `15.0 bps`）生成双腿 IOC 限价，避免按全深度最差价导致滑点过宽。
 
 ## 四、异常兜底、限频与记账
 

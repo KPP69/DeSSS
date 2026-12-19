@@ -46,7 +46,7 @@ fn bench_order_book(iters: usize) {
     let init_asks: Vec<(f64, f64)> = (0..40)
         .map(|k| (90_001.0 + (k as f64) * 0.5, 1.0 + (k as f64) * 0.1))
         .collect();
-    book.apply_snapshot_with_nonce(Some(0), &init_bids, &init_asks);
+    book.apply_snapshot_with_nonce(Some(0), &init_bids, &init_asks).expect("bench init snapshot");
 
     let mut samples = Vec::with_capacity(iters);
     let suite_start = Instant::now();

@@ -60,11 +60,11 @@ pub(crate) fn align_hl_price(
 fn decimal_to_wire(v: f64) -> Result<String, String> {
     // `to_decimal` maps NaN / infinity to zero; the caller checks
     // > 0, so an invalid number can never reach the wire.
-    let d = crate::core::precision::to_decimal(v);
+    let d = crate::core::precision::to_decimal(v).normalize();
     if d.scale() > 8 {
         return Err("价格/数量精度超过 8 位小数".to_string());
     }
-    Ok(d.normalize().to_string())
+    Ok(d.to_string())
 }
 
 /// `openOrders` / `frontendOpenOrders` side: "A" is the ask (sell),
@@ -137,11 +137,7 @@ pub(crate) fn parse_order_status_response(
         status
     };
     let limit_px = f64_from(&o["limitPx"]);
-    let avg = if filled > 0.0 {
-        fills_avg.or(Some(limit_px))
-    } else {
-        None
-    };
+    let avg = if filled > 0.0 { fills_avg } else { None };
     let tif = o["tif"].as_str().unwrap_or("Gtc");
     // A trigger order's TIF is meaningless (it fires at market);
     // record it as "trigger" so the type tells the truth.
@@ -403,6 +399,26 @@ pub(crate) fn build_order_action<'a>(
 pub(crate) fn is_ioc_no_match_error(err: &str) -> bool {
     err.to_ascii_lowercase()
         .contains("order could not immediately match")
+}
+
+/// Reconcile an exchange `statuses[0]` result against the requested quantity:
+/// for IOC/market orders that only partially filled (`fill_qty + eps < aligned_qty`),
+/// Hyperliquid reports `filled` with `totalSz < requested` and cancels the remainder;
+/// surface `OrderStatus::Canceled` with `filled_quantity: fill_qty` instead of `Filled`.
+pub(crate) fn finalize_place_order_status(
+    raw_status: OrderStatus,
+    is_ioc: bool,
+    aligned_qty: f64,
+    fill_qty: f64,
+) -> (OrderStatus, f64) {
+    let eps = 1e-9_f64.max(aligned_qty * 1e-6);
+    if raw_status == OrderStatus::Filled && is_ioc && fill_qty + eps < aligned_qty {
+        (OrderStatus::Canceled, fill_qty)
+    } else if raw_status == OrderStatus::Filled || raw_status == OrderStatus::PartiallyFilled {
+        (raw_status, fill_qty)
+    } else {
+        (raw_status, 0.0)
+    }
 }
 
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
@@ -761,6 +777,10 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn connect(&self) -> VenueResult<()> {
+        crate::core::util::lock_recover(super::active_hl_adapters()).insert(
+            self.account_id.clone(),
+            (self.address.clone(), self.id.clone()),
+        );
         self.running.store(true, Ordering::SeqCst);
         self.spawn_agent_expiry_preflight();
         self.spawn_asset_meta_prewarm();
@@ -768,10 +788,15 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
+        crate::core::util::lock_recover(super::active_hl_adapters()).remove(&self.account_id);
         self.running.store(false, Ordering::SeqCst);
         self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    fn trigger_ws_reconnect(&self) {
+        self.trigger_ws_reconnect_hl();
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -784,14 +809,32 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let v = self.post_info(body).await?;
             return parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport);
         }
-        // Entropy balances/positions merge `main` + `io`, so open orders must
-        // query both legs (deduped by order_id) so website orders on either
-        // dex always appear in DeUn.
+        // When a sibling Hyperliquid main-dex account shares this wallet,
+        // it owns main-dex open orders; Entropy only tracks its own `dex` leg
+        // to avoid cross-account order hijacking.
         let body_io = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
             "dex": dex,
         });
+        if self.has_sibling_main_hl_account() {
+            let io_val = self.post_info(body_io).await?;
+            let mut merged = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Ok(orders) = parse_open_orders(&io_val, &self.id, &self.account_id) {
+                for o in orders {
+                    if super::account_ws::coin_matches_dex(&o.symbol, dex)
+                        && seen.insert(o.order_id.clone())
+                    {
+                        merged.push(o);
+                    }
+                }
+            }
+            return Ok(merged);
+        }
+        // Standalone Entropy balances/positions merge `main` + `io`, so open
+        // orders query both legs (deduped by order_id) so website orders on
+        // either dex always appear in DeUn.
         let body_main = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
@@ -809,7 +852,15 @@ impl ExchangeAdapter for HyperliquidAdapter {
         }
         if let Ok(main_val) = res_main {
             if let Ok(orders) = parse_open_orders(&main_val, &self.id, &self.account_id) {
+                let (foreign_oids, foreign_cloids) =
+                    super::account_ws::foreign_order_keys(&self.orders, &self.account_id);
                 for o in orders {
+                    if foreign_oids.contains(&o.order_id)
+                        || (!o.client_order_id.is_empty()
+                            && foreign_cloids.contains(&o.client_order_id))
+                    {
+                        continue;
+                    }
                     if seen.insert(o.order_id.clone()) {
                         merged.push(o);
                     }
@@ -835,6 +886,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
             .map_err(VenueError::rejected)?;
         let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
+        let aligned_qty = qty_wire.parse::<f64>().unwrap_or(req.quantity);
+        let is_ioc =
+            req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         let cloid = req
             .client_order_id
             .clone()
@@ -902,11 +956,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let first = statuses.first().ok_or_else(|| {
             VenueError::UnknownOutcome("下单响应中没有订单状态，订单状态未知".to_string())
         })?;
-        let (oid, status, fill_qty, fill_px) = parse_place_status(first)?;
-        // D10: a filled response IS the fill — the returned Order
-        // carries it in quantity/price (totalSz, avgPx), not the
-        // request, so execution applies it without a query. A resting
-        // order keeps the requested qty and limit price.
+        let (oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
+        let (status, filled_quantity) =
+            finalize_place_order_status(raw_status, is_ioc, aligned_qty, fill_qty);
         Ok(Order {
             order_id: oid,
             client_order_id: cloid,
@@ -915,12 +967,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
             symbol: req.symbol,
             side: req.side,
             order_type: req.order_type,
-            quantity: if status == OrderStatus::Filled {
-                fill_qty
-            } else {
-                req.quantity
-            },
-            price: Some(if status == OrderStatus::Filled {
+            quantity: aligned_qty,
+            price: Some(if filled_quantity > 0.0 && fill_px > 0.0 {
                 fill_px
             } else {
                 price
@@ -929,19 +977,13 @@ impl ExchangeAdapter for HyperliquidAdapter {
             ts: now_ms(),
             trigger_px: req.trigger_px,
             tpsl: req.tpsl,
-            filled_quantity: if status == OrderStatus::Filled
-                || status == OrderStatus::PartiallyFilled
-            {
-                fill_qty
-            } else {
-                0.0
-            },
-            average_fill_price: if fill_qty > 0.0 && fill_px > 0.0 {
+            filled_quantity,
+            average_fill_price: if filled_quantity > 0.0 && fill_px > 0.0 {
                 Some(fill_px)
             } else {
                 None
             },
-            reduce_only: false,
+            reduce_only: req.reduce_only,
             is_position_tpsl: false,
         })
     }
@@ -1500,7 +1542,7 @@ mod tests {
                     std::sync::Arc::new(crate::store::orders::OrderStore::new()),
                     sync,
                 );
-                prop_assert_eq!(adapter.address, raw.to_lowercase());
+                prop_assert_eq!(adapter.address.clone(), raw.to_lowercase());
             }
         }
     }
@@ -1573,6 +1615,44 @@ mod tests {
         assert_eq!(res, (110_000, 4, true));
         // Two 60ms REST calls run concurrently via tokio::join! -> ~60ms, well below serial 120ms.
         assert!(elapsed_ms < 105, "expected concurrent join <105ms, got {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn order_status_does_not_fabricate_avg_price_from_limit_px() {
+        let v = serde_json::json!({
+            "status": "order",
+            "order": {
+                "order": {
+                    "coin": "ETH", "side": "B", "limitPx": "2500.0",
+                    "sz": "0.0", "oid": 77, "timestamp": 1724361546645i64,
+                    "isTrigger": false, "triggerPx": "0.0", "origSz": "0.1",
+                    "tif": "Ioc", "cloid": "0xabc"
+                },
+                "status": "filled",
+                "statusTimestamp": 1724361546650i64
+            }
+        });
+        let info = parse_order_status_response(&v, "hyperliquid", "acc-1", "0xabc", None).unwrap();
+        assert_eq!(info.status, OrderStatus::Filled);
+        assert!((info.filled_quantity - 0.1).abs() < 1e-12);
+        assert_eq!(info.average_fill_price, None);
+    }
+
+    #[test]
+    fn finalize_place_order_status_marks_partial_ioc_as_canceled() {
+        let (st, filled) = finalize_place_order_status(OrderStatus::Filled, true, 1.0, 0.4);
+        assert_eq!(st, OrderStatus::Canceled);
+        assert!((filled - 0.4).abs() < 1e-12);
+
+        let (st_full, filled_full) =
+            finalize_place_order_status(OrderStatus::Filled, true, 1.0, 1.0);
+        assert_eq!(st_full, OrderStatus::Filled);
+        assert!((filled_full - 1.0).abs() < 1e-12);
+
+        let (st_limit, filled_limit) =
+            finalize_place_order_status(OrderStatus::Filled, false, 1.0, 0.4);
+        assert_eq!(st_limit, OrderStatus::Filled);
+        assert!((filled_limit - 0.4).abs() < 1e-12);
     }
 }
 

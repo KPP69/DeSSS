@@ -216,6 +216,9 @@ mod tests {
             cycle_count: 3,
             accrued_funding_usd: 0.0,
             last_funding_bucket: None,
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            close_urgent: false,
         };
         save_rotation_state(&engine, "rot-1", &state, false, 1_700_000_001_000).unwrap();
         let loaded = load_rotation_state(&engine, "rot-1");

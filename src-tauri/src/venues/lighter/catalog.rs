@@ -78,8 +78,8 @@ fn parse_lighter(
         let mark_px = num_field(r, "mark_price");
         let funding_raw = funding_by_id.get(&mid).copied();
         // The funding-rates `rate` is an 8h-equivalent quote; the venue
-        // settles hourly, so the hourly rate is rate / 8. The settlement
-        // period stays 1h — the 8 belongs to the quote, not the interval.
+        // settles hourly, so the hourly rate is rate / 8. Store the 1h
+        // rate in `funding_rate_raw` so it always matches `funding_interval_hours: Some(1.0)`.
         let funding_1h = funding_raw.map(|x| funding_1h_from(x, 8.0));
         out.push(MarketInfo {
             exchange_id: exchange_id.to_string(),
@@ -100,7 +100,7 @@ fn parse_lighter(
             mid_px: None,
             mark_px,
             index_px: num_field(r, "index_price"),
-            funding_rate_raw: funding_raw,
+            funding_rate_raw: funding_1h,
             next_funding_rate: None,
             funding_interval_hours: Some(1.0),
             funding_1h,
@@ -243,10 +243,36 @@ mod tests {
         assert_eq!(btc.mid_px, None);
         // 8h-equivalent rate 0.000088 -> 1h 0.000011.
         assert!((btc.funding_1h.unwrap() - 0.000011).abs() < 1e-12);
+        assert_eq!(btc.funding_rate_raw, btc.funding_1h);
         assert_eq!(btc.funding_interval_hours, Some(1.0));
         assert_eq!(btc.next_funding_time, Some(1_795_626_000_000));
         assert_eq!(btc.volume_24h_usd, Some(913793455.94));
         assert_eq!(btc.open_interest_usd, Some(224951137.406376));
+    }
+
+    #[test]
+    fn funding_rate_raw_matches_normalized_1h_rate() {
+        let raw_8h = 0.000096_f64;
+        let details = json(
+            r#"{"code":200,"order_book_details":[
+                {"symbol":"ETH","market_id":7,"market_type":"perp","status":"active",
+                 "price_decimals":2,"size_decimals":4,"min_quote_amount":"10.0",
+                 "min_initial_margin_fraction":250,"mark_price":"3200.0"}
+            ]}"#,
+        );
+        let funding = serde_json::json!({
+            "code": 200,
+            "funding_rates": [
+                {"market_id": 7, "exchange": "lighter", "symbol": "ETH", "rate": raw_8h}
+            ]
+        });
+        let rows = parse_lighter(&details, &funding, "lighter", "USDC", 1_795_622_400_000).unwrap();
+        assert_eq!(rows.len(), 1);
+        let eth = &rows[0];
+        let f1h = eth.funding_1h.unwrap();
+        assert_eq!(eth.funding_interval_hours, Some(1.0));
+        assert_eq!(eth.funding_rate_raw, eth.funding_1h);
+        assert!((f1h - raw_8h / 8.0).abs() < 1e-12);
     }
 
     mod prop_tests {

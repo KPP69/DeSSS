@@ -28,7 +28,7 @@ pub mod sign;
 pub mod stream;
 pub mod tx;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -82,6 +82,42 @@ impl LighterNetwork {
             LighterNetwork::Mainnet => "USDC",
             LighterNetwork::Robinhood => "USDG",
         }
+    }
+}
+
+pub(crate) const CLIENT_INDEX_MAP_CAP: usize = 512;
+
+/// Bounded FIFO map of Lighter 48-bit `client_order_index -> DeUn cloid`
+/// so oldest entries evict deterministically once the cap (512) is reached.
+#[derive(Default)]
+pub(crate) struct ClientIndexMap {
+    map: HashMap<i64, String>,
+    order: VecDeque<i64>,
+}
+
+impl ClientIndexMap {
+    pub(crate) fn insert(&mut self, key: i64, value: String) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.map.len() >= CLIENT_INDEX_MAP_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key, value);
+        self.order.push_back(key);
+    }
+
+    pub(crate) fn get(&self, key: &i64) -> Option<&String> {
+        self.map.get(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -143,7 +179,7 @@ pub struct LighterAdapter {
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
     /// Bounded map of Lighter 48-bit `client_order_index -> DeUn cloid` (capped at 512)
     /// so private WS `account_all_orders` frames correlate back to tracked orders at 0ms.
-    pub(crate) client_index_to_cloid: Mutex<HashMap<i64, String>>,
+    pub(crate) client_index_to_cloid: Mutex<ClientIndexMap>,
     /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
     pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
     /// Outbound WS RPC hub for `jsonapi/sendtx`.
@@ -195,7 +231,7 @@ impl LighterAdapter {
             precision: Arc::new(Mutex::new(HashMap::new())),
             write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),
-            client_index_to_cloid: Mutex::new(HashMap::new()),
+            client_index_to_cloid: Mutex::new(ClientIndexMap::default()),
             ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
                 account_ws::LIGHTER_DEGRADED_AFTER,
                 account_ws::LIGHTER_SILENCE_DISCONNECT,

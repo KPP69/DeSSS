@@ -613,9 +613,10 @@ fn detect_anomaly_catches_imbalanced_opposite_legs() {
         detect_anomaly(-0.2, 0.1, 0.3, 0.1),
         Some(ExposureAnomaly::Imbalanced { a_heavier: false })
     );
-    // Both flat (strictly < 0.5 * step) -> None; one flat, one non-flat -> naked single leg;
-    // exactly 0.5 * step is non-flat so opposite legs with diff < step stay balanced (None).
+    // Both flat (strictly < step via is_order_flat) -> None; one sub-step dust, one >= step -> naked single leg;
+    // both >= step with diff < step -> balanced (None).
     assert_eq!(detect_anomaly(0.0004, 0.001, -0.0004, 0.001), None);
+    assert_eq!(detect_anomaly(0.0005, 0.001, -0.0005, 0.001), None);
     assert_eq!(
         detect_anomaly(0.0004, 0.001, -0.001, 0.001),
         Some(ExposureAnomaly::AZeroBOpen)
@@ -624,7 +625,11 @@ fn detect_anomaly_catches_imbalanced_opposite_legs() {
         detect_anomaly(0.001, 0.001, -0.0004, 0.001),
         Some(ExposureAnomaly::BZeroAOpen)
     );
-    assert_eq!(detect_anomaly(0.0005, 0.001, -0.001, 0.001), None);
+    assert_eq!(
+        detect_anomaly(0.0005, 0.001, -0.001, 0.001),
+        Some(ExposureAnomaly::AZeroBOpen)
+    );
+    assert_eq!(detect_anomaly(0.001, 0.001, -0.001, 0.001), None);
     // Same direction (both long or both short) -> SameDirection.
     assert_eq!(
         detect_anomaly(1.0, 0.1, 1.0, 0.1),
@@ -1179,7 +1184,7 @@ mod prop_tests {
     use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
 
-    use crate::core::precision::{is_flat, to_decimal};
+    use crate::core::precision::{is_order_flat, to_decimal};
     use crate::core::types::{LivePosition, OrderBook, OrderInfo, PriceLevel};
     use crate::core::util::now_ms;
     use crate::strategy::rescue::{
@@ -1199,8 +1204,8 @@ mod prop_tests {
             step_a in prop_oneof![Just(0.0f64), Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
             step_b in prop_oneof![Just(0.0f64), Just(0.001), Just(0.01), Just(0.1), Just(1.0)],
         ) {
-            let flat_a = is_flat(net_a, step_a);
-            let flat_b = is_flat(net_b, step_b);
+            let flat_a = is_order_flat(net_a, step_a);
+            let flat_b = is_order_flat(net_b, step_b);
             let res = detect_anomaly(net_a, step_a, net_b, step_b);
 
             if flat_a && flat_b {

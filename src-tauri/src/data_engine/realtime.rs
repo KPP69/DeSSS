@@ -20,7 +20,7 @@
 //!   `SyncManager::reconcile_exchange(&exchange_id)` once per exchange.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -38,8 +38,34 @@ use crate::market::catalog::MarketCatalog;
 use crate::market::sync::SyncManager;
 use crate::net::ws::{connect_ws_tagged, WsBackoff, WS_CONNECT_TIMEOUT};
 
-/// Milliseconds without a frame after which a streamed book counts as stale (10s).
+/// Milliseconds without a per-symbol frame after which a book relies on socket liveness (10s).
 pub const STREAM_STALE_MS: i64 = 10_000;
+/// Maximum age of an exchange socket heartbeat before the connection is treated as silent (25s).
+pub const SOCKET_ALIVE_MS: i64 = 25_000;
+/// Hard ceiling on how long a quiet symbol can remain fresh via shared-socket traffic (60s).
+pub const SYMBOL_QUIET_MAX_MS: i64 = 60_000;
+
+/// Pure two-tier freshness predicate:
+/// - Tier 1: the symbol's own book timestamp is within [`STREAM_STALE_MS`] (10s).
+/// - Tier 2: the symbol is quiet (`<= SYMBOL_QUIET_MAX_MS`, 60s) AND the shared
+///   exchange socket has received traffic within [`SOCKET_ALIVE_MS`] (25s).
+pub fn is_fresh_timestamps(book_ts: i64, socket_alive_ts: Option<i64>, now_ms: i64) -> bool {
+    if book_ts <= 0 {
+        return false;
+    }
+    let book_age = now_ms.saturating_sub(book_ts);
+    if book_age <= STREAM_STALE_MS {
+        return true;
+    }
+    if book_age <= SYMBOL_QUIET_MAX_MS {
+        if let Some(alive_ts) = socket_alive_ts {
+            if alive_ts > 0 && now_ms.saturating_sub(alive_ts) <= SOCKET_ALIVE_MS {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);
@@ -50,6 +76,7 @@ pub type StreamKey = (String, String);
 enum MuxCmd {
     Subscribe(String),
     Unsubscribe(String),
+    Reconnect,
 }
 
 /// Running per-exchange multiplexed task handle.
@@ -116,6 +143,12 @@ impl StreamRegistry {
 
     fn has_any_wanted_for(&self, exchange_id: &str) -> bool {
         self.pinned.keys().any(|(ex, _)| ex == exchange_id)
+    }
+
+    fn has_live_mux(&self, exchange_id: &str) -> bool {
+        self.mux
+            .get(exchange_id)
+            .is_some_and(|h| !h.tx.is_closed())
     }
 }
 
@@ -304,6 +337,9 @@ pub struct RealtimeEngine {
     last_failed: Mutex<HashMap<String, String>>,
     /// B9: instant wakeup for `wait_for_first_frame` when any frame lands.
     first_frame_notify: tokio::sync::Notify,
+    /// P1 #4: set once in `shutdown()` so late `ensure_wanted_for` / `replace_wanted_for`
+    /// calls cannot spawn orphan mux tasks after shutdown begins.
+    shutting_down: AtomicBool,
 }
 
 impl RealtimeEngine {
@@ -318,6 +354,7 @@ impl RealtimeEngine {
             dropped_exchanges: Mutex::new(HashSet::new()),
             last_failed: Mutex::new(HashMap::new()),
             first_frame_notify: tokio::sync::Notify::new(),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -373,10 +410,63 @@ impl RealtimeEngine {
             .unwrap_or(false)
     }
 
+    /// True when `owner` currently pins `key`.
+    pub fn is_wanted_by(&self, owner: &str, key: &StreamKey) -> bool {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.pinned.get(key).is_some_and(|s| s.contains(owner))
+    }
+
+    /// Trigger an immediate reconnect on all active exchange muxes.
+    pub fn reconnect_all(&self) {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in reg.mux.values() {
+            let _ = handle.tx.send(MuxCmd::Reconnect);
+        }
+    }
+
+    /// Abort all active exchange mux tasks, clear registry state, and clear cached EventBus books.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut exchanges: HashSet<String> = crate::venues::all()
+            .iter()
+            .map(|v| v.id().to_string())
+            .collect();
+        {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            for (ex, handle) in reg.mux.drain() {
+                handle.task.abort();
+                exchanges.insert(ex);
+            }
+            for (ex, _) in reg.pinned.drain() {
+                exchanges.insert(ex.0);
+            }
+            let mut lu = crate::core::util::write_recover(&self.last_update);
+            for (ex, _) in lu.drain() {
+                exchanges.insert(ex.0);
+            }
+        }
+        {
+            let alive = crate::core::util::read_recover(&self.exchange_alive);
+            for (ex, atom) in alive.iter() {
+                atom.store(0, Ordering::Release);
+                exchanges.insert(ex.clone());
+            }
+        }
+        for ex in exchanges {
+            self.bus.clear_exchange_books(&ex);
+        }
+    }
+
     /// Pin `keys` for `owner` (idempotent per owner): repeating the same
     /// `(owner, key)` never leaks a refcount.
     pub fn ensure_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let mut by_ex_added: HashMap<String, Vec<String>> = HashMap::new();
         for key in keys {
             let was_wanted = reg.is_wanted(&key);
@@ -384,7 +474,7 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
-            if !was_wanted || !reg.mux.contains_key(&key.0) {
+            if !was_wanted || !reg.has_live_mux(&key.0) {
                 by_ex_added.entry(key.0).or_default().push(key.1);
             }
         }
@@ -395,8 +485,14 @@ impl RealtimeEngine {
 
     /// Replace the entire pinned set owned by `owner` with `keys` atomically (N34).
     pub fn replace_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let new_set: HashSet<StreamKey> = keys.into_iter().collect();
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let old_keys: Vec<StreamKey> = reg
             .pinned
             .iter()
@@ -407,7 +503,7 @@ impl RealtimeEngine {
         if old_keys.len() == new_set.len()
             && old_keys
                 .iter()
-                .all(|k| new_set.contains(k) && reg.mux.contains_key(&k.0))
+                .all(|k| new_set.contains(k) && reg.has_live_mux(&k.0))
         {
             return;
         }
@@ -435,7 +531,7 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
-            if !was_wanted || !reg.mux.contains_key(&key.0) {
+            if !was_wanted || !reg.has_live_mux(&key.0) {
                 by_ex_added.entry(key.0).or_default().push(key.1);
             }
         }
@@ -537,32 +633,69 @@ impl RealtimeEngine {
         self.bus.log(level, source, message);
     }
 
-    /// True when the key has no stream or its last frame is older than
-    /// [`STREAM_STALE_MS`].
-    pub fn is_stale(&self, key: &StreamKey) -> bool {
-        match self.last_update_at(key) {
-            Some(ts) => now_ms() - ts > STREAM_STALE_MS,
-            None => true,
-        }
-    }
-
-    pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
-        // P2 + C9: return `None` unless this specific symbol is currently primed
-        // in `last_update`. Only primed symbols inherit the exchange socket heartbeat.
-        let book_ts = self
-            .last_update
+    /// Last accepted per-symbol frame timestamp (ms), without socket heartbeat extension.
+    pub fn symbol_last_update_at(&self, key: &StreamKey) -> Option<i64> {
+        self.last_update
             .read()
             .unwrap_or_else(|e| {
                 tracing::warn!("StreamManager last_update RwLock poisoned; recovering");
                 e.into_inner()
             })
             .get(key)
-            .copied()?;
-        let alive_ts = crate::core::util::read_recover(&self.exchange_alive)
-            .get(&key.0)
+            .copied()
+    }
+
+    /// Last inbound frame timestamp (ms) on the exchange's shared WS socket,
+    /// or `None` if never received or cleared on disconnect.
+    pub fn exchange_alive_at(&self, exchange_id: &str) -> Option<i64> {
+        crate::core::util::read_recover(&self.exchange_alive)
+            .get(exchange_id)
             .map(|a| a.load(Ordering::Relaxed))
-            .unwrap_or(0);
-        Some(book_ts.max(alive_ts))
+            .filter(|&ts| ts > 0)
+    }
+
+    /// Associated alias for [`is_fresh_timestamps`].
+    pub fn is_fresh_timestamps(book_ts: i64, socket_alive_ts: Option<i64>, now_ms: i64) -> bool {
+        is_fresh_timestamps(book_ts, socket_alive_ts, now_ms)
+    }
+
+    /// Two-tier freshness check for `key` at `now_ms`.
+    /// When `book_ts_override` is `Some(ts)`, evaluates freshness against that
+    /// book's timestamp; only primed symbols may inherit the shared socket heartbeat (C9).
+    pub fn is_fresh_at(
+        &self,
+        key: &StreamKey,
+        book_ts_override: Option<i64>,
+        now_ms: i64,
+    ) -> bool {
+        let primed = self.symbol_last_update_at(key);
+        let Some(book_ts) = book_ts_override.or(primed) else {
+            return false;
+        };
+        let socket_alive = primed.and_then(|_| self.exchange_alive_at(&key.0));
+        is_fresh_timestamps(book_ts, socket_alive, now_ms)
+    }
+
+    /// True when the key has no fresh stream under the two-tier freshness policy.
+    pub fn is_stale(&self, key: &StreamKey) -> bool {
+        !self.is_fresh_at(key, None, now_ms())
+    }
+
+    pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
+        // P2 + C9: return `None` unless this specific symbol is currently primed
+        // in `last_update`. Only primed symbols inherit the exchange socket heartbeat,
+        // and only while the symbol itself is within `SYMBOL_QUIET_MAX_MS` and the
+        // socket heartbeat is within `SOCKET_ALIVE_MS`.
+        let book_ts = self.symbol_last_update_at(key)?;
+        let now = now_ms();
+        if let Some(alive_ts) = self.exchange_alive_at(&key.0) {
+            if now.saturating_sub(book_ts) <= SYMBOL_QUIET_MAX_MS
+                && now.saturating_sub(alive_ts) <= SOCKET_ALIVE_MS
+            {
+                return Some(book_ts.max(alive_ts));
+            }
+        }
+        Some(book_ts)
     }
 
     fn exchange_alive_handle(&self, exchange_id: &str) -> Arc<AtomicI64> {
@@ -662,8 +795,13 @@ impl RealtimeEngine {
                         tokio::select! {
                             _ = &mut sleep => break,
                             msg = cmd_rx.recv() => {
-                                if msg.is_none() {
-                                    return;
+                                match msg {
+                                    None => return,
+                                    Some(MuxCmd::Reconnect) => {
+                                        backoff.reset();
+                                        break;
+                                    }
+                                    Some(_) => {}
                                 }
                             }
                         }
@@ -781,11 +919,11 @@ impl RealtimeEngine {
             return Ok(());
         }
 
-        // Smooth initial subscription in chunks of 15 with 60ms pacing to avoid burst disconnects.
+        // Smooth initial subscription in chunks of 5 with 50ms pacing to avoid burst disconnects.
         let mut sent_in_chunk = 0usize;
         for sym in &initial_syms {
-            if sent_in_chunk >= 15 {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+            if sent_in_chunk >= 5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 sent_in_chunk = 0;
             }
             if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
@@ -862,6 +1000,9 @@ impl RealtimeEngine {
                                 }
                             }
                         }
+                        MuxCmd::Reconnect => {
+                            return Err(("主动触发重连".to_string(), true));
+                        }
                     }
                 }
                 msg = read.next() => {
@@ -890,10 +1031,24 @@ impl RealtimeEngine {
                                 let updates = crate::venues::ondoperps::stream::parse_ondoperps_depth_all(&v);
                                 if !updates.is_empty() {
                                     for (mkt, (bids, asks)) in updates {
+                                        if !sub_ctx.subscribed.contains(&mkt) {
+                                            continue;
+                                        }
                                         let key = (exchange_id.to_string(), mkt.clone());
                                         let book = books.entry(mkt).or_default();
-                                        book.apply_snapshot(&bids, &asks);
-                                        self.publish(&key, book.to_book(&key.0, &key.1, 10, now_ms()));
+                                        if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                                            self.bus.log(
+                                                "warn",
+                                                "行情",
+                                                format!(
+                                                    "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                                                    crate::core::util::exchange_label(&key.0),
+                                                    key.1
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                        self.publish_if_wanted(&key, book.to_book(&key.0, &key.1, 10, now_ms()));
                                     }
                                     continue;
                                 }
@@ -921,19 +1076,31 @@ impl RealtimeEngine {
                                 }
                                 continue;
                             };
+                            if !sub_ctx.subscribed.contains(&sym) {
+                                continue;
+                            }
                             let key = (exchange_id.to_string(), sym.clone());
                             let book = books.entry(sym.clone()).or_default();
                             match self.handle_frame_value(&key, kind, book, &v) {
-                                FrameAction::Publish(b) => self.publish(&key, b),
+                                FrameAction::Publish(b) => {
+                                    self.publish_if_wanted(&key, b);
+                                }
                                 FrameAction::Resubscribe => {
                                     book.clear();
-                                    // C9: clear primed state + cached book on nonce gap so
-                                    // `touch_alive_all` cannot keep a corrupted book "fresh".
+                                    // C9: clear primed state + cached book on nonce gap / crossed book so
+                                    // `exchange_alive` cannot keep a corrupted book "fresh".
                                     self.clear_stream_state(&key);
                                     let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
-                                    let id = sub_ctx.req_id;
+                                    let unsub_id = sub_ctx.req_id;
                                     sub_ctx.req_id += 1;
-                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, id) {
+                                    if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, unsub_id) {
+                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
+                                            return Err((format!("重订阅退订发送失败：{e}"), false));
+                                        }
+                                    }
+                                    let sub_id = sub_ctx.req_id;
+                                    sub_ctx.req_id += 1;
+                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, sub_id) {
                                         if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
                                             return Err((format!("重订阅发送失败：{e}"), false));
                                         }
@@ -1000,23 +1167,40 @@ impl RealtimeEngine {
         );
     }
 
-    fn publish(&self, key: &StreamKey, book: OrderBook) {
-        let was_unprimed = self
-            .last_update
-            .write()
-            .map(|mut m| m.insert(key.clone(), book.ts).is_none())
-            .unwrap_or(false);
-        self.bus.publish(AppEvent::Book(book));
-        if was_unprimed {
-            self.first_frame_notify.notify_waiters();
+    fn publish_raw(&self, key: &StreamKey, book: OrderBook) {
+        let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
+        if has_both_sides {
+            let book_ts = book.ts;
+            let was_unprimed = crate::core::util::write_recover(&self.last_update)
+                .insert(key.clone(), book_ts)
+                .is_none();
+            self.bus.publish(AppEvent::Book(book));
+            if was_unprimed {
+                self.first_frame_notify.notify_waiters();
+            }
+        } else {
+            crate::core::util::write_recover(&self.last_update).remove(key);
+            self.bus.publish(AppEvent::Book(book));
         }
+    }
+
+    /// Publish a live WS book only while `key` is still wanted under `registry`.
+    /// Acquires `registry` -> `last_update` -> `bus` (same lock order as
+    /// `release_pinned_for`) so an in-flight frame cannot resurrect a zombie book.
+    pub(crate) fn publish_if_wanted(&self, key: &StreamKey, book: OrderBook) -> bool {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if !reg.is_wanted(key) {
+            return false;
+        }
+        self.publish_raw(key, book);
+        true
     }
 
     /// Test helper: inject a book directly so strategy tests can feed
     /// live bids/asks without dialing a WebSocket.
     #[cfg(test)]
     pub fn inject_book(&self, key: &StreamKey, book: OrderBook) {
-        self.publish(key, book);
+        self.publish_raw(key, book);
     }
 
     /// Test helper: true when `key` is wanted AND its exchange mux task exists.
@@ -1065,7 +1249,18 @@ impl RealtimeEngine {
                 else {
                     return FrameAction::None;
                 };
-                book.apply_snapshot(&bids, &asks);
+                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
+                    return FrameAction::None;
+                }
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
             StreamKind::Lighter => {
@@ -1086,7 +1281,18 @@ impl RealtimeEngine {
                         bids,
                         asks,
                     } => {
-                        book.apply_snapshot_with_nonce(Some(nonce), &bids, &asks);
+                        if let Err(gap) = book.apply_snapshot_with_nonce(Some(nonce), &bids, &asks) {
+                            self.bus.log(
+                                "warn",
+                                "行情",
+                                format!(
+                                    "[公共 WS] {} {} 快照异常（{gap}），重新订阅",
+                                    crate::core::util::exchange_label(&key.0),
+                                    key.1
+                                ),
+                            );
+                            return FrameAction::Resubscribe;
+                        }
                         FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
                     }
                     crate::venues::lighter::stream::LighterFrame::Delta {
@@ -1125,7 +1331,18 @@ impl RealtimeEngine {
                 let Some((bids, asks)) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
                     return FrameAction::None;
                 };
-                book.apply_snapshot(&bids, &asks);
+                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
+                    return FrameAction::None;
+                }
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
             StreamKind::OndoPerps => {
@@ -1134,7 +1351,18 @@ impl RealtimeEngine {
                 else {
                     return FrameAction::None;
                 };
-                book.apply_snapshot(&bids, &asks);
+                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
+                    return FrameAction::None;
+                }
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
         }
@@ -1485,6 +1713,276 @@ mod tests {
             FrameAction::Resubscribe
         ));
     }
+
+    #[test]
+    fn is_fresh_timestamps_enforces_two_tier_bounds() {
+        let now = 1_000_000i64;
+        // Invalid / zero timestamp is never fresh.
+        assert!(!is_fresh_timestamps(0, Some(now), now));
+        assert!(!is_fresh_timestamps(-1, Some(now), now));
+
+        // Tier 1: book within 10s is fresh even without a socket heartbeat.
+        assert!(is_fresh_timestamps(now - STREAM_STALE_MS, None, now));
+        assert!(is_fresh_timestamps(now - 5_000, Some(now - 90_000), now));
+
+        // Tier 2: quiet symbol (10s < age <= 60s) requires alive socket (<= 25s).
+        assert!(!is_fresh_timestamps(now - 10_001, None, now));
+        assert!(is_fresh_timestamps(now - 30_000, Some(now - SOCKET_ALIVE_MS), now));
+        assert!(!is_fresh_timestamps(now - 30_000, Some(now - SOCKET_ALIVE_MS - 1), now));
+        assert!(is_fresh_timestamps(now - SYMBOL_QUIET_MAX_MS, Some(now), now));
+
+        // Hard 60s ceiling: stalled > 60s is stale even when shared socket is active.
+        assert!(!is_fresh_timestamps(now - SYMBOL_QUIET_MAX_MS - 1, Some(now), now));
+    }
+
+    #[test]
+    fn shared_socket_alive_cannot_keep_quiet_symbol_fresh_past_60s() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let now = now_ms();
+        let key_stale: StreamKey = ("hyperliquid".to_string(), "QUIET".to_string());
+        let key_quiet_ok: StreamKey = ("hyperliquid".to_string(), "ACTIVE".to_string());
+
+        let mk = |sym: &str, ts: i64| OrderBook {
+            adapter_id: "hyperliquid".to_string(),
+            symbol: sym.to_string(),
+            bids: vec![crate::core::types::PriceLevel(100.0, 1.0)],
+            asks: vec![crate::core::types::PriceLevel(101.0, 1.0)],
+            ts,
+        };
+
+        let stale_ts = now - SYMBOL_QUIET_MAX_MS - 5_000;
+        let quiet_ts = now - 20_000;
+        engine.inject_book(&key_stale, mk("QUIET", stale_ts));
+        engine.inject_book(&key_quiet_ok, mk("ACTIVE", quiet_ts));
+        engine.touch_alive_all("hyperliquid", &HashSet::new());
+
+        assert!(engine.is_stale(&key_stale));
+        assert!(!engine.is_fresh_at(&key_stale, None, now));
+        assert_eq!(engine.last_update_at(&key_stale), Some(stale_ts));
+
+        assert!(!engine.is_stale(&key_quiet_ok));
+        assert!(engine.is_fresh_at(&key_quiet_ok, None, now));
+        assert!(engine.last_update_at(&key_quiet_ok).is_some_and(|ts| ts >= now - 1_000));
+    }
+
+    #[tokio::test]
+    async fn publish_if_wanted_prevents_zombie_book_after_unsubscribe() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+        let book = OrderBook {
+            adapter_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            bids: vec![crate::core::types::PriceLevel(100.0, 1.0)],
+            asks: vec![crate::core::types::PriceLevel(101.0, 1.0)],
+            ts: now_ms(),
+        };
+
+        // Unwanted key cannot publish a zombie book.
+        assert!(!engine.publish_if_wanted(&key, book.clone()));
+        assert!(bus.get_book("hyperliquid", "BTC").is_none());
+        assert!(engine.symbol_last_update_at(&key).is_none());
+
+        // Wanted key publishes normally.
+        engine.ensure_wanted_for("strategy:1", vec![key.clone()]);
+        assert!(engine.publish_if_wanted(&key, book.clone()));
+        assert!(bus.get_book("hyperliquid", "BTC").is_some());
+        assert!(engine.symbol_last_update_at(&key).is_some());
+
+        // After unsubscribe, an in-flight frame must not resurrect the book.
+        engine.release_pinned_for("strategy:1", std::slice::from_ref(&key), "test");
+        assert!(bus.get_book("hyperliquid", "BTC").is_none());
+        assert!(!engine.publish_if_wanted(&key, book));
+        assert!(bus.get_book("hyperliquid", "BTC").is_none());
+        assert!(engine.symbol_last_update_at(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn is_wanted_by_tracks_per_owner_pins() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+
+        assert!(!engine.is_wanted_by("owner:a", &key));
+        assert!(!engine.is_wanted_by("owner:b", &key));
+
+        engine.ensure_wanted_for("owner:a", vec![key.clone()]);
+        assert!(engine.is_wanted_by("owner:a", &key));
+        assert!(!engine.is_wanted_by("owner:b", &key));
+
+        engine.ensure_wanted_for("owner:b", vec![key.clone()]);
+        assert!(engine.is_wanted_by("owner:a", &key));
+        assert!(engine.is_wanted_by("owner:b", &key));
+
+        engine.release_pinned_for("owner:a", std::slice::from_ref(&key), "test");
+        assert!(!engine.is_wanted_by("owner:a", &key));
+        assert!(engine.is_wanted_by("owner:b", &key));
+
+        engine.release_all_for("owner:b", "test");
+        assert!(!engine.is_wanted_by("owner:b", &key));
+    }
+
+    #[tokio::test]
+    async fn empty_depth_frame_does_not_prime_or_notify_first_frame() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+
+        let cases = [
+            (vec![], vec![]),
+            (vec![crate::core::types::PriceLevel(100.0, 1.0)], vec![]),
+            (vec![], vec![crate::core::types::PriceLevel(101.0, 1.0)]),
+        ];
+        for (bids, asks) in cases {
+            let eng2 = Arc::clone(&engine);
+            let k2 = key.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                eng2.inject_book(
+                    &k2,
+                    OrderBook {
+                        adapter_id: "hyperliquid".to_string(),
+                        symbol: "BTC".to_string(),
+                        bids,
+                        asks,
+                        ts: now_ms(),
+                    },
+                );
+            });
+            assert!(
+                !engine
+                    .wait_for_first_frame(&key, Duration::from_millis(40))
+                    .await
+            );
+            assert!(engine.symbol_last_update_at(&key).is_none());
+        }
+
+        // A valid two-sided frame primes `last_update` and wakes `wait_for_first_frame`.
+        let eng2 = Arc::clone(&engine);
+        let k2 = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            eng2.inject_book(
+                &k2,
+                OrderBook {
+                    adapter_id: "hyperliquid".to_string(),
+                    symbol: "BTC".to_string(),
+                    bids: vec![crate::core::types::PriceLevel(100.0, 1.0)],
+                    asks: vec![crate::core::types::PriceLevel(101.0, 1.0)],
+                    ts: now_ms(),
+                },
+            );
+        });
+        assert!(engine.wait_for_first_frame(&key, Duration::from_secs(1)).await);
+        assert!(engine.symbol_last_update_at(&key).is_some());
+    }
+
+    #[test]
+    fn primed_then_empty_or_one_sided_book_clears_last_update_and_marks_stale() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+
+        let mk_book = |bids: Vec<crate::core::types::PriceLevel>,
+                       asks: Vec<crate::core::types::PriceLevel>| OrderBook {
+            adapter_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            bids,
+            asks,
+            ts: now_ms(),
+        };
+
+        let cases = [
+            (vec![], vec![]),
+            (vec![crate::core::types::PriceLevel(100.0, 1.0)], vec![]),
+            (vec![], vec![crate::core::types::PriceLevel(101.0, 1.0)]),
+        ];
+
+        for (bids, asks) in cases {
+            engine.inject_book(
+                &key,
+                mk_book(
+                    vec![crate::core::types::PriceLevel(100.0, 1.0)],
+                    vec![crate::core::types::PriceLevel(101.0, 1.0)],
+                ),
+            );
+            engine.touch_alive_all("hyperliquid", &HashSet::new());
+            assert!(engine.symbol_last_update_at(&key).is_some());
+            assert!(!engine.is_stale(&key));
+
+            engine.inject_book(&key, mk_book(bids, asks));
+            assert!(engine.symbol_last_update_at(&key).is_none());
+            assert!(engine.is_stale(&key));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_prevents_late_ensure_and_replace_from_spawning_mux() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+
+        engine.ensure_wanted_for("strategy:1", vec![key.clone()]);
+        assert_eq!(engine.mux_count(), 1);
+
+        engine.shutdown();
+        assert_eq!(engine.mux_count(), 0);
+        assert!(!engine.is_wanted(&key));
+
+        engine.ensure_wanted_for("strategy:1", vec![key.clone()]);
+        assert_eq!(engine.mux_count(), 0);
+        assert!(!engine.is_wanted(&key));
+
+        engine.replace_wanted_for("page:data", vec![key.clone()]);
+        assert_eq!(engine.mux_count(), 0);
+        assert!(!engine.is_wanted(&key));
+    }
+
+    #[tokio::test]
+    async fn dead_mux_is_detected_and_respawned_by_ensure_and_replace() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = Arc::new(RealtimeEngine::new(bus, catalog, None));
+        let key: StreamKey = ("hyperliquid".to_string(), "BTC".to_string());
+
+        // Helper: insert a pinned key with a dead MuxHandle (rx dropped immediately).
+        let insert_dead = |eng: &RealtimeEngine| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            drop(rx);
+            assert!(tx.is_closed());
+            let task = tauri::async_runtime::spawn(async {});
+            let mut reg = eng.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.pinned
+                .entry(key.clone())
+                .or_default()
+                .insert("strategy:1".to_string());
+            reg.mux.insert("hyperliquid".to_string(), MuxHandle { tx, task });
+            assert!(!reg.has_live_mux("hyperliquid"));
+        };
+
+        insert_dead(&engine);
+        engine.ensure_wanted_for("strategy:1", vec![key.clone()]);
+        {
+            let reg = engine.registry.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(reg.has_live_mux("hyperliquid"));
+        }
+
+        insert_dead(&engine);
+        engine.replace_wanted_for("strategy:1", vec![key.clone()]);
+        {
+            let reg = engine.registry.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(reg.has_live_mux("hyperliquid"));
+        }
+
+        engine.shutdown();
+    }
 }
 
 
@@ -1724,5 +2222,26 @@ mod prop_tests {
         rt.release_all_for("strategy:b", "测试释放");
         assert!(!rt.is_wanted(&k2));
         assert!(!rt.is_wanted(&k3));
+    }
+
+    proptest! {
+        #[test]
+        fn p_is_fresh_timestamps_two_tier_invariants(
+            book_age in 0i64..120_000,
+            alive_age in prop::option::of(0i64..60_000),
+        ) {
+            let now = 10_000_000i64;
+            let book_ts = now - book_age;
+            let alive_ts = alive_age.map(|a| now - a);
+            let fresh = super::is_fresh_timestamps(book_ts, alive_ts, now);
+            let expected = if book_age <= super::STREAM_STALE_MS {
+                true
+            } else if book_age <= super::SYMBOL_QUIET_MAX_MS {
+                alive_age.is_some_and(|a| a <= super::SOCKET_ALIVE_MS)
+            } else {
+                false
+            };
+            prop_assert_eq!(fresh, expected);
+        }
     }
 }

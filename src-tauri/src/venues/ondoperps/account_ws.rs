@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::rest::{parse_balance, parse_position};
+use super::rest::{parse_balance, parse_position, try_parse_position};
 use super::stream::ONDOPERPS_WS_URL;
 use super::OndoPerpsAdapter;
 use crate::core::types::{LivePosition, TradeInfo};
@@ -75,15 +75,13 @@ pub(crate) fn parse_ws_fill(
 
 /// Replace existing positions with a full WS `"snapshot"`/`"partial"` frame:
 /// any symbol omitted from the snapshot is dropped (prevents retaining phantom
-/// closed positions after reconnect).
-pub(crate) fn replace_ws_positions(arr: &[Value]) -> Vec<LivePosition> {
+/// closed positions after reconnect). Strictly parses each row via
+/// `try_parse_position` so corrupt/non-finite `netQuantity` rejects the frame
+/// instead of silently dropping live positions.
+pub(crate) fn replace_ws_positions(arr: &[Value]) -> Result<Vec<LivePosition>, String> {
     let mut next = Vec::with_capacity(arr.len());
     for p in arr {
-        let sym = p["market"].as_str().unwrap_or("");
-        if sym.is_empty() || f64_from(&p["netQuantity"]).abs() == 0.0 {
-            continue;
-        }
-        if let Some(pos) = parse_position(p) {
+        if let Some(pos) = try_parse_position(p)? {
             if let Some(slot) = next.iter_mut().find(|x: &&mut LivePosition| x.symbol == pos.symbol) {
                 *slot = pos;
             } else {
@@ -91,21 +89,7 @@ pub(crate) fn replace_ws_positions(arr: &[Value]) -> Vec<LivePosition> {
             }
         }
     }
-    next
-}
-
-/// Stable 64-bit dedup key for Ondo Perps fills (whose `order_id` is 32-char hex).
-fn fill_dedup_key_u64(order_id: &str, trade_id: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in order_id
-        .bytes()
-        .chain(std::iter::once(b':'))
-        .chain(trade_id.bytes())
-    {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    Ok(next)
 }
 
 /// Merge incoming `positionsPerps` rows into existing positions by symbol:
@@ -267,6 +251,9 @@ impl OndoPerpsAdapter {
             let status = crate::core::util::live_status(ok, error.is_some()).to_string();
             let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
             let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
@@ -294,18 +281,69 @@ impl OndoPerpsAdapter {
         let Some(arr) = data.as_array() else {
             return;
         };
+        let replaced_snapshot = if is_snapshot {
+            match replace_ws_positions(arr) {
+                Ok(pos) => Some(pos),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
         self.note_ws_frame();
-        {
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        let source = if ws_healthy { "ws" } else { "rest" }.to_string();
+
+        let live = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                return;
+            }
             let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.positions = if is_snapshot {
-                replace_ws_positions(arr)
+            let positions = if let Some(pos) = replaced_snapshot {
+                pos
             } else {
-                merge_ws_positions(&snap.positions, arr)
+                let base = map
+                    .get(&self.account_id)
+                    .map(|e| e.positions.as_slice())
+                    .unwrap_or(snap.positions.as_slice());
+                merge_ws_positions(base, arr)
             };
-        }
+            snap.positions = positions.clone();
+            let (equity_usd, available_usd, pnl_usd) =
+                (snap.equity_usd, snap.available_usd, snap.pnl_usd);
+            drop(snap);
+
+            let status = crate::core::util::live_status(ok, false).to_string();
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status,
+                latency_ms,
+                equity_usd,
+                available_usd: Some(available_usd),
+                pnl_usd: Some(pnl_usd),
+                currency: "USD".to_string(),
+                positions,
+                source,
+                degraded,
+                error: None,
+                ts: now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            live
+        };
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.orders.note_snapshot(&self.account_id, recv);
-        self.publish_live("ws");
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         self.maybe_log_first_frame(recv);
     }
 
@@ -358,27 +396,31 @@ impl OndoPerpsAdapter {
         for (cloid, v) in by_cloid {
             self.orders.append_fills(&cloid, v);
         }
-        if is_snapshot {
-            return;
-        }
         let mut any_applied = false;
         for f in &parsed_fills {
-            let dedup_id = fill_dedup_key_u64(&f.order_id, &f.trade_id);
-            let fresh =
-                self.orders
-                    .note_applied_fill(&self.account_id, dedup_id, f.quantity, f.timestamp);
-            if fresh && self.orders.fill_fresh(&self.account_id, now) {
+            let trade_key = if !f.trade_id.is_empty() {
+                f.trade_id.clone()
+            } else {
+                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+            };
+            let delta = self.orders.note_applied_trade_fill(
+                &self.account_id,
+                &f.order_id,
+                &trade_key,
+                f.quantity,
+            );
+            if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
                 any_applied = true;
                 if let Some(sync) = self.sync.as_deref() {
                     if let Some(live) =
-                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, f.quantity, f.price)
+                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
                     {
                         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
                     }
                 }
             }
         }
-        if any_applied {
+        if !is_snapshot && any_applied {
             self.reconcile.note_fill(&self.account_id);
         }
     }
@@ -409,7 +451,33 @@ impl OndoPerpsAdapter {
         if was_degraded {
             st.degraded = false;
             drop(st);
-            self.publish_live("ws");
+            let error = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(true, error.is_some()).to_string();
+            let updated = {
+                let mut map = crate::core::util::write_recover(&self.live);
+                if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if let Some(entry) = map.get_mut(&self.account_id) {
+                    entry.degraded = false;
+                    entry.status = status;
+                    entry.source = "ws".to_string();
+                    entry.error = error;
+                    entry.ts = now_ms();
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(live) = updated {
+                self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            } else {
+                self.publish_live("ws");
+            }
             self.log(
                 "info",
                 format!("[私有 WS] {} 数据已恢复", self.account_tag()),
@@ -495,6 +563,17 @@ impl AccountWsLifecycle for OndoPerpsAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+    fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(
+            self.ws_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconnect_notify(),
+        )
+    }
+    fn ws_patch_live_status(&self, source: &'static str) {
+        self.patch_live_status(Some(source));
     }
 }
 
@@ -601,6 +680,7 @@ mod tests {
         )
         .with_sync(sync);
 
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
         // Seed initial flat live entry & healthy WS state.
         adapter.ws_state.lock().unwrap().on_connect(Instant::now());
         adapter.ws_state.lock().unwrap().degraded = false;
@@ -655,6 +735,111 @@ mod tests {
             let pos = &map.get("acc-ondo-1").unwrap().positions;
             assert!((pos[0].qty - 3.0).abs() < 1e-9, "replayed fill must be deduplicated");
         }
+
+        // Positions WS frame must advance reconcile watermark so older REST polls are rejected.
+        let earlier = Instant::now();
+        let recv = earlier + Duration::from_millis(5);
+        adapter.on_positions_frame(&serde_json::json!([]), true, recv);
+        assert!(!reconcile.accept_snapshot("acc-ondo-1", earlier));
+        assert!(reconcile.accept_snapshot("acc-ondo-1", recv + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn note_ws_frame_recovery_preserves_positions_and_snapshot_fills_seed_dedup() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-ondo-2".into(),
+            signer,
+            crate::bus::EventBus::new(16),
+            live.clone(),
+            orders.clone(),
+            reconcile.clone(),
+        )
+        .with_sync(sync);
+
+        // Seed `live` with a fill-derived position while `adapter.snapshot` is empty.
+        live.write().unwrap().insert(
+            "acc-ondo-2".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-ondo-2".to_string(),
+                adapter_id: "ondoperps".to_string(),
+                wallet_key: None,
+                status: "degraded".to_string(),
+                latency_ms: None,
+                equity_usd: 5000.0,
+                available_usd: Some(4000.0),
+                pnl_usd: Some(0.0),
+                currency: "USD".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "AAPL-USD.P".into(),
+                    side: "long".into(),
+                    qty: 2.0,
+                    entry_price: 225.0,
+                    mark_price: 226.0,
+                    unrealized_pnl: 2.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(5.0),
+                }],
+                source: "rest".to_string(),
+                degraded: true,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = true;
+        }
+
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Degraded recovery must patch in place without wiping `live.positions`.
+        adapter.note_ws_frame();
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-ondo-2").unwrap();
+            assert!(!entry.degraded);
+            assert_eq!(entry.source, "ws");
+            assert_eq!(entry.status, "connected");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 2.0).abs() < 1e-12);
+        }
+
+        // Snapshot fill must seed `note_applied_trade_fill` WITHOUT applying to `sync` or
+        // activating grace, so a subsequent live replay of the same trade is deduplicated.
+        let snap_fill = serde_json::json!([{
+            "id": "fill_snap_1",
+            "orderId": "ord-snap-1",
+            "clientOrderId": "cloid-snap-1",
+            "market": "AAPL-USD.P",
+            "price": "226.00",
+            "size": "5.0",
+            "side": "buy",
+            "fee": "0.10",
+            "time": "2026-12-10T12:30:00Z"
+        }]);
+        adapter.on_fills_frame(&snap_fill, true);
+        assert!(!reconcile.in_grace("acc-ondo-2"));
+        assert!(
+            (live.read().unwrap().get("acc-ondo-2").unwrap().positions[0].qty - 2.0).abs() < 1e-12,
+            "snapshot fill must not apply to sync"
+        );
+        // Replay as live update: already seeded by snapshot, so delta == 0 and qty remains 2.0.
+        adapter.on_fills_frame(&snap_fill, false);
+        assert!(!reconcile.in_grace("acc-ondo-2"));
+        assert!(
+            (live.read().unwrap().get("acc-ondo-2").unwrap().positions[0].qty - 2.0).abs() < 1e-12,
+            "live replay of snapshot-seeded fill must be deduplicated"
+        );
     }
 
     proptest::proptest! {
@@ -700,7 +885,7 @@ mod tests {
                 "markPrice": "129.0",
                 "unrealizedPnl": "1.0"
             })];
-            let replaced = replace_ws_positions(&snap_rows);
+            let replaced = replace_ws_positions(&snap_rows).expect("valid snapshot");
             proptest::prop_assert_eq!(replaced.len(), 1);
             proptest::prop_assert_eq!(replaced[0].symbol.as_str(), "NVDA-USD.P");
 
@@ -708,5 +893,105 @@ mod tests {
             proptest::prop_assert_eq!(merged.len(), 2);
             proptest::prop_assert!(merged.iter().any(|p| p.symbol == "AAPL-USD.P"));
         }
+    }
+
+    #[test]
+    fn incremental_ws_update_preserves_fill_derived_position_and_rejects_corrupt_snapshot() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-ondo-inc".into(),
+            signer,
+            crate::bus::EventBus::new(16),
+            live.clone(),
+            orders,
+            reconcile.clone(),
+        )
+        .with_sync(sync);
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Seed `live` with a fill-derived AAPL-USD.P position while `adapter.snapshot` is empty.
+        live.write().unwrap().insert(
+            "acc-ondo-inc".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-ondo-inc".to_string(),
+                adapter_id: "ondoperps".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 5000.0,
+                available_usd: Some(4000.0),
+                pnl_usd: Some(0.0),
+                currency: "USD".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "AAPL-USD.P".into(),
+                    side: "long".into(),
+                    qty: 2.0,
+                    entry_price: 225.0,
+                    mark_price: 226.0,
+                    unrealized_pnl: 2.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(5.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+
+        let t1 = Instant::now() + Duration::from_millis(10);
+        // Incremental update adds NVDA-USD.P and includes corrupt/missing/NaN netQuantity rows for AAPL-USD.P.
+        adapter.on_positions_frame(
+            &serde_json::json!([
+                { "market": "AAPL-USD.P" },
+                { "market": "AAPL-USD.P", "netQuantity": "NaN" },
+                {
+                    "market": "NVDA-USD.P",
+                    "direction": "short",
+                    "netQuantity": "-4.0",
+                    "averageEntryPrice": "130.0",
+                    "markPrice": "128.0",
+                    "unrealizedPnl": "8.0"
+                }
+            ]),
+            false,
+            t1,
+        );
+        {
+            let map = live.read().unwrap();
+            let pos = &map.get("acc-ondo-inc").unwrap().positions;
+            assert_eq!(pos.len(), 2, "fill-derived AAPL-USD.P must survive incremental update");
+            assert!(pos.iter().any(|p| p.symbol == "AAPL-USD.P" && (p.qty - 2.0).abs() < 1e-12));
+            assert!(pos.iter().any(|p| p.symbol == "NVDA-USD.P" && (p.qty - 4.0).abs() < 1e-12));
+            let snap_pos = &adapter.snapshot.lock().unwrap().positions;
+            assert_eq!(snap_pos.len(), 2, "snapshot must mirror merged live positions");
+        }
+
+        // Corrupt full snapshot with NaN netQuantity must be rejected without wiping live positions.
+        let t2 = t1 + Duration::from_millis(10);
+        assert!(replace_ws_positions(&[serde_json::json!({
+            "market": "AAPL-USD.P",
+            "netQuantity": "NaN"
+        })])
+        .is_err());
+        adapter.on_positions_frame(
+            &serde_json::json!([{ "market": "AAPL-USD.P", "netQuantity": "NaN" }]),
+            true,
+            t2,
+        );
+        assert_eq!(live.read().unwrap().get("acc-ondo-inc").unwrap().positions.len(), 2);
+
+        // Stale full snapshot older than watermark `t1` must be rejected by accept_snapshot.
+        adapter.on_positions_frame(&serde_json::json!([]), true, t1 - Duration::from_millis(5));
+        assert_eq!(live.read().unwrap().get("acc-ondo-inc").unwrap().positions.len(), 2);
     }
 }

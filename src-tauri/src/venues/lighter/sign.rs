@@ -342,6 +342,9 @@ fn scale_10(decimals: u32) -> rust_decimal::Decimal {
 /// an exact multiple of the step, and values outside i64.
 pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> {
     use rust_decimal::prelude::ToPrimitive;
+    if !quantity.is_finite() || quantity < 0.0 {
+        return Err("数量必须为非负有限数值".to_string());
+    }
     let q = crate::core::precision::to_decimal(quantity);
     let v = q * scale_10(size_decimals);
     if v.fract() != rust_decimal::Decimal::ZERO {
@@ -1279,5 +1282,15 @@ mod tests {
             proptest::prop_assert_eq!(sc_pk, sec);
             proptest::prop_assert!(verify(&pk, &msg, &fast));
         }
+    }
+
+    #[test]
+    fn to_base_amount_rejects_non_finite_and_negative() {
+        assert!(to_base_amount(f64::NAN, 4).is_err());
+        assert!(to_base_amount(f64::INFINITY, 4).is_err());
+        assert!(to_base_amount(f64::NEG_INFINITY, 4).is_err());
+        assert!(to_base_amount(-0.5, 4).is_err());
+        assert_eq!(to_base_amount(0.0, 4).unwrap(), 0);
+        assert_eq!(to_base_amount(0.25, 4).unwrap(), 2500);
     }
 }

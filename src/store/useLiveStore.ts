@@ -84,14 +84,16 @@ export function mergeBookUpdate(
 
 type S = {
   live: Record<string, AccountLive>;
+  /** Tombstone timestamps (ms) for removed/disconnected accounts so older hydration batches cannot resurrect them. */
+  removedAt: Record<string, number>;
   books: Record<string, OrderBook>;
   /** Bounded, coalesced FIFO queue of `order://update` events (N10 + H17/P11). */
   orderUpdateQueue: OrderInfo[];
   /** Preserves fill-refresh signal even if queue coalesces/trims while off TradingPage. */
   orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
-  setLive: (a: AccountLive) => void;
-  hydrateLiveBatch: (list: AccountLive[]) => void;
+  setLive: (a: AccountLive, force?: boolean) => void;
+  hydrateLiveBatch: (list: AccountLive[], requestStartedAt?: number) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
   pushBookBatch: (books: OrderBook[]) => void;
@@ -100,7 +102,7 @@ type S = {
   consumeOrderFillFlag: () => boolean;
 };
 
-export const useLiveStore = create<S>((set) => {
+export const useLiveStore = create<S>((set, get) => {
   let pending = new Map<string, OrderBook>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pendingLive = new Map<string, AccountLive>();
@@ -125,48 +127,94 @@ export const useLiveStore = create<S>((set) => {
     pendingLive = new Map();
     set((s) => {
       const nextLive = { ...s.live };
+      let nextRemovedAt: Record<string, number> | null = null;
       batch.forEach((acc, id) => {
         nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
+        if (id in s.removedAt) {
+          if (nextRemovedAt === null) nextRemovedAt = { ...s.removedAt };
+          delete nextRemovedAt[id];
+        }
       });
-      return { live: nextLive };
+      return nextRemovedAt ? { live: nextLive, removedAt: nextRemovedAt } : { live: nextLive };
     });
   };
   return {
     live: {},
+    removedAt: {},
     books: {},
 
     orderUpdateQueue: [],
     orderUpdateSawFill: false,
     orderUpdateSeq: 0,
-    setLive: (a) => {
+    setLive: (a, force = false) => {
+      const tomb = get().removedAt[a.accountId];
+      if (tomb != null) {
+        if (!force && (a.ts <= 0 || a.ts <= tomb)) return;
+        set((s) => {
+          if (!(a.accountId in s.removedAt)) return s;
+          const nextRemovedAt = { ...s.removedAt };
+          delete nextRemovedAt[a.accountId];
+          return { removedAt: nextRemovedAt };
+        });
+      }
       pendingLive.set(a.accountId, mergeLiveUpdate(pendingLive.get(a.accountId), a));
       if (liveTimer === null) liveTimer = setTimeout(flushLive, LIVE_FLUSH_MS);
     },
-    hydrateLiveBatch: (list) => {
-      if (list.length === 0) return;
+    hydrateLiveBatch: (list, requestStartedAt) => {
       if (liveTimer !== null) {
         clearTimeout(liveTimer);
         liveTimer = null;
       }
-      const batch = pendingLive;
+      const drained = pendingLive;
       pendingLive = new Map();
-      for (const a of list) {
-        batch.set(a.accountId, mergeLiveUpdate(batch.get(a.accountId), a));
-      }
       set((s) => {
-        const nextLive = { ...s.live };
-        batch.forEach((acc, id) => {
-          nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
-        });
-        return { live: nextLive };
+        const nextLive: Record<string, AccountLive> = {};
+        let nextRemovedAt: Record<string, number> | null = null;
+        const isTombstoned = (id: string, frameTs?: number) => {
+          const tomb = s.removedAt[id];
+          if (tomb === undefined) return false;
+          if (requestStartedAt != null) return tomb >= requestStartedAt;
+          return frameTs == null || frameTs <= 0 || frameTs < tomb;
+        };
+        for (const a of list) {
+          const id = a.accountId;
+          if (isTombstoned(id, a.ts)) continue;
+          let merged = mergeLiveUpdate(nextLive[id] ?? s.live[id], a);
+          const pendingAcc = drained.get(id);
+          if (pendingAcc) {
+            merged = mergeLiveUpdate(merged, pendingAcc);
+          }
+          nextLive[id] = merged;
+          if (id in s.removedAt) {
+            if (nextRemovedAt === null) nextRemovedAt = { ...s.removedAt };
+            delete nextRemovedAt[id];
+          }
+        }
+        if (requestStartedAt != null) {
+          for (const [id, existing] of Object.entries(s.live)) {
+            if (!(id in nextLive) && !isTombstoned(id) && existing.ts >= requestStartedAt) {
+              nextLive[id] = existing;
+            }
+          }
+          drained.forEach((pendingAcc, id) => {
+            if (isTombstoned(id)) return;
+            if (!(id in nextLive) && pendingAcc.ts >= requestStartedAt) {
+              nextLive[id] = pendingAcc;
+            } else if (id in nextLive) {
+              nextLive[id] = mergeLiveUpdate(nextLive[id], pendingAcc);
+            }
+          });
+        }
+        return nextRemovedAt ? { live: nextLive, removedAt: nextRemovedAt } : { live: nextLive };
       });
     },
     removeLive: (accountId) => {
       pendingLive.delete(accountId);
+      const now = Date.now();
       set((s) => {
         const live = { ...s.live };
         delete live[accountId];
-        return { live };
+        return { live, removedAt: { ...s.removedAt, [accountId]: now } };
       });
     },
     setBook: (b) => {

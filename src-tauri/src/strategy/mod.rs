@@ -54,8 +54,12 @@ fn default_order_slice_frac() -> f64 {
     0.5
 }
 
+fn default_persist_sec() -> f64 {
+    1.0
+}
+
 fn default_leg_slippage_bps() -> f64 {
-    20.0
+    15.0
 }
 
 fn default_hedge_slippage_bps() -> f64 {
@@ -86,12 +90,13 @@ fn default_auto_min_lower_bps() -> f64 {
 }
 
 /// Mean-reversion spread parameters (all bps unless noted).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SpreadParams {
     pub midline_bps: f64,
     pub upper_bps: f64,
     pub lower_bps: f64,
+    #[serde(default = "default_persist_sec")]
     pub persist_sec: f64,
     pub take_fraction: f64,
     #[serde(default)]
@@ -121,7 +126,7 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 20.0).
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 15.0).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.
@@ -148,6 +153,35 @@ pub struct SpreadParams {
     /// holding an existing position: blocks adding slices while keeping closes active.
     #[serde(skip)]
     pub close_only: bool,
+}
+
+impl Default for SpreadParams {
+    fn default() -> Self {
+        Self {
+            midline_bps: 0.0,
+            upper_bps: 0.0,
+            lower_bps: 0.0,
+            persist_sec: default_persist_sec(),
+            take_fraction: 0.0,
+            fee_bps_a: 0.0,
+            fee_bps_b: 0.0,
+            margin_per_leg_usd: 0.0,
+            leverage_a: 0.0,
+            leverage_b: 0.0,
+            order_slice_frac: default_order_slice_frac(),
+            max_consecutive_failures: default_max_failures(),
+            inventory_scale_bps: default_inventory_scale_bps(),
+            inventory_floor_frac: default_inventory_floor_frac(),
+            leg_slippage_bps: default_leg_slippage_bps(),
+            hedge_slippage_bps: default_hedge_slippage_bps(),
+            cooldown_sec: default_cooldown_sec(),
+            max_price_diff_bps: default_max_price_diff_bps(),
+            auto_pool_size: default_auto_pool_size(),
+            auto_min_upper_bps: default_auto_min_upper_bps(),
+            auto_min_lower_bps: default_auto_min_lower_bps(),
+            close_only: false,
+        }
+    }
 }
 
 impl SpreadParams {
@@ -700,7 +734,63 @@ pub fn residual_position_warn(
     catalog: &MarketCatalog,
     inst: &StrategyInstance,
 ) -> Option<String> {
-    if inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty() {
+    residual_position_warn_inner(
+        sync,
+        catalog,
+        inst,
+        &inst.leg_a.symbol,
+        &inst.leg_b.symbol,
+    )
+}
+
+/// Like [`residual_position_warn`], but for `kind == "rotation"` resolves
+/// venue-native leg symbols from persisted `RotationState` before checking live positions.
+pub fn residual_position_warn_with_db(
+    db: &DataEngine,
+    sync: &SyncManager,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+) -> Option<String> {
+    let (mut sym_a, mut sym_b) = (inst.leg_a.symbol.clone(), inst.leg_b.symbol.clone());
+    if inst.kind == "rotation" {
+        let rot = crate::strategy::rotation::store::load_rotation_state(db, &inst.id);
+        let base_sym = rot
+            .active_symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inst.active_symbol
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let pick = |persisted: Option<&str>, configured: &str| -> String {
+            persisted
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let s = configured.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                })
+                .or_else(|| base_sym.map(str::to_string))
+                .unwrap_or_default()
+        };
+        sym_a = pick(rot.leg_a_symbol.as_deref(), &inst.leg_a.symbol);
+        sym_b = pick(rot.leg_b_symbol.as_deref(), &inst.leg_b.symbol);
+    }
+    residual_position_warn_inner(sync, catalog, inst, &sym_a, &sym_b)
+}
+
+fn residual_position_warn_inner(
+    sync: &SyncManager,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> Option<String> {
+    if sym_a.is_empty() && sym_b.is_empty() {
         return None;
     }
     let live_states = sync.live_states();
@@ -714,35 +804,31 @@ pub fn residual_position_warn(
             .map(|live| {
                 live.positions
                     .iter()
-                    .filter(|p| p.symbol == symbol)
+                    .filter(|p| p.symbol.eq_ignore_ascii_case(symbol))
                     .map(|p| if p.side == "short" { -p.qty } else { p.qty })
                     .sum()
             })
             .unwrap_or(0.0)
     };
-    let pos_a = signed(&inst.leg_a.account_id, &inst.leg_a.symbol);
-    let pos_b = signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
+    let pos_a = signed(&inst.leg_a.account_id, sym_a);
+    let pos_b = signed(&inst.leg_b.account_id, sym_b);
     let step_a = catalog
-        .get_exact(&inst.leg_a.exchange_id, &inst.leg_a.symbol)
+        .get_exact(&inst.leg_a.exchange_id, sym_a)
         .and_then(|r| r.step_size)
         .unwrap_or(0.0);
     let step_b = catalog
-        .get_exact(&inst.leg_b.exchange_id, &inst.leg_b.symbol)
+        .get_exact(&inst.leg_b.exchange_id, sym_b)
         .and_then(|r| r.step_size)
         .unwrap_or(0.0);
-    let open_a = !crate::core::precision::is_flat(pos_a, step_a);
-    let open_b = !crate::core::precision::is_flat(pos_b, step_b);
+    let open_a = !crate::core::precision::is_order_flat(pos_a, step_a);
+    let open_b = !crate::core::precision::is_order_flat(pos_b, step_b);
     if open_a || open_b {
         let label = if inst.kind == "rotation" { "费率轮换" } else { "价差回归" };
         let sym = inst
             .active_symbol
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(if !inst.leg_a.symbol.is_empty() {
-                inst.leg_a.symbol.as_str()
-            } else {
-                inst.leg_b.symbol.as_str()
-            });
+            .unwrap_or(if !sym_a.is_empty() { sym_a } else { sym_b });
         Some(format!(
             "{label}停止时仍有未平仓位：{sym}（A {} / B {}），请在交易页平仓",
             crate::core::util::fmt_num(pos_a),
@@ -767,21 +853,36 @@ pub fn update_active_symbol(
         return Ok(());
     };
     let mut changed = false;
+    let clearing_auto = active_symbol.is_none() && slot.mode == "auto";
     if slot.active_symbol != active_symbol {
         slot.active_symbol = active_symbol;
         changed = true;
     }
-    if let Some(sa) = leg_a_symbol {
-        if slot.leg_a.symbol != sa {
-            slot.leg_a.symbol = sa;
+    match leg_a_symbol {
+        Some(sa) => {
+            if slot.leg_a.symbol != sa {
+                slot.leg_a.symbol = sa;
+                changed = true;
+            }
+        }
+        None if clearing_auto && !slot.leg_a.symbol.is_empty() => {
+            slot.leg_a.symbol.clear();
             changed = true;
         }
+        None => {}
     }
-    if let Some(sb) = leg_b_symbol {
-        if slot.leg_b.symbol != sb {
-            slot.leg_b.symbol = sb;
+    match leg_b_symbol {
+        Some(sb) => {
+            if slot.leg_b.symbol != sb {
+                slot.leg_b.symbol = sb;
+                changed = true;
+            }
+        }
+        None if clearing_auto && !slot.leg_b.symbol.is_empty() => {
+            slot.leg_b.symbol.clear();
             changed = true;
         }
+        None => {}
     }
     if changed {
         store_strategies(db, &list)?;
@@ -1330,7 +1431,7 @@ mod prop_tests {
         testkit, update_active_symbol, LegRef, SaveStrategyInput, StrategyInstance,
         MAX_AUTO_RECORDING_SYMBOLS,
     };
-    use crate::core::precision::is_flat;
+    use crate::core::precision::is_order_flat;
     use crate::core::types::LivePosition;
     use crate::core::util::now_ms;
 
@@ -1583,7 +1684,7 @@ mod prop_tests {
             let mut inst = env.instance.clone();
             inst.kind = "spread".into();
             let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
-            let expect_warn = !is_flat(pos_a, step_a) || !is_flat(pos_b, step_b);
+            let expect_warn = !is_order_flat(pos_a, step_a) || !is_order_flat(pos_b, step_b);
             prop_assert_eq!(warn.is_some(), expect_warn);
         }
 
@@ -1694,5 +1795,93 @@ mod prop_tests {
         bad_pool.params.auto_pool_size = MAX_AUTO_RECORDING_SYMBOLS + 1;
         let err = save_strategy(&env.db, &env.exec.sync, bad_pool).unwrap_err();
         assert!(err.contains("标的池上限"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn spread_params_defaults_and_update_active_symbol_clears_legs() {
+        use crate::strategy::SpreadParams;
+        let d = SpreadParams::default();
+        assert!((d.persist_sec - 1.0).abs() < 1e-12);
+        assert!((d.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((d.hedge_slippage_bps - 20.0).abs() < 1e-12);
+        assert!((d.effective_leg_slippage_bps() - 15.0).abs() < 1e-12);
+
+        let parsed: SpreadParams = serde_json::from_str(
+            r#"{"midlineBps":0,"upperBps":5,"lowerBps":5,"takeFraction":0.5}"#,
+        )
+        .expect("serde defaults");
+        assert!((parsed.persist_sec - 1.0).abs() < 1e-12);
+        assert!((parsed.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((parsed.hedge_slippage_bps - 20.0).abs() < 1e-12);
+
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let mut auto_inst = env.instance.clone();
+        auto_inst.id = "auto-clear-test".into();
+        auto_inst.mode = "auto".into();
+        auto_inst.active_symbol = Some("BTC".into());
+        auto_inst.leg_a.symbol = "BTC".into();
+        auto_inst.leg_b.symbol = "io:BTC".into();
+        env.db
+            .set_setting("strategies", &serde_json::to_string(&vec![auto_inst]).unwrap())
+            .unwrap();
+
+        update_active_symbol(
+            &env.db,
+            "auto-clear-test",
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .unwrap();
+        let reloaded = load_strategies(&env.db).unwrap();
+        assert_eq!(reloaded[0].active_symbol, None);
+        assert_eq!(reloaded[0].leg_a.symbol, "");
+        assert_eq!(reloaded[0].leg_b.symbol, "");
+    }
+
+    #[test]
+    fn residual_position_warn_matches_case_insensitively() {
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let mut inst = env.instance.clone();
+        inst.leg_a.symbol = "btc-usd".into();
+        inst.leg_b.symbol = "BTC-USD".into();
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                inst.leg_a.account_id.clone(),
+                crate::core::types::AccountLive {
+                    account_id: inst.leg_a.account_id.clone(),
+                    adapter_id: inst.leg_a.exchange_id.clone(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USD".into(),
+                    positions: vec![crate::core::types::LivePosition {
+                        symbol: "BTC-USD".into(),
+                        side: "long".into(),
+                        qty: 1.0,
+                        entry_price: 100.0,
+                        mark_price: 100.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                    }],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now,
+                },
+            );
+        }
+        let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
+        assert!(warn.is_some(), "case-insensitive symbol mismatch must still warn");
     }
 }

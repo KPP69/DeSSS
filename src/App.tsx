@@ -4,6 +4,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import PageState from "./components/PageState";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
+import { useAccountStore } from "./store/useAccountStore";
 import { useAppStore, type PageKey } from "./store/useAppStore";
 import { useConsoleStore } from "./store/useConsoleStore";
 import TradingPage from "./pages/TradingPage";
@@ -47,6 +48,10 @@ export default function App() {
 
   useLiveStream();
   useVenueSchemas();
+
+  useEffect(() => {
+    void useAccountStore.getState().fetchAll();
+  }, []);
 
   useEffect(() => {
     const fromHash = () => {

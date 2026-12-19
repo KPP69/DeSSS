@@ -40,6 +40,12 @@ type VenueCapabilities = {
   setLeverage?: boolean;
   wsTrading?: boolean;
   isolatedMarginOnly?: boolean;
+  postOnlyOrders?: boolean;
+  atomicTpslPair?: boolean;
+  nativeLiquidationPrice?: boolean;
+  serverTimeEndpoint?: boolean;
+  marketTriggerSlippageBps?: number;
+  maxPositionTpslGroups?: number;
 };
 
 /** One venue's form definition from `get_venue_schemas`. */
@@ -254,7 +260,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   midlineBps: 0,
   upperBps: 10,
   lowerBps: 10,
-  persistSec: 0.3,
+  persistSec: 1,
   takeFraction: 0.5,
   feeBpsA: 0,
   feeBpsB: 0,
@@ -267,7 +273,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 5,
   inventoryFloorFrac: 0,
-  legSlippageBps: 20,
+  legSlippageBps: 15,
   hedgeSlippageBps: 20,
   cooldownSec: 10,
   maxPriceDiffBps: 500,

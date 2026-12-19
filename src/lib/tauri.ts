@@ -28,6 +28,20 @@ import type {
   PremiumAnalysis,
 } from "./types";
 
+export type PlaceOrderInput = {
+  accountId: string;
+  symbol: string;
+  side: string;
+  orderType: string;
+  quantity: number;
+  price: number;
+  reduceOnly?: boolean;
+  triggerPx?: number;
+  tpsl?: "tp" | "sl";
+  isMarket?: boolean;
+  triggerIsMarket?: boolean;
+};
+
 const FIELD_NAMES: Record<string, string> = {
   accountId: "账户",
   orderId: "订单号",
@@ -92,19 +106,9 @@ export const api = {
   ) => invoke<void>("set_stream_symbols", { keys, owner }),
 
   // Orders & fills
-  placeOrder: (input: {
-    accountId: string;
-    symbol: string;
-    side: string;
-    orderType: string;
-    quantity: number;
-    price: number;
-    reduceOnly?: boolean;
-    triggerPx?: number;
-    tpsl?: "tp" | "sl";
-    isMarket?: boolean;
-    triggerIsMarket?: boolean;
-  }) => invoke<OrderInfo>("place_order", { input }),
+  placeOrder: (input: PlaceOrderInput) => invoke<OrderInfo>("place_order", { input }),
+  placeTpslPair: (sl: PlaceOrderInput, tp: PlaceOrderInput) =>
+    invoke<OrderInfo[]>("place_tpsl_pair", { sl, tp }),
   closeStrategyPositions: (strategyId: string) =>
     invoke<string>("close_strategy_positions", { strategyId }),
   cancelOrder: (accountId: string, orderId: string, symbol: string) =>

@@ -15,8 +15,9 @@ pub const TX_TYPE_CREATE_ORDER: u8 = 14;
 pub const TX_TYPE_CANCEL_ORDER: u8 = 15;
 pub const TX_TYPE_UPDATE_LEVERAGE: u8 = 20;
 
-/// Default transaction expiry: 10 minutes minus 1 second (`lighter-go` `DefaultExpireTime`).
-pub const DEFAULT_TX_EXPIRE_MS: i64 = 10 * 60 * 1000 - 1_000;
+/// Default transaction expiry: 9 minutes (`540_000` ms) so local Windows clock
+/// skew (e.g. +4.5s) never exceeds Lighter's 600s max expiry.
+pub const DEFAULT_TX_EXPIRE_MS: i64 = 9 * 60 * 1000;
 
 /// Default 28-day order expiry offset (`lighter-go` `Default28DayOrderExpiry`).
 pub const DEFAULT_28_DAY_ORDER_EXPIRY_MS: i64 = 28 * 24 * 3600 * 1000 - 60_000;
@@ -231,6 +232,12 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn default_tx_expire_ms_leaves_clock_skew_margin() {
+        assert_eq!(DEFAULT_TX_EXPIRE_MS, 540_000);
+        const { assert!(DEFAULT_TX_EXPIRE_MS + 10_000 < 600_000) };
+    }
 
     fn boundary_u32() -> impl Strategy<Value = u32> {
         prop_oneof![

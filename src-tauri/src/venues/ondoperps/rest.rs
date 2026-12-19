@@ -127,6 +127,7 @@ impl OndoPerpsAdapter {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
         crate::venues::common::publish_ws_or_rest_live(
             &self.live,
+            &self.running,
             &self.bus,
             &self.ws_state,
             &self.rest_ok,
@@ -142,8 +143,28 @@ impl OndoPerpsAdapter {
         );
     }
 
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        if !crate::venues::common::patch_live_status_in_place(
+            &self.live,
+            &self.running,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            source,
+        ) {
+            self.publish_live(source.unwrap_or("rest"));
+        }
+    }
+
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            self.patch_live_status(None);
+            return;
+        }
         self.publish_live("rest");
     }
 
@@ -300,6 +321,62 @@ impl OndoPerpsAdapter {
         self.poll_account_inner(true).await;
     }
 
+    fn apply_polled_snapshot(&self, snap: Snapshot, force: bool, started: Instant) -> bool {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let live = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, started) {
+                drop(map);
+                crate::venues::common::record_rest_state(
+                    &self.rest_ok,
+                    &self.last_rest_rtt,
+                    true,
+                    Some(rtt),
+                );
+                return false;
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status: crate::core::util::live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: snap.equity_usd,
+                available_usd: Some(snap.available_usd),
+                pnl_usd: Some(snap.pnl_usd),
+                currency: "USD".to_string(),
+                positions: snap.positions.clone(),
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            live
+        };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::venues::common::record_rest_state(
+            &self.rest_ok,
+            &self.last_rest_rtt,
+            true,
+            Some(rtt),
+        );
+        self.orders.note_snapshot(&self.account_id, started);
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        true
+    }
+
     async fn poll_account_inner(&self, force: bool) {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return;
@@ -311,13 +388,7 @@ impl OndoPerpsAdapter {
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
-                if !force && self.reconcile.in_grace(&self.account_id) {
-                    return;
-                }
-                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.orders.note_snapshot(&self.account_id, started);
-                self.set_rest(true, Some(started.elapsed()));
+                self.apply_polled_snapshot(snap, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
@@ -440,6 +511,15 @@ impl ExchangeAdapter for OndoPerpsAdapter {
         self.wake.notify_one();
     }
 
+    fn trigger_ws_reconnect(&self) {
+        let notify = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconnect_notify();
+        notify.notify_one();
+    }
+
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<LivePosition>>, String> {
         self.fetch_account_state().await.map(|s| Some(s.positions))
     }
@@ -522,6 +602,149 @@ mod tests {
                 parse_positions_response(&arr).is_err(),
                 "invalid netQuantity must return Err instead of dropping position"
             );
+        }
+    }
+
+    #[test]
+    fn rejected_snapshot_preserves_fill_derived_live_positions() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        let signer = Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let reconcile = Arc::new(crate::reconcile::ReconcileState::new());
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-ondo-stale".into(),
+            signer,
+            crate::bus::EventBus::new(16),
+            live.clone(),
+            Arc::new(crate::store::orders::OrderStore::new()),
+            reconcile.clone(),
+        );
+        live.write().unwrap().insert(
+            "acc-ondo-stale".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-ondo-stale".to_string(),
+                adapter_id: "ondoperps".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 5000.0,
+                available_usd: Some(4000.0),
+                pnl_usd: Some(50.0),
+                currency: "USD".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "AAPL-USD.P".into(),
+                    side: "long".into(),
+                    qty: 4.0,
+                    entry_price: 225.0,
+                    mark_price: 227.5,
+                    unrealized_pnl: 10.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(5.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            },
+        );
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(50);
+        reconcile.note_ws_position_snapshot("acc-ondo-stale", newer);
+
+        let stale_snap = Snapshot {
+            equity_usd: 4950.0,
+            available_usd: 4950.0,
+            pnl_usd: 0.0,
+            positions: vec![],
+        };
+        adapter.running.store(true, Ordering::SeqCst);
+        assert!(!adapter.apply_polled_snapshot(stale_snap, false, older));
+        assert!(adapter.rest_ok.load(Ordering::SeqCst));
+        assert!(adapter.last_rest_rtt.lock().unwrap().is_some());
+        let map = live.read().unwrap();
+        let entry = map.get("acc-ondo-stale").unwrap();
+        assert_eq!(entry.positions.len(), 1);
+        assert_eq!(entry.positions[0].symbol, "AAPL-USD.P");
+        assert!((entry.positions[0].qty - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn set_rest_error_and_ws_degraded_preserve_fill_derived_live_positions() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::venues::common::AccountWsLifecycle as _;
+        let signer = Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-ondo-patch".into(),
+            signer,
+            crate::bus::EventBus::new(16),
+            live.clone(),
+            Arc::new(crate::store::orders::OrderStore::new()),
+            Arc::new(crate::reconcile::ReconcileState::new()),
+        );
+        adapter.running.store(true, Ordering::SeqCst);
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = false;
+        }
+        live.write().unwrap().insert(
+            "acc-ondo-patch".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-ondo-patch".to_string(),
+                adapter_id: "ondoperps".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: Some(15),
+                equity_usd: 5000.0,
+                available_usd: Some(4000.0),
+                pnl_usd: Some(50.0),
+                currency: "USD".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "AAPL-USD.P".into(),
+                    side: "long".into(),
+                    qty: 4.0,
+                    entry_price: 225.0,
+                    mark_price: 227.5,
+                    unrealized_pnl: 10.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(5.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            },
+        );
+        *adapter.last_error.lock().unwrap() = Some("timeout".to_string());
+        adapter.set_rest(false, None);
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-ondo-patch").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 4.0).abs() < 1e-12);
+            assert_eq!(entry.error.as_deref(), Some("timeout"));
+        }
+        adapter.set_ws_degraded("WS 已断开");
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-ondo-patch").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 4.0).abs() < 1e-12);
         }
     }
 }

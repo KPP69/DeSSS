@@ -4,9 +4,11 @@
 //! `execution/maker.rs`) and routes 100% of exchange writes through `crate::execution`
 //! (`place_order`, `cancel_order`, `flatten_leg_with_steps`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::core::error::{classify_order_error, is_trading_bound_error, OrderErrorKind};
+use crate::core::types::{OrderInfo, OrderStatus};
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps, PlaceIntent};
 use crate::strategy::funding::{resolve_maker_role, FundingLegInput, MakerFeeRole};
@@ -62,6 +64,47 @@ pub fn ioc_price(mark_px: f64, side: &str, slippage_bps: f64) -> f64 {
     }
 }
 
+/// Best-effort cancel for a non-terminal order, falling back to `client_order_id`
+/// when the venue `order_id` is empty.
+async fn best_effort_cancel_non_terminal(
+    exec: &ExecDeps,
+    leg: &LegExecSpec,
+    order: &OrderInfo,
+) {
+    if order.status.is_terminal() {
+        return;
+    }
+    let cancel_id = if order.order_id.trim().is_empty() {
+        order.client_order_id.as_str()
+    } else {
+        order.order_id.as_str()
+    };
+    let _ = execution::cancel_order(exec, &leg.account_id, cancel_id, &leg.symbol).await;
+}
+
+/// Resolve a fresh live reference price for a Taker IOC hedge after a Maker wait:
+/// 1. Live `EventBus` top-of-book (best ask for buy, best bid for sell), only if
+///    fresh via `exec.streams.is_fresh_at` and non-empty/uncrossed (`bid < ask`).
+/// 2. `MarketCatalog` quote price (`get_quote_px`).
+/// 3. Fallback `taker_leg.mark_px`.
+fn fresh_taker_ref_price(exec: &ExecDeps, taker_leg: &LegExecSpec, now: i64) -> f64 {
+    let key = (taker_leg.exchange_id.clone(), taker_leg.symbol.clone());
+    if let Some(book) = exec.bus.get_book(&taker_leg.exchange_id, &taker_leg.symbol) {
+        if exec.streams.is_fresh_at(&key, Some(book.ts), now) {
+            if let (Some(bid_lvl), Some(ask_lvl)) = (book.bids.first(), book.asks.first()) {
+                let (bid, ask) = (bid_lvl.0, ask_lvl.0);
+                if bid.is_finite() && ask.is_finite() && bid > 0.0 && bid < ask {
+                    return if taker_leg.side == "buy" { ask } else { bid };
+                }
+            }
+        }
+    }
+    exec.catalog
+        .get_quote_px(&taker_leg.exchange_id, &taker_leg.symbol)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(taker_leg.mark_px)
+}
+
 /// Compute a passive top-of-book Post-Only price stepped back by `extra_ticks`.
 pub fn passive_maker_price(
     exec: &ExecDeps,
@@ -74,17 +117,40 @@ pub fn passive_maker_price(
         .and_then(|i| i.tick_size)
         .filter(|t| t.is_finite() && *t > 0.0)
         .unwrap_or_else(|| (leg.mark_px * 1e-4).max(1e-8));
-    let book = exec.bus.get_book(&leg.exchange_id, &leg.symbol);
-    let base = if leg.side == "buy" {
-        book.as_deref()
-            .and_then(|b| b.bids.first().map(|l| l.0))
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(leg.mark_px - tick)
-    } else {
-        book.as_deref()
-            .and_then(|b| b.asks.first().map(|l| l.0))
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(leg.mark_px + tick)
+    let key = (leg.exchange_id.clone(), leg.symbol.clone());
+    let fresh_top = exec
+        .bus
+        .get_book(&leg.exchange_id, &leg.symbol)
+        .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_ms()))
+        .and_then(|b| {
+            let bid = b.bids.first()?.0;
+            let ask = b.asks.first()?.0;
+            if bid.is_finite() && ask.is_finite() && bid > 0.0 && bid < ask {
+                Some((bid, ask))
+            } else {
+                None
+            }
+        });
+    let base = match fresh_top {
+        Some((bid, ask)) => {
+            if leg.side == "buy" {
+                bid
+            } else {
+                ask
+            }
+        }
+        None => {
+            let ref_px = exec
+                .catalog
+                .get_quote_px(&leg.exchange_id, &leg.symbol)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(leg.mark_px);
+            if leg.side == "buy" {
+                ref_px - tick
+            } else {
+                ref_px + tick
+            }
+        }
     };
     let step = tick * (extra_ticks as f64);
     if leg.side == "buy" {
@@ -156,6 +222,78 @@ pub async fn execute_two_leg(
                 quantity,
                 maker_timeout_sec,
                 origin,
+                None,
+            )
+            .await;
+        }
+    }
+
+    execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
+}
+
+/// Like [`execute_two_leg`], but accepts an optional cooperative cancellation flag
+/// checked during resting Maker polls so disable/delete/save commands interrupt
+/// promptly without waiting for `maker_timeout_sec`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_two_leg_with_cancel(
+    exec: &ExecDeps,
+    leg_a: &LegExecSpec,
+    leg_b: &LegExecSpec,
+    quantity: f64,
+    maker_mode: MakerLegMode,
+    maker_timeout_sec: f64,
+    order_slippage_bps: f64,
+    origin: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> TwoLegOutcome {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return TwoLegOutcome::NoFill {
+            reason: "策略已停用或删除，跳过下单".into(),
+        };
+    }
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return TwoLegOutcome::NoFill {
+            reason: "下单数量无效".into(),
+        };
+    }
+
+    let role = resolve_maker_role(
+        maker_mode.into(),
+        &FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: leg_a.taker_fee,
+            maker_fee: leg_a.maker_fee,
+        },
+        &FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: leg_b.taker_fee,
+            maker_fee: leg_b.maker_fee,
+        },
+    );
+
+    let maker_pair = match role {
+        MakerFeeRole::LegA => Some((leg_a, leg_b)),
+        MakerFeeRole::LegB => Some((leg_b, leg_a)),
+        MakerFeeRole::None | MakerFeeRole::AutoLowFee => None,
+    };
+
+    if let Some((maker_leg, taker_leg)) = maker_pair {
+        let supports_post_only = crate::venues::by_id(&maker_leg.exchange_id)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(false);
+        if supports_post_only && maker_timeout_sec > 0.0 {
+            return execute_maker_then_taker(
+                exec,
+                maker_leg,
+                taker_leg,
+                quantity,
+                maker_timeout_sec,
+                origin,
+                cancel_flag,
             )
             .await;
         }
@@ -171,10 +309,16 @@ async fn execute_maker_then_taker(
     quantity: f64,
     maker_timeout_sec: f64,
     origin: &str,
+    cancel_flag: Option<&AtomicBool>,
 ) -> TwoLegOutcome {
     // 1. Place Post-Only Maker order, backing off 1 tick on PostOnlyCrossed (up to 3 tries).
     let mut placed = None;
     for attempt in 0..3u32 {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return TwoLegOutcome::NoFill {
+                reason: "策略已停用或删除，取消 Maker 挂单".into(),
+            };
+        }
         let px = passive_maker_price(exec, maker_leg, attempt);
         let intent = PlaceIntent {
             account_id: maker_leg.account_id.clone(),
@@ -217,10 +361,15 @@ async fn execute_maker_then_taker(
         };
     };
 
-    // 2. Poll order store until filled or `maker_timeout_sec` elapses.
+    // 2. Poll order store until filled, canceled by strategy command, or `maker_timeout_sec` elapses.
+    let mut canceled_by_flag = false;
     let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
+            break;
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            canceled_by_flag = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -229,29 +378,52 @@ async fn execute_maker_then_taker(
         }
     }
 
-    // Cancel any resting remainder before hedging.
+    // Cancel any resting remainder before hedging and verify terminal state.
     if !maker_order.status.is_terminal() {
-        let _ = execution::cancel_order(
+        let cancel_id = if maker_order.order_id.trim().is_empty() {
+            maker_order.client_order_id.as_str()
+        } else {
+            maker_order.order_id.as_str()
+        };
+        let cancel_res = execution::cancel_order(
             exec,
             &maker_leg.account_id,
-            &maker_order.order_id,
+            cancel_id,
             &maker_leg.symbol,
         )
         .await;
         if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
             maker_order = latest;
+        } else if let Ok(ref canceled) = cancel_res {
+            maker_order = canceled.clone();
+        }
+        if !maker_order.status.is_terminal() {
+            let detail = match cancel_res {
+                Ok(_) => format!("status={:?}", maker_order.status),
+                Err(e) => format!("cancel_err={e}, status={:?}", maker_order.status),
+            };
+            return TwoLegOutcome::Imbalanced {
+                reason: format!(
+                    "Maker 撤单后仍非终态 ({detail})，禁止对冲并交由单腿修复"
+                ),
+            };
         }
     }
 
     let filled_maker = maker_order.filled_quantity;
     if filled_maker <= 0.0 {
         return TwoLegOutcome::NoFill {
-            reason: "Maker 挂单超时未成交，已撤单".into(),
+            reason: if canceled_by_flag {
+                "策略已停用/删除，Maker 挂单已撤单".into()
+            } else {
+                "Maker 挂单超时未成交，已撤单".into()
+            },
         };
     }
 
-    // 3. Hedge exact filled qty on Taker leg via IOC at HEDGE_SLIPPAGE_BPS.
-    let hedge_px = ioc_price(taker_leg.mark_px, &taker_leg.side, HEDGE_SLIPPAGE_BPS);
+    // 3. Refresh live Taker book after Maker wait, then hedge exact filled qty via IOC.
+    let taker_ref_px = fresh_taker_ref_price(exec, taker_leg, now_ms());
+    let hedge_px = ioc_price(taker_ref_px, &taker_leg.side, HEDGE_SLIPPAGE_BPS);
     let hedge_res = execution::place_order(
         exec,
         PlaceIntent {
@@ -273,6 +445,20 @@ async fn execute_maker_then_taker(
     )
     .await;
 
+    // If Taker IOC is Unresolved or non-terminal, best-effort cancel it and transition
+    // to Reconciling WITHOUT blind rollback of the Maker leg.
+    if let Ok(ref hedge_order) = hedge_res {
+        if hedge_order.status == OrderStatus::Unresolved || !hedge_order.status.is_terminal() {
+            best_effort_cancel_non_terminal(exec, taker_leg, hedge_order).await;
+            return TwoLegOutcome::Imbalanced {
+                reason: format!(
+                    "Taker 对冲单未达终态 (status={:?}, filled={:.6})，跳过盲目回滚并交由单腿修复核实",
+                    hedge_order.status, hedge_order.filled_quantity
+                ),
+            };
+        }
+    }
+
     let filled_taker = hedge_res.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
     if filled_taker > 0.0 && (filled_maker - filled_taker).abs() / filled_maker <= 0.02 {
         let avg_m = maker_order.average_fill_price.unwrap_or(maker_leg.mark_px);
@@ -291,11 +477,17 @@ async fn execute_maker_then_taker(
     //    Maker leg; transition directly to `Reconciling` so the remaining open leg closes.
     //    On OPEN paths, roll back unhedged Maker excess via `ORPHAN_SLIPPAGE_STEPS`.
     let excess = (filled_maker - filled_taker).max(0.0);
+    let avg_m_partial = maker_order.average_fill_price.unwrap_or(maker_leg.mark_px);
+    let avg_t_partial = hedge_res
+        .as_ref()
+        .ok()
+        .and_then(|o| o.average_fill_price)
+        .unwrap_or(taker_leg.mark_px);
     resolve_asymmetric_fill(
         maker_leg.reduce_only,
         excess,
         filled_taker,
-        (maker_leg.mark_px + taker_leg.mark_px) * 0.5,
+        (avg_m_partial + avg_t_partial) * 0.5,
         format!(
             "平仓双腿成交不对称 (Maker={:.6}, Taker={:.6})，交由单腿修复平掉剩余持仓",
             filled_maker, filled_taker
@@ -330,8 +522,11 @@ async fn execute_dual_ioc(
     order_slippage_bps: f64,
     origin: &str,
 ) -> TwoLegOutcome {
-    let px_a = ioc_price(leg_a.mark_px, &leg_a.side, order_slippage_bps);
-    let px_b = ioc_price(leg_b.mark_px, &leg_b.side, order_slippage_bps);
+    let now = now_ms();
+    let ref_px_a = fresh_taker_ref_price(exec, leg_a, now);
+    let ref_px_b = fresh_taker_ref_price(exec, leg_b, now);
+    let px_a = ioc_price(ref_px_a, &leg_a.side, order_slippage_bps);
+    let px_b = ioc_price(ref_px_b, &leg_b.side, order_slippage_bps);
 
     let intent_a = PlaceIntent {
         account_id: leg_a.account_id.clone(),
@@ -370,6 +565,30 @@ async fn execute_dual_ioc(
         execution::place_order(exec, intent_a),
         execution::place_order(exec, intent_b),
     );
+
+    // If either IOC leg is Unresolved or non-terminal, best-effort cancel non-terminal
+    // open orders and return Imbalanced WITHOUT blind rollback of the other leg.
+    let non_term_a = res_a
+        .as_ref()
+        .is_ok_and(|o| o.status == OrderStatus::Unresolved || !o.status.is_terminal());
+    let non_term_b = res_b
+        .as_ref()
+        .is_ok_and(|o| o.status == OrderStatus::Unresolved || !o.status.is_terminal());
+    if non_term_a || non_term_b {
+        if let Ok(ref oa) = res_a {
+            best_effort_cancel_non_terminal(exec, leg_a, oa).await;
+        }
+        if let Ok(ref ob) = res_b {
+            best_effort_cancel_non_terminal(exec, leg_b, ob).await;
+        }
+        return TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "双腿 IOC 存在未达终态订单 (A={:?}, B={:?})，跳过盲目回滚并交由单腿修复核实",
+                res_a.as_ref().map(|o| o.status),
+                res_b.as_ref().map(|o| o.status),
+            ),
+        };
+    }
 
     let filled_a = res_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
     let filled_b = res_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
@@ -410,11 +629,21 @@ async fn execute_dual_ioc(
         (leg_b, filled_b - filled_a)
     };
 
+    let avg_a_partial = res_a
+        .as_ref()
+        .ok()
+        .and_then(|o| o.average_fill_price)
+        .unwrap_or(leg_a.mark_px);
+    let avg_b_partial = res_b
+        .as_ref()
+        .ok()
+        .and_then(|o| o.average_fill_price)
+        .unwrap_or(leg_b.mark_px);
     resolve_asymmetric_fill(
         excess_leg.reduce_only,
         excess_qty,
         filled_a.min(filled_b),
-        (leg_a.mark_px + leg_b.mark_px) * 0.5,
+        (avg_a_partial + avg_b_partial) * 0.5,
         format!(
             "双腿平仓成交不对称 (A={:.6}, B={:.6}, 差额={:.6})，交由单腿修复平掉剩余持仓",
             filled_a, filled_b, excess_qty
@@ -593,5 +822,83 @@ mod tests {
             }
             other => panic!("expected Hedged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn passive_maker_price_ignores_stale_or_crossed_book_and_falls_back_to_mark_px() {
+        use std::sync::Arc;
+        use crate::bus::{AppEvent, EventBus};
+        use crate::core::types::{OrderBook, PriceLevel};
+        use crate::data_engine::realtime::RealtimeEngine;
+        use crate::market::catalog::MarketCatalog;
+        use crate::market::sync::SyncManager;
+        use crate::store::orders::OrderStore;
+
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
+        let exec = ExecDeps {
+            orders: Arc::new(OrderStore::new()),
+            sync: Arc::new(SyncManager::new()),
+            streams,
+            catalog,
+            bus: bus.clone(),
+        };
+
+        let buy_leg = LegExecSpec {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            mark_px: 100.0,
+            reduce_only: false,
+            taker_fee: 0.00045,
+            maker_fee: 0.00015,
+        };
+        let sell_leg = LegExecSpec {
+            side: "sell".into(),
+            ..buy_leg.clone()
+        };
+        let default_tick = (100.0 * 1e-4_f64).max(1e-8);
+
+        // 1. Stale book (ancient timestamp): must ignore bid=50/ask=51 and fall back to leg.mark_px.
+        bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(50.0, 1.0)],
+            asks: vec![PriceLevel(51.0, 1.0)],
+            ts: 1,
+        }));
+        let stale_buy = passive_maker_price(&exec, &buy_leg, 0);
+        let stale_sell = passive_maker_price(&exec, &sell_leg, 0);
+        assert!((stale_buy - (100.0 - default_tick)).abs() < 1e-9);
+        assert!((stale_sell - (100.0 + default_tick)).abs() < 1e-9);
+
+        // 2. Fresh but crossed book (bid >= ask): must ignore and fall back to leg.mark_px.
+        let now = now_ms();
+        bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(105.0, 1.0)],
+            asks: vec![PriceLevel(104.0, 1.0)],
+            ts: now,
+        }));
+        let crossed_buy = passive_maker_price(&exec, &buy_leg, 0);
+        let crossed_sell = passive_maker_price(&exec, &sell_leg, 0);
+        assert!((crossed_buy - (100.0 - default_tick)).abs() < 1e-9);
+        assert!((crossed_sell - (100.0 + default_tick)).abs() < 1e-9);
+
+        // 3. Fresh, uncrossed book: must use top-of-book bid/ask.
+        bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(99.5, 1.0)],
+            asks: vec![PriceLevel(100.5, 1.0)],
+            ts: now_ms(),
+        }));
+        let fresh_buy = passive_maker_price(&exec, &buy_leg, 0);
+        let fresh_sell = passive_maker_price(&exec, &sell_leg, 0);
+        assert!((fresh_buy - 99.5).abs() < 1e-9);
+        assert!((fresh_sell - 100.5).abs() < 1e-9);
     }
 }

@@ -198,38 +198,50 @@ proptest! {
         )
     ) {
         let store = OrderStore::new();
-        let mut seen_fills: HashSet<(u64, u64, i64)> = HashSet::new();
+        let mut seen_trades: HashSet<(String, String)> = HashSet::new();
+        let mut trade_sum: HashMap<String, f64> = HashMap::new();
         let mut max_cum: HashMap<String, f64> = HashMap::new();
         let mut sum_delta: HashMap<String, f64> = HashMap::new();
 
-        for (ord_idx, tid_idx, cum_qty, do_snapshot) in events {
+        for (ord_idx, tid_idx, qty, do_snapshot) in events {
             if do_snapshot {
                 store.note_snapshot("acc-1", Instant::now());
-                for (oid, &m) in &max_cum {
-                    let s = sum_delta.get(oid).copied().unwrap_or(0.0);
-                    prop_assert!((s - m).abs() < 1e-9, "sum={s} vs max={m}");
+                for oid in max_cum.keys().chain(trade_sum.keys()) {
+                    let expected = max_cum
+                        .get(oid)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .max(trade_sum.get(oid).copied().unwrap_or(0.0));
+                    let got = sum_delta.get(oid).copied().unwrap_or(0.0);
+                    prop_assert!((got - expected).abs() < 1e-6, "got={got} vs expected={expected}");
                 }
-                seen_fills.clear();
                 continue;
             }
             let oid = format!("oid-{ord_idx}");
-            let expected_new = seen_fills.insert((ord_idx as u64, cum_qty.to_bits(), tid_idx as i64));
-            prop_assert_eq!(
-                store.note_applied_fill("acc-1", ord_idx as u64, cum_qty, tid_idx as i64),
-                expected_new
-            );
+            let tid = format!("t-{tid_idx}");
+            let d_trade = store.note_applied_trade_fill("acc-1", &oid, &tid, qty);
+            prop_assert!(d_trade >= 0.0);
+            *sum_delta.entry(oid.clone()).or_insert(0.0) += d_trade;
+            if seen_trades.insert((oid.clone(), tid)) {
+                *trade_sum.entry(oid.clone()).or_insert(0.0) += qty;
+            }
 
-            let delta = store.note_applied_cum_fill("acc-1", &oid, cum_qty);
-            prop_assert!(delta >= 0.0);
-            *sum_delta.entry(oid.clone()).or_insert(0.0) += delta;
+            let d_cum = store.note_applied_cum_fill("acc-1", &oid, qty);
+            prop_assert!(d_cum >= 0.0);
+            *sum_delta.entry(oid.clone()).or_insert(0.0) += d_cum;
             let entry = max_cum.entry(oid).or_insert(0.0);
-            if cum_qty > *entry {
-                *entry = cum_qty;
+            if qty > *entry {
+                *entry = qty;
             }
         }
-        for (oid, &m) in &max_cum {
-            let s = sum_delta.get(oid).copied().unwrap_or(0.0);
-            prop_assert!((s - m).abs() < 1e-9, "final sum={s} vs max={m}");
+        for oid in max_cum.keys().chain(trade_sum.keys()) {
+            let expected = max_cum
+                .get(oid)
+                .copied()
+                .unwrap_or(0.0)
+                .max(trade_sum.get(oid).copied().unwrap_or(0.0));
+            let got = sum_delta.get(oid).copied().unwrap_or(0.0);
+            prop_assert!((got - expected).abs() < 1e-6, "final got={got} vs expected={expected}");
         }
     }
 }
@@ -348,7 +360,7 @@ proptest! {
             midline_bps: 0.0,
             upper_bps: 10.0,
             lower_bps: 10.0,
-            persist_sec: 0.3,
+            persist_sec: 1.0,
             take_fraction: 0.5,
             fee_bps_a: 0.0,
             fee_bps_b: 0.0,
@@ -359,7 +371,7 @@ proptest! {
             max_consecutive_failures: 3,
             inventory_scale_bps: 5.0,
             inventory_floor_frac: 0.0,
-            leg_slippage_bps: 20.0,
+            leg_slippage_bps: 15.0,
             hedge_slippage_bps: 20.0,
             cooldown_sec: 10.0,
             max_price_diff_bps: 500.0,
@@ -668,10 +680,21 @@ proptest! {
         dt in 1i64..10_000,
     ) {
         let store = OrderStore::new();
-        prop_assert!(store.note_applied_fill("acc-1", oid, sz, 0));
-        prop_assert!(!store.note_applied_fill("acc-1", oid, sz, t1));
-        prop_assert!(store.note_applied_fill("acc-1", oid, sz, t1 + dt));
-        prop_assert!(!store.note_applied_fill("acc-1", oid, sz, t1 + dt));
+        let oid_s = oid.to_string();
+        let k1 = format!("{oid}:{t1}");
+        let k2 = format!("{oid}:{}", t1 + dt);
+        // First partial fill via WS trade
+        let d1 = store.note_applied_trade_fill("acc-1", &oid_s, &k1, sz);
+        prop_assert!((d1 - sz).abs() < 1e-9);
+        // Duplicate of first trade is rejected
+        let d1_dup = store.note_applied_trade_fill("acc-1", &oid_s, &k1, sz);
+        prop_assert!((d1_dup - 0.0).abs() < 1e-9);
+        // Second equal-size partial fill with distinct trade key is preserved
+        let d2 = store.note_applied_trade_fill("acc-1", &oid_s, &k2, sz);
+        prop_assert!((d2 - sz).abs() < 1e-9);
+        // Subsequent cumulative REST/HTTP report of 2*sz does not double-count
+        let d_cum = store.note_applied_cum_fill("acc-1", &oid_s, 2.0 * sz);
+        prop_assert!((d_cum - 0.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1032,7 +1055,7 @@ proptest! {
             }
         }
 
-        book.apply_snapshot_with_nonce(Some(init_nonce), &bid_levels, &ask_levels);
+        let _ = book.apply_snapshot_with_nonce(Some(init_nonce), &bid_levels, &ask_levels);
         prop_assert!(book.is_synced());
 
         let snap = book.to_book("lighter", "BTC", 256, 1_000);

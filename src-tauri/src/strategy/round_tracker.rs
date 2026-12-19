@@ -1,6 +1,7 @@
 //! Active trade round tracking & `strategy_records` PnL accounting.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,10 @@ use super::runtime::RunnerDeps;
 use super::StrategyInstance;
 
 const OPEN_ROUNDS_KEY: &str = "open_rounds";
+
+/// Serializes in-memory `open_rounds` mutation with SQLite persistence so
+/// concurrent round opens/closes can never persist stale snapshots out of order.
+static OPEN_ROUNDS_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Open trade round tracked per strategy instance for
 /// `strategy_records` PnL accounting.
@@ -60,6 +65,28 @@ pub fn persist_open_rounds(db: &DataEngine, rounds: &HashMap<String, OpenRound>)
     }
 }
 
+/// Atomically mutate `open_rounds` and persist the resulting snapshot to SQLite
+/// under `OPEN_ROUNDS_PERSIST_LOCK`, releasing the in-memory `open_rounds` lock
+/// before hitting SQLite so readers never block on disk I/O.
+pub(crate) fn mutate_and_persist_open_rounds<T>(
+    db: &crate::data_engine::DataEngine,
+    open_rounds: &Mutex<HashMap<String, OpenRound>>,
+    f: impl FnOnce(&mut HashMap<String, OpenRound>) -> T,
+) -> T {
+    let _persist_guard = OPEN_ROUNDS_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (out, snapshot) = {
+        let mut rounds = open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut rounds);
+        let snapshot = rounds.clone();
+        (out, snapshot)
+    };
+    persist_open_rounds(db, &snapshot);
+    drop(_persist_guard);
+    out
+}
+
 pub(crate) fn record_round_open(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -80,39 +107,34 @@ pub(crate) fn record_round_open(
         .active_symbol
         .clone()
         .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
-    let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = rounds.get_mut(&inst.id) {
-        if existing.side_a == side_a && existing.symbol == symbol && existing.qty > 0.0 {
-            let new_qty = existing.qty + qty;
-            existing.entry_px_a = (existing.entry_px_a * existing.qty + px_a * qty) / new_qty;
-            existing.entry_px_b = (existing.entry_px_b * existing.qty + px_b * qty) / new_qty;
-            existing.qty = new_qty;
-            existing.notional_usd += notional_usd;
-            existing.entry_fee_usd += entry_fee_usd;
-            let snapshot = rounds.clone();
-            drop(rounds);
-            persist_open_rounds(&deps.db, &snapshot);
-            return;
+    mutate_and_persist_open_rounds(&deps.db, &deps.open_rounds, |rounds| {
+        if let Some(existing) = rounds.get_mut(&inst.id) {
+            if existing.side_a == side_a && existing.symbol == symbol && existing.qty > 0.0 {
+                let new_qty = existing.qty + qty;
+                existing.entry_px_a = (existing.entry_px_a * existing.qty + px_a * qty) / new_qty;
+                existing.entry_px_b = (existing.entry_px_b * existing.qty + px_b * qty) / new_qty;
+                existing.qty = new_qty;
+                existing.notional_usd += notional_usd;
+                existing.entry_fee_usd += entry_fee_usd;
+                return;
+            }
         }
-    }
-    rounds.insert(
-        inst.id.clone(),
-        OpenRound {
-            opened_at: now,
-            symbol,
-            exchange_a: inst.leg_a.exchange_id.clone(),
-            exchange_b: inst.leg_b.exchange_id.clone(),
-            entry_px_a: px_a,
-            entry_px_b: px_b,
-            qty,
-            side_a: side_a.to_string(),
-            notional_usd,
-            entry_fee_usd,
-        },
-    );
-    let snapshot = rounds.clone();
-    drop(rounds);
-    persist_open_rounds(&deps.db, &snapshot);
+        rounds.insert(
+            inst.id.clone(),
+            OpenRound {
+                opened_at: now,
+                symbol,
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: px_a,
+                entry_px_b: px_b,
+                qty,
+                side_a: side_a.to_string(),
+                notional_usd,
+                entry_fee_usd,
+            },
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,48 +149,98 @@ pub(crate) fn record_round_close(
     pre_live_a: Option<&AccountLive>,
     pre_live_b: Option<&AccountLive>,
 ) {
+    record_round_close_inner(
+        deps,
+        inst,
+        closed_qty,
+        exit_px_a,
+        exit_px_b,
+        close_reason,
+        now,
+        pre_live_a,
+        pre_live_b,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_round_close_same_direction(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    closed_qty: Option<f64>,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+    pre_live_a: Option<&AccountLive>,
+    pre_live_b: Option<&AccountLive>,
+) {
+    record_round_close_inner(
+        deps,
+        inst,
+        closed_qty,
+        exit_px_a,
+        exit_px_b,
+        close_reason,
+        now,
+        pre_live_a,
+        pre_live_b,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_round_close_inner(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    closed_qty: Option<f64>,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+    pre_live_a: Option<&AccountLive>,
+    pre_live_b: Option<&AccountLive>,
+    same_direction: bool,
+) {
     let fee_a = inst.params.effective_fee_a() / 10_000.0;
     let fee_b = inst.params.effective_fee_b() / 10_000.0;
-    let closed_slice: Option<OpenRound> = {
-        let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = rounds.get_mut(&inst.id) {
-            let close_q = match closed_qty {
-                Some(q) if q > 0.0 => q.min(open.qty),
-                _ => open.qty,
-            };
-            let ratio = if open.qty > 1e-12 {
-                (close_q / open.qty).clamp(0.0, 1.0)
+    let closed_slice: Option<OpenRound> =
+        mutate_and_persist_open_rounds(&deps.db, &deps.open_rounds, |rounds| {
+            if let Some(open) = rounds.get_mut(&inst.id) {
+                let close_q = match closed_qty {
+                    Some(q) if q > 0.0 => q.min(open.qty),
+                    _ => open.qty,
+                };
+                let ratio = if open.qty > 1e-12 {
+                    (close_q / open.qty).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let slice = OpenRound {
+                    opened_at: open.opened_at,
+                    symbol: open.symbol.clone(),
+                    exchange_a: open.exchange_a.clone(),
+                    exchange_b: open.exchange_b.clone(),
+                    entry_px_a: open.entry_px_a,
+                    entry_px_b: open.entry_px_b,
+                    qty: close_q,
+                    side_a: open.side_a.clone(),
+                    notional_usd: open.notional_usd * ratio,
+                    entry_fee_usd: open.entry_fee_usd * ratio,
+                };
+                let rem = open.qty - close_q;
+                if rem > 1e-9 {
+                    open.qty = rem;
+                    open.notional_usd = (open.notional_usd - slice.notional_usd).max(0.0);
+                    open.entry_fee_usd = (open.entry_fee_usd - slice.entry_fee_usd).max(0.0);
+                } else {
+                    rounds.remove(&inst.id);
+                }
+                Some(slice)
             } else {
-                1.0
-            };
-            let slice = OpenRound {
-                opened_at: open.opened_at,
-                symbol: open.symbol.clone(),
-                exchange_a: open.exchange_a.clone(),
-                exchange_b: open.exchange_b.clone(),
-                entry_px_a: open.entry_px_a,
-                entry_px_b: open.entry_px_b,
-                qty: close_q,
-                side_a: open.side_a.clone(),
-                notional_usd: open.notional_usd * ratio,
-                entry_fee_usd: open.entry_fee_usd * ratio,
-            };
-            let rem = open.qty - close_q;
-            if rem > 1e-9 {
-                open.qty = rem;
-                open.notional_usd = (open.notional_usd - slice.notional_usd).max(0.0);
-                open.entry_fee_usd = (open.entry_fee_usd - slice.entry_fee_usd).max(0.0);
-            } else {
-                rounds.remove(&inst.id);
+                None
             }
-            let snapshot = rounds.clone();
-            drop(rounds);
-            persist_open_rounds(&deps.db, &snapshot);
-            Some(slice)
-        } else {
-            None
-        }
-    };
+        });
     let open = match closed_slice {
         Some(s) => s,
         None => {
@@ -189,9 +261,9 @@ pub(crate) fn record_round_close(
                 }
             };
             let pos_a = live_a_ref
-                .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_a.symbol));
+                .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(&inst.leg_a.symbol)));
             let pos_b = live_b_ref
-                .and_then(|l| l.positions.iter().find(|p| p.symbol == inst.leg_b.symbol));
+                .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(&inst.leg_b.symbol)));
             let qty = closed_qty.filter(|&q| q > 0.0).unwrap_or_else(|| {
                 match (pos_a, pos_b) {
                     (Some(a), Some(b)) => a.qty.min(b.qty),
@@ -251,10 +323,15 @@ pub(crate) fn record_round_close(
     } else {
         (open.entry_px_a - px_a) * open.qty
     };
-    let pnl_b = if open.side_a == "buy" {
-        (open.entry_px_b - px_b) * open.qty
+    let leg_b_long = if same_direction {
+        open.side_a == "buy"
     } else {
+        open.side_a != "buy"
+    };
+    let pnl_b = if leg_b_long {
         (px_b - open.entry_px_b) * open.qty
+    } else {
+        (open.entry_px_b - px_b) * open.qty
     };
     let exit_fee_usd = open.qty * px_a * fee_a + open.qty * px_b * fee_b;
     let fee_usd = open.entry_fee_usd + exit_fee_usd;
@@ -294,6 +371,44 @@ mod tests {
         assert_eq!(fmt_num(91.36089999999999), "91.3609");
         assert_eq!(fmt_num(0.7259), "0.7259");
         assert_eq!(fmt_num(91.0), "91");
+    }
+
+    #[test]
+    fn mutate_and_persist_open_rounds_serializes_concurrent_writes() {
+        let (db, _dir) = crate::strategy::testkit::temp_db();
+        let rounds = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let db_c = std::sync::Arc::clone(&db);
+            let r_c = std::sync::Arc::clone(&rounds);
+            handles.push(std::thread::spawn(move || {
+                mutate_and_persist_open_rounds(&db_c, &r_c, |m| {
+                    m.insert(
+                        format!("s-{i}"),
+                        OpenRound {
+                            opened_at: 1000 + i as i64,
+                            symbol: format!("SYM{i}"),
+                            exchange_a: "hyperliquid".into(),
+                            exchange_b: "entropy".into(),
+                            entry_px_a: 100.0,
+                            entry_px_b: 100.0,
+                            qty: 1.0,
+                            side_a: "buy".into(),
+                            notional_usd: 100.0,
+                            entry_fee_usd: 0.1,
+                        },
+                    );
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reloaded = load_open_rounds(&db);
+        assert_eq!(reloaded.len(), 6);
+        for i in 0..6 {
+            assert!(reloaded.contains_key(&format!("s-{i}")));
+        }
     }
 }
 

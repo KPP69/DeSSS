@@ -26,6 +26,11 @@ pub fn is_flat(qty: f64, step: f64) -> bool {
     qty.abs() < (step * 0.5).max(1e-12)
 }
 
+/// True when `qty` is effectively flat or uncloseable dust smaller than one step (`step.max(1e-12)`).
+pub fn is_order_flat(qty: f64, step: f64) -> bool {
+    is_flat(qty, step) || (qty.is_finite() && qty.abs() < step.max(1e-12))
+}
+
 /// Round `value` DOWN to a whole multiple of `step`.
 /// Uses checked arithmetic so extreme values never panic.
 pub fn align_down(value: Decimal, step: Decimal) -> Decimal {
@@ -258,6 +263,24 @@ mod tests {
         assert!(is_flat(0.0, f64::NAN));
         assert!(!is_flat(1e-12, f64::NAN));
         assert!(is_flat(1.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn is_order_flat_treats_sub_step_dust_as_flat_and_rejects_non_finite() {
+        let step = 0.01;
+        assert!(is_order_flat(0.0, step));
+        assert!(is_order_flat(0.4 * step, step));
+        assert!(is_order_flat(-0.4 * step, step));
+        assert!(is_order_flat(0.7 * step, step));
+        assert!(is_order_flat(-0.7 * step, step));
+        assert!(!is_order_flat(1.0 * step, step));
+        assert!(!is_order_flat(-step, step));
+        assert!(!is_order_flat(f64::NAN, step));
+        assert!(!is_order_flat(f64::INFINITY, step));
+        assert!(!is_order_flat(f64::NEG_INFINITY, step));
+        // Floor when step is 0.
+        assert!(is_order_flat(0.5e-12, 0.0));
+        assert!(!is_order_flat(1e-12, 0.0));
     }
 
     #[test]

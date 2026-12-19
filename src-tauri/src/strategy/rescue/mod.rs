@@ -11,11 +11,11 @@
 //! Parameter-blind invariant: this module NEVER reads `inst.params`;
 //! callers pass an explicit [`RescuePolicy`].
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::core::precision::{is_flat, to_decimal};
+use crate::core::precision::{is_order_flat, to_decimal};
 use crate::core::types::OrderInfo;
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps};
@@ -70,11 +70,17 @@ fn record_dust_exempt(deps: &RunnerDeps, inst_id: &str, symbol: &str, excess: f6
         .insert(inst_id.to_string(), (symbol.to_string(), excess));
 }
 
-fn is_bump_tried(deps: &RunnerDeps, inst_id: &str, symbol: &str) -> bool {
-    crate::core::util::lock_recover(&deps.dust_bump_tried)
+fn is_bump_tried(
+    deps: &RunnerDeps,
+    inst_id: &str,
+    symbol: &str,
+    naked_qty_abs: f64,
+    step: f64,
+) -> bool {
+    let tol = 0.5 * step.max(1e-9);
+    crate::core::util::lock_recover(&deps.dust_bump_tried_qty)
         .get(inst_id)
-        .cloned()
-        .is_some_and(|s| s == symbol)
+        .is_some_and(|(s, tried_qty)| s == symbol && naked_qty_abs <= *tried_qty + tol)
 }
 
 fn pause_on_bump_failure(
@@ -100,14 +106,28 @@ fn pause_on_bump_failure(
         .log("error", "策略", format!("[敞口补平] 策略 {} {alert}", inst.display_tag()));
 }
 
-fn mark_bump_tried(deps: &RunnerDeps, inst_id: &str, symbol: &str) -> bool {
+fn mark_bump_tried(
+    deps: &RunnerDeps,
+    inst_id: &str,
+    symbol: &str,
+    naked_qty_abs: f64,
+    step: f64,
+) -> bool {
+    let tol = 0.5 * step.max(1e-9);
+    {
+        let mut mq = crate::core::util::lock_recover(&deps.dust_bump_tried_qty);
+        if mq
+            .get(inst_id)
+            .is_some_and(|(s, tried_qty)| s == symbol && naked_qty_abs <= *tried_qty + tol)
+        {
+            return false;
+        }
+        mq.insert(inst_id.to_string(), (symbol.to_string(), naked_qty_abs));
+    }
     let mut m = deps
         .dust_bump_tried
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if m.get(inst_id).is_some_and(|s| s == symbol) {
-        return false;
-    }
     m.insert(inst_id.to_string(), symbol.to_string());
     true
 }
@@ -124,7 +144,7 @@ pub(crate) fn fallback_px_for(
     sym: &str,
 ) -> f64 {
     if let Some(px) = live
-        .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+        .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
         .map(|p| p.mark_price)
         .filter(|px| px.is_finite() && *px > 0.0)
     {
@@ -133,7 +153,7 @@ pub(crate) fn fallback_px_for(
     if let Some(px) = exec.catalog.get_quote_px(exchange_id, sym) {
         return px;
     }
-    live.and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+    live.and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
         .map(|p| p.entry_price)
         .filter(|px| px.is_finite() && *px > 0.0)
         .unwrap_or(0.0)
@@ -179,8 +199,8 @@ pub(crate) fn detect_anomaly(
     net_b: f64,
     step_b: f64,
 ) -> Option<ExposureAnomaly> {
-    let flat_a = is_flat(net_a, step_a);
-    let flat_b = is_flat(net_b, step_b);
+    let flat_a = is_order_flat(net_a, step_a);
+    let flat_b = is_order_flat(net_b, step_b);
     if flat_a && !flat_b {
         Some(ExposureAnomaly::AZeroBOpen)
     } else if flat_b && !flat_a {
@@ -286,15 +306,55 @@ pub fn plan_pair_settlement(
 fn signed_net_from_slice(positions: &[crate::core::types::LivePosition], sym: &str) -> f64 {
     positions
         .iter()
-        .filter(|p| p.symbol == sym)
+        .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
         .map(|p| if p.side == "long" { p.qty } else { -p.qty })
         .sum()
+}
+
+/// Apply an authoritative REST position snapshot directly into `SyncManager`,
+/// `EventBus`, and `OrderStore` if its start watermark (`fetched_at`) is still
+/// fresh relative to newer WS snapshots or fills.
+fn commit_authoritative_positions(
+    exec: &ExecDeps,
+    account_id: &str,
+    positions: &[crate::core::types::LivePosition],
+    fetched_at: Instant,
+) {
+    if let Some(live) = exec.sync.replace_positions_if_fresh(
+        account_id,
+        positions.to_vec(),
+        fetched_at,
+        crate::core::util::now_ms(),
+    ) {
+        exec.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        exec.orders.note_snapshot(account_id, fetched_at);
+    }
+}
+
+/// Structured outcome of [`reconcile_pair_immediately`] so strategy engines can
+/// finish round tracking, isolated-margin top-up, and failure/strike counters
+/// without early-returning.
+#[derive(Clone, Debug, Default)]
+pub struct ImmediateReconcileOutcome {
+    pub post_net_a: f64,
+    pub post_net_b: f64,
+    pub filled_delta_a: f64,
+    pub filled_delta_b: f64,
+    pub px_a: Option<f64>,
+    pub px_b: Option<f64>,
+    pub triggered_rescue: bool,
+    /// True when Step 1 reduced the heavier leg's excess (not a closing round or Step 2 top-up).
+    pub heavy_leg_reduced: bool,
+    pub recovered: bool,
+    pub snapshot_ok: bool,
+    pub orders_terminal: bool,
 }
 
 /// Immediate post-trade dual-leg authoritative REST position check:
 /// 1) I4: Concurrently cancel every non-terminal leg (`Open`/`PartiallyFilled`/`Unresolved`)
 ///    BEFORE querying positions (never cancel already-terminal legs).
-/// 2) Fetch both legs' authoritative REST positions (NaN-safe on timeout/error).
+/// 2) Fetch both legs' authoritative REST positions (NaN-safe on timeout/error)
+///    and commit fresh snapshots immediately to `SyncManager` / `EventBus` / `OrderStore`.
 /// 3) Flatten any confirmed net exposure anomaly via `execute_anomaly_rescue`.
 pub async fn reconcile_pair_immediately(
     deps: &RunnerDeps,
@@ -304,12 +364,22 @@ pub async fn reconcile_pair_immediately(
     ra: &Result<OrderInfo, String>,
     rb: &Result<OrderInfo, String>,
     policy: RescuePolicy,
-) {
+) -> ImmediateReconcileOutcome {
+    let pre_net_a = live_of(&deps.exec, &leg_a.account_id)
+        .map(|l| net_qty(&l, &leg_a.symbol))
+        .unwrap_or(0.0);
+    let pre_net_b = live_of(&deps.exec, &leg_b.account_id)
+        .map(|l| net_qty(&l, &leg_b.symbol))
+        .unwrap_or(0.0);
     let (Some(adapter_a), Some(adapter_b)) = (
         deps.exec.sync.adapter(&leg_a.account_id),
         deps.exec.sync.adapter(&leg_b.account_id),
     ) else {
-        return;
+        return ImmediateReconcileOutcome {
+            post_net_a: pre_net_a,
+            post_net_b: pre_net_b,
+            ..Default::default()
+        };
     };
     let cancel_non_terminal = |leg: &LegRef, r: &Result<OrderInfo, String>| {
         let target = r.as_ref().ok().filter(|i| !i.status.is_terminal()).map(|i| {
@@ -322,25 +392,32 @@ pub async fn reconcile_pair_immediately(
         });
         async move {
             if let Some((acc, oid, sym)) = target {
-                if let Err(e) = execution::cancel_order(&deps.exec, &acc, &oid, &sym).await {
-                    tracing::warn!(
-                        account = %acc,
-                        order_id = %oid,
-                        symbol = %sym,
-                        err = %e,
-                        "reconcile cancel_non_terminal failed"
-                    );
+                match execution::cancel_order(&deps.exec, &acc, &oid, &sym).await {
+                    Ok(info) => return info.status.is_terminal(),
+                    Err(e) => {
+                        tracing::warn!(
+                            account = %acc,
+                            order_id = %oid,
+                            symbol = %sym,
+                            err = %e,
+                            "reconcile cancel_non_terminal failed"
+                        );
+                        return false;
+                    }
                 }
             }
+            true
         }
     };
-    tokio::join!(
+    let (cancel_ok_a, cancel_ok_b) = tokio::join!(
         cancel_non_terminal(leg_a, ra),
         cancel_non_terminal(leg_b, rb),
     );
+    let orders_terminal = cancel_ok_a && cancel_ok_b;
     let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
     let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
 
+    let fetched_at = Instant::now();
     let fetched = crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await;
 
     adapter_a.wake_sync();
@@ -355,19 +432,28 @@ pub async fn reconcile_pair_immediately(
                 inst.display_tag()
             ),
         );
-        return;
+        return ImmediateReconcileOutcome {
+            post_net_a: pre_net_a,
+            post_net_b: pre_net_b,
+            snapshot_ok: false,
+            orders_terminal,
+            ..Default::default()
+        };
     };
+
+    commit_authoritative_positions(&deps.exec, &leg_a.account_id, &pos_a, fetched_at);
+    commit_authoritative_positions(&deps.exec, &leg_b.account_id, &pos_b, fetched_at);
 
     let px_from_slice = |positions: &[crate::core::types::LivePosition], ex: &str, sym: &str| -> f64 {
         positions
             .iter()
-            .filter(|p| p.symbol == sym)
+            .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
             .find_map(|p| (p.mark_price.is_finite() && p.mark_price > 0.0).then_some(p.mark_price))
             .or_else(|| deps.exec.catalog.get_quote_px(ex, sym))
             .or_else(|| {
                 positions
                     .iter()
-                    .filter(|p| p.symbol == sym)
+                    .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
                     .find_map(|p| (p.entry_price.is_finite() && p.entry_price > 0.0).then_some(p.entry_price))
             })
             .unwrap_or(0.0)
@@ -380,9 +466,21 @@ pub async fn reconcile_pair_immediately(
         signed_net_from_slice(&pos_b, &leg_b.symbol),
         px_from_slice(&pos_b, &leg_b.exchange_id, &leg_b.symbol),
     );
+    let snap_px_a = ra
+        .as_ref()
+        .ok()
+        .and_then(|i| i.average_fill_price.or(i.price))
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .or_else(|| (mark_a.is_finite() && mark_a > 0.0).then_some(mark_a));
+    let snap_px_b = rb
+        .as_ref()
+        .ok()
+        .and_then(|i| i.average_fill_price.or(i.price))
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .or_else(|| (mark_b.is_finite() && mark_b > 0.0).then_some(mark_b));
 
     let Some(anomaly) = detect_anomaly(net_a, step_a, net_b, step_b) else {
-        if is_flat(net_a, step_a) && is_flat(net_b, step_b) {
+        if is_order_flat(net_a, step_a) && is_order_flat(net_b, step_b) {
             clear_dust_state(deps, &inst.id);
         }
         deps.exec.bus.log(
@@ -395,7 +493,19 @@ pub async fn reconcile_pair_immediately(
                 crate::core::util::fmt_num(net_b)
             ),
         );
-        return;
+        return ImmediateReconcileOutcome {
+            post_net_a: net_a,
+            post_net_b: net_b,
+            filled_delta_a: net_a - pre_net_a,
+            filled_delta_b: net_b - pre_net_b,
+            px_a: snap_px_a,
+            px_b: snap_px_b,
+            triggered_rescue: false,
+            heavy_leg_reduced: false,
+            recovered: true,
+            snapshot_ok: true,
+            orders_terminal,
+        };
     };
 
     let outcome = execute_anomaly_rescue(
@@ -425,6 +535,29 @@ pub async fn reconcile_pair_immediately(
             "immediate reconcile anomaly rescue did not fully recover"
         );
     }
+    let is_closing = ra.as_ref().is_ok_and(|i| i.reduce_only)
+        || rb.as_ref().is_ok_and(|i| i.reduce_only);
+    let (px_a, px_b) = if !is_closing && outcome.heavy_leg_reduced {
+        // Opening-round Step 1 heavy-leg reduce only flattened excess; keep the
+        // surviving matched leg's entry price rather than overwriting with the
+        // excess-flatten rescue close price.
+        (snap_px_a.or(outcome.px_a), snap_px_b.or(outcome.px_b))
+    } else {
+        (outcome.px_a.or(snap_px_a), outcome.px_b.or(snap_px_b))
+    };
+    ImmediateReconcileOutcome {
+        post_net_a: outcome.post_net_a,
+        post_net_b: outcome.post_net_b,
+        filled_delta_a: outcome.post_net_a - pre_net_a,
+        filled_delta_b: outcome.post_net_b - pre_net_b,
+        px_a,
+        px_b,
+        triggered_rescue: outcome.triggered_rescue,
+        heavy_leg_reduced: outcome.heavy_leg_reduced,
+        recovered: outcome.recovered,
+        snapshot_ok: true,
+        orders_terminal,
+    }
 }
 
 /// Result of immediate terminal-imbalance settlement on a dual-leg order pair.
@@ -453,7 +586,7 @@ async fn try_top_up_or_exempt(
     step: f64,
     origin: &str,
     slip_bps: f64,
-) -> (f64, bool) {
+) -> (f64, Option<f64>, bool) {
     match execution::top_up_lighter_leg(
         &deps.exec, &lighter_leg.account_id, &lighter_leg.exchange_id, &lighter_leg.symbol,
         lighter_side, excess, lighter_px, lighter_lev, origin, slip_bps,
@@ -462,19 +595,27 @@ async fn try_top_up_or_exempt(
             if info.status.is_terminal() && info.filled_quantity >= aligned_qty - 0.5 * step.max(1e-9) =>
         {
             clear_dust_exempt(deps, &inst.id);
+            let fill_px = info
+                .average_fill_price
+                .or(info.price)
+                .filter(|p| p.is_finite() && *p > 0.0);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 较重腿差额 {} 低于最小名义，已通过较轻腿 {} 补仓对齐 {}",
                 inst.display_tag(), crate::core::util::fmt_num(excess), lighter_leg.symbol, crate::core::util::fmt_num(info.filled_quantity)
             ));
-            (info.filled_quantity, false)
+            (info.filled_quantity, fill_px, false)
         }
         Ok((info, _)) if info.filled_quantity > 0.0 => {
             clear_dust_exempt(deps, &inst.id);
+            let fill_px = info
+                .average_fill_price
+                .or(info.price)
+                .filter(|p| p.is_finite() && *p > 0.0);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 较轻腿 {} 部分补仓 {}，下轮按剩余差额继续处理",
                 inst.display_tag(), lighter_leg.symbol, crate::core::util::fmt_num(info.filled_quantity)
             ));
-            (info.filled_quantity, true)
+            (info.filled_quantity, fill_px, true)
         }
         _ => {
             record_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess);
@@ -482,7 +623,7 @@ async fn try_top_up_or_exempt(
                 "[敞口补平] 策略 {} 差额 {} 双边均低于最小名义限制，已转入持有期粉尘豁免（平仓时随整仓归零）",
                 inst.display_tag(), crate::core::util::fmt_num(excess)
             ));
-            (0.0, false)
+            (0.0, None, false)
         }
     }
 }
@@ -527,10 +668,18 @@ pub(crate) async fn settle_terminal_imbalance(
                 } else {
                     (&inst.leg_a, side_a, px_a, policy.leverage_a)
                 };
-                let (filled, _) = try_top_up_or_exempt(
+                let (filled, fill_px, _) = try_top_up_or_exempt(
                     deps, inst, leg, l_leg, l_side, excess, l_px, l_lev, step, &origin, policy.base_slippage_bps,
                 ).await;
-                out.matched_delta += filled;
+                if filled > 0.0 {
+                    out.matched_delta += filled;
+                    let px = fill_px.unwrap_or(l_px);
+                    if is_leg_a {
+                        out.fill_b = Some((filled, px));
+                    } else {
+                        out.fill_a = Some((filled, px));
+                    }
+                }
             }
             Err(e) => {
                 let msg = format!("补平失败：{e}（策略保持启用，下轮将由双边 REST 复核继续重试敞口补平）");
@@ -549,6 +698,12 @@ struct AnomalyRescueOutcome {
     block_tick: bool,
     /// Whether the anomaly was fully recovered (or safely exempted as holding-period dust).
     recovered: bool,
+    triggered_rescue: bool,
+    heavy_leg_reduced: bool,
+    post_net_a: f64,
+    post_net_b: f64,
+    px_a: Option<f64>,
+    px_b: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,6 +755,21 @@ async fn execute_anomaly_rescue(
                     record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
                 }
             };
+            let naked_step = spec_for(&deps.exec, naked_leg)
+                .map(|s| s.step_size)
+                .unwrap_or(0.0);
+            if is_bump_tried(deps, &inst.id, &naked_leg.symbol, naked_qty.abs(), naked_step) {
+                return AnomalyRescueOutcome {
+                    block_tick: true,
+                    recovered: false,
+                    triggered_rescue: false,
+                    heavy_leg_reduced: false,
+                    post_net_a: net_a,
+                    post_net_b: net_b,
+                    px_a: None,
+                    px_b: None,
+                };
+            }
             match rescue_orphan_with_base(
                 &deps.exec,
                 naked_leg,
@@ -615,11 +785,36 @@ async fn execute_anomaly_rescue(
                     clear_dust_state(deps, &inst.id);
                     record_naked(&info);
                     wake_both();
+                    let fill_px = info
+                        .average_fill_price
+                        .or(info.price)
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let (post_net_a, post_net_b, px_a, px_b) =
+                        if anomaly == ExposureAnomaly::AZeroBOpen {
+                            (net_a, 0.0, None, fill_px)
+                        } else {
+                            (0.0, net_b, fill_px, None)
+                        };
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(naked_qty.abs())));
-                    AnomalyRescueOutcome { block_tick: true, recovered: true }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: true,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a,
+                        post_net_b,
+                        px_a,
+                        px_b,
+                    }
                 }
                 Err(e) if execution::is_min_notional_rejection(&e) => {
-                    if mark_bump_tried(deps, &inst.id, &naked_leg.symbol) {
+                    if mark_bump_tried(
+                        deps,
+                        &inst.id,
+                        &naked_leg.symbol,
+                        naked_qty.abs(),
+                        naked_step,
+                    ) {
                         match execution::bump_and_flatten_leg(
                             &deps.exec,
                             &naked_leg.account_id,
@@ -638,8 +833,27 @@ async fn execute_anomaly_rescue(
                                 clear_dust_state(deps, &inst.id);
                                 record_naked(&info);
                                 wake_both();
+                                let fill_px = info
+                                    .average_fill_price
+                                    .or(info.price)
+                                    .filter(|p| p.is_finite() && *p > 0.0);
+                                let (post_net_a, post_net_b, px_a, px_b) =
+                                    if anomaly == ExposureAnomaly::AZeroBOpen {
+                                        (net_a, 0.0, None, fill_px)
+                                    } else {
+                                        (0.0, net_b, fill_px, None)
+                                    };
                                 rlog("warn", format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                                return AnomalyRescueOutcome { block_tick: true, recovered: true };
+                                return AnomalyRescueOutcome {
+                                    block_tick: true,
+                                    recovered: true,
+                                    triggered_rescue: true,
+                                    heavy_leg_reduced: false,
+                                    post_net_a,
+                                    post_net_b,
+                                    px_a,
+                                    px_b,
+                                };
                             }
                             Err(e2) => {
                                 adapter_a.wake_sync();
@@ -648,12 +862,30 @@ async fn execute_anomaly_rescue(
                             }
                         }
                     }
-                    AnomalyRescueOutcome { block_tick: true, recovered: false }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: false,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a: net_a,
+                        post_net_b: net_b,
+                        px_a: None,
+                        px_b: None,
+                    }
                 }
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}）本次平仓失败：{e}，下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome { block_tick: true, recovered: false }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: false,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a: net_a,
+                        post_net_b: net_b,
+                        px_a: None,
+                        px_b: None,
+                    }
                 }
             }
         }
@@ -671,7 +903,16 @@ async fn execute_anomaly_rescue(
                 heavy_step
             };
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, exempt_step) {
-                return AnomalyRescueOutcome { block_tick: false, recovered: true };
+                return AnomalyRescueOutcome {
+                    block_tick: false,
+                    recovered: true,
+                    triggered_rescue: false,
+                    heavy_leg_reduced: false,
+                    post_net_a: net_a,
+                    post_net_b: net_b,
+                    px_a: None,
+                    px_b: None,
+                };
             }
             let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             let step1_res = if heavy_step > 0.0 && excess < heavy_step {
@@ -689,15 +930,35 @@ async fn execute_anomaly_rescue(
                 .await
             };
             match step1_res {
-                Ok(_) => {
+                Ok(info) => {
                     clear_dust_exempt(deps, &inst.id);
                     wake_both();
+                    let fill_px = info
+                        .average_fill_price
+                        .or(info.price)
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let filled = info.filled_quantity.max(0.0);
+                    let signed_delta = if heavy_net > 0.0 { -filled } else { filled };
+                    let (post_net_a, post_net_b, px_a, px_b) = if a_heavier {
+                        (net_a + signed_delta, net_b, fill_px, None)
+                    } else {
+                        (net_a, net_b + signed_delta, None, fill_px)
+                    };
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), heavy_leg.symbol, crate::core::util::fmt_num(excess)));
-                    AnomalyRescueOutcome { block_tick: true, recovered: true }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: true,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: true,
+                        post_net_a,
+                        post_net_b,
+                        px_a,
+                        px_b,
+                    }
                 }
                 Err(e) if e == "sub_step_imbalance" || execution::is_min_notional_rejection(&e) => {
                     let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
-                    let (filled, retry_next) = try_top_up_or_exempt(
+                    let (filled, fill_px, retry_next) = try_top_up_or_exempt(
                         deps, inst, heavy_leg, lighter_leg, lighter_side, excess,
                         lighter_px, lighter_lev, lighter_step, &origin, policy.base_slippage_bps,
                     ).await;
@@ -705,15 +966,36 @@ async fn execute_anomaly_rescue(
                         adapter_a.wake_sync();
                         adapter_b.wake_sync();
                     }
+                    let signed_delta = if lighter_net > 0.0 { filled } else { -filled };
+                    let (post_net_a, post_net_b, px_a, px_b) = if a_heavier {
+                        (net_a, net_b + signed_delta, None, fill_px)
+                    } else {
+                        (net_a + signed_delta, net_b, fill_px, None)
+                    };
                     AnomalyRescueOutcome {
                         block_tick: retry_next,
                         recovered: !retry_next,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a,
+                        post_net_b,
+                        px_a,
+                        px_b,
                     }
                 }
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(excess)));
-                    AnomalyRescueOutcome { block_tick: true, recovered: false }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: false,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a: net_a,
+                        post_net_b: net_b,
+                        px_a: None,
+                        px_b: None,
+                    }
                 }
             }
         }
@@ -731,16 +1013,52 @@ async fn execute_anomaly_rescue(
                     if let Some(ts) = record_close_now {
                         let exit_a = ia.average_fill_price.or(ia.price).unwrap_or(mark_a);
                         let exit_b = ib.average_fill_price.or(ib.price).unwrap_or(mark_b);
-                        record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
+                        crate::strategy::round_tracker::record_round_close_same_direction(
+                            deps,
+                            inst,
+                            None,
+                            exit_a,
+                            exit_b,
+                            "orphan_flatten",
+                            ts,
+                            None,
+                            None,
+                        );
                     }
+                    let px_a = ia
+                        .average_fill_price
+                        .or(ia.price)
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let px_b = ib
+                        .average_fill_price
+                        .or(ib.price)
+                        .filter(|p| p.is_finite() && *p > 0.0);
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome { block_tick: true, recovered: true }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: true,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a: 0.0,
+                        post_net_b: 0.0,
+                        px_a,
+                        px_b,
+                    }
                 }
                 _ => {
                     let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome { block_tick: true, recovered: false }
+                    AnomalyRescueOutcome {
+                        block_tick: true,
+                        recovered: false,
+                        triggered_rescue: true,
+                        heavy_leg_reduced: false,
+                        post_net_a: net_a,
+                        post_net_b: net_b,
+                        px_a: None,
+                        px_b: None,
+                    }
                 }
             }
         }
@@ -828,7 +1146,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
     let net_a = net_qty(&live_a, &leg_a.symbol);
     let net_b = net_qty(&live_b, &leg_b.symbol);
     let Some(anomaly1) = detect_anomaly(net_a, step_a, net_b, step_b) else {
-        if is_flat(net_a, step_a) && is_flat(net_b, step_b) {
+        if is_order_flat(net_a, step_a) && is_order_flat(net_b, step_b) {
             clear_dust_state(deps, &inst.id);
         }
         return false;
@@ -856,16 +1174,13 @@ pub(crate) async fn check_holding_orphan_with_policy(
             }
         }
         ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
-            let (leg, live, net) = if anomaly1 == ExposureAnomaly::AZeroBOpen {
-                (leg_b, &live_b, net_b)
+            let (leg, net) = if anomaly1 == ExposureAnomaly::AZeroBOpen {
+                (leg_b, net_b)
             } else {
-                (leg_a, &live_a, net_a)
+                (leg_a, net_a)
             };
-            let min_ntl = spec_for(&deps.exec, leg).and_then(|s| s.min_notional);
-            let px = fallback_px_for(&deps.exec, Some(live), &leg.exchange_id, &leg.symbol);
-            if is_bump_tried(deps, &inst.id, &leg.symbol)
-                && min_ntl.is_some_and(|m| px > 0.0 && net.abs() * px < m)
-            {
+            let step = spec_for(&deps.exec, leg).map(|s| s.step_size).unwrap_or(0.0);
+            if is_bump_tried(deps, &inst.id, &leg.symbol, net.abs(), step) {
                 return true;
             }
         }
@@ -892,6 +1207,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
     ) else {
         return false;
     };
+    let fetched_at = Instant::now();
     let (rest_pos_a, rest_pos_b) =
         match crate::reconcile::fetch_pair_positions_authoritative_opt(&adapter_a, &adapter_b).await
         {
@@ -912,6 +1228,12 @@ pub(crate) async fn check_holding_orphan_with_policy(
                 return true;
             }
         };
+    if let Some(ref pos_a) = rest_pos_a {
+        commit_authoritative_positions(&deps.exec, &leg_a.account_id, pos_a, fetched_at);
+    }
+    if let Some(ref pos_b) = rest_pos_b {
+        commit_authoritative_positions(&deps.exec, &leg_b.account_id, pos_b, fetched_at);
+    }
 
     let now2 = now_ms();
     let (Some(live_a2), Some(live_b2)) = (
@@ -933,7 +1255,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
         .map(|p| signed_net_from_slice(p, &leg_b.symbol))
         .unwrap_or_else(|| net_qty(&live_b2, &leg_b.symbol));
     let Some(anomaly2) = detect_anomaly(net_a2, step_a, net_b2, step_b) else {
-        if is_flat(net_a2, step_a) && is_flat(net_b2, step_b) {
+        if is_order_flat(net_a2, step_a) && is_order_flat(net_b2, step_b) {
             clear_dust_state(deps, &inst.id);
         }
         if rest_pos_a.is_some() || rest_pos_b.is_some() {
@@ -982,3 +1304,71 @@ pub(crate) async fn check_holding_orphan_with_policy(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dust_tests {
+    use super::*;
+
+    #[test]
+    fn detect_anomaly_treats_half_to_full_step_dust_as_none() {
+        let step = 0.001;
+        // [0.5*step, 1.0*step) dust cannot be reduced by a 1-step order and must not livelock rescue.
+        assert_eq!(detect_anomaly(0.0007, step, 0.0, step), None);
+        assert_eq!(detect_anomaly(0.0, step, -0.0007, step), None);
+        assert_eq!(detect_anomaly(0.0007, step, 0.0008, step), None);
+        assert_eq!(detect_anomaly(0.0007, step, -0.0009, step), None);
+        // Exact >= 1.0*step remains actionable.
+        assert_eq!(
+            detect_anomaly(0.001, step, 0.0, step),
+            Some(ExposureAnomaly::BZeroAOpen)
+        );
+        assert_eq!(
+            detect_anomaly(0.0, step, -0.001, step),
+            Some(ExposureAnomaly::AZeroBOpen)
+        );
+    }
+
+    #[test]
+    fn dust_bump_tried_short_circuits_by_qty_without_min_notional() {
+        let root = std::env::temp_dir()
+            .join(format!("deun_dust_bump_qty_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root,
+            data_dir,
+        };
+        let db = std::sync::Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+        let bus = crate::bus::EventBus::new(64);
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        let catalog = std::sync::Arc::new(crate::market::catalog::MarketCatalog::new(bus.clone()));
+        let streams = std::sync::Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+            bus.clone(),
+            catalog.clone(),
+            Some(sync.clone()),
+        ));
+        let exec = crate::execution::ExecDeps {
+            orders: std::sync::Arc::new(crate::store::orders::OrderStore::new()),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let deps = RunnerDeps::new(exec, db, std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
+        let step = 0.001;
+        // First mark records (symbol, tried_qty_abs).
+        assert!(mark_bump_tried(&deps, "s1", "BTC", 0.01, step));
+        // Same or smaller qty (within 0.5 * step tolerance) short-circuits unconditionally.
+        assert!(is_bump_tried(&deps, "s1", "BTC", 0.01, step));
+        assert!(is_bump_tried(&deps, "s1", "BTC", 0.0104, step));
+        assert!(is_bump_tried(&deps, "s1", "BTC", 0.005, step));
+        // Duplicate mark for <= tried_qty returns false.
+        assert!(!mark_bump_tried(&deps, "s1", "BTC", 0.01, step));
+        // Materially larger qty (> tried_qty + 0.5 * step) is NOT suppressed.
+        assert!(!is_bump_tried(&deps, "s1", "BTC", 0.02, step));
+        assert!(!is_bump_tried(&deps, "s1", "ETH", 0.01, step));
+    }
+}

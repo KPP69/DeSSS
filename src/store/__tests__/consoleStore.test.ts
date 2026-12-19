@@ -92,8 +92,8 @@ describe("useConsoleStore & filterConsoleLogs", () => {
     expect(afterBatch.find((l) => l.message === "first")?.seq).toBe(firstSeq);
     const b1 = afterBatch.find((l) => l.message === "batch-1")!;
     const b2 = afterBatch.find((l) => l.message === "batch-2")!;
-    expect(b1.seq).toBeGreaterThan(afterSecond[0].seq);
-    expect(b2.seq).toBeGreaterThan(b1.seq);
+    expect(b2.seq).toBeGreaterThan(afterSecond[0].seq);
+    expect(b1.seq).toBeGreaterThan(b2.seq);
   });
 
   it("evicts oldest debug logs before business logs when buffer exceeds 500", () => {
@@ -121,5 +121,61 @@ describe("useConsoleStore & filterConsoleLogs", () => {
 
     store.addLog(entry("error", "委托", "e", 4));
     expect(useConsoleStore.getState().unreadErrorCount).toBe(1);
+  });
+
+  it("addLogs deduplicates within a single batch and across batches and merges newest-first by ts", () => {
+    const store = useConsoleStore.getState();
+    store.addLog(entry("info", "策略", "live-newest", 500));
+    store.addLog(entry("warn", "账户", "live-mid", 300));
+
+    store.addLogs([
+      entry("info", "策略", "snap-old", 100),
+      entry("info", "策略", "snap-old", 100), // intra-batch duplicate
+      entry("warn", "账户", "live-mid", 300), // cross-batch duplicate
+      entry("error", "委托", "snap-newer", 400),
+      entry("info", "策略", "snap-newest", 600),
+    ]);
+
+    const logs = useConsoleStore.getState().logs;
+    expect(logs.map((l) => [l.ts, l.message])).toEqual([
+      [600, "snap-newest"],
+      [500, "live-newest"],
+      [400, "snap-newer"],
+      [300, "live-mid"],
+      [100, "snap-old"],
+    ]);
+  });
+
+  it("addLogs preserves business logs over debug when merged count exceeds MAX_CONSOLE_LOGS", () => {
+    const store = useConsoleStore.getState();
+    const batch: LogEntry[] = [];
+    for (let i = 0; i < 20; i++) {
+      batch.push(entry("info", "策略", `biz-${i}`, i + 1));
+    }
+    for (let i = 0; i < 600; i++) {
+      batch.push(entry("debug", "行情", `dbg-${i}`, 1000 + i));
+    }
+    store.addLogs(batch);
+    const logs = useConsoleStore.getState().logs;
+    expect(logs.length).toBe(MAX_CONSOLE_LOGS);
+    expect(logs.filter((l) => l.level === "info").length).toBe(20);
+    // Still sorted newest-first
+    for (let i = 1; i < logs.length; i++) {
+      expect(logs[i - 1].ts).toBeGreaterThanOrEqual(logs[i].ts);
+    }
+  });
+
+  it("addLogs preserves newest-first order for same-millisecond snapshot batches", () => {
+    const store = useConsoleStore.getState();
+    const newer = entry("info", "策略", "newer-same-ms", 1000);
+    const older = entry("info", "策略", "older-same-ms", 1000);
+
+    store.addLogs([newer, older]);
+
+    const logs = useConsoleStore.getState().logs;
+    expect(logs).toHaveLength(2);
+    expect(logs[0].message).toBe("newer-same-ms");
+    expect(logs[1].message).toBe("older-same-ms");
+    expect(logs[0].seq).toBeGreaterThan(logs[1].seq);
   });
 });

@@ -115,6 +115,7 @@ pub(crate) struct AccountWsState {
     pub(crate) degraded: bool,
     pub(crate) degraded_after: Duration,
     pub(crate) silence_disconnect: Duration,
+    pub(crate) reconnect_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for AccountWsState {
@@ -133,7 +134,12 @@ impl AccountWsState {
             degraded: true,
             degraded_after,
             silence_disconnect,
+            reconnect_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(crate) fn reconnect_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.reconnect_notify)
     }
 
     pub(crate) fn on_connect(&mut self, now: Instant) {
@@ -437,8 +443,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         wake.notify_one();
 
-        // Wait past the ~80ms remaining grace + 20ms min-gap.
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        // Wait past WAKE_COALESCE (350ms) + 20ms min-gap (still well inside 5s grace).
+        tokio::time::sleep(Duration::from_millis(420)).await;
         assert_eq!(
             polls.load(Ordering::SeqCst),
             2,
@@ -530,6 +536,14 @@ pub(crate) trait AccountWsLifecycle {
     fn ws_log(&self, level: &str, msg: String);
     fn ws_publish_live(&self, source: &'static str);
 
+    fn ws_reconnect_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
+    fn ws_patch_live_status(&self, source: &'static str) {
+        self.ws_publish_live(source);
+    }
+
     fn mark_ws_disconnected(&self) {
         {
             let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -552,7 +566,7 @@ pub(crate) trait AccountWsLifecycle {
                 self.ws_account_tag()
             ),
         );
-        self.ws_publish_live("rest");
+        self.ws_patch_live_status("rest");
     }
 
     fn ws_health_tick(&self) {
@@ -602,6 +616,7 @@ pub(crate) fn record_rest_state(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_ws_or_rest_live(
     live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
+    running: &AtomicBool,
     bus: &crate::bus::EventBus,
     ws_state: &Mutex<AccountWsState>,
     rest_ok: &AtomicBool,
@@ -638,8 +653,66 @@ pub(crate) fn publish_ws_or_rest_live(
         error,
         ts: crate::core::util::now_ms(),
     };
-    crate::core::util::write_recover(live_map).insert(account_id.to_string(), live.clone());
+    {
+        let mut map = crate::core::util::write_recover(live_map);
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+        map.insert(account_id.to_string(), live.clone());
+    }
     bus.publish(crate::bus::AppEvent::AccountLive(live));
+}
+
+/// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
+/// on an existing `AccountLive` entry without overwriting `entry.positions`.
+/// Returns `true` if an existing entry was patched and published, or `false`
+/// if the adapter is stopped or no entry exists yet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_live_status_in_place(
+    live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
+    running: &AtomicBool,
+    bus: &crate::bus::EventBus,
+    ws_state: &Mutex<AccountWsState>,
+    rest_ok: &AtomicBool,
+    last_error: &Mutex<Option<String>>,
+    last_rest_rtt: &Mutex<Option<Duration>>,
+    account_id: &str,
+    source_override: Option<&'static str>,
+) -> bool {
+    let (ws_healthy, degraded) = {
+        let st = ws_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.is_healthy(), st.degraded)
+    };
+    let ok = rest_ok.load(Ordering::SeqCst) || ws_healthy;
+    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+    let latency_ms = latency_ms_from(last_rest_rtt);
+    let source = source_override
+        .unwrap_or(if ws_healthy { "ws" } else { "rest" })
+        .to_string();
+    let patched = {
+        let mut map = crate::core::util::write_recover(live_map);
+        if !running.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(entry) = map.get_mut(account_id) {
+            entry.status = status;
+            entry.degraded = degraded;
+            entry.error = error;
+            entry.source = source;
+            entry.latency_ms = latency_ms;
+            entry.ts = crate::core::util::now_ms();
+            Some(entry.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(live) = patched {
+        bus.publish(crate::bus::AppEvent::AccountLive(live));
+        true
+    } else {
+        false
+    }
 }
 
 /// Outbound heartbeat frame format for a private account WebSocket.
@@ -723,8 +796,17 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
         );
         h.mark_ws_disconnected();
         attempt += 1;
+        let reconnect = h.ws_reconnect_notify();
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
+            _ = async {
+                match reconnect.as_ref() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                backoff.reset();
+            }
             _ = h.stop_notify().notified() => break,
         }
     }
@@ -794,6 +876,7 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             rpc.detach(reason);
         }
     };
+    let reconnect = h.ws_reconnect_notify();
 
     loop {
         tokio::select! {
@@ -870,6 +953,16 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
                     crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
                 }
+            }
+            _ = async {
+                match reconnect.as_ref() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                detach(&format!("{venue} 代理配置变更，主动重连"));
+                crate::net::ws::ws_close_timeout(&mut ws).await;
+                return Err(("代理配置变更，主动重连".to_string(), true));
             }
             _ = h.stop_notify().notified() => {
                 detach(&format!("{venue} 私有 WS 已停止"));

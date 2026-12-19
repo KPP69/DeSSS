@@ -127,6 +127,10 @@ pub fn validate_tpsl_pair_guardrails(
         return Err("止盈止损配对订单的平仓方向必须一致".to_string());
     }
 
+    if !sl_intent.reduce_only || !tp_intent.reduce_only {
+        return Err("止盈止损配对订单必须为只减仓（reduce_only）".to_string());
+    }
+
     if !matches!(sl_intent.tpsl.as_deref(), None | Some("sl")) {
         return Err("止损腿的 tpsl 字段必须为 sl 或空".to_string());
     }
@@ -315,6 +319,15 @@ mod tests {
 
         let bad_tag = mk_intent("acc-1", "BTC", "sell", 1.0, 90.0, Some(90.0), Some("tp"));
         assert!(validate_tpsl_pair_guardrails(&bad_tag, &base_tp, None).is_err());
+
+        // Non-reduce-only SL or TP must be rejected if called directly
+        let mut non_ro_sl = mk_intent("acc-1", "BTC", "sell", 1.0, 90.0, Some(90.0), Some("sl"));
+        non_ro_sl.reduce_only = false;
+        assert!(validate_tpsl_pair_guardrails(&non_ro_sl, &base_tp, None).is_err());
+
+        let mut non_ro_tp = mk_intent("acc-1", "BTC", "sell", 1.0, 110.0, Some(110.0), Some("tp"));
+        non_ro_tp.reduce_only = false;
+        assert!(validate_tpsl_pair_guardrails(&base_sl, &non_ro_tp, None).is_err());
     }
 
     #[test]

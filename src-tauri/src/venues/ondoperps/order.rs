@@ -122,7 +122,20 @@ pub(crate) fn map_order_status(raw: &str, filled: f64) -> OrderStatus {
 }
 
 /// Reject an HTTP 200 order acknowledgement whose payload status is `"rejected"`.
-pub(crate) fn check_ack_rejected(
+pub(crate) fn parse_stop_order_ack(res: &Value) -> VenueResult<(OrderStatus, f64, Option<f64>)> {
+    let filled = f64_from(&res["filledSize"]).max(0.0);
+    let filled_cost = f64_from(&res["filledCost"]).max(0.0);
+    let avg_px = if filled > 0.0 && filled_cost > 0.0 {
+        Some(filled_cost / filled)
+    } else {
+        None
+    };
+    let stop_status = map_order_status(res["status"].as_str().unwrap_or("open"), filled);
+    check_ack_rejected(res, stop_status, None)?;
+    Ok((stop_status, filled, avg_px))
+}
+
+fn check_ack_rejected(
     res: &Value,
     status: OrderStatus,
     err_hint: Option<&str>,
@@ -161,6 +174,18 @@ pub(crate) fn format_order_path_id(id: &str) -> String {
         return s.to_string();
     }
     if is_internal_order_id(s) {
+        s.to_string()
+    } else {
+        format!("client:{s}")
+    }
+}
+
+/// Format an explicit client order ID (`cloid`) for Ondo's `{orderID}` path parameter:
+/// always prefixes with `client:` (avoiding `is_internal_order_id` heuristic misclassification
+/// when an external `cloid` happens to be 32 hex chars).
+pub(crate) fn format_client_order_path_id(cloid: &str) -> String {
+    let s = cloid.trim();
+    if s.starts_with("client:") {
         s.to_string()
     } else {
         format!("client:{s}")
@@ -435,15 +460,10 @@ impl OndoPerpsAdapter {
                 return Err(map_write_error(status, &resp_body));
             }
             let res = v.get("result").unwrap_or(&Value::Null);
-            let stop_status = map_order_status(res["status"].as_str().unwrap_or("open"), 0.0);
-            check_ack_rejected(res, stop_status, None)?;
+            let (stop_status, filled_quantity, average_fill_price) = parse_stop_order_ack(res)?;
             let order_id = id_str(&res["orderId"]);
             return Ok(Order {
-                order_id: if order_id.is_empty() {
-                    cloid.clone()
-                } else {
-                    order_id
-                },
+                order_id,
                 client_order_id: cloid,
                 exchange_id: self.id.clone(),
                 account_id: self.account_id.clone(),
@@ -452,12 +472,12 @@ impl OndoPerpsAdapter {
                 order_type: "trigger".to_string(),
                 quantity: aligned_qty.to_f64().unwrap_or(req.quantity),
                 price: Some(aligned_trig.to_f64().unwrap_or(trigger_px)),
-                status: OrderStatus::Open,
+                status: stop_status,
                 ts: now_ms(),
                 trigger_px: Some(aligned_trig.to_f64().unwrap_or(trigger_px)),
                 tpsl: req.tpsl,
-                filled_quantity: 0.0,
-                average_fill_price: None,
+                filled_quantity,
+                average_fill_price,
                 reduce_only: req.reduce_only,
                 is_position_tpsl: false,
             });
@@ -545,14 +565,27 @@ impl OndoPerpsAdapter {
         _symbol: &str,
     ) -> VenueResult<()> {
         self.check_cool()?;
-        // Resolve stored internal exchange order_id when caller passes a cloid.
-        let resolved_id = self
+        // Resolve stored internal exchange order_id when caller passes a cloid;
+        // otherwise treat uncached IDs as client order IDs (always `client:`-prefixed)
+        // unless matched by `get_by_account_oid` as an internal order_id.
+        let path_seg = if let Some(stored) = self
             .orders
             .get(order_id)
-            .filter(|o| !o.order_id.is_empty())
-            .map(|o| o.order_id)
-            .unwrap_or_else(|| order_id.to_string());
-        let path = format!("/v1/perps/orders/{}", format_order_path_id(&resolved_id));
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+        {
+            let oid = stored.order_id.trim();
+            if is_internal_order_id(oid)
+                && (!oid.eq_ignore_ascii_case(&stored.client_order_id)
+                    || stored.origin == "external")
+            {
+                format_order_path_id(oid)
+            } else {
+                format_client_order_path_id(order_id)
+            }
+        } else {
+            format_client_order_path_id(order_id)
+        };
+        let path = format!("/v1/perps/orders/{path_seg}");
         let (status, resp_body) = self
             .signed_write_raw(reqwest::Method::DELETE, &path, "")
             .await
@@ -621,31 +654,64 @@ impl OndoPerpsAdapter {
         Ok(self.parse_order_object(&res))
     }
 
+    pub(crate) fn order_query_path_for_cloid(&self, cloid: &str) -> String {
+        if let Some(oid) = self
+            .orders
+            .get(cloid)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
+            .filter(|o| {
+                let s = o.order_id.trim();
+                is_internal_order_id(s)
+                    && (!s.eq_ignore_ascii_case(cloid)
+                        || (o.client_order_id.eq_ignore_ascii_case(s) && o.origin == "external"))
+            })
+            .map(|o| o.order_id.trim().to_string())
+        {
+            format!("/v1/perps/orders/{oid}")
+        } else {
+            format!("/v1/perps/orders/{}", format_client_order_path_id(cloid))
+        }
+    }
+
     pub(crate) async fn query_order_by_cloid_ondoperps(
         &self,
         cloid: &str,
     ) -> VenueResult<OrderInfo> {
-        // Let `format_order_path_id` distinguish 32-char internal hex orderIds
-        // (external orders whose client_order_id falls back to orderId) from real cloids.
-        let mut info = self.query_order_by_id_ondoperps(cloid).await?;
-        if info.client_order_id.is_empty() && !is_internal_order_id(cloid) {
+        self.check_cool()?;
+        let path = self.order_query_path_for_cloid(cloid);
+        let res = self.signed_get_result(&path).await?;
+        if res.is_null() {
+            return Err(VenueError::rejected(UNKNOWN_OID));
+        }
+        let mut info = self.parse_order_object(&res);
+        if info.client_order_id.is_empty() {
             info.client_order_id = cloid.to_string();
         }
         Ok(info)
     }
 
-    pub(crate) async fn query_fills_ondoperps(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
-        self.check_cool()?;
-        let resolved_id = self
+    pub(crate) fn fills_query_path(&self, cloid: &str) -> String {
+        if let Some(oid) = self
             .orders
             .get(cloid)
-            .filter(|o| !o.order_id.is_empty())
-            .map(|o| o.order_id)
-            .unwrap_or_else(|| format!("client:{cloid}"));
-        let path = format!(
-            "/v1/perps/orders/{}/fills",
-            format_order_path_id(&resolved_id)
-        );
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
+            .filter(|o| {
+                let s = o.order_id.trim();
+                is_internal_order_id(s)
+                    && (!s.eq_ignore_ascii_case(cloid)
+                        || (o.client_order_id.eq_ignore_ascii_case(s) && o.origin == "external"))
+            })
+            .map(|o| o.order_id.trim().to_string())
+        {
+            format!("/v1/perps/orders/{oid}/fills")
+        } else {
+            format!("/v1/perps/orders/{}/fills", format_client_order_path_id(cloid))
+        }
+    }
+
+    pub(crate) async fn query_fills_ondoperps(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.check_cool()?;
+        let path = self.fills_query_path(cloid);
         let res = self.signed_get_result(&path).await?;
         let arr = res.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         Ok(arr
@@ -720,6 +786,147 @@ mod tests {
         assert!(is_internal_order_id("197ec08e001658690721be129e7fa595"));
         assert!(!is_internal_order_id("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!is_internal_order_id("0x1234"));
+    }
+
+    #[test]
+    fn cloid_and_fills_query_paths_always_prefix_cloids_and_keep_raw_known_order_ids() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let adapter = OndoPerpsAdapter::new(
+            "ondoperps",
+            "acc-fills-path".into(),
+            signer,
+            crate::bus::EventBus::new(8),
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            orders.clone(),
+            std::sync::Arc::new(crate::reconcile::ReconcileState::new()),
+        );
+        // Unknown 32-char hex cloid MUST be prefixed with `client:` (never misclassified as internal orderId).
+        assert_eq!(
+            adapter.order_query_path_for_cloid("197ec08e001658690721be129e7fa595"),
+            "/v1/perps/orders/client:197ec08e001658690721be129e7fa595"
+        );
+        assert_eq!(
+            adapter.fills_query_path("197ec08e001658690721be129e7fa595"),
+            "/v1/perps/orders/client:197ec08e001658690721be129e7fa595/fills"
+        );
+        assert_eq!(
+            adapter.order_query_path_for_cloid("550e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            adapter.fills_query_path("550e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:550e8400-e29b-41d4-a716-446655440000/fills"
+        );
+
+        // Known order in store resolves to its raw internal `order_id` path.
+        orders.insert(OrderInfo {
+            order_id: "abcdef0123456789abcdef0123456789".into(),
+            client_order_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            exchange_id: "ondoperps".into(),
+            account_id: "acc-fills-path".into(),
+            symbol: "AAPL-USD.P".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: OrderStatus::Open,
+            price: Some(220.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1,
+            updated_at: 1,
+            reduce_only: false,
+            is_position_tpsl: false,
+        });
+        assert_eq!(
+            adapter.order_query_path_for_cloid("550e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/abcdef0123456789abcdef0123456789"
+        );
+        assert_eq!(
+            adapter.fills_query_path("550e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/abcdef0123456789abcdef0123456789/fills"
+        );
+        // When query key equals the stored order_id, guard keeps `client:` prefix
+        // so a cloid colliding with itself is never sent bare.
+        assert_eq!(
+            adapter.fills_query_path("abcdef0123456789abcdef0123456789"),
+            "/v1/perps/orders/client:abcdef0123456789abcdef0123456789/fills"
+        );
+
+        // Stored order whose order_id is a non-internal ID (e.g., UUID copied from cloid)
+        // must still emit the `client:` prefix.
+        orders.insert(OrderInfo {
+            order_id: "660e8400-e29b-41d4-a716-446655440000".into(),
+            client_order_id: "660e8400-e29b-41d4-a716-446655440000".into(),
+            exchange_id: "ondoperps".into(),
+            account_id: "acc-fills-path".into(),
+            symbol: "AAPL-USD.P".into(),
+            side: "sell".into(),
+            order_type: "trigger".into(),
+            status: OrderStatus::Open,
+            price: Some(210.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            trigger_px: Some(210.0),
+            tpsl: Some("sl".into()),
+            error: None,
+            origin: "manual".into(),
+            created_at: 2,
+            updated_at: 2,
+            reduce_only: true,
+            is_position_tpsl: false,
+        });
+        assert_eq!(
+            adapter.order_query_path_for_cloid("660e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:660e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            adapter.fills_query_path("660e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:660e8400-e29b-41d4-a716-446655440000/fills"
+        );
+
+        // Stored order with empty order_id (e.g., stop_order ack lacking orderId)
+        // must also keep the `client:` prefix.
+        orders.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: "770e8400-e29b-41d4-a716-446655440000".into(),
+            exchange_id: "ondoperps".into(),
+            account_id: "acc-fills-path".into(),
+            symbol: "AAPL-USD.P".into(),
+            side: "sell".into(),
+            order_type: "trigger".into(),
+            status: OrderStatus::Open,
+            price: Some(205.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            trigger_px: Some(205.0),
+            tpsl: Some("sl".into()),
+            error: None,
+            origin: "manual".into(),
+            created_at: 3,
+            updated_at: 3,
+            reduce_only: true,
+            is_position_tpsl: false,
+        });
+        assert_eq!(
+            adapter.order_query_path_for_cloid("770e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:770e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            adapter.fills_query_path("770e8400-e29b-41d4-a716-446655440000"),
+            "/v1/perps/orders/client:770e8400-e29b-41d4-a716-446655440000/fills"
+        );
     }
 
     #[test]
@@ -805,6 +1012,37 @@ mod tests {
         assert!(err.to_string().contains("post_only_would_cross"));
 
         assert!(check_ack_rejected(&serde_json::json!({"status": "open"}), OrderStatus::Open, None).is_ok());
+    }
+
+    #[test]
+    fn stop_order_ack_propagates_status_and_parses_filled_size_and_cost() {
+        let filled_res = serde_json::json!({
+            "orderId": "stop-1",
+            "status": "filled",
+            "filledSize": "2.5",
+            "filledCost": "500.0"
+        });
+        let (st, filled, avg) = parse_stop_order_ack(&filled_res).expect("filled stop ack");
+        assert_eq!(st, OrderStatus::Filled);
+        assert!((filled - 2.5).abs() < 1e-9);
+        assert_eq!(avg, Some(200.0));
+
+        let canceled_res = serde_json::json!({
+            "orderId": "stop-2",
+            "status": "canceled",
+            "filledSize": "0"
+        });
+        let (st2, filled2, avg2) = parse_stop_order_ack(&canceled_res).expect("canceled stop ack");
+        assert_eq!(st2, OrderStatus::Canceled);
+        assert_eq!(filled2, 0.0);
+        assert_eq!(avg2, None);
+
+        let rejected_res = serde_json::json!({
+            "orderId": "stop-3",
+            "status": "rejected",
+            "rejectReason": "invalid_trigger"
+        });
+        assert!(parse_stop_order_ack(&rejected_res).is_err());
     }
 
     proptest::proptest! {

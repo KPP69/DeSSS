@@ -90,37 +90,71 @@ pub fn canonical_json(pairs: &[(&str, Value)]) -> String {
 /// never triggers `TimestampExpired`.
 static CLOCK_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
 
+const HTTP_DATE_MIDPOINT_BIAS_NS: i64 = 500_000_000;
+const SERVER_MS_DEADBAND_NS: i64 = 500_000_000;
+const HTTP_DATE_DEADBAND_NS: i64 = 1_500_000_000;
+
 /// Pure helper: parse an RFC 2822 HTTP `Date` header and return
-/// `server_ns - local_ns` in nanoseconds.
+/// `server_ns + 500ms - local_ns` in nanoseconds, centering `[0, 1000ms)`
+/// RFC 2822 whole-second truncation.
 pub fn compute_http_date_offset_ns(date_hdr: &str, local_ns: i64) -> Option<i64> {
     let dt = chrono::DateTime::parse_from_rfc2822(date_hdr.trim()).ok()?;
     let server_ns = dt.timestamp_nanos_opt()?;
-    Some(server_ns.saturating_sub(local_ns))
+    Some(
+        server_ns
+            .saturating_add(HTTP_DATE_MIDPOINT_BIAS_NS)
+            .saturating_sub(local_ns),
+    )
 }
 
-/// Calibrate `CLOCK_OFFSET_NS` from an Arcus HTTP `Date` response header.
-/// Updates only when the new offset differs by >500ms to avoid 1-second HTTP
-/// header rounding jitter.
-pub fn sync_clock_from_http_date(date_hdr: &str) {
-    let local_ns = std::time::SystemTime::now()
+fn raw_now_ns() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    let Some(new_offset) = compute_http_date_offset_ns(date_hdr, local_ns) else {
-        return;
-    };
-    let cur = CLOCK_OFFSET_NS.load(Ordering::Relaxed);
-    if (new_offset - cur).abs() > 500_000_000 {
-        CLOCK_OFFSET_NS.store(new_offset, Ordering::Relaxed);
+        .unwrap_or(0)
+}
+
+/// Apply a newly computed server clock offset (`server_ns - local_ns`) when it
+/// differs from the current offset by `> deadband_ns`, and reset `LAST_NS` to
+/// the newly calibrated server-aligned wall time so backward clock recovery is
+/// immediate instead of staying latched in the future.
+fn apply_clock_offset_ns(local_ns: i64, new_offset: i64, deadband_ns: i64) {
+    let cur = CLOCK_OFFSET_NS.load(Ordering::SeqCst);
+    let calibrated = local_ns.saturating_add(new_offset);
+    if (new_offset - cur).abs() > deadband_ns {
+        CLOCK_OFFSET_NS.store(new_offset, Ordering::SeqCst);
+        LAST_NS.store(calibrated, Ordering::SeqCst);
+    } else if LAST_NS.load(Ordering::SeqCst) > calibrated.saturating_add(deadband_ns) {
+        LAST_NS.store(calibrated, Ordering::SeqCst);
     }
 }
 
+/// Calibrate `CLOCK_OFFSET_NS` from an authoritative Arcus server millisecond
+/// timestamp (e.g. `GET /v1/time`). Resets `LAST_NS` when the offset changes by
+/// >500ms so backward adjustments take effect on the very next `now_ns()` call.
+pub fn sync_clock_from_server_ms(server_ms: i64) {
+    if server_ms <= 0 {
+        return;
+    }
+    let local_ns = raw_now_ns();
+    let server_ns = server_ms.saturating_mul(1_000_000);
+    let new_offset = server_ns.saturating_sub(local_ns);
+    apply_clock_offset_ns(local_ns, new_offset, SERVER_MS_DEADBAND_NS);
+}
+
+/// Calibrate `CLOCK_OFFSET_NS` from an Arcus HTTP `Date` response header.
+/// Updates only when the new offset differs by >1.5s to avoid 1-second HTTP
+/// header truncation jitter regressing `now_ns()` on an already-synced clock.
+pub fn sync_clock_from_http_date(date_hdr: &str) {
+    let local_ns = raw_now_ns();
+    let Some(new_offset) = compute_http_date_offset_ns(date_hdr, local_ns) else {
+        return;
+    };
+    apply_clock_offset_ns(local_ns, new_offset, HTTP_DATE_DEADBAND_NS);
+}
+
 fn adjusted_wall_ns() -> i64 {
-    let local = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    local.saturating_add(CLOCK_OFFSET_NS.load(Ordering::Relaxed))
+    raw_now_ns().saturating_add(CLOCK_OFFSET_NS.load(Ordering::SeqCst))
 }
 
 /// Strictly monotonic server-adjusted wall-clock nanoseconds since Unix epoch
@@ -149,6 +183,16 @@ pub fn good_til_us() -> i64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    static CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ClockResetGuard;
+    impl Drop for ClockResetGuard {
+        fn drop(&mut self) {
+            CLOCK_OFFSET_NS.store(0, Ordering::SeqCst);
+            LAST_NS.store(raw_now_ns(), Ordering::SeqCst);
+        }
+    }
 
     /// A fixed place payload (op 1), pairs deliberately unsorted
     /// to prove the builder sorts them.
@@ -217,6 +261,7 @@ mod tests {
 
     #[test]
     fn good_til_is_40_days_out() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as i64)
@@ -240,12 +285,45 @@ mod tests {
 
     #[test]
     fn now_ns_is_strictly_monotonic() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut prev = now_ns();
         for _ in 0..1000 {
             let next = now_ns();
             assert!(next > prev, "expected {next} > {prev}");
             prev = next;
         }
+    }
+
+    #[test]
+    fn backward_clock_sync_resets_last_ns_latch() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ClockResetGuard;
+
+        let base_ms = raw_now_ns() / 1_000_000;
+        // Latch LAST_NS 60s into the future.
+        sync_clock_from_server_ms(base_ms + 60_000);
+        let future_ts = now_ns();
+        assert!(
+            future_ts >= (base_ms + 59_000) * 1_000_000,
+            "expected +60s latched timestamp, got {future_ts}"
+        );
+
+        // Now calibrate backward to -60s from local wall clock.
+        let target_ms = raw_now_ns() / 1_000_000 - 60_000;
+        sync_clock_from_server_ms(target_ms);
+        let recovered_ts = now_ns();
+        let target_ns = target_ms * 1_000_000;
+
+        assert!(
+            (recovered_ts - target_ns).abs() < 2_000_000_000,
+            "expected recovered timestamp near {target_ns}, got {recovered_ts} (future_ts={future_ts})"
+        );
+        assert!(
+            recovered_ts < future_ts - 100_000_000_000,
+            "LAST_NS remained latched in the future: recovered_ts={recovered_ts}, future_ts={future_ts}"
+        );
+        // Strictly monotonic again after recovery.
+        assert!(now_ns() > recovered_ts);
     }
 
     #[test]
@@ -272,6 +350,32 @@ mod tests {
         assert_eq!(sig, signer.sign_hex(msg.as_bytes()));
         assert_eq!(sig.len(), 128);
     }
+
+    #[test]
+    fn http_date_truncation_jitter_does_not_regress_now_ns() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ClockResetGuard;
+
+        // Sync clock from exact server ms timestamp.
+        let base_ms = raw_now_ns() / 1_000_000;
+        sync_clock_from_server_ms(base_ms + 5_000);
+        let before = now_ns();
+
+        // Feed RFC 2822 HTTP Date headers representing the truncated whole second
+        // (0..1000ms behind the true server timestamp). With +500ms bias and
+        // 1.5s deadband, neither same-second truncation nor -1s boundary jitter
+        // may regress now_ns().
+        let sec = (base_ms + 5_000) / 1_000;
+        for delta_sec in [0i64, -1i64] {
+            let dt = chrono::DateTime::from_timestamp(sec + delta_sec, 0).expect("valid ts");
+            sync_clock_from_http_date(&dt.to_rfc2822());
+            let after = now_ns();
+            assert!(
+                after > before,
+                "HTTP Date truncation jitter (delta={delta_sec}s) regressed now_ns(): before={before}, after={after}"
+            );
+        }
+    }
 }
 
 
@@ -279,7 +383,7 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::compute_http_date_offset_ns;
+    use super::{compute_http_date_offset_ns, HTTP_DATE_MIDPOINT_BIAS_NS};
 
     proptest! {
         #[test]
@@ -291,7 +395,7 @@ mod prop_tests {
             let hdr = dt.to_rfc2822();
             let local_ns = (server_sec + drift_sec) * 1_000_000_000;
             let offset = compute_http_date_offset_ns(&hdr, local_ns).expect("valid rfc2822");
-            prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000);
+            prop_assert_eq!(local_ns + offset, server_sec * 1_000_000_000 + HTTP_DATE_MIDPOINT_BIAS_NS);
         }
     }
 }

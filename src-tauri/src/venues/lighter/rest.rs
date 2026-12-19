@@ -16,7 +16,7 @@ use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1050);
 
-fn u64_from(v: &Value) -> Option<u64> {
+pub(super) fn u64_from(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.parse().ok(),
@@ -64,6 +64,25 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
+fn apply_flash0_stickiness(
+    cur_positions: &[LivePosition],
+    new_positions: &mut Vec<LivePosition>,
+    empty_streak: &mut u8,
+    live_is_empty: bool,
+    force: bool,
+) {
+    if force || !new_positions.is_empty() || live_is_empty {
+        *empty_streak = 0;
+    } else if !cur_positions.is_empty() {
+        *empty_streak = empty_streak.saturating_add(1);
+        if *empty_streak < 2 {
+            *new_positions = cur_positions.to_vec();
+        }
+    } else {
+        *empty_streak = 0;
+    }
+}
+
 /// First `n` characters of a response body (char-boundary safe), for error
 /// messages that would otherwise hide the real payload.
 fn body_snippet(text: &str, n: usize) -> &str {
@@ -83,27 +102,66 @@ impl LighterAdapter {
     }
 
     pub(crate) fn publish_live(&self, _source: &str) {
-        let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::venues::common::publish_ws_or_rest_live(
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        let live = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+            let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status,
+                latency_ms,
+                equity_usd: snap.equity,
+                available_usd: Some(snap.available),
+                pnl_usd: snap.pnl,
+                currency: self.network.currency().to_string(),
+                positions: snap.positions,
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            live
+        };
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+    }
+
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        if !crate::venues::common::patch_live_status_in_place(
             &self.live,
+            &self.running,
             &self.bus,
             &self.ws_state,
             &self.rest_ok,
             &self.last_error,
             &self.last_rest_rtt,
             &self.account_id,
-            &self.id,
-            snap.equity,
-            Some(snap.available),
-            snap.pnl,
-            self.network.currency().to_string(),
-            snap.positions,
-        );
+            source,
+        ) {
+            self.publish_live(source.unwrap_or("rest"));
+        }
     }
 
-    /// REST state changed: record it and republish.
+    /// REST state changed: record it and republish (error path patches in-place
+    /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            self.patch_live_status(None);
+            return;
+        }
         self.publish_live("rest");
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
@@ -140,10 +198,11 @@ impl LighterAdapter {
             .await
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "lighter orderBooks returned HTTP {}",
-                resp.status()
-            ));
+            let status = resp.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                self.note_cool(status.as_u16() as i64);
+            }
+            return Err(format!("lighter orderBooks returned HTTP {status}"));
         }
         let text = resp
             .text()
@@ -185,7 +244,11 @@ impl LighterAdapter {
             .await
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("lighter account returned HTTP {}", resp.status()));
+            let status = resp.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                self.note_cool(status.as_u16() as i64);
+            }
+            return Err(format!("lighter account returned HTTP {status}"));
         }
         let v: Value = resp
             .json()
@@ -285,6 +348,90 @@ impl LighterAdapter {
         self.poll_account_inner(true).await;
     }
 
+    fn apply_polled_snapshot(&self, mut snap: Snapshot, force: bool, started: Instant) -> bool {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let live = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, started) {
+                drop(map);
+                crate::venues::common::record_rest_state(
+                    &self.rest_ok,
+                    &self.last_rest_rtt,
+                    true,
+                    Some(rtt),
+                );
+                return false;
+            }
+            let prev_positions = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .positions
+                .clone();
+            // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
+            // cleared positions on intentional close), skip flash-0 stickiness.
+            let live_is_empty = map
+                .get(&self.account_id)
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(false);
+            {
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(
+                    &prev_positions,
+                    &mut snap.positions,
+                    &mut streak,
+                    live_is_empty,
+                    force,
+                );
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status: crate::core::util::live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: snap.equity,
+                available_usd: Some(snap.available),
+                pnl_usd: snap.pnl,
+                currency: self.network.currency().to_string(),
+                positions: snap.positions.clone(),
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            // P2: update `snapshot` under `self.live.write()` (strict acyclic lock
+            // order `live -> {reconcile, empty_pos_streak, snapshot}`) so a newer WS
+            // snapshot can never be overwritten post-lock by stale REST state.
+            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            live
+        };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::venues::common::record_rest_state(
+            &self.rest_ok,
+            &self.last_rest_rtt,
+            true,
+            Some(rtt),
+        );
+        self.orders.note_snapshot(&self.account_id, started);
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        true
+    }
+
     async fn poll_account_inner(&self, force: bool) {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return;
@@ -295,34 +442,8 @@ impl LighterAdapter {
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account().await {
-            Ok(mut snap) => {
-                if !force && self.reconcile.in_grace(&self.account_id) {
-                    return;
-                }
-                // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
-                // cleared positions on intentional close), skip flash-0 stickiness.
-                let live_is_empty = crate::core::util::read_recover(&self.live)
-                    .get(&self.account_id)
-                    .map(|l| l.positions.is_empty())
-                    .unwrap_or(false);
-                {
-                    let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut streak = self.empty_pos_streak.lock().unwrap_or_else(|e| e.into_inner());
-                    if !snap.positions.is_empty() || live_is_empty {
-                        *streak = 0;
-                    } else if !cur.positions.is_empty() {
-                        *streak = streak.saturating_add(1);
-                        if *streak < 2 {
-                            snap.positions = cur.positions.clone();
-                        }
-                    } else {
-                        *streak = 0;
-                    }
-                    *cur = snap;
-                }
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.orders.note_snapshot(&self.account_id, started);
-                self.set_rest(true, Some(started.elapsed()));
+            Ok(snap) => {
+                self.apply_polled_snapshot(snap, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
@@ -387,18 +508,71 @@ impl LighterAdapter {
     fn note_cool(&self, code: i64) {
         self.cool_down.note(Some(code), super::order::COOL_DOWN_SECS);
     }
-    /// The `{code, message}` envelope: a non-200 code is a
-    /// rejection (e.g. 20001: auth missing).
+    /// Classify a Lighter `{code, message}` error envelope.
+    /// `418 | 429 | 23000` (or rate-limit message) maps to `RateLimited` + cool-down;
+    /// `500..=599` on write paths maps to `UnknownOutcome` + cool-down (never `Rejected`
+    /// with `pre_send() == true`).
+    fn classify_envelope_err(&self, code: Option<i64>, msg: String, is_write: bool) -> VenueError {
+        let lower = msg.to_ascii_lowercase();
+        let is_rate_limited = matches!(code, Some(418 | 429 | 23000))
+            || lower.contains("too many requests")
+            || lower.contains("rate limit");
+        if is_rate_limited {
+            self.note_cool(code.unwrap_or(429));
+            return VenueError::RateLimited { code, msg };
+        }
+        if let Some(c @ 500..=599) = code {
+            self.note_cool(c);
+            if is_write {
+                return VenueError::UnknownOutcome(format!(
+                    "Lighter 接口返回服务端错误（code {c}：{msg}），订单状态未知"
+                ));
+            }
+            return VenueError::transport(format!("Lighter 接口返回服务端错误（code {c}：{msg}）"));
+        }
+        VenueError::Rejected { code, msg }
+    }
+
+    /// The `{code, message}` envelope (pure static classifier for read/tests).
+    #[cfg(test)]
     fn ensure_code_ok(v: &Value) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
             Some(200) | None => Ok(()),
-            Some(code) => Err(VenueError::Rejected {
-                code: Some(code),
-                msg: v["message"]
+            Some(code) => {
+                let msg = v["message"]
                     .as_str()
                     .unwrap_or("Lighter 接口返回错误")
-                    .to_string(),
-            }),
+                    .to_string();
+                let lower = msg.to_ascii_lowercase();
+                if matches!(code, 418 | 429 | 23000)
+                    || lower.contains("too many requests")
+                    || lower.contains("rate limit")
+                {
+                    Err(VenueError::RateLimited {
+                        code: Some(code),
+                        msg,
+                    })
+                } else {
+                    Err(VenueError::Rejected {
+                        code: Some(code),
+                        msg,
+                    })
+                }
+            }
+        }
+    }
+
+    /// The `{code, message}` envelope with cool-down & write-path 5xx `UnknownOutcome`.
+    fn check_code_ok(&self, v: &Value, is_write: bool) -> VenueResult<()> {
+        match v.get("code").and_then(|c| c.as_i64()) {
+            Some(200) | None => Ok(()),
+            Some(code) => {
+                let msg = v["message"]
+                    .as_str()
+                    .unwrap_or("Lighter 接口返回错误")
+                    .to_string();
+                Err(self.classify_envelope_err(Some(code), msg, is_write))
+            }
         }
     }
     /// Parse a response body as JSON, enforcing the
@@ -411,7 +585,7 @@ impl LighterAdapter {
             .await
             .map_err(|e| crate::net::http_error(&e))
             .map_err(VenueError::transport)?;
-        if status.as_u16() == 429 || status.is_server_error() {
+        if matches!(status.as_u16(), 418 | 429) || status.is_server_error() {
             self.note_cool(status.as_u16() as i64);
         }
         if !status.is_success() {
@@ -419,7 +593,7 @@ impl LighterAdapter {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Lighter 响应不是有效 JSON（{e}）")))?;
-        Self::ensure_code_ok(&v)?;
+        self.check_code_ok(&v, false)?;
         Ok(v)
     }
     /// One authenticated GET (order reads): the Authorization header
@@ -478,9 +652,9 @@ impl LighterAdapter {
                             .as_str()
                             .unwrap_or(&err.to_string())
                             .to_string();
-                        return Err(VenueError::Rejected { code, msg });
+                        return Err(self.classify_envelope_err(code, msg, true));
                     }
-                    Self::ensure_code_ok(&v)?;
+                    self.check_code_ok(&v, true)?;
                     if let Some(hash) = v.get("tx_hash").and_then(|h| h.as_str()) {
                         return Ok(hash.to_string());
                     }
@@ -525,8 +699,8 @@ impl LighterAdapter {
                 crate::net::http_error(&e)
             ))
         })?;
-        if status.as_u16() == 429 {
-            self.note_cool(429);
+        if matches!(status.as_u16(), 418 | 429) {
+            self.note_cool(status.as_u16() as i64);
             return Err(super::order::map_order_error(status, &text));
         }
         if status.is_server_error() {
@@ -543,7 +717,7 @@ impl LighterAdapter {
                 "Lighter sendTx 响应不是有效 JSON（{e}），订单状态未知"
             ))
         })?;
-        Self::ensure_code_ok(&v)?;
+        self.check_code_ok(&v, true)?;
         v.get("tx_hash")
             .and_then(|h| h.as_str())
             .map(|h| h.to_string())
@@ -666,6 +840,15 @@ impl ExchangeAdapter for LighterAdapter {
 
     fn wake_sync(&self) {
         self.wake.notify_one();
+    }
+
+    fn trigger_ws_reconnect(&self) {
+        let notify = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconnect_notify();
+        notify.notify_one();
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
@@ -859,6 +1042,148 @@ mod tests {
                 test_adapter().parse_account(&acc).is_err(),
                 "bad position size must return Err instead of silently dropping position"
             );
+        }
+    }
+
+    #[test]
+    fn flash0_stickiness_bypassed_on_force_and_requires_two_when_unforced() {
+        let cur = vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90100.0,
+            unrealized_pnl: 10.0,
+            liquidation_price: None,
+            margin_used: Some(900.0),
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        }];
+        let mut streak = 0u8;
+        let mut s1 = Vec::new();
+        apply_flash0_stickiness(&cur, &mut s1, &mut streak, false, false);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(streak, 1);
+
+        // Forced poll resets streak and accepts empty snapshot immediately.
+        let mut s_force = Vec::new();
+        apply_flash0_stickiness(&cur, &mut s_force, &mut streak, false, true);
+        assert!(s_force.is_empty());
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn rejected_snapshot_preserves_fill_derived_live_positions() {
+        let adapter = test_adapter();
+        let fill_pos = LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.4,
+            entry_price: 90000.0,
+            mark_price: 90500.0,
+            unrealized_pnl: 200.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        };
+        adapter.live.write().unwrap().insert(
+            "acc-1".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "lighter".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(200.0),
+                currency: "USDC".to_string(),
+                positions: vec![fill_pos],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            },
+        );
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(50);
+        adapter.reconcile.note_ws_position_snapshot("acc-1", newer);
+
+        let stale_snap = Snapshot {
+            equity: 9800.0,
+            available: 9800.0,
+            pnl: Some(0.0),
+            positions: vec![],
+        };
+        adapter.running.store(true, Ordering::SeqCst);
+        assert!(!adapter.apply_polled_snapshot(stale_snap, false, older));
+        assert!(adapter.rest_ok.load(Ordering::SeqCst));
+        assert!(adapter.last_rest_rtt.lock().unwrap().is_some());
+        let map = adapter.live.read().unwrap();
+        let entry = map.get("acc-1").unwrap();
+        assert_eq!(entry.positions.len(), 1);
+        assert_eq!(entry.positions[0].symbol, "BTC");
+        assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn set_rest_error_and_ws_degraded_preserve_fill_derived_live_positions() {
+        use crate::venues::common::AccountWsLifecycle as _;
+        let adapter = test_adapter();
+        adapter.running.store(true, Ordering::SeqCst);
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = false;
+        }
+        adapter.live.write().unwrap().insert(
+            "acc-1".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "lighter".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: Some(12),
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(50.0),
+                currency: "USDC".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: "long".into(),
+                    qty: 0.4,
+                    entry_price: 90000.0,
+                    mark_price: 90125.0,
+                    unrealized_pnl: 50.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            },
+        );
+        *adapter.last_error.lock().unwrap() = Some("http 503".to_string());
+        adapter.set_rest(false, None);
+        {
+            let map = adapter.live.read().unwrap();
+            let entry = map.get("acc-1").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
+            assert_eq!(entry.error.as_deref(), Some("http 503"));
+        }
+        adapter.set_ws_degraded("WS 已断开");
+        {
+            let map = adapter.live.read().unwrap();
+            let entry = map.get("acc-1").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
         }
     }
 }

@@ -107,10 +107,9 @@ pub(crate) fn parse_ondoperps(
             _ => None,
         };
         let index_px = num_field(c, "indexPrice").filter(|v| *v > 0.0);
-        let mark_px = num_field(c, "lastPrice")
-            .filter(|v| *v > 0.0)
-            .or(mid_px)
-            .or(index_px);
+        let mark_px = mid_px
+            .or(index_px)
+            .or_else(|| num_field(c, "lastPrice").filter(|v| *v > 0.0));
         let funding_raw = num_field(c, "fundingRate");
         let next_funding_time = parse_iso_ms(str_field(c, "nextFundingRateTimestamp"));
         let change_24h = num_field(c, "priceChangePercent").map(|p| p / 100.0);
@@ -178,10 +177,9 @@ pub(crate) fn parse_ondoperps_quotes(contracts_val: &Value) -> Result<Vec<QuoteU
             _ => None,
         };
         let index_px = num_field(c, "indexPrice").filter(|v| *v > 0.0);
-        let mark_px = num_field(c, "lastPrice")
-            .filter(|v| *v > 0.0)
-            .or(mid_px)
-            .or(index_px);
+        let mark_px = mid_px
+            .or(index_px)
+            .or_else(|| num_field(c, "lastPrice").filter(|v| *v > 0.0));
         let funding_raw = num_field(c, "fundingRate");
         out.push(QuoteUpdate {
             symbol: symbol.to_string(),
@@ -316,5 +314,35 @@ mod tests {
             r#"{"success":true,"result":{"market":"BTC-USD.P","bids":[["95000.5","1.2"]],"asks":[["95001.0","0.8"]]}}"#,
         );
         assert_eq!(parse_depth_bbo(&v), (Some(95000.5), Some(95001.0)));
+    }
+
+    #[test]
+    fn mark_px_prefers_mid_over_index_over_stale_last_price() {
+        let markets = json(
+            r#"{"success":true,"result":{"perps":{"tradingPairs":[
+                {"market":"A-USD.P","pair":{"base":"A","quote":"USD"},"tradingState":"TRADING"},
+                {"market":"B-USD.P","pair":{"base":"B","quote":"USD"},"tradingState":"TRADING"},
+                {"market":"C-USD.P","pair":{"base":"C","quote":"USD"},"tradingState":"TRADING"}
+            ]}}}"#,
+        );
+        let contracts = json(
+            r#"{"success":true,"result":[
+                {"market":"A-USD.P","disabled":false,"bid":"199.0","ask":"201.0","indexPrice":"198.0","lastPrice":"150.0"},
+                {"market":"B-USD.P","disabled":false,"indexPrice":"198.0","lastPrice":"150.0"},
+                {"market":"C-USD.P","disabled":false,"lastPrice":"150.0"}
+            ]}"#,
+        );
+
+        let rows = parse_ondoperps(&markets, &contracts, 1_796_900_000_000).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].mark_px, Some(200.0));
+        assert_eq!(rows[1].mark_px, Some(198.0));
+        assert_eq!(rows[2].mark_px, Some(150.0));
+
+        let quotes = parse_ondoperps_quotes(&contracts).unwrap();
+        assert_eq!(quotes.len(), 3);
+        assert_eq!(quotes[0].mark_px, Some(200.0));
+        assert_eq!(quotes[1].mark_px, Some(198.0));
+        assert_eq!(quotes[2].mark_px, Some(150.0));
     }
 }

@@ -4,7 +4,7 @@
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::core::error::{classify_order_error, OrderErrorKind};
-use crate::core::precision::{align_down, is_flat, to_decimal};
+use crate::core::precision::{align_down, to_decimal};
 use crate::execution::{self, ExecDeps, PlaceIntent as ExecIntent};
 use crate::strategy::guard::{
     self, book_is_fresh, find_book, fresh_unresolved, has_inflight_order, live_of, net_qty,
@@ -29,25 +29,29 @@ pub fn check_ready(
     exec: &ExecDeps,
     inst: &StrategyInstance,
     now: i64,
-    last_trade_ts: Option<i64>,
+    last_trade_ts: Option<(i64, i64)>,
 ) -> ReadyResult {
     let owner = format!("strategy:{}", inst.id);
     let book_a_opt = find_book(exec, &inst.leg_a);
     let book_b_opt = find_book(exec, &inst.leg_b);
     let mut missing = Vec::new();
-    if book_a_opt
-        .as_ref()
-        .map(|b| book_is_fresh(exec, &inst.leg_a, b, now))
-        != Some(true)
+    let key_a = (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone());
+    if !exec.streams.is_wanted_by(&owner, &key_a)
+        || book_a_opt
+            .as_ref()
+            .map(|b| book_is_fresh(exec, &inst.leg_a, b, now))
+            != Some(true)
     {
-        missing.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
+        missing.push(key_a);
     }
-    if book_b_opt
-        .as_ref()
-        .map(|b| book_is_fresh(exec, &inst.leg_b, b, now))
-        != Some(true)
+    let key_b = (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone());
+    if !exec.streams.is_wanted_by(&owner, &key_b)
+        || book_b_opt
+            .as_ref()
+            .map(|b| book_is_fresh(exec, &inst.leg_b, b, now))
+            != Some(true)
     {
-        missing.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
+        missing.push(key_b);
     }
     if !missing.is_empty() {
         exec.streams.ensure_wanted_for(&owner, missing);
@@ -75,8 +79,8 @@ pub fn check_ready(
     if let Some((cloid, age)) = fresh_unresolved(exec, &inst.id, now) {
         return ReadyResult::Skip(format!("等待未确认订单 {cloid}（已 {age} 秒）"));
     }
-    if let Some(ts) = last_trade_ts {
-        if book_a.ts <= ts || book_b.ts <= ts {
+    if let Some((ts_a, ts_b)) = last_trade_ts {
+        if book_a.ts <= ts_a && book_b.ts <= ts_b {
             return ReadyResult::Skip("等待发单后的新盘口帧".to_string());
         }
     }
@@ -180,6 +184,66 @@ fn has_blocking_exposure_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f6
     )
 }
 
+/// Resolve the effective execution price for one leg:
+/// - Prefer `OrderInfo::average_fill_price` ONLY when `filled_quantity > 0.0`.
+/// - Prefer `reconcile_px` when `triggered_rescue` is true, or when `filled_quantity <= 0.0`
+///   or `average_fill_price` is absent (so rescue execution price is never shadowed by the
+///   initial order's limit price `OrderInfo::price`).
+/// - Fall back to `OrderInfo::price`, then `fb`, only LAST.
+fn blend_px(
+    r: &Result<crate::core::types::OrderInfo, String>,
+    reconcile_px: Option<f64>,
+    triggered_rescue: bool,
+    opening_heavy_reduce: bool,
+    fb: f64,
+    fill: f64,
+    rf: Option<(f64, f64)>,
+) -> f64 {
+    let avg_fill_px = r
+        .as_ref()
+        .ok()
+        .filter(|i| i.filled_quantity > 0.0)
+        .and_then(|i| i.average_fill_price)
+        .filter(|p| p.is_finite() && *p > 0.0);
+    let valid_reconcile_px = reconcile_px.filter(|p| p.is_finite() && *p > 0.0);
+    let limit_px = r
+        .as_ref()
+        .ok()
+        .and_then(|i| i.price)
+        .filter(|p| p.is_finite() && *p > 0.0);
+    let base = if triggered_rescue && !opening_heavy_reduce {
+        valid_reconcile_px
+            .or(avg_fill_px)
+            .or(limit_px)
+            .unwrap_or(fb)
+    } else {
+        avg_fill_px
+            .or(valid_reconcile_px)
+            .or(limit_px)
+            .unwrap_or(fb)
+    };
+    match rf {
+        Some((rq, rpx)) if rq > 0.0 && rpx.is_finite() && rpx > 0.0 => {
+            if fill > 0.0 {
+                (fill * base + rq * rpx) / (fill + rq)
+            } else {
+                rpx
+            }
+        }
+        _ => base,
+    }
+}
+
+/// Directional signed fill delta for `CancelThenReconcile` so a wrong-direction
+/// flatten is never booked as a new open.
+fn directional_fill_delta(side: &str, pre_net: f64, post_net: f64) -> f64 {
+    if side == "buy" {
+        (post_net - pre_net).max(0.0)
+    } else {
+        (pre_net - post_net).max(0.0)
+    }
+}
+
 pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -215,7 +279,24 @@ pub(crate) async fn execute(
     };
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
-    if is_flat(net, spec_a.step_size) && is_flat(net_b, spec_b.step_size) {
+    if signal::is_flat_pos(net, spec_a.step_size) && signal::is_flat_pos(net_b, spec_b.step_size) {
+        if inst.mode != "auto"
+            && !has_inflight_order(&deps.exec, &inst.id)
+            && fresh_unresolved(&deps.exec, &inst.id, now).is_none()
+            && deps
+                .open_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&inst.id)
+        {
+            crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+                &deps.db,
+                &deps.open_rounds,
+                |rounds| {
+                    rounds.remove(&inst.id);
+                },
+            );
+        }
         if let Some(rem_ms) = deps
             .spread_guard
             .lock()
@@ -244,7 +325,7 @@ pub(crate) async fn execute(
     if let (Some(ma), Some(mb)) = (snap_a.mid(), snap_b.mid()) {
         if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
             let max_diff = inst.params.effective_max_price_diff_bps();
-            if dev_bps > max_diff && net.abs() < spec_a.step_size {
+            if dev_bps > max_diff && signal::is_flat_pos(net, spec_a.step_size) {
                 return skip(
                     deps,
                     inst,
@@ -300,7 +381,7 @@ pub(crate) async fn execute(
     let origin = format!("strategy:{}", inst.id);
     let mut ia = intents[0].clone();
     let mut ib = intents[1].clone();
-    let is_closing = !is_flat(net, spec_a.step_size)
+    let is_closing = !signal::is_flat_pos(net, spec_a.step_size)
         && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
     // On full close of opposite-direction legs, close each leg's exact actual
     // position aligned to its own step so any Step 3 holding-period dust
@@ -395,7 +476,7 @@ pub(crate) async fn execute(
         "买A卖B"
     };
     if !is_closing {
-        tokio::join!(
+        let (lev_a_res, lev_b_res) = tokio::join!(
             execution::ensure_leverage(
                 &deps.exec,
                 &inst.leg_a.account_id,
@@ -409,6 +490,17 @@ pub(crate) async fn execute(
                 inst.params.leverage_b.round().max(1.0) as u32,
             ),
         );
+        if let Err(e) = lev_a_res.and(lev_b_res) {
+            log(
+                deps,
+                "warn",
+                format!(
+                    "策略 {} 开仓前设置杠杆失败，已中止本轮发单：{e}",
+                    inst.display_tag()
+                ),
+            );
+            return;
+        }
     }
     {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,7 +540,7 @@ pub(crate) async fn execute(
         deps.spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_send_book_ts(&inst.id, &pair_key, book_a.ts.max(book_b.ts));
+            .record_send_book_ts(&inst.id, &pair_key, book_a.ts, book_b.ts);
     }
     let mut had_transient_pause = false;
     let mut had_hard_err = false;
@@ -572,9 +664,16 @@ pub(crate) async fn execute(
     );
     let policy = rescue_policy(inst);
     let mut matched = fill_a.min(fill_b);
+    let mut eff_fill_a = fill_a;
+    let mut eff_fill_b = fill_b;
     let mut triggered_rescue = false;
+    let mut reconcile_heavy_leg_reduced = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
+    let mut reconcile_px_a: Option<f64> = None;
+    let mut reconcile_px_b: Option<f64> = None;
+    let mut reconcile_post_net: Option<(f64, f64)> = None;
+    let mut reconcile_snapshot_ok = true;
     match rescue::plan_pair_settlement(&ra, &rb, is_closing, ia.quantity, ib.quantity) {
         PairSettlementPlan::CancelThenReconcile { .. } => {
             let st_a = ra.as_ref().map(|i| i.status.label_zh()).unwrap_or("错误");
@@ -589,8 +688,45 @@ pub(crate) async fn execute(
                     inst.display_tag()
                 ),
             );
-            rescue::reconcile_pair_immediately(deps, inst, &inst.leg_a, &inst.leg_b, &ra, &rb, policy).await;
-            return;
+            let outcome = rescue::reconcile_pair_immediately(
+                deps,
+                inst,
+                &inst.leg_a,
+                &inst.leg_b,
+                &ra,
+                &rb,
+                policy,
+            )
+            .await;
+            if outcome.orders_terminal {
+                deps.spread_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_send_book_ts(&inst.id, &pair_key, book_a.ts, book_b.ts);
+            }
+            triggered_rescue = outcome.triggered_rescue;
+            reconcile_heavy_leg_reduced = outcome.heavy_leg_reduced;
+            reconcile_snapshot_ok = outcome.snapshot_ok;
+            if outcome.snapshot_ok {
+                let delta_a = directional_fill_delta(&ia.side, net, outcome.post_net_a);
+                let delta_b = directional_fill_delta(&ib.side, net_b, outcome.post_net_b);
+                eff_fill_a = delta_a;
+                eff_fill_b = delta_b;
+                matched = delta_a.min(delta_b);
+                reconcile_px_a = outcome.px_a;
+                reconcile_px_b = outcome.px_b;
+                reconcile_post_net = Some((outcome.post_net_a, outcome.post_net_b));
+                if inst.mode == "auto" && (delta_a > 0.0 || delta_b > 0.0) {
+                    let _ = update_active_symbol(
+                        &deps.db,
+                        &inst.id,
+                        inst.active_symbol.clone(),
+                        Some(inst.leg_a.symbol.clone()),
+                        Some(inst.leg_b.symbol.clone()),
+                    );
+                    invalidate_strategy_cache(&deps.db);
+                }
+            }
         }
         PairSettlementPlan::RescueTerminal { excess_a, excess_b } => {
             let outcome = rescue::settle_terminal_imbalance(
@@ -609,7 +745,9 @@ pub(crate) async fn execute(
                 policy,
             )
             .await;
-            matched += outcome.matched_delta;
+            let total_fill_a = fill_a + outcome.fill_a.map(|(q, _)| q).unwrap_or(0.0);
+            let total_fill_b = fill_b + outcome.fill_b.map(|(q, _)| q).unwrap_or(0.0);
+            matched = total_fill_a.min(total_fill_b);
             triggered_rescue = outcome.triggered;
             rescue_fill_a = outcome.fill_a;
             rescue_fill_b = outcome.fill_b;
@@ -617,10 +755,14 @@ pub(crate) async fn execute(
                 if !had_transient_pause && !is_closing {
                     record_miss_strike(deps, inst, &symbol_key, now);
                 }
-                if is_closing && matched > 0.0 {
-                    let px_a = ra.as_ref().ok().and_then(|i| i.average_fill_price.or(i.price)).unwrap_or(ia.price);
-                    let px_b = rb.as_ref().ok().and_then(|i| i.average_fill_price.or(i.price)).unwrap_or(ib.price);
-                    record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now, Some(&live_a), Some(&live_b));
+                if matched > 0.0 {
+                    let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+                    let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                    if is_closing {
+                        record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now, Some(&live_a), Some(&live_b));
+                    } else {
+                        record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
+                    }
                 }
                 return;
             }
@@ -637,7 +779,8 @@ pub(crate) async fn execute(
     // 3-strike symbol cooldown: count consecutive opening/adding zero-fill
     // cancels or single-leg rescue rounds (closing rounds excluded); reset on
     // clean two-leg fills.
-    let zero_fill_miss = ra.is_ok() && rb.is_ok() && fill_a == 0.0 && fill_b == 0.0;
+    let zero_fill_miss =
+        reconcile_snapshot_ok && ra.is_ok() && rb.is_ok() && eff_fill_a == 0.0 && eff_fill_b == 0.0;
     if zero_fill_miss {
         log(
             deps,
@@ -647,22 +790,16 @@ pub(crate) async fn execute(
     }
     if !had_transient_pause && !is_closing && (zero_fill_miss || triggered_rescue) {
         record_miss_strike(deps, inst, &symbol_key, now);
-    } else if fill_a > 0.0 && fill_b > 0.0 && !triggered_rescue {
+    } else if reconcile_snapshot_ok && eff_fill_a > 0.0 && eff_fill_b > 0.0 && !triggered_rescue {
         deps.spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_strikes(&inst.id, &symbol_key);
     }
-    if matched > 0.0 {
-        let blend_px = |r: &Result<crate::core::types::OrderInfo, String>, fb: f64, fill: f64, rf: Option<(f64, f64)>| {
-            let base = r.as_ref().ok().and_then(|i| i.average_fill_price.or(i.price)).unwrap_or(fb);
-            match rf {
-                Some((rq, rpx)) if rq > 0.0 && rpx > 0.0 => if fill > 0.0 { (fill * base + rq * rpx) / (fill + rq) } else { rpx },
-                _ => base,
-            }
-        };
-        let px_a = blend_px(&ra, ia.price, fill_a, rescue_fill_a);
-        let px_b = blend_px(&rb, ib.price, fill_b, rescue_fill_b);
+    if reconcile_snapshot_ok && matched > 0.0 {
+        let opening_heavy_reduce = !is_closing && reconcile_heavy_leg_reduced;
+        let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, opening_heavy_reduce, ia.price, fill_a, rescue_fill_a);
+        let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, opening_heavy_reduce, ib.price, fill_b, rescue_fill_b);
         let actual_net_bps = net_edge_bps(
             &ia.side,
             px_a,
@@ -678,9 +815,7 @@ pub(crate) async fn execute(
             }
             _ => String::new(),
         };
-        let closing = !is_flat(net, spec_a.step_size)
-            && ((net > 0.0 && ia.side == "sell") || (net < 0.0 && ia.side == "buy"));
-        if closing {
+        if is_closing {
             record_round_close(
                 deps,
                 inst,
@@ -692,11 +827,20 @@ pub(crate) async fn execute(
                 Some(&live_a),
                 Some(&live_b),
             );
-            let total_fill_a = fill_a + rescue_fill_a.map(|(q, _)| q).unwrap_or(0.0);
-            let total_fill_b = fill_b + rescue_fill_b.map(|(q, _)| q).unwrap_or(0.0);
-            let rem_a = (net.abs() - total_fill_a).max(0.0);
-            let rem_b = (net_b.abs() - total_fill_b).max(0.0);
-            let detail = if rem_a < 0.5 * spec_a.step_size && rem_b < 0.5 * spec_b.step_size {
+            let (rem_a, rem_b) = match reconcile_post_net {
+                Some((post_a, post_b)) => (post_a.abs(), post_b.abs()),
+                None => {
+                    let total_fill_a = fill_a + rescue_fill_a.map(|(q, _)| q).unwrap_or(0.0);
+                    let total_fill_b = fill_b + rescue_fill_b.map(|(q, _)| q).unwrap_or(0.0);
+                    (
+                        (net.abs() - total_fill_a).max(0.0),
+                        (net_b.abs() - total_fill_b).max(0.0),
+                    )
+                }
+            };
+            let detail = if signal::is_flat_pos(rem_a, spec_a.step_size)
+                && signal::is_flat_pos(rem_b, spec_b.step_size)
+            {
                 "平仓完成：双腿归零，恢复监控".to_string()
             } else {
                 format!("减仓完成：剩余持仓 {}", fmt_num(rem_a.max(rem_b)))
@@ -705,12 +849,15 @@ pub(crate) async fn execute(
         } else {
             record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
             log(deps, "info", format!("[持仓中] 策略 {} 开仓完成：A/B 各成交 {} @ A {} / B {}（中线 {:.1} bps）{slip_note}", inst.display_tag(), fmt_num(matched), fmt_num(px_a), fmt_num(px_b), inst.params.midline_bps));
-        }
-        if !closing {
-            let new_abs_qty = if is_flat(net, spec_a.step_size) {
-                matched
-            } else {
-                net.abs() + matched
+            let new_abs_qty = match reconcile_post_net {
+                Some((post_a, _)) => post_a.abs(),
+                None => {
+                    if signal::is_flat_pos(net, spec_a.step_size) {
+                        matched
+                    } else {
+                        net.abs() + matched
+                    }
+                }
             };
             top_up_isolated_legs_after_open(
                 deps,
@@ -718,6 +865,7 @@ pub(crate) async fn execute(
                 &ia.side,
                 &ib.side,
                 new_abs_qty,
+                matched,
                 px_a,
                 px_b,
             )
@@ -746,5 +894,179 @@ mod tests {
         assert!(!has_blocking_exposure_anomaly(0.0, 0.01, 0.0, 0.01));
         assert!(!has_blocking_exposure_anomaly(10.0, 0.01, -10.0, 0.01));
         assert!(!has_blocking_exposure_anomaly(10.0, 0.01, -8.0, 0.01));
+    }
+
+    #[test]
+    fn check_ready_per_leg_book_ts_advances_when_either_leg_updates() {
+        let now = crate::core::util::now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        // Both books at (now, now) — same timestamps as last_send_book_ts -> skip.
+        assert!(matches!(
+            check_ready(&env.exec, &env.instance, now, Some((now, now))),
+            ReadyResult::Skip(_)
+        ));
+        // Only leg A advanced (leg B quiet venue unchanged) -> ready!
+        assert!(matches!(
+            check_ready(&env.exec, &env.instance, now, Some((now - 1, now))),
+            ReadyResult::Ready(_)
+        ));
+        // Only leg B advanced (leg A quiet venue unchanged) -> ready!
+        assert!(matches!(
+            check_ready(&env.exec, &env.instance, now, Some((now, now - 1))),
+            ReadyResult::Ready(_)
+        ));
+    }
+
+    fn test_order_info(
+        price: Option<f64>,
+        filled_quantity: f64,
+        average_fill_price: Option<f64>,
+    ) -> crate::core::types::OrderInfo {
+        crate::core::types::OrderInfo {
+            order_id: "oid-1".to_string(),
+            client_order_id: "cloid-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-a".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "ioc".to_string(),
+            status: crate::core::types::OrderStatus::Filled,
+            price,
+            quantity: 1.0,
+            filled_quantity,
+            remaining_quantity: (1.0 - filled_quantity).max(0.0),
+            average_fill_price,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "strategy:test".to_string(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn blend_px_prioritizes_reconcile_px_over_order_limit_price() {
+        // 1) Zero-fill initial order with limit price 91_000 and reconcile_px 90_500:
+        //    must pick reconcile_px (never shadowed by OrderInfo.price).
+        let zero_fill = Ok(test_order_info(Some(91_000.0), 0.0, Some(91_000.0)));
+        assert_eq!(blend_px(&zero_fill, Some(90_500.0), false, false, 90_000.0, 0.0, None), 90_500.0);
+
+        // 2) Filled order without average_fill_price: must pick reconcile_px over OrderInfo.price.
+        let no_avg = Ok(test_order_info(Some(91_000.0), 0.5, None));
+        assert_eq!(blend_px(&no_avg, Some(90_400.0), false, false, 90_000.0, 0.5, None), 90_400.0);
+
+        // 3) Triggered rescue (non-opening-heavy-reduce) with reconcile_px: must pick rescue reconcile_px.
+        let rescued = Ok(test_order_info(Some(91_000.0), 0.5, Some(90_800.0)));
+        assert_eq!(blend_px(&rescued, Some(90_200.0), true, false, 90_000.0, 0.5, None), 90_200.0);
+
+        // 4) Opening-round Step 1 heavy-leg reduce: must NOT let rescue close price shadow surviving entry average_fill_price.
+        assert_eq!(blend_px(&rescued, Some(90_200.0), true, true, 90_000.0, 0.5, None), 90_800.0);
+
+        // 5) Normal fill without rescue: prefers average_fill_price when filled_quantity > 0.0.
+        assert_eq!(blend_px(&rescued, Some(90_200.0), false, false, 90_000.0, 0.5, None), 90_800.0);
+
+        // 6) Fallback to OrderInfo.price then fb only when both average_fill_price and reconcile_px are absent.
+        assert_eq!(blend_px(&no_avg, None, false, false, 90_000.0, 0.5, None), 91_000.0);
+        let no_px = Ok(test_order_info(None, 0.0, None));
+        assert_eq!(blend_px(&no_px, None, false, false, 90_000.0, 0.0, None), 90_000.0);
+    }
+
+    #[test]
+    fn directional_fill_delta_ignores_wrong_direction_flatten() {
+        // Intended buy: net +0.0 -> +1.0 gives +1.0; wrong-direction flatten +1.0 -> 0.0 gives 0.0.
+        assert!((directional_fill_delta("buy", 0.0, 1.0) - 1.0).abs() < 1e-12);
+        assert_eq!(directional_fill_delta("buy", 1.0, 0.0), 0.0);
+        // Intended sell: net 0.0 -> -1.0 gives +1.0; wrong-direction move -1.0 -> 0.0 gives 0.0.
+        assert!((directional_fill_delta("sell", 0.0, -1.0) - 1.0).abs() < 1e-12);
+        assert_eq!(directional_fill_delta("sell", -1.0, 0.0), 0.0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_skips_strike_reset_and_round_booking() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.params.cooldown_sec = 60.0;
+        let env = crate::strategy::testkit::pair_env(now, inp);
+
+        // Leg A returns PartiallyFilled (non-terminal -> CancelThenReconcile);
+        // Leg B fills fully; REST position fetch fails -> snapshot_ok == false.
+        env.fake_a
+            .fill_fraction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("acc-a".to_string(), 0.5);
+        *env.fake_a
+            .cancel_status_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::core::types::OrderStatus::Canceled);
+        *env.fake_a
+            .rest_positions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Err("rest timeout".to_string()));
+        env.fake_b
+            .fill_fraction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("acc-b".to_string(), 1.0);
+        *env.fake_b
+            .rest_positions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Ok(vec![]));
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        // Seed 2 prior strikes (threshold is 3) so we can observe whether `execute` wrongly resets them.
+        {
+            let mut g = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(g.record_miss_or_rescue(&env.instance.id, "BTC", 60.0, now).is_none());
+            assert!(g.record_miss_or_rescue(&env.instance.id, "BTC", 60.0, now).is_none());
+        }
+
+        let intents = vec![
+            signal::PlaceIntent {
+                side: "sell".to_string(),
+                order_type: "ioc".to_string(),
+                quantity: 0.02,
+                price: 90_000.0,
+            },
+            signal::PlaceIntent {
+                side: "buy".to_string(),
+                order_type: "ioc".to_string(),
+                quantity: 0.02,
+                price: 90_010.0,
+            },
+        ];
+        execute(&deps, &env.instance, now, Some(intents)).await;
+
+        // 1) Round must NOT be booked into `open_rounds` or `strategy_records`.
+        assert!(
+            deps.open_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "unreconciled snapshot failure must not book open_rounds"
+        );
+        let recs = env.db.list_strategy_records(10).expect("list records");
+        assert!(
+            recs.is_empty(),
+            "unreconciled snapshot failure must not write strategy_records"
+        );
+
+        // 2) Existing 2 strikes must NOT have been reset: one more strike immediately triggers cooldown.
+        let triggered = deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_miss_or_rescue(&env.instance.id, "BTC", 60.0, now);
+        assert!(
+            triggered.is_some(),
+            "snapshot failure must not reset prior miss strikes"
+        );
     }
 }

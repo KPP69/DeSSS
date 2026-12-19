@@ -8,14 +8,34 @@ type RotationSignalViewProps = {
   report: RotationSignalReport;
 };
 
-function fmtPx(v: number): string {
-  if (!Number.isFinite(v) || v <= 0) return "—";
+export function fmtFixed(
+  v: number | null | undefined,
+  digits: number,
+  suffix = "",
+  prefix = "",
+): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return `${prefix}${v.toFixed(digits)}${suffix}`;
+}
+
+export function fmtPct1(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return `${fmtNum1(v)}%`;
+}
+
+export function fmtPrec(v: number | null | undefined, sigFigs = 4): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return v.toPrecision(sigFigs);
+}
+
+function fmtPx(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v) || v <= 0) return "—";
   if (v >= 1000) return v.toFixed(2);
   if (v >= 1) return v.toFixed(4);
   return v.toPrecision(4);
 }
 
-function fmtUsdCompact(v: number | null): string {
+function fmtUsdCompact(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
   if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
@@ -85,7 +105,7 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                   {report.bestSymbol}
                 </span>
                 <span className="text-xs num text-ds-text-3 truncate">
-                  净年化 {fmtNum1(topRow.netAprPct)}% · {topRow.directionLabel}
+                  净年化 {fmtPct1(topRow.netAprPct)} · {topRow.directionLabel}
                 </span>
               </>
             ) : (
@@ -152,20 +172,20 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                             row.netAprPct >= 0 ? "text-ds-up" : "text-ds-down"
                           }`}
                         >
-                          {fmtNum1(row.netAprPct)}%
+                          {fmtPct1(row.netAprPct)}
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-2">
-                          {fmtNum1(row.grossAprPct)}%
+                          {fmtPct1(row.grossAprPct)}
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-1">{row.safeLeverage}x</td>
                         <td className="py-2.5 px-3 num text-ds-text-1">
-                          {row.corridorPct.toFixed(2)}%
+                          {fmtFixed(row.corridorPct, 2, "%")}
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-2">
-                          {row.depthCostBps != null ? `${row.depthCostBps.toFixed(2)} bps` : "—"}
+                          {fmtFixed(row.depthCostBps, 2, " bps")}
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-2">
-                          {row.breakevenHours != null ? `${row.breakevenHours.toFixed(1)}h` : "—"}
+                          {fmtFixed(row.breakevenHours, 1, "h")}
                         </td>
                         <td className="py-2.5 px-3">
                           <StatusBadge row={row} />
@@ -183,25 +203,25 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">A 腿 1h 费率</span>
                                   <span className="num text-ds-text-1">
-                                    {row.rateA1hBps.toFixed(3)} bps/h
+                                    {fmtFixed(row.rateA1hBps, 3, " bps/h")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">B 腿 1h 费率</span>
                                   <span className="num text-ds-text-1">
-                                    {row.rateB1hBps.toFixed(3)} bps/h
+                                    {fmtFixed(row.rateB1hBps, 3, " bps/h")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">双边来回手续费</span>
                                   <span className="num text-ds-text-1">
-                                    {row.roundTripFeeBps.toFixed(2)} bps ({row.makerLegLabel})
+                                    {fmtFixed(row.roundTripFeeBps, 2, " bps")} ({row.makerLegLabel})
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">下期预测年化</span>
                                   <span className="num text-ds-text-1">
-                                    {row.nextAprPct != null ? `${fmtNum1(row.nextAprPct)}%` : "—"}
+                                    {fmtPct1(row.nextAprPct)}
                                   </span>
                                 </div>
                               </div>
@@ -224,13 +244,13 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">触发平仓线</span>
                                   <span className="num text-ds-text-1">
-                                    ±{row.closeCorridorPct.toFixed(2)}%
+                                    {fmtFixed(row.closeCorridorPct, 2, "%", "±")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">单腿名义 / 数量</span>
                                   <span className="num text-ds-text-1">
-                                    ${row.targetNotionalUsd.toFixed(0)} / {row.targetQty.toPrecision(4)}
+                                    {fmtFixed(row.targetNotionalUsd, 0, "", "$")} / {fmtPrec(row.targetQty, 4)}
                                   </span>
                                 </div>
                               </div>
@@ -243,7 +263,7 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">实时基差</span>
                                   <span className="num text-ds-text-1">
-                                    {row.basisBps != null ? `${row.basisBps.toFixed(2)} bps` : "—"}
+                                    {fmtFixed(row.basisBps, 2, " bps")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">

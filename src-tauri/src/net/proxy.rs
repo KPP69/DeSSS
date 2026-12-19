@@ -17,6 +17,32 @@ pub fn resolve_proxy() -> Option<String> {
     read_proxy_file().or_else(env_proxy).or_else(registry_proxy)
 }
 
+/// Redact any userinfo credentials (`user:pass@`) before logging a proxy URL.
+fn redact_proxy_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return "<invalid-proxy>".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    format!("{scheme}://{hostport}")
+}
+
+/// Accept only valid plain `http://` proxy URLs; log a redacted warning otherwise.
+fn validate_proxy_source(source: &str, url: String) -> Option<String> {
+    if parse_proxy_url(&url).is_ok() {
+        Some(url)
+    } else {
+        tracing::warn!(
+            "[proxy] ignoring unsupported/invalid proxy from {source}: {}",
+            redact_proxy_url(&url)
+        );
+        None
+    }
+}
+
 /// Env vars, either case (reqwest checks both too; this VM's egress
 /// proxy, for example, is set in lowercase).
 fn env_proxy() -> Option<String> {
@@ -24,7 +50,9 @@ fn env_proxy() -> Option<String> {
         if let Ok(v) = std::env::var(k) {
             let v = v.trim().to_string();
             if !v.is_empty() {
-                return Some(v);
+                if let Some(valid) = validate_proxy_source(k, v) {
+                    return Some(valid);
+                }
             }
         }
     }
@@ -34,10 +62,12 @@ fn env_proxy() -> Option<String> {
 fn read_proxy_file() -> Option<String> {
     let text = std::fs::read_to_string(crate::portable::data_dir().join("proxy.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("url")
+    let raw = v
+        .get("url")
         .and_then(|u| u.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    validate_proxy_source("proxy.json", raw)
 }
 
 /// The user-configured proxy from `./data/proxy.json`, if set.
@@ -45,21 +75,43 @@ pub fn read_proxy_file_pub() -> Option<String> {
     read_proxy_file()
 }
 
-/// Persist (or clear with `None`) the user-configured proxy.
+/// Persist (or clear with `None`) the user-configured proxy atomically
+/// (temp file in the same parent directory + rename into `proxy.json`).
 pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let path = crate::portable::data_dir().join("proxy.json");
     match url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(u) => {
             let _ = parse_proxy_url(u)?;
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            let parent = path
+                .parent()
+                .ok_or_else(|| "proxy.json 路径缺少父目录".to_string())?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 proxy.json 目录失败：{e}"))?;
             let body = serde_json::json!({ "url": u });
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&body).unwrap_or_default(),
-            )
-            .map_err(|e| format!("写入 proxy.json 失败：{e}"))?;
+            let payload = serde_json::to_string_pretty(&body)
+                .map_err(|e| format!("序列化 proxy.json 失败：{e}"))?;
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!("proxy.json.tmp.{}.{seq}", std::process::id()));
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("创建 proxy.json 临时文件失败：{e}"))?;
+            if let Err(e) = file
+                .write_all(payload.as_bytes())
+                .and_then(|_| file.sync_all())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("写入 proxy.json 临时文件失败：{e}"));
+            }
+            drop(file);
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("替换 proxy.json 失败：{e}"));
+            }
         }
         None => {
             let _ = std::fs::remove_file(&path);
@@ -68,25 +120,112 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse an `http://host:port` proxy URL. `https://` proxies are rejected:
-/// Clash-style local proxies are plain HTTP.
-pub(crate) fn parse_proxy_url(raw: &str) -> Result<(String, u16), String> {
+/// Parsed HTTP proxy endpoint and optional Base64-encoded Basic auth token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxyConfig {
+    pub host: String,
+    pub port: u16,
+    pub basic_auth: Option<String>,
+}
+
+/// Percent-decode a URL userinfo component into raw bytes (matching `url` / `reqwest`).
+/// Invalid `%` sequences are preserved literally without panicking.
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Parse an `http://[userinfo@]host[:port]` proxy URL (IPv4, hostname, or
+/// bracketed IPv6 `[host]:port`). `https://` and `socks5://` proxies are
+/// rejected: Clash-style local proxies are plain HTTP.
+pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, String> {
+    use base64::Engine as _;
+
     let rest = raw
         .strip_prefix("http://")
         .ok_or_else(|| "代理地址须以 http:// 开头".to_string())?;
-    let hostport = rest.split(['/', '?']).next().unwrap_or("");
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| "代理地址端口须为数字".to_string())?,
-        ),
-        None => (hostport.to_string(), 8080),
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (basic_auth, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            let auth = if userinfo.is_empty() {
+                None
+            } else {
+                let raw_creds = match userinfo.split_once(':') {
+                    Some((user, pass)) => {
+                        let mut buf = percent_decode_bytes(user);
+                        buf.push(b':');
+                        buf.extend_from_slice(&percent_decode_bytes(pass));
+                        buf
+                    }
+                    None => {
+                        // RFC 7617 §2: Basic user-pass always carries a `:` separator.
+                        let mut buf = percent_decode_bytes(userinfo);
+                        buf.push(b':');
+                        buf
+                    }
+                };
+                Some(base64::engine::general_purpose::STANDARD.encode(raw_creds))
+            };
+            (auth, hp)
+        }
+        None => (None, authority),
+    };
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| "代理地址 IPv6 格式无效".to_string())?;
+        let p = if let Some(port_str) = tail.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| "代理地址端口须为数字".to_string())?
+        } else if tail.is_empty() {
+            8080
+        } else {
+            return Err("代理地址格式无效".to_string());
+        };
+        (h.to_string(), p)
+    } else {
+        match hostport.split_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| "代理地址端口须为数字".to_string())?,
+            ),
+            None => (hostport.to_string(), 8080),
+        }
     };
     if host.is_empty() {
         return Err("代理地址缺少主机名".to_string());
     }
-    Ok((host, port))
+    if port == 0 {
+        return Err("代理地址端口须为 1–65535".to_string());
+    }
+    Ok(ProxyConfig {
+        host,
+        port,
+        basic_auth,
+    })
 }
 
 /// Parse a Windows `ProxyServer` registry value: `127.0.0.1:7897`, or a
@@ -118,11 +257,12 @@ fn parse_proxy_server(server: &str) -> Option<String> {
     if addr.is_empty() {
         return None;
     }
-    Some(if addr.contains("://") {
+    let url = if addr.contains("://") {
         addr.to_string()
     } else {
         format!("http://{addr}")
-    })
+    };
+    validate_proxy_source("registry", url)
 }
 
 #[cfg(windows)]
@@ -178,11 +318,86 @@ mod tests {
     fn proxy_url_requires_http_scheme_and_port() {
         assert_eq!(
             parse_proxy_url("http://127.0.0.1:7897").unwrap(),
-            ("127.0.0.1".to_string(), 7897)
+            ProxyConfig {
+                host: "127.0.0.1".to_string(),
+                port: 7897,
+                basic_auth: None,
+            }
+        );
+        assert_eq!(
+            parse_proxy_url("http://127.0.0.1").unwrap(),
+            ProxyConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                basic_auth: None,
+            }
+        );
+        assert_eq!(
+            parse_proxy_url("http://[::1]:7897").unwrap(),
+            ProxyConfig {
+                host: "::1".to_string(),
+                port: 7897,
+                basic_auth: None,
+            }
+        );
+        assert_eq!(
+            parse_proxy_url("http://[::1]").unwrap(),
+            ProxyConfig {
+                host: "::1".to_string(),
+                port: 8080,
+                basic_auth: None,
+            }
+        );
+        assert_eq!(
+            parse_proxy_url("http://user:pass@127.0.0.1:7897").unwrap(),
+            ProxyConfig {
+                host: "127.0.0.1".to_string(),
+                port: 7897,
+                basic_auth: Some("dXNlcjpwYXNz".to_string()),
+            }
         );
         assert!(parse_proxy_url("https://127.0.0.1:7897").is_err());
+        assert!(parse_proxy_url("socks5://127.0.0.1:1080").is_err());
         assert!(parse_proxy_url("127.0.0.1:7897").is_err());
         assert!(parse_proxy_url("http://127.0.0.1:abc").is_err());
+        assert!(parse_proxy_url("http://[]:7897").is_err());
+        assert!(parse_proxy_url("http://[::1").is_err());
+    }
+
+    #[test]
+    fn proxy_url_decodes_userinfo_normalizes_missing_colon_and_rejects_port_zero() {
+        use base64::Engine as _;
+
+        // Percent-encoded password (`p%40ss` -> `p@ss`) matches reqwest Basic auth.
+        let cfg = parse_proxy_url("http://user:p%40ss@127.0.0.1:7897").expect("valid");
+        assert_eq!(
+            cfg.basic_auth,
+            Some(base64::engine::general_purpose::STANDARD.encode("user:p@ss"))
+        );
+
+        // Percent-encoded user + password with `%3A` and `%25`.
+        let cfg2 = parse_proxy_url("http://u%201:p%3Ass%25@127.0.0.1:7897").expect("valid");
+        assert_eq!(
+            cfg2.basic_auth,
+            Some(base64::engine::general_purpose::STANDARD.encode("u 1:p:ss%"))
+        );
+
+        // Username without `:` normalizes to `"{decoded_user}:"` (RFC 7617 §2).
+        let cfg_user_only = parse_proxy_url("http://alice@127.0.0.1:7897").expect("valid");
+        assert_eq!(
+            cfg_user_only.basic_auth,
+            Some(base64::engine::general_purpose::STANDARD.encode("alice:"))
+        );
+        let cfg_enc_user_only = parse_proxy_url("http://a%40b@127.0.0.1:7897").expect("valid");
+        assert_eq!(
+            cfg_enc_user_only.basic_auth,
+            Some(base64::engine::general_purpose::STANDARD.encode("a@b:"))
+        );
+
+        // Port 0 rejected for IPv4, hostname, and bracketed IPv6.
+        assert!(parse_proxy_url("http://127.0.0.1:0").is_err());
+        assert!(parse_proxy_url("http://localhost:0").is_err());
+        assert!(parse_proxy_url("http://[::1]:0").is_err());
     }
 
     #[test]
@@ -207,6 +422,67 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn resolve_proxy_helpers_reject_non_http_schemes() {
+        // parse_proxy_server must reject explicit non-http:// schemes.
+        assert_eq!(parse_proxy_server("https://127.0.0.1:7897"), None);
+        assert_eq!(parse_proxy_server("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_server("http=https://127.0.0.1:7897"), None);
+        assert_eq!(parse_proxy_server("socks=socks5://127.0.0.1:1080"), None);
+
+        // env_proxy must ignore https:// and socks5:// values.
+        let saved: Vec<(String, Option<String>)> =
+            ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+                .iter()
+                .map(|k| (k.to_string(), std::env::var(k).ok()))
+                .collect();
+        for k in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("HTTP_PROXY", "https://user:secret@127.0.0.1:7897");
+        std::env::set_var("HTTPS_PROXY", "socks5://127.0.0.1:1080");
+        assert_eq!(env_proxy(), None);
+
+        // A subsequent valid http:// env var is still picked up.
+        std::env::set_var("https_proxy", "http://127.0.0.1:7897");
+        assert_eq!(env_proxy(), Some("http://127.0.0.1:7897".to_string()));
+
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+
+        // read_proxy_file must reject non-http:// URLs written directly to proxy.json.
+        let path = crate::portable::data_dir().join("proxy.json");
+        let prev = std::fs::read_to_string(&path).ok();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, r#"{"url":"https://user:secret@127.0.0.1:7897"}"#)
+            .expect("write https proxy.json");
+        assert_eq!(read_proxy_file(), None);
+        std::fs::write(&path, r#"{"url":"socks5://127.0.0.1:1080"}"#)
+            .expect("write socks5 proxy.json");
+        assert_eq!(read_proxy_file(), None);
+        match prev {
+            Some(old) => {
+                let _ = std::fs::write(&path, old);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
+        // redact_proxy_url strips credentials.
+        assert_eq!(
+            redact_proxy_url("https://user:secret@127.0.0.1:7897/path"),
+            "https://127.0.0.1:7897"
+        );
+        assert_eq!(redact_proxy_url("not-a-url"), "<invalid-proxy>");
+    }
 }
 
 
@@ -223,8 +499,9 @@ mod prop_tests {
             if !raw.starts_with("http://") {
                 prop_assert!(res.is_err());
             }
-            if let Ok((host, _port)) = res {
-                prop_assert!(!host.is_empty());
+            if let Ok(cfg) = res {
+                prop_assert!(!cfg.host.is_empty());
+                prop_assert!(cfg.port > 0);
             }
         }
 
@@ -237,9 +514,10 @@ mod prop_tests {
             port in 1u16..=65535
         ) {
             let url = format!("http://{a}.{b}.{c}.{d}:{port}");
-            let (host, parsed_port) = parse_proxy_url(&url).expect("valid http proxy");
-            prop_assert_eq!(host, format!("{a}.{b}.{c}.{d}"));
-            prop_assert_eq!(parsed_port, port);
+            let cfg = parse_proxy_url(&url).expect("valid http proxy");
+            prop_assert_eq!(cfg.host, format!("{a}.{b}.{c}.{d}"));
+            prop_assert_eq!(cfg.port, port);
+            prop_assert_eq!(cfg.basic_auth, None);
         }
     }
 }

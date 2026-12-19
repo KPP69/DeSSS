@@ -16,6 +16,7 @@ import type { OrderInfo, StrategyView } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
 import {
   bookFresh,
+  orderMapKey,
   protectionFor,
   statusTone,
   tpslLabel,
@@ -69,7 +70,7 @@ export default function PositionsSection({
   onProtect,
   onCloseStrategy,
   closingStrategyId,
-  cancelingId,
+  cancelingIds,
   onCancelOrder,
 }: {
   positions: PositionRow[];
@@ -83,7 +84,7 @@ export default function PositionsSection({
   onProtect: (p: PositionRow) => void;
   onCloseStrategy: (strategyId: string) => Promise<void>;
   closingStrategyId: string | null;
-  cancelingId: string | null;
+  cancelingIds: ReadonlySet<string>;
   onCancelOrder: (o: OrderInfo) => void;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
@@ -407,7 +408,7 @@ export default function PositionsSection({
                                 <tbody>
                                   {prot.orders.map((o) => {
                                     const oid = o.orderId || o.clientOrderId;
-                                    const isCanceling = cancelingId === oid;
+                                    const isCanceling = cancelingIds.has(orderMapKey(o.accountId, oid));
                                     return (
                                       <tr
                                         key={oid}

@@ -100,7 +100,7 @@ export function validateSpreadForm(
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
     inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 5,
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0,
-    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 20,
+    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
@@ -153,9 +153,10 @@ export function validateSpreadForm(
   }
   if (
     parsed.maxConsecutiveFailures !== undefined &&
-    !Number.isInteger(parsed.maxConsecutiveFailures)
+    (!Number.isInteger(parsed.maxConsecutiveFailures) ||
+      parsed.maxConsecutiveFailures > 0xffff_ffff)
   ) {
-    errors.maxConsecutiveFailures = "连续失败次数必须为非负整数。";
+    errors.maxConsecutiveFailures = "连续失败次数必须为 0 ~ 4294967295 的整数。";
   }
   if (
     parsed.takeFraction !== undefined &&

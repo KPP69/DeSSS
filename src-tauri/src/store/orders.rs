@@ -13,13 +13,38 @@ use crate::data_engine::DataEngine;
 /// Maximum number of terminal orders retained in RAM before evicting oldest.
 const MAX_TERMINAL_ORDERS: usize = 500;
 
-/// Maximum number of per-account applied fill keys retained in RAM between
-/// snapshots so WS-only operation without snapshots stays bounded.
-const MAX_APPLIED_FILLS_PER_ACCOUNT: usize = MAX_TERMINAL_ORDERS * 4;
+/// Maximum number of per-order fill watermarks retained in RAM so WS-only
+/// operation without local terminal orders stays bounded.
+const MAX_FILL_WATERMARKS: usize = 2048;
 
-/// D10: one applied fill — (exchange order id, filled-size bits,
-/// exchange time). Size is stored as bits because f64 has no Eq.
-type AppliedFillKey = (u64, u64, i64);
+/// Dust epsilon for cumulative fill watermark comparisons (prevents IEEE 754
+/// `0.1 + 0.2 - 0.3` phantom deltas).
+const FILL_WATERMARK_EPS: f64 = 1e-12;
+
+/// Unified per-`(account_id, order_key)` fill deduplication ledger covering
+/// both cumulative REST/HTTP fill totals (`note_applied_cum_fill`) and
+/// individual WS trade executions (`note_applied_trade_fill`).
+#[derive(Debug, Clone, Default)]
+struct OrderFillWatermark {
+    applied_cum_qty: f64,
+    ws_fill_sum: f64,
+    seen_trade_ids: HashSet<String>,
+    last_seq: u64,
+}
+
+/// RAII guard marking a `client_order_id` as having an in-flight `place_order`
+/// network call so background reconciliation does not strike `UNKNOWN_OID`
+/// before the exchange responds.
+pub struct InFlightGuard<'a> {
+    store: &'a OrderStore,
+    cloid: String,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        crate::core::util::lock_recover(&self.store.in_flight_writes).remove(&self.cloid);
+    }
+}
 
 /// Order store: the execution engine owns it. Orders are keyed by client
 /// order id (cloid); fills are kept per cloid. When constructed with
@@ -32,16 +57,15 @@ pub struct OrderStore {
     /// `unknownOid` strikes per cloid (F4): (count, last strike ms).
     /// In-memory, cumulative, reset on restart.
     unresolved_attempts: std::sync::Mutex<HashMap<String, (u32, i64)>>,
-    /// D10: fills already applied to the local position, per account.
-    /// Keyed (oid, size bits, exchange time); a place-order fill is
-    /// recorded with time 0 (the response carries none), so the
-    /// userFills copy of the same execution is recognised by
-    /// (oid, size, 0). Cleared by the next snapshot (§5).
-    applied_fills: std::sync::Mutex<HashMap<String, HashSet<AppliedFillKey>>>,
-    /// C6 / H2: monotonic cumulative filled qty per (account_id, order_id)
-    /// for non-numeric order IDs and partial fills. Preserved across `note_snapshot`
-    /// so partial fills spanning a snapshot never double-count pre-snapshot volume.
-    applied_cum_fills: std::sync::Mutex<HashMap<(String, String), f64>>,
+    /// Unified per-`(account_id, order_key)` fill-dedup ledger. Preserved across
+    /// `note_snapshot` so partial fills spanning a snapshot never double-count
+    /// pre-snapshot volume; pruned boundedly (`MAX_FILL_WATERMARKS`) and on
+    /// terminal order eviction.
+    fill_watermarks: std::sync::Mutex<HashMap<(String, String), OrderFillWatermark>>,
+    /// Monotonic touch counter for bounded LRU/FIFO pruning of `fill_watermarks`.
+    fill_watermark_seq: std::sync::atomic::AtomicU64,
+    /// Client order IDs currently inside an in-flight `adapter.place_order` call.
+    in_flight_writes: std::sync::Mutex<HashSet<String>>,
     /// D10 §4/§5: local receipt time of the latest snapshot, per
     /// account (monotonic clock — exchange timestamps drift).
     last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
@@ -73,8 +97,9 @@ impl OrderStore {
             orders: RwLock::new(HashMap::new()),
             fills: RwLock::new(HashMap::new()),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
-            applied_fills: std::sync::Mutex::new(HashMap::new()),
-            applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
+            fill_watermarks: std::sync::Mutex::new(HashMap::new()),
+            fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
+            in_flight_writes: std::sync::Mutex::new(HashSet::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(HashMap::new()),
@@ -125,8 +150,9 @@ impl OrderStore {
             orders: RwLock::new(initial),
             fills: RwLock::new(initial_fills),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
-            applied_fills: std::sync::Mutex::new(HashMap::new()),
-            applied_cum_fills: std::sync::Mutex::new(HashMap::new()),
+            fill_watermarks: std::sync::Mutex::new(HashMap::new()),
+            fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
+            in_flight_writes: std::sync::Mutex::new(HashSet::new()),
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(oid_idx),
@@ -168,6 +194,11 @@ impl OrderStore {
             crate::core::util::write_recover(&self.oid_to_cloid).insert(
                 (order.account_id.clone(), order.order_id.clone()),
                 order.client_order_id.clone(),
+            );
+            self.migrate_fill_watermark(
+                &order.account_id,
+                &order.client_order_id,
+                &order.order_id,
             );
         }
         {
@@ -221,10 +252,15 @@ impl OrderStore {
         if !evicted.is_empty() {
             {
                 let mut f = crate::core::util::write_recover(&self.fills);
-                for (cloid, oid, _) in &evicted {
+                for (cloid, oid, acc) in &evicted {
                     f.remove(cloid);
                     if !oid.is_empty() {
-                        f.remove(oid);
+                        if let Some(trades) = f.get_mut(oid) {
+                            trades.retain(|t| t.account_id != *acc);
+                            if trades.is_empty() {
+                                f.remove(oid);
+                            }
+                        }
                     }
                 }
             }
@@ -243,69 +279,142 @@ impl OrderStore {
                 }
             }
             {
-                let mut cum = crate::core::util::lock_recover(&self.applied_cum_fills);
+                let mut wm = crate::core::util::lock_recover(&self.fill_watermarks);
                 for (cloid, oid, acc) in &evicted {
-                    cum.remove(&(acc.clone(), cloid.clone()));
+                    wm.remove(&(acc.clone(), cloid.clone()));
                     if !oid.is_empty() {
-                        cum.remove(&(acc.clone(), oid.clone()));
+                        wm.remove(&(acc.clone(), oid.clone()));
                     }
                 }
+                Self::prune_fill_watermarks_locked(&mut wm, None);
             }
         }
     }
 
-    /// D10: record a fill as applied; true when it is new (the caller
-    /// applies it), false on a replay or on the place-order copy of a
-    /// fill the WS already delivered (the frame can beat the HTTP
-    /// response, so a time-0 record also matches any earlier copy).
-    pub fn note_applied_fill(&self, account_id: &str, oid: u64, sz: f64, time: i64) -> bool {
-        let sz_bits = sz.to_bits();
-        let key = (oid, sz_bits, time);
-        let mut m = crate::core::util::lock_recover(&self.applied_fills);
-        let set = m.entry(account_id.to_string()).or_default();
-        if set.contains(&key) {
-            return false;
+    fn prune_fill_watermarks_locked(
+        map: &mut HashMap<(String, String), OrderFillWatermark>,
+        keep_key: Option<&(String, String)>,
+    ) {
+        if map.len() <= MAX_FILL_WATERMARKS {
+            return;
         }
-        // N13: consume the time-0 placeholder when the real WS timestamp arrives
-        // so a second equal-size partial fill on the same order is not dropped.
-        if time != 0 && set.remove(&(oid, sz_bits, 0)) {
-            set.insert(key);
-            return false;
-        }
-        if time == 0 && set.iter().any(|(o, s, _)| *o == oid && *s == sz_bits) {
-            return false;
-        }
-        set.insert(key);
-        if set.len() > MAX_APPLIED_FILLS_PER_ACCOUNT {
-            let mut ordered: Vec<AppliedFillKey> = set.iter().copied().collect();
-            ordered.sort_by_key(|&(o, _, t)| (t, o));
-            let target = MAX_APPLIED_FILLS_PER_ACCOUNT / 2;
-            let drop_count = ordered.len().saturating_sub(target);
-            for old in ordered.into_iter().take(drop_count) {
-                if old != key {
-                    set.remove(&old);
-                }
+        let target = MAX_FILL_WATERMARKS / 2;
+        let drop_count = map.len().saturating_sub(target);
+        let mut ordered: Vec<(u64, (String, String))> = map
+            .iter()
+            .map(|(k, v)| (v.last_seq, k.clone()))
+            .collect();
+        ordered.sort_by_key(|(seq, _)| *seq);
+        for (_, k) in ordered.into_iter().take(drop_count) {
+            if keep_key != Some(&k) {
+                map.remove(&k);
             }
         }
-        true
     }
 
-    /// C6: track monotonic cumulative filled qty per `(account_id, order_id)`
-    /// and return the newly filled increment `(cum_qty - prev).max(0.0)`.
-    /// Preserved across `note_snapshot` (cleaned when terminal orders are evicted).
-    pub fn note_applied_cum_fill(&self, account_id: &str, order_id: &str, cum_qty: f64) -> f64 {
-        if !cum_qty.is_finite() || cum_qty <= 0.0 {
+    /// Mark `cloid` as having an in-flight `place_order` network call.
+    /// Automatically cleared when the returned [`InFlightGuard`] drops.
+    pub fn mark_in_flight(&self, cloid: String) -> InFlightGuard<'_> {
+        crate::core::util::lock_recover(&self.in_flight_writes).insert(cloid.clone());
+        InFlightGuard { store: self, cloid }
+    }
+
+    /// True while `cloid` currently has an in-flight `place_order` network call.
+    pub fn is_in_flight(&self, cloid: &str) -> bool {
+        crate::core::util::lock_recover(&self.in_flight_writes).contains(cloid)
+    }
+
+    /// Track monotonic cumulative filled qty per `(account_id, order_key)` and
+    /// return the newly filled increment `(cum_qty - prev).max(0.0)`.
+    /// Preserved across `note_snapshot`; pruned boundedly (`MAX_FILL_WATERMARKS`)
+    /// and when terminal orders are evicted.
+    pub fn note_applied_cum_fill(&self, account_id: &str, order_key: &str, cum_qty: f64) -> f64 {
+        if !cum_qty.is_finite() || cum_qty <= 0.0 || order_key.is_empty() {
             return 0.0;
         }
-        let mut m = crate::core::util::lock_recover(&self.applied_cum_fills);
-        let entry = m
-            .entry((account_id.to_string(), order_id.to_string()))
-            .or_insert(0.0);
-        let delta = (cum_qty - *entry).max(0.0);
-        if delta > 0.0 {
-            *entry = cum_qty;
+        let seq = self
+            .fill_watermark_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let key = (account_id.to_string(), order_key.to_string());
+        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        let delta = {
+            let entry = m.entry(key.clone()).or_default();
+            entry.last_seq = seq;
+            let d = cum_qty - entry.applied_cum_qty;
+            if d > FILL_WATERMARK_EPS {
+                entry.applied_cum_qty = cum_qty;
+                d
+            } else {
+                0.0
+            }
+        };
+        if m.len() > MAX_FILL_WATERMARKS {
+            Self::prune_fill_watermarks_locked(&mut m, Some(&key));
         }
         delta
+    }
+
+    /// Record an individual trade execution (e.g. from private WS `userFills`)
+    /// against the unified per-order watermark. Deduplicates by `trade_key` and
+    /// reconciles against `applied_cum_qty` so multi-fill IOC sweeps and HTTP
+    /// `place_order` / REST `query_order` totals never double-count.
+    pub fn note_applied_trade_fill(
+        &self,
+        account_id: &str,
+        order_key: &str,
+        trade_key: &str,
+        fill_qty: f64,
+    ) -> f64 {
+        if !fill_qty.is_finite() || fill_qty <= 0.0 || order_key.is_empty() {
+            return 0.0;
+        }
+        let seq = self
+            .fill_watermark_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let key = (account_id.to_string(), order_key.to_string());
+        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        let delta = {
+            let entry = m.entry(key.clone()).or_default();
+            entry.last_seq = seq;
+            if !trade_key.is_empty() && !entry.seen_trade_ids.insert(trade_key.to_string()) {
+                0.0
+            } else {
+                entry.ws_fill_sum += fill_qty;
+                let d = entry.ws_fill_sum - entry.applied_cum_qty;
+                if d > FILL_WATERMARK_EPS {
+                    entry.applied_cum_qty = entry.ws_fill_sum;
+                    d
+                } else {
+                    0.0
+                }
+            }
+        };
+        if m.len() > MAX_FILL_WATERMARKS {
+            Self::prune_fill_watermarks_locked(&mut m, Some(&key));
+        }
+        delta
+    }
+
+    /// Migrate any fill watermark recorded under `cloid` to `order_id` once the
+    /// exchange assigns an `order_id`, merging monotonic state cleanly.
+    pub fn migrate_fill_watermark(&self, account_id: &str, cloid: &str, order_id: &str) {
+        if cloid.is_empty() || order_id.is_empty() || cloid == order_id {
+            return;
+        }
+        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        if let Some(old) = m.remove(&(account_id.to_string(), cloid.to_string())) {
+            let dst = m
+                .entry((account_id.to_string(), order_id.to_string()))
+                .or_default();
+            dst.applied_cum_qty = dst.applied_cum_qty.max(old.applied_cum_qty);
+            dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum);
+            for tid in old.seen_trade_ids {
+                dst.seen_trade_ids.insert(tid);
+            }
+            dst.last_seq = dst.last_seq.max(old.last_seq);
+        }
     }
 
     /// D10 §4: only apply fills received after the latest snapshot.
@@ -315,24 +424,65 @@ impl OrderStore {
         m.get(account_id).is_none_or(|&t| now > t)
     }
 
-    /// D10 §5: a snapshot replaces the base — forget per-fill dedup IDs and
-    /// stamp its local receipt time, while PRESERVING `applied_cum_fills`
-    /// watermarks (H2: clearing `applied_cum_fills` causes pre-snapshot partial
-    /// fills to be double-counted when a later partial fill reports cumulative qty).
+    /// D10 §5: stamp the local receipt time of the latest snapshot while
+    /// PRESERVING `fill_watermarks` so partial fills spanning a snapshot never
+    /// double-count pre-snapshot volume.
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
-        crate::core::util::lock_recover(&self.applied_fills).remove(account_id);
         crate::core::util::lock_recover(&self.last_snapshot_at)
             .insert(account_id.to_string(), now);
     }
 
-    pub fn insert(&self, info: OrderInfo) {
+    pub fn insert(&self, mut info: OrderInfo) {
         let updated = {
             let mut m = crate::core::util::write_recover(&self.orders);
-            let was_terminal = m
-                .get(&info.client_order_id)
-                .map(|existing| existing.status.is_terminal())
+            let existing = m.get(&info.client_order_id);
+            let was_terminal = existing
+                .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
             if !was_terminal {
+                if let Some(prev) = existing {
+                    // P1 #6 / #11: enforce monotonic `filled_quantity` unconditionally
+                    // (even on terminal transitions such as `Canceled` after a partial fill),
+                    // while preserving the incoming terminal status and never regressing
+                    // `PartiallyFilled` back to `Open`/`Submitted`/`Unresolved`.
+                    if info.filled_quantity < prev.filled_quantity {
+                        info.filled_quantity = prev.filled_quantity;
+                        info.remaining_quantity = prev.remaining_quantity;
+                        if !info.status.is_terminal() {
+                            info.status = prev.status;
+                        }
+                        if prev.average_fill_price.is_some() {
+                            info.average_fill_price = prev.average_fill_price;
+                        }
+                    } else if !info.status.is_terminal()
+                        && prev.status == OrderStatus::PartiallyFilled
+                        && matches!(
+                            info.status,
+                            OrderStatus::Pending
+                                | OrderStatus::Submitted
+                                | OrderStatus::Open
+                                | OrderStatus::Unresolved
+                        )
+                    {
+                        info.status = OrderStatus::PartiallyFilled;
+                    } else if !info.status.is_terminal()
+                        && prev.status == OrderStatus::Open
+                        && matches!(
+                            info.status,
+                            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
+                        )
+                    {
+                        info.status = OrderStatus::Open;
+                    }
+                    if info.order_id.is_empty() && !prev.order_id.is_empty() {
+                        info.order_id = prev.order_id.clone();
+                    }
+                    if info.average_fill_price.is_none() {
+                        if let Some(prev_avg) = prev.average_fill_price {
+                            info.average_fill_price = Some(prev_avg);
+                        }
+                    }
+                }
                 if info.status.is_terminal() {
                     let mut q = crate::core::util::lock_recover(&self.terminal_queue);
                     q.push_back(info.client_order_id.clone());
@@ -348,6 +498,12 @@ impl OrderStore {
         if updated {
             self.after_order_change(&info);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_overwrite_order(&self, info: OrderInfo) {
+        crate::core::util::write_recover(&self.orders)
+            .insert(info.client_order_id.clone(), info);
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
@@ -394,6 +550,81 @@ impl OrderStore {
                             | OrderStatus::PartiallyFilled
                     )
             })
+    }
+
+    /// True when `account_id` has any non-terminal order in the store.
+    pub fn has_active_for_account(&self, account_id: &str) -> bool {
+        crate::core::util::read_recover(&self.orders)
+            .values()
+            .any(|o| o.account_id == account_id && !o.status.is_terminal())
+    }
+
+    /// Purge all in-memory state associated with `account_id` (orders,
+    /// `oid_to_cloid`, fills, `last_snapshot_at`, `fill_watermarks`,
+    /// `unresolved_attempts`, `terminal_queue`, and `order_notifiers`).
+    pub fn remove_account(&self, account_id: &str) {
+        let removed_keys: Vec<(String, String)> = {
+            let mut m = crate::core::util::write_recover(&self.orders);
+            let mut keys = Vec::new();
+            let mut cloid_set = HashSet::new();
+            for (cloid, o) in m.iter() {
+                if o.account_id == account_id {
+                    keys.push((cloid.clone(), o.order_id.clone()));
+                    cloid_set.insert(cloid.clone());
+                }
+            }
+            if !cloid_set.is_empty() {
+                m.retain(|_, o| o.account_id != account_id);
+                let mut q = crate::core::util::lock_recover(&self.terminal_queue);
+                q.retain(|cloid| !cloid_set.contains(cloid));
+                self.terminal_count
+                    .store(q.len(), std::sync::atomic::Ordering::Release);
+            }
+            keys
+        };
+        {
+            let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
+            idx.retain(|(acc, _), _| acc != account_id);
+        }
+        {
+            let mut f = crate::core::util::write_recover(&self.fills);
+            for (cloid, oid) in &removed_keys {
+                f.remove(cloid);
+                if !oid.is_empty() {
+                    if let Some(trades) = f.get_mut(oid) {
+                        trades.retain(|t| t.account_id != account_id);
+                        if trades.is_empty() {
+                            f.remove(oid);
+                        }
+                    }
+                }
+            }
+            f.retain(|_, trades| {
+                trades.retain(|t| t.account_id != account_id);
+                !trades.is_empty()
+            });
+        }
+        {
+            crate::core::util::lock_recover(&self.last_snapshot_at).remove(account_id);
+        }
+        {
+            crate::core::util::lock_recover(&self.fill_watermarks)
+                .retain(|(acc, _), _| acc != account_id);
+        }
+        {
+            let mut ua = crate::core::util::lock_recover(&self.unresolved_attempts);
+            for (cloid, _) in &removed_keys {
+                ua.remove(cloid);
+            }
+        }
+        {
+            let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
+            for (cloid, _) in &removed_keys {
+                if let Some(n) = notifiers.remove(cloid) {
+                    n.notify_waiters();
+                }
+            }
+        }
     }
 
     /// Zero-clone hot-path check for the first fresh `Unresolved` order of
@@ -455,6 +686,30 @@ impl OrderStore {
         out
     }
 
+    fn backfill_vwap_and_notify(&self, cloid: &str, vwap: f64) {
+        if !vwap.is_finite() || vwap <= 0.0 {
+            return;
+        }
+        let updated = {
+            let mut m = crate::core::util::write_recover(&self.orders);
+            m.get_mut(cloid).and_then(|o| {
+                let changed = o
+                    .average_fill_price
+                    .map(|prev| (prev - vwap).abs() > 1e-12)
+                    .unwrap_or(true);
+                if changed {
+                    o.average_fill_price = Some(vwap);
+                    Some(o.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(order) = updated {
+            self.after_order_change(&order);
+        }
+    }
+
     pub fn record_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
         if fills.is_empty() {
             return;
@@ -463,7 +718,14 @@ impl OrderStore {
         if let Some(db) = &self.db {
             db.save_trade_fills(cloid, replace_local, &fills);
         }
-        crate::core::util::write_recover(&self.fills).insert(cloid.to_string(), fills);
+        let real_vwap = {
+            let mut m = crate::core::util::write_recover(&self.fills);
+            m.insert(cloid.to_string(), fills);
+            m.get(cloid).and_then(|entry| vwap_of_real_fills(entry))
+        };
+        if let Some(vwap) = real_vwap {
+            self.backfill_vwap_and_notify(cloid, vwap);
+        }
     }
 
     /// Record a synthetic fill from a synchronous `place_order` / `query_order`
@@ -531,17 +793,7 @@ impl OrderStore {
             }
         }
         if let Some(vwap) = real_vwap {
-            let updated = crate::core::util::write_recover(&self.orders)
-                .get_mut(cloid)
-                .map(|o| {
-                    o.average_fill_price = Some(vwap);
-                    o.clone()
-                });
-            if let Some(order) = updated {
-                if let Some(db) = &self.db {
-                    db.save_order_history(&order);
-                }
-            }
+            self.backfill_vwap_and_notify(cloid, vwap);
         }
     }
 
@@ -581,6 +833,7 @@ impl OrderStore {
                 (!o.client_order_id.is_empty())
                     .then(|| self.get(&o.client_order_id))
                     .flatten()
+                    .filter(|stored| stored.account_id == account_id)
             });
             let row = if let Some(mut stored) = existing {
                 if stored.order_id.is_empty() && !o.order_id.is_empty() {
@@ -602,6 +855,13 @@ impl OrderStore {
                             .transition(OrderStatus::Open, crate::core::util::now_ms())
                             .ok();
                     }
+                    if o.price.is_some() {
+                        stored.price = o.price;
+                    }
+                    if o.quantity > 0.0 {
+                        stored.quantity = o.quantity;
+                    }
+                    stored.remaining_quantity = (stored.quantity - stored.filled_quantity).max(0.0);
                     stored.updated_at = crate::core::util::now_ms();
                     stored
                 }
@@ -609,7 +869,7 @@ impl OrderStore {
                 OrderInfo {
                     order_id: o.order_id.clone(),
                     client_order_id: if o.client_order_id.is_empty() {
-                        o.order_id.clone()
+                        format!("{account_id}:oid:{}", o.order_id)
                     } else {
                         o.client_order_id.clone()
                     },
@@ -657,34 +917,59 @@ impl OrderStore {
         (live, missing)
     }
 
-    /// True when an order with the same account + symbol + side +
-    /// quantity + price + (tpsl, trigger_px) is Unresolved — resubmitting
-    /// it would be a duplicate while its outcome is unknown.
+    /// True when a non-terminal order with the same account + symbol + side +
+    /// reduce_only + order_type + quantity + price + (tpsl, trigger_px) is
+    /// `Pending`, `Submitted`, `Unresolved`, or currently `in_flight` —
+    /// resubmitting it would be a duplicate while its outcome is pending/unknown.
+    /// Resting `Open` / `PartiallyFilled` orders (once no longer in-flight) are allowed.
     #[allow(clippy::too_many_arguments)]
     pub fn has_unresolved_duplicate(
         &self,
         account_id: &str,
         symbol: &str,
         side: &str,
+        reduce_only: bool,
+        order_type: &str,
         qty: f64,
         price: f64,
         tpsl: Option<&str>,
         trigger_px: Option<f64>,
     ) -> Option<String> {
+        let in_flight = {
+            let g = crate::core::util::lock_recover(&self.in_flight_writes);
+            if g.is_empty() {
+                None
+            } else {
+                Some(g.clone())
+            }
+        };
         crate::core::util::read_recover(&self.orders)
             .values()
             .find(|o| {
+                let status_blocks = !o.status.is_terminal()
+                    && (matches!(
+                        o.status,
+                        OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
+                    ) || in_flight
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&o.client_order_id)));
                 let trig_match = match (o.trigger_px, trigger_px) {
                     (None, None) => true,
                     (Some(a), Some(b)) => (a - b).abs() <= 1e-9_f64.max(a.abs() * 1e-6),
                     _ => false,
                 };
-                o.status == OrderStatus::Unresolved
+                let price_match = o
+                    .price
+                    .map(|p| (p - price).abs() < 1e-12)
+                    .unwrap_or(true);
+                status_blocks
                     && o.account_id == account_id
-                    && o.symbol == symbol
+                    && o.symbol.eq_ignore_ascii_case(symbol)
                     && o.side == side
+                    && o.reduce_only == reduce_only
+                    && o.order_type == order_type
                     && (o.quantity - qty).abs() < 1e-12
-                    && o.price.map(|p| (p - price).abs() < 1e-12).unwrap_or(false)
+                    && price_match
                     && o.tpsl.as_deref() == tpsl
                     && trig_match
             })
@@ -723,12 +1008,35 @@ impl OrderStore {
             let mut m = crate::core::util::write_recover(&self.orders);
             if let Some(stored) = m.get_mut(&queried.client_order_id) {
                 // C5: terminal state is immutable — never overwrite a terminal record.
+                // Exception: backfill a previously missing average_fill_price when the
+                // authoritative query reports a valid positive finite price.
                 if stored.status.is_terminal() {
-                    (stored.clone(), false)
+                    if stored.average_fill_price.is_none()
+                        && queried
+                            .average_fill_price
+                            .is_some_and(|p| p.is_finite() && p > 0.0)
+                    {
+                        stored.average_fill_price = queried.average_fill_price;
+                        (stored.clone(), true)
+                    } else {
+                        (stored.clone(), false)
+                    }
                 } else {
-                    // Keep the original intent's price/qty when the query
-                    // cannot see them (unknownOid never reaches here).
+                    // Keep the original intent's ownership and order_id/price/qty when
+                    // the query cannot see them (unknownOid never reaches here).
                     let mut merged = queried.clone();
+                    // P1 #10: ownership is immutable once stored — one adapter/account
+                    // query can never overwrite another's ownership by client_order_id.
+                    merged.account_id = stored.account_id.clone();
+                    merged.exchange_id = stored.exchange_id.clone();
+                    merged.reduce_only |= stored.reduce_only;
+                    merged.is_position_tpsl |= stored.is_position_tpsl;
+                    if merged.order_id.is_empty() && !stored.order_id.is_empty() {
+                        merged.order_id = stored.order_id.clone();
+                    }
+                    if merged.price.is_none() {
+                        merged.price = stored.price;
+                    }
                     if merged.quantity == 0.0 {
                         merged.quantity = stored.quantity;
                     }
@@ -738,14 +1046,25 @@ impl OrderStore {
                         merged.filled_quantity = stored.filled_quantity;
                         merged.remaining_quantity =
                             (merged.quantity - merged.filled_quantity).max(0.0);
-                        if merged.average_fill_price.is_none() {
-                            merged.average_fill_price = stored.average_fill_price;
-                        }
+                    }
+                    // Unconditionally preserve known average_fill_price whenever the query omits it.
+                    if merged.average_fill_price.is_none() {
+                        merged.average_fill_price = stored.average_fill_price;
                     }
                     if stored.status == OrderStatus::PartiallyFilled
-                        && matches!(merged.status, OrderStatus::Open | OrderStatus::Submitted)
+                        && matches!(
+                            merged.status,
+                            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Open
+                        )
                     {
                         merged.status = OrderStatus::PartiallyFilled;
+                    } else if stored.status == OrderStatus::Open
+                        && matches!(
+                            merged.status,
+                            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
+                        )
+                    {
+                        merged.status = OrderStatus::Open;
                     }
                     // Origin is local bookkeeping, never exchange state:
                     // a query result must not overwrite it (a strategy
@@ -942,8 +1261,8 @@ mod tests {
             "order_notifiers must be bounded by MAX_TERMINAL_ORDERS"
         );
         assert!(
-            capped.applied_cum_fills.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
-            "applied_cum_fills must be bounded by MAX_TERMINAL_ORDERS"
+            capped.fill_watermarks.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            "fill_watermarks must be bounded by MAX_TERMINAL_ORDERS"
         );
     }
 
@@ -1055,6 +1374,671 @@ mod tests {
             MAX_TERMINAL_ORDERS
         );
     }
+
+    #[test]
+    fn record_and_append_fills_backfill_vwap_and_emit_order_update() {
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let store = OrderStore {
+            bus: Some(bus.clone()),
+            ..OrderStore::new()
+        };
+
+        // Insert Filled order with average_fill_price = None.
+        let mut ord = sample_order("cloid-vwap", OrderStatus::Filled, 1_000);
+        ord.filled_quantity = 1.0;
+        ord.remaining_quantity = 0.0;
+        ord.average_fill_price = None;
+        store.insert(ord);
+        let _ = rx.try_recv(); // drain initial insert event
+
+        // record_fills with 2 real fills: 0.25 @ 100.0 + 0.75 @ 200.0 => VWAP = 175.0
+        let mk_fill = |tid: &str, px: f64, qty: f64| TradeInfo {
+            trade_id: tid.to_string(),
+            exchange_id: "hyperliquid".into(),
+            order_id: "oid-cloid-vwap".into(),
+            client_order_id: "cloid-vwap".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: px,
+            quantity: qty,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".into()),
+            timestamp: 1_001,
+        };
+        store.record_fills(
+            "cloid-vwap",
+            vec![
+                mk_fill("t1", 100.0, 0.25),
+                mk_fill("t2", 200.0, 0.75),
+                mk_fill("t-bad", f64::NAN, 1.0),
+                mk_fill("t-zero", 0.0, 1.0),
+            ],
+        );
+        let got = store.get("cloid-vwap").expect("present");
+        assert!((got.average_fill_price.expect("vwap") - 175.0).abs() < 1e-12);
+        match rx.try_recv() {
+            Ok(AppEvent::OrderUpdate(ev)) => {
+                assert_eq!(ev.client_order_id, "cloid-vwap");
+                assert!((ev.average_fill_price.expect("vwap") - 175.0).abs() < 1e-12);
+            }
+            other => panic!("expected OrderUpdate with backfilled VWAP, got {other:?}"),
+        }
+
+        // append_fills with another real fill: +1.0 @ 300.0 => (175 + 300) / 2 = 237.5
+        store.append_fills("cloid-vwap", vec![mk_fill("t3", 300.0, 1.0)]);
+        let got2 = store.get("cloid-vwap").expect("present");
+        assert!((got2.average_fill_price.expect("vwap") - 237.5).abs() < 1e-12);
+        match rx.try_recv() {
+            Ok(AppEvent::OrderUpdate(ev)) => {
+                assert!((ev.average_fill_price.expect("vwap") - 237.5).abs() < 1e-12);
+            }
+            other => panic!("expected OrderUpdate after append_fills, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_query_preserves_average_fill_price_even_when_filled_advances() {
+        let store = OrderStore::new();
+        let mut stored = sample_order("cloid-keep-vwap", OrderStatus::PartiallyFilled, 1_000);
+        stored.filled_quantity = 0.5;
+        stored.remaining_quantity = 0.5;
+        stored.average_fill_price = Some(91_234.5);
+        store.insert(stored);
+
+        // REST query reports Filled(1.0) with average_fill_price: None -> must preserve 91_234.5.
+        let mut queried = sample_order("cloid-keep-vwap", OrderStatus::Filled, 1_100);
+        queried.filled_quantity = 1.0;
+        queried.remaining_quantity = 0.0;
+        queried.average_fill_price = None;
+        let merged = store.apply_query(&queried);
+        assert_eq!(merged.status, OrderStatus::Filled);
+        assert_eq!(merged.average_fill_price, Some(91_234.5));
+    }
+
+    #[test]
+    fn unified_fill_dedup_ioc_sweep_hex_id_snapshot_and_migration() {
+        let store = OrderStore::new();
+        let cloid = "0x11223344556677889900aabbccddeeff";
+        let hex_oid = "0xdeadbeef00001234";
+
+        // 1) Initial cumulative fill recorded under cloid before order_id binds.
+        assert!((store.note_applied_cum_fill("acc-1", cloid, 0.3) - 0.3).abs() < 1e-12);
+
+        // 2) Order binds order_id via apply_query -> migrates watermark from cloid to hex_oid.
+        let mut ord = sample_order(cloid, OrderStatus::PartiallyFilled, 1_000);
+        ord.order_id = hex_oid.to_string();
+        ord.filled_quantity = 0.3;
+        store.apply_query(&ord);
+
+        // 3) Interleaved snapshot must NOT clear fill_watermarks.
+        store.note_snapshot("acc-1", Instant::now());
+
+        // 4) WS delivers multi-fill IOC sweep: first 0.3 already accounted for, next 0.4 + 0.3 apply once.
+        assert_eq!(store.note_applied_trade_fill("acc-1", hex_oid, "t1", 0.3), 0.0);
+        assert!((store.note_applied_trade_fill("acc-1", hex_oid, "t2", 0.4) - 0.4).abs() < 1e-12);
+        // Replay of t2 must yield 0.0.
+        assert_eq!(store.note_applied_trade_fill("acc-1", hex_oid, "t2", 0.4), 0.0);
+        assert!((store.note_applied_trade_fill("acc-1", hex_oid, "t3", 0.3) - 0.3).abs() < 1e-12);
+
+        // 5) Final HTTP/REST cumulative 1.0 yields 0.0 (already fully applied).
+        assert_eq!(store.note_applied_cum_fill("acc-1", hex_oid, 1.0), 0.0);
+    }
+
+    #[test]
+    fn in_flight_guard_marks_and_clears_on_drop() {
+        let store = OrderStore::new();
+        assert!(!store.is_in_flight("cloid-fly"));
+        {
+            let _g = store.mark_in_flight("cloid-fly".to_string());
+            assert!(store.is_in_flight("cloid-fly"));
+        }
+        assert!(!store.is_in_flight("cloid-fly"));
+    }
+
+    #[test]
+    fn insert_preserves_ws_backfilled_vwap_when_filled_has_none() {
+        let store = OrderStore::new();
+        let submitted = sample_order("cloid-vwap-survive", OrderStatus::Submitted, 1_000);
+        store.insert(submitted);
+
+        store.append_fills(
+            "cloid-vwap-survive",
+            vec![
+                TradeInfo {
+                    trade_id: "ws-1".into(),
+                    exchange_id: "hyperliquid".into(),
+                    order_id: "oid-1".into(),
+                    client_order_id: "cloid-vwap-survive".into(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    price: 91_000.0,
+                    quantity: 0.25,
+                    fee: None,
+                    fee_currency: None,
+                    timestamp: 1_001,
+                },
+                TradeInfo {
+                    trade_id: "ws-2".into(),
+                    exchange_id: "hyperliquid".into(),
+                    order_id: "oid-1".into(),
+                    client_order_id: "cloid-vwap-survive".into(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    price: 91_400.0,
+                    quantity: 0.75,
+                    fee: None,
+                    fee_currency: None,
+                    timestamp: 1_002,
+                },
+            ],
+        );
+        // Expected VWAP: 0.25 * 91000 + 0.75 * 91400 = 91300.0.
+        assert!((store.real_fill_vwap("cloid-vwap-survive").expect("vwap") - 91_300.0).abs() < 1e-12);
+        assert!(
+            (store
+                .get("cloid-vwap-survive")
+                .expect("submitted")
+                .average_fill_price
+                .expect("backfilled")
+                - 91_300.0)
+                .abs()
+                < 1e-12
+        );
+
+        let mut filled = sample_order("cloid-vwap-survive", OrderStatus::Filled, 1_005);
+        filled.filled_quantity = 1.0;
+        filled.remaining_quantity = 0.0;
+        filled.average_fill_price = None;
+        store.insert(filled);
+
+        let stored = store.get("cloid-vwap-survive").expect("filled");
+        assert_eq!(stored.status, OrderStatus::Filled);
+        assert!((stored.average_fill_price.expect("preserved vwap") - 91_300.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn insert_does_not_regress_partially_filled_or_filled_quantity() {
+        let store = OrderStore::new();
+        let mut partial = sample_order("cloid-pf", OrderStatus::PartiallyFilled, 1_000);
+        partial.quantity = 1.0;
+        partial.filled_quantity = 0.4;
+        partial.remaining_quantity = 0.6;
+        partial.average_fill_price = Some(90_500.0);
+        store.insert(partial);
+
+        // Stale Open / Submitted / Unresolved with lower filled_quantity must not regress.
+        for stale_status in [
+            OrderStatus::Open,
+            OrderStatus::Submitted,
+            OrderStatus::Unresolved,
+        ] {
+            let mut stale = sample_order("cloid-pf", stale_status, 1_010);
+            stale.quantity = 1.0;
+            stale.filled_quantity = 0.0;
+            stale.remaining_quantity = 1.0;
+            stale.average_fill_price = None;
+            store.insert(stale);
+
+            let cur = store.get("cloid-pf").expect("present");
+            assert_eq!(cur.status, OrderStatus::PartiallyFilled);
+            assert!((cur.filled_quantity - 0.4).abs() < 1e-12);
+            assert!((cur.remaining_quantity - 0.6).abs() < 1e-12);
+            assert_eq!(cur.average_fill_price, Some(90_500.0));
+        }
+
+        // Terminal Filled still advances cleanly.
+        let mut filled = sample_order("cloid-pf", OrderStatus::Filled, 1_020);
+        filled.quantity = 1.0;
+        filled.filled_quantity = 1.0;
+        filled.remaining_quantity = 0.0;
+        filled.average_fill_price = Some(90_600.0);
+        store.insert(filled);
+        let done = store.get("cloid-pf").expect("filled");
+        assert_eq!(done.status, OrderStatus::Filled);
+        assert!((done.filled_quantity - 1.0).abs() < 1e-12);
+        assert_eq!(done.average_fill_price, Some(90_600.0));
+    }
+
+    #[test]
+    fn apply_query_preserves_order_id_and_price_when_omitted() {
+        let store = OrderStore::new();
+        let mut stored = sample_order("cloid-keep-id-px", OrderStatus::Open, 1_000);
+        stored.order_id = "oid-original-42".to_string();
+        stored.price = Some(91_500.0);
+        store.insert(stored);
+
+        let mut queried = sample_order("cloid-keep-id-px", OrderStatus::Filled, 1_100);
+        queried.order_id = String::new();
+        queried.price = None;
+        queried.filled_quantity = 0.1;
+        queried.remaining_quantity = 0.0;
+        let merged = store.apply_query(&queried);
+
+        assert_eq!(merged.status, OrderStatus::Filled);
+        assert_eq!(merged.order_id, "oid-original-42");
+        assert_eq!(merged.price, Some(91_500.0));
+        let fetched = store.get("cloid-keep-id-px").expect("stored");
+        assert_eq!(fetched.order_id, "oid-original-42");
+        assert_eq!(fetched.price, Some(91_500.0));
+    }
+
+    #[test]
+    fn has_active_for_account_and_remove_account_purge_all_state() {
+        let store = OrderStore::new();
+
+        // Seed acc-1 with an active order, a terminal order, fills, snapshot, watermark, and strikes.
+        let active1 = sample_order("cloid-a1-open", OrderStatus::Open, 1_000);
+        let term1 = sample_order("cloid-a1-term", OrderStatus::Filled, 1_001);
+        store.insert(active1);
+        store.insert(term1);
+        store.record_fills(
+            "cloid-a1-term",
+            vec![TradeInfo {
+                trade_id: "tr-a1".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-cloid-a1-term".into(),
+                client_order_id: "cloid-a1-term".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 90_000.0,
+                quantity: 0.1,
+                fee: None,
+                fee_currency: None,
+                timestamp: 1_001,
+            }],
+        );
+        store.note_snapshot("acc-1", Instant::now());
+        store.note_applied_cum_fill("acc-1", "oid-cloid-a1-term", 0.1);
+        store.unknown_oid_strike("cloid-a1-open", 1_002);
+
+        // Seed acc-2 to verify strict account isolation.
+        let mut active2 = sample_order("cloid-a2-open", OrderStatus::Open, 1_003);
+        active2.account_id = "acc-2".to_string();
+        let mut term2 = sample_order("cloid-a2-term", OrderStatus::Filled, 1_004);
+        term2.account_id = "acc-2".to_string();
+        store.insert(active2);
+        store.insert(term2);
+        store.note_snapshot("acc-2", Instant::now());
+        store.note_applied_cum_fill("acc-2", "oid-cloid-a2-term", 0.2);
+
+        assert!(store.has_active_for_account("acc-1"));
+        assert!(store.has_active_for_account("acc-2"));
+        assert!(!store.has_active_for_account("acc-missing"));
+
+        store.remove_account("acc-1");
+
+        assert!(!store.has_active_for_account("acc-1"));
+        assert!(store.get("cloid-a1-open").is_none());
+        assert!(store.get("cloid-a1-term").is_none());
+        assert!(store.get_by_account_oid("acc-1", "oid-cloid-a1-open").is_none());
+        assert!(store.list_fills().iter().all(|f| f.account_id != "acc-1"));
+        assert!(crate::core::util::lock_recover(&store.last_snapshot_at)
+            .get("acc-1")
+            .is_none());
+        assert!(crate::core::util::lock_recover(&store.fill_watermarks)
+            .keys()
+            .all(|(acc, _)| acc != "acc-1"));
+        assert!(crate::core::util::lock_recover(&store.unresolved_attempts)
+            .get("cloid-a1-open")
+            .is_none());
+        assert_eq!(
+            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            1
+        );
+        assert_eq!(
+            store.terminal_count.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        // acc-2 remains completely intact.
+        assert!(store.has_active_for_account("acc-2"));
+        assert!(store.get("cloid-a2-open").is_some());
+        assert!(store.get("cloid-a2-term").is_some());
+    }
+
+    #[test]
+    fn terminal_insert_preserves_partially_filled_quantity_and_vwap() {
+        let store = OrderStore::new();
+        let mut partial = sample_order("cloid-term-pf", OrderStatus::PartiallyFilled, 1_000);
+        partial.quantity = 1.0;
+        partial.filled_quantity = 0.4;
+        partial.remaining_quantity = 0.6;
+        partial.average_fill_price = Some(90_500.0);
+        store.insert(partial);
+
+        // Terminal Canceled with stale filled_quantity = 0.0 must keep terminal status
+        // while preserving the higher filled_quantity, remaining_quantity, and VWAP.
+        let mut canceled = sample_order("cloid-term-pf", OrderStatus::Canceled, 1_010);
+        canceled.quantity = 1.0;
+        canceled.filled_quantity = 0.0;
+        canceled.remaining_quantity = 1.0;
+        canceled.average_fill_price = None;
+        store.insert(canceled);
+
+        let stored = store.get("cloid-term-pf").expect("stored");
+        assert_eq!(stored.status, OrderStatus::Canceled);
+        assert!((stored.filled_quantity - 0.4).abs() < 1e-12);
+        assert!((stored.remaining_quantity - 0.6).abs() < 1e-12);
+        assert_eq!(stored.average_fill_price, Some(90_500.0));
+    }
+
+    #[test]
+    fn apply_query_preserves_stored_account_id_and_exchange_id() {
+        let store = OrderStore::new();
+        let mut stored = sample_order("cloid-owner-guard", OrderStatus::Open, 1_000);
+        stored.account_id = "acc-owner".to_string();
+        stored.exchange_id = "hyperliquid".to_string();
+        store.insert(stored);
+
+        let mut foreign_query = sample_order("cloid-owner-guard", OrderStatus::Filled, 1_050);
+        foreign_query.account_id = "acc-foreign".to_string();
+        foreign_query.exchange_id = "lighter".to_string();
+        foreign_query.filled_quantity = 0.1;
+        foreign_query.remaining_quantity = 0.0;
+
+        let merged = store.apply_query(&foreign_query);
+        assert_eq!(merged.status, OrderStatus::Filled);
+        assert_eq!(merged.account_id, "acc-owner");
+        assert_eq!(merged.exchange_id, "hyperliquid");
+
+        let persisted = store.get("cloid-owner-guard").expect("persisted");
+        assert_eq!(persisted.account_id, "acc-owner");
+        assert_eq!(persisted.exchange_id, "hyperliquid");
+    }
+
+    #[test]
+    fn has_unresolved_duplicate_blocks_pending_submitted_and_in_flight_allows_open() {
+        let store = OrderStore::new();
+
+        // Resting Open / PartiallyFilled orders must NOT block new submissions.
+        let open_ord = sample_order("cloid-open", OrderStatus::Open, 1_000);
+        store.insert(open_ord);
+        let mut pf_ord = sample_order("cloid-pf-allow", OrderStatus::PartiallyFilled, 1_001);
+        pf_ord.side = "sell".to_string();
+        store.insert(pf_ord);
+
+        assert!(store
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+            .is_none());
+        assert!(store
+            .has_unresolved_duplicate("acc-1", "BTC", "sell", false, "limit", 0.1, 90_000.0, None, None)
+            .is_none());
+
+        // While marked in-flight, even an Open order blocks concurrent duplicate submission.
+        {
+            let _guard = store.mark_in_flight("cloid-open".to_string());
+            assert_eq!(
+                store
+                    .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+                    .as_deref(),
+                Some("cloid-open")
+            );
+        }
+        assert!(store
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+            .is_none());
+
+        // Pending blocks exact match but not different reduce_only or order_type.
+        let pending = sample_order("cloid-pending", OrderStatus::Pending, 1_002);
+        store.insert(pending);
+        assert_eq!(
+            store
+                .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+                .as_deref(),
+            Some("cloid-pending")
+        );
+        assert!(store
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", true, "limit", 0.1, 90_000.0, None, None)
+            .is_none());
+        assert!(store
+            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "ioc", 0.1, 90_000.0, None, None)
+            .is_none());
+
+        // Submitted also blocks matching intent.
+        let mut submitted = sample_order("cloid-submitted", OrderStatus::Submitted, 1_003);
+        submitted.reduce_only = true;
+        submitted.order_type = "ioc".to_string();
+        store.insert(submitted);
+        assert_eq!(
+            store
+                .has_unresolved_duplicate("acc-1", "BTC", "buy", true, "ioc", 0.1, 90_000.0, None, None)
+                .as_deref(),
+            Some("cloid-submitted")
+        );
+    }
+
+    #[test]
+    fn insert_and_apply_query_do_not_regress_open_to_pending_or_submitted() {
+        let store = OrderStore::new();
+        let open_ord = sample_order("cloid-open-guard", OrderStatus::Open, 2_000);
+        store.insert(open_ord);
+
+        let pending = sample_order("cloid-open-guard", OrderStatus::Pending, 2_001);
+        store.insert(pending);
+        assert_eq!(store.get("cloid-open-guard").unwrap().status, OrderStatus::Open);
+
+        let submitted = sample_order("cloid-open-guard", OrderStatus::Submitted, 2_002);
+        store.insert(submitted);
+        assert_eq!(store.get("cloid-open-guard").unwrap().status, OrderStatus::Open);
+
+        let q_pending = sample_order("cloid-open-guard", OrderStatus::Pending, 2_003);
+        assert_eq!(store.apply_query(&q_pending).status, OrderStatus::Open);
+        assert_eq!(store.get("cloid-open-guard").unwrap().status, OrderStatus::Open);
+
+        let q_submitted = sample_order("cloid-open-guard", OrderStatus::Submitted, 2_004);
+        assert_eq!(store.apply_query(&q_submitted).status, OrderStatus::Open);
+        assert_eq!(store.get("cloid-open-guard").unwrap().status, OrderStatus::Open);
+    }
+
+    #[test]
+    fn merge_open_orders_namespaces_synthetic_keys_per_account() {
+        let store = OrderStore::new();
+        let mk_ext = |account_id: &str| crate::core::types::Order {
+            order_id: "99999".to_string(),
+            client_order_id: String::new(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: account_id.to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Open,
+            price: Some(90_000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            ts: 3_000,
+        };
+
+        let (live_a, missing_a) = store.merge_open_orders("acc-a", &[mk_ext("acc-a")]);
+        let (live_b, missing_b) = store.merge_open_orders("acc-b", &[mk_ext("acc-b")]);
+        assert_eq!(live_a.len(), 1);
+        assert_eq!(live_b.len(), 1);
+        assert!(missing_a.is_empty() && missing_b.is_empty());
+        assert_eq!(live_a[0].client_order_id, "acc-a:oid:99999");
+        assert_eq!(live_b[0].client_order_id, "acc-b:oid:99999");
+        assert_eq!(store.get("acc-a:oid:99999").unwrap().account_id, "acc-a");
+        assert_eq!(store.get("acc-b:oid:99999").unwrap().account_id, "acc-b");
+    }
+
+    #[test]
+    fn apply_query_backfills_terminal_avg_fill_price_and_preserves_flags() {
+        let store = OrderStore::new();
+
+        // Terminal order missing average_fill_price gets backfilled on valid positive finite price,
+        // and is not overwritten once populated.
+        let mut filled = sample_order("cloid-term-bf", OrderStatus::Filled, 4_000);
+        filled.average_fill_price = None;
+        store.insert(filled);
+
+        let mut q_bad = sample_order("cloid-term-bf", OrderStatus::Filled, 4_001);
+        q_bad.average_fill_price = Some(0.0);
+        assert_eq!(store.apply_query(&q_bad).average_fill_price, None);
+
+        let mut q_good = sample_order("cloid-term-bf", OrderStatus::Filled, 4_002);
+        q_good.average_fill_price = Some(91_234.5);
+        assert_eq!(store.apply_query(&q_good).average_fill_price, Some(91_234.5));
+        assert_eq!(
+            store.get("cloid-term-bf").unwrap().average_fill_price,
+            Some(91_234.5)
+        );
+
+        let mut q_later = sample_order("cloid-term-bf", OrderStatus::Filled, 4_003);
+        q_later.average_fill_price = Some(99_999.0);
+        assert_eq!(store.apply_query(&q_later).average_fill_price, Some(91_234.5));
+
+        // Non-terminal merge preserves reduce_only and is_position_tpsl via bitwise OR.
+        let mut tpsl_ord = sample_order("cloid-flags", OrderStatus::Open, 4_010);
+        tpsl_ord.reduce_only = true;
+        tpsl_ord.is_position_tpsl = true;
+        store.insert(tpsl_ord);
+
+        let mut q_stripped = sample_order("cloid-flags", OrderStatus::Open, 4_011);
+        q_stripped.reduce_only = false;
+        q_stripped.is_position_tpsl = false;
+        let merged = store.apply_query(&q_stripped);
+        assert!(merged.reduce_only);
+        assert!(merged.is_position_tpsl);
+    }
+
+    #[test]
+    fn fill_cleanup_isolates_accounts_on_colliding_order_id() {
+        let store = OrderStore::new();
+        let shared_oid = "colliding-oid-77";
+
+        let mk_fill = |tid: &str, acc: &str, cloid: &str| TradeInfo {
+            trade_id: tid.to_string(),
+            exchange_id: "hyperliquid".into(),
+            order_id: shared_oid.to_string(),
+            client_order_id: cloid.to_string(),
+            account_id: acc.to_string(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: 90_000.0,
+            quantity: 0.1,
+            fee: None,
+            fee_currency: None,
+            timestamp: 1_000,
+        };
+
+        // 1) remove_account removes only acc-1 fills stored under bare shared_oid.
+        let mut o1 = sample_order("cloid-acc1", OrderStatus::Filled, 1_000);
+        o1.account_id = "acc-1".to_string();
+        o1.order_id = shared_oid.to_string();
+        store.insert(o1);
+        store.record_fills(
+            shared_oid,
+            vec![
+                mk_fill("tr-a1", "acc-1", "cloid-acc1"),
+                mk_fill("tr-a2", "acc-2", "cloid-acc2"),
+            ],
+        );
+        store.remove_account("acc-1");
+        let remaining = store.list_fills();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].account_id, "acc-2");
+        assert_eq!(remaining[0].trade_id, "tr-a2");
+
+        // 2) evict_old_terminal_orders removes only the evicted account's fills under bare shared_oid.
+        let capped = OrderStore::new();
+        let mut oldest = sample_order("evict-0", OrderStatus::Filled, 100);
+        oldest.account_id = "acc-1".to_string();
+        oldest.order_id = shared_oid.to_string();
+        capped.insert(oldest);
+        capped.record_fills(
+            shared_oid,
+            vec![
+                mk_fill("tr-ev-a1", "acc-1", "evict-0"),
+                mk_fill("tr-ev-a2", "acc-2", "keep-a2"),
+            ],
+        );
+        for i in 1..=MAX_TERMINAL_ORDERS {
+            let mut term = sample_order(&format!("evict-{i}"), OrderStatus::Filled, 100 + i as i64);
+            term.account_id = "acc-1".to_string();
+            capped.insert(term);
+        }
+        assert!(capped.get("evict-0").is_none());
+        let after_evict = capped.list_fills();
+        assert_eq!(after_evict.len(), 1);
+        assert_eq!(after_evict[0].account_id, "acc-2");
+        assert_eq!(after_evict[0].trade_id, "tr-ev-a2");
+    }
+
+    #[test]
+    fn insert_and_apply_query_do_not_regress_open_to_unresolved() {
+        let store = OrderStore::new();
+        store.insert(sample_order("cloid-open-unres", OrderStatus::Open, 5_000));
+
+        store.insert(sample_order("cloid-open-unres", OrderStatus::Unresolved, 5_001));
+        assert_eq!(store.get("cloid-open-unres").unwrap().status, OrderStatus::Open);
+
+        let q_unres = sample_order("cloid-open-unres", OrderStatus::Unresolved, 5_002);
+        assert_eq!(store.apply_query(&q_unres).status, OrderStatus::Open);
+        assert_eq!(store.get("cloid-open-unres").unwrap().status, OrderStatus::Open);
+    }
+
+    #[test]
+    fn merge_open_orders_updates_price_quantity_and_remaining() {
+        let store = OrderStore::new();
+        let mut stored = sample_order("cloid-mod", OrderStatus::PartiallyFilled, 6_000);
+        stored.order_id = "oid-mod-1".to_string();
+        stored.price = Some(90_000.0);
+        stored.quantity = 1.0;
+        stored.filled_quantity = 0.2;
+        stored.remaining_quantity = 0.8;
+        store.insert(stored);
+
+        let ext = crate::core::types::Order {
+            order_id: "oid-mod-1".to_string(),
+            client_order_id: "cloid-mod".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Open,
+            price: Some(91_500.0),
+            quantity: 0.7,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            ts: 6_010,
+        };
+        let (live, _) = store.merge_open_orders("acc-1", &[ext]);
+        assert_eq!(live.len(), 1);
+        let cur = store.get("cloid-mod").expect("stored");
+        assert_eq!(cur.status, OrderStatus::PartiallyFilled);
+        assert_eq!(cur.price, Some(91_500.0));
+        assert!((cur.quantity - 0.7).abs() < 1e-12);
+        assert!((cur.remaining_quantity - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn has_unresolved_duplicate_matches_when_price_is_none() {
+        let store = OrderStore::new();
+        let mut mkt = sample_order("cloid-mkt-unres", OrderStatus::Unresolved, 7_000);
+        mkt.order_type = "market".to_string();
+        mkt.price = None;
+        store.insert(mkt);
+
+        assert_eq!(
+            store
+                .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "market", 0.1, 90_000.0, None, None)
+                .as_deref(),
+            Some("cloid-mkt-unres")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1065,7 +2049,7 @@ mod prop_tests {
 
     use crate::core::types::{OrderInfo, OrderStatus};
 
-    use super::{OrderStore, MAX_APPLIED_FILLS_PER_ACCOUNT, MAX_TERMINAL_ORDERS};
+    use super::{OrderStore, MAX_FILL_WATERMARKS, MAX_TERMINAL_ORDERS};
 
     fn prop_order(cloid: &str, status: OrderStatus, ts: i64) -> OrderInfo {
         OrderInfo {
@@ -1097,20 +2081,71 @@ mod prop_tests {
         #![proptest_config(ProptestConfig::with_cases(16))]
 
         #[test]
-        fn prop_applied_fills_never_exceeds_cap_without_snapshots(
-            fills in prop::collection::vec((1u64..100_000, 1u32..1000, 0i64..1_000_000), 1..=3000),
+        fn prop_fill_watermarks_never_exceeds_cap_without_snapshots(
+            fills in prop::collection::vec((1u64..100_000, 1u32..1000, 0u32..10_000), 1..=3000),
         ) {
             let store = OrderStore::new();
-            for (oid, sz_milli, ts) in fills {
+            for (oid, sz_milli, tid) in fills {
                 let sz = f64::from(sz_milli) * 0.001;
-                let _ = store.note_applied_fill("acc-1", oid, sz, ts);
-                let len = crate::core::util::lock_recover(&store.applied_fills)
-                    .get("acc-1")
-                    .map(|s| s.len())
-                    .unwrap_or(0);
+                let order_key = format!("0x{oid:016x}");
+                let trade_key = format!("t-{tid}");
+                let _ = store.note_applied_trade_fill("acc-1", &order_key, &trade_key, sz);
+                let len = crate::core::util::lock_recover(&store.fill_watermarks).len();
                 prop_assert!(
-                    len <= MAX_APPLIED_FILLS_PER_ACCOUNT,
-                    "applied_fills len {len} exceeded cap {MAX_APPLIED_FILLS_PER_ACCOUNT}"
+                    len <= MAX_FILL_WATERMARKS,
+                    "fill_watermarks len {len} exceeded cap {MAX_FILL_WATERMARKS}"
+                );
+            }
+        }
+
+        #[test]
+        fn prop_unified_fill_dedup_oracle_multi_fill_hex_and_snapshots(
+            events in prop::collection::vec(
+                (0u8..3, 0u8..4, 1u32..500, any::<bool>()),
+                1..=80,
+            ),
+        ) {
+            use std::collections::HashMap;
+            let store = OrderStore::new();
+            let order_key = "0xdeadbeefcafebabe0011223344556677";
+            let mut seen_trades: HashMap<String, f64> = HashMap::new();
+            let mut max_cum: f64 = 0.0;
+            let mut applied_total: f64 = 0.0;
+            let mut running_cum: f64 = 0.0;
+
+            for (kind, tid_idx, qty_milli, snap_after) in events {
+                let qty = f64::from(qty_milli) * 0.001;
+                match kind {
+                    0 => {
+                        let trade_key = format!("tr-{tid_idx}");
+                        let d = store.note_applied_trade_fill("acc-1", order_key, &trade_key, qty);
+                        prop_assert!(d >= 0.0);
+                        seen_trades.entry(trade_key).or_insert(qty);
+                        applied_total += d;
+                    }
+                    1 => {
+                        running_cum += qty;
+                        let d = store.note_applied_cum_fill("acc-1", order_key, running_cum);
+                        prop_assert!(d >= 0.0);
+                        if running_cum > max_cum {
+                            max_cum = running_cum;
+                        }
+                        applied_total += d;
+                    }
+                    _ => {
+                        // Replay a lower or equal cumulative value — must produce 0 delta.
+                        let d = store.note_applied_cum_fill("acc-1", order_key, max_cum * 0.5);
+                        prop_assert_eq!(d, 0.0);
+                    }
+                }
+                if snap_after {
+                    store.note_snapshot("acc-1", std::time::Instant::now());
+                }
+                let unique_trade_sum: f64 = seen_trades.values().sum();
+                let oracle_total = unique_trade_sum.max(max_cum);
+                prop_assert!(
+                    (applied_total - oracle_total).abs() <= 1e-6,
+                    "applied_total={applied_total} != oracle_total={oracle_total}"
                 );
             }
         }

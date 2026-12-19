@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::order::map_order_error;
+use super::order::{map_order_error, map_place_order_error};
 use super::{ArcusAdapter, Snapshot, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
@@ -102,6 +102,7 @@ impl ArcusAdapter {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
         crate::venues::common::publish_ws_or_rest_live(
             &self.live,
+            &self.running,
             &self.bus,
             &self.ws_state,
             &self.rest_ok,
@@ -117,8 +118,28 @@ impl ArcusAdapter {
         );
     }
 
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        if !crate::venues::common::patch_live_status_in_place(
+            &self.live,
+            &self.running,
+            &self.bus,
+            &self.ws_state,
+            &self.rest_ok,
+            &self.last_error,
+            &self.last_rest_rtt,
+            &self.account_id,
+            source,
+        ) {
+            self.publish_live(source.unwrap_or("rest"));
+        }
+    }
+
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            self.patch_live_status(None);
+            return;
+        }
         self.publish_live("rest");
     }
     /// One REST read of the account (no auth — address only).
@@ -139,6 +160,9 @@ impl ArcusAdapter {
         }
         if !resp.status().is_success() {
             let status = resp.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                self.cool_down.note(Some(status.as_u16() as i64), 120);
+            }
             let body = resp.text().await.unwrap_or_default();
             let snippet: String = body.chars().take(200).collect();
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
@@ -158,6 +182,62 @@ impl ArcusAdapter {
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
     }
+    fn apply_polled_snapshot(&self, snap: Snapshot, force: bool, started: Instant) -> bool {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let live = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, started) {
+                drop(map);
+                crate::venues::common::record_rest_state(
+                    &self.rest_ok,
+                    &self.last_rest_rtt,
+                    true,
+                    Some(rtt),
+                );
+                return false;
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status: crate::core::util::live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: snap.equity_usd,
+                available_usd: Some(snap.available_usd),
+                pnl_usd: Some(snap.pnl_usd),
+                currency: "USDG".to_string(),
+                positions: snap.positions.clone(),
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            live
+        };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::venues::common::record_rest_state(
+            &self.rest_ok,
+            &self.last_rest_rtt,
+            true,
+            Some(rtt),
+        );
+        self.orders.note_snapshot(&self.account_id, started);
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        true
+    }
+
     async fn poll_account_inner(&self, force: bool) {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return;
@@ -169,13 +249,7 @@ impl ArcusAdapter {
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
-                if !force && self.reconcile.in_grace(&self.account_id) {
-                    return;
-                }
-                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.orders.note_snapshot(&self.account_id, started);
-                self.set_rest(true, Some(started.elapsed()));
+                self.apply_polled_snapshot(snap, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
@@ -334,27 +408,58 @@ impl ArcusAdapter {
 
     /// Await an already-enqueued WS RPC waiter outside `write_lock`.
     pub(crate) async fn await_ws_post(
+        &self,
         action_type: &str,
         waiter: crate::venues::common::WsRpcWaiter,
     ) -> VenueResult<Value> {
+        let is_cancel = action_type == "cancelOrder";
         match waiter.wait(Duration::from_secs(3)).await {
             Ok(v) => {
                 let code = v["status"].as_u64().unwrap_or(200) as u16;
                 if v["type"].as_str() == Some("error") || code >= 400 {
+                    if code == 429 {
+                        self.cool_down.note(Some(429), 120);
+                        let msg = v["error"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("请求过于频繁")
+                            .to_string();
+                        return Err(VenueError::RateLimited {
+                            code: Some(429),
+                            msg,
+                        });
+                    }
+                    if code >= 500 {
+                        self.cool_down.note(Some(code as i64), 120);
+                        return Err(VenueError::UnknownOutcome(format!(
+                            "Arcus 私有 WS {action_type} 服务异常（HTTP {code}）"
+                        )));
+                    }
                     let st = reqwest::StatusCode::from_u16(code)
                         .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
                     let raw = v.to_string();
-                    return Err(match map_order_error(st, &raw) {
+                    let err = if is_cancel {
+                        map_order_error(st, &raw)
+                    } else {
+                        map_place_order_error(st, &raw)
+                    };
+                    return Err(match err {
                         VenueError::Transport(m) => VenueError::UnknownOutcome(m),
                         other => other,
                     });
                 }
                 let result = v.get("result").cloned().unwrap_or(v);
+                let inner_status = result.get("order").unwrap_or(&result)["status"].as_str();
                 if matches!(
-                    result["status"].as_str(),
+                    inner_status,
                     Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
                 ) {
-                    return Err(map_order_error(reqwest::StatusCode::OK, &result.to_string()));
+                    let err = if is_cancel {
+                        map_order_error(reqwest::StatusCode::OK, &result.to_string())
+                    } else {
+                        map_place_order_error(reqwest::StatusCode::OK, &result.to_string())
+                    };
+                    return Err(err);
                 }
                 Ok(result)
             }
@@ -383,8 +488,14 @@ impl ArcusAdapter {
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
             .map_err(VenueError::UnknownOutcome)?;
+        let is_cancel = path == "/v1/cancelOrder";
         if !status.is_success() {
-            return Err(match map_order_error(status, &body) {
+            let err = if is_cancel {
+                map_order_error(status, &body)
+            } else {
+                map_place_order_error(status, &body)
+            };
+            return Err(match err {
                 VenueError::Transport(m) => VenueError::UnknownOutcome(m),
                 other => other,
             });
@@ -392,10 +503,14 @@ impl ArcusAdapter {
         let v: Value = serde_json::from_str(&body)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
         if matches!(
-            v["status"].as_str(),
+            v.get("order").unwrap_or(&v)["status"].as_str(),
             Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
         ) {
-            return Err(map_order_error(status, &body));
+            return Err(if is_cancel {
+                map_order_error(status, &body)
+            } else {
+                map_place_order_error(status, &body)
+            });
         }
         Ok(v)
     }
@@ -455,7 +570,7 @@ impl ArcusAdapter {
             self.log("error", msg);
         }
         if !status.is_success() {
-            return Err(match map_order_error(status, &body) {
+            return Err(match map_place_order_error(status, &body) {
                 VenueError::Transport(m) => VenueError::UnknownOutcome(m),
                 other => other,
             });
@@ -466,10 +581,10 @@ impl ArcusAdapter {
         let v: Value = serde_json::from_str(&body)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
         if matches!(
-            v["status"].as_str(),
+            v.get("order").unwrap_or(&v)["status"].as_str(),
             Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
         ) {
-            return Err(map_order_error(status, &body));
+            return Err(map_place_order_error(status, &body));
         }
         Ok(v)
     }
@@ -483,6 +598,9 @@ impl ArcusAdapter {
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.cool_down.note(Some(status.as_u16() as i64), 120);
+        }
         if !status.is_success() {
             return Err(map_order_error(status, &body));
         }
@@ -529,13 +647,15 @@ impl ExchangeAdapter for ArcusAdapter {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
                 let raw_ts = v
-                    .get("serverTime")
+                    .get("timestampMs")
+                    .or_else(|| v.get("serverTime"))
                     .or_else(|| v.get("timestamp"))
                     .or_else(|| v.get("time"))
                     .and_then(|n| n.as_i64())
                     .unwrap_or(0);
                 if raw_ts > 0 {
                     let server_ms = crate::venues::common::to_ms(raw_ts);
+                    super::sign::sync_clock_from_server_ms(server_ms);
                     let skew_ms = (server_ms - now_ms()).abs();
                     if skew_ms > 30_000 {
                         bus.log(
@@ -624,6 +744,15 @@ impl ExchangeAdapter for ArcusAdapter {
 
     fn wake_sync(&self) {
         self.wake.notify_one();
+    }
+
+    fn trigger_ws_reconnect(&self) {
+        let notify = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconnect_notify();
+        notify.notify_one();
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
@@ -743,5 +872,170 @@ mod tests {
         a.cool_down
             .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
         assert!(a.check_cool().is_ok());
+    }
+
+    #[tokio::test]
+    async fn await_ws_post_notes_cooldown_on_429_and_5xx() {
+        let a = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-ws-cd".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        a.ws_rpc.attach(tx);
+        let waiter_429 = a.ws_rpc.enqueue("req-429".into(), "{}".into()).expect("enqueue");
+        a.ws_rpc.resolve("req-429", serde_json::json!({"type": "error", "status": 429, "error": "rate limited"}));
+        let err_429 = a.await_ws_post("placeOrder", waiter_429).await.unwrap_err();
+        assert!(matches!(err_429, VenueError::RateLimited { code: Some(429), .. }));
+        assert!(a.check_cool().is_err());
+
+        a.cool_down
+            .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
+        let waiter_503 = a.ws_rpc.enqueue("req-503".into(), "{}".into()).expect("enqueue");
+        a.ws_rpc.resolve("req-503", serde_json::json!({"type": "error", "status": 503, "error": "down"}));
+        let err_503 = a.await_ws_post("placeOrder", waiter_503).await.unwrap_err();
+        assert!(matches!(err_503, VenueError::UnknownOutcome(_)));
+        assert!(a.check_cool().is_err());
+    }
+
+    #[test]
+    fn rejected_snapshot_preserves_fill_derived_live_positions() {
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let reconcile = Arc::new(ReconcileState::new());
+        let a = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-stale".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            live.clone(),
+            Arc::new(OrderStore::new()),
+            reconcile.clone(),
+        );
+        let fill_pos = LivePosition {
+            symbol: "BTC-USD".into(),
+            side: "long".into(),
+            qty: 0.3,
+            entry_price: 90000.0,
+            mark_price: 90500.0,
+            unrealized_pnl: 150.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        };
+        live.write().unwrap().insert(
+            "acc-arcus-stale".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-arcus-stale".to_string(),
+                adapter_id: "arcus".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10150.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(150.0),
+                currency: "USDG".to_string(),
+                positions: vec![fill_pos],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(50);
+        reconcile.note_ws_position_snapshot("acc-arcus-stale", newer);
+
+        let stale_snap = Snapshot {
+            equity_usd: 10000.0,
+            available_usd: 10000.0,
+            pnl_usd: 0.0,
+            positions: vec![],
+        };
+        a.running.store(true, Ordering::SeqCst);
+        assert!(!a.apply_polled_snapshot(stale_snap, false, older));
+        assert!(a.rest_ok.load(Ordering::SeqCst));
+        assert!(a.last_rest_rtt.lock().unwrap().is_some());
+        let map = live.read().unwrap();
+        let entry = map.get("acc-arcus-stale").unwrap();
+        assert_eq!(entry.positions.len(), 1);
+        assert_eq!(entry.positions[0].symbol, "BTC-USD");
+        assert!((entry.positions[0].qty - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn set_rest_error_and_ws_degraded_preserve_fill_derived_live_positions() {
+        use crate::venues::common::AccountWsLifecycle as _;
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let a = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-patch".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            live.clone(),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        a.running.store(true, Ordering::SeqCst);
+        {
+            let mut st = a.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = false;
+        }
+        live.write().unwrap().insert(
+            "acc-arcus-patch".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-arcus-patch".to_string(),
+                adapter_id: "arcus".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: Some(10),
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(50.0),
+                currency: "USDG".to_string(),
+                positions: vec![LivePosition {
+                    symbol: "BTC-USD".into(),
+                    side: "long".into(),
+                    qty: 0.3,
+                    entry_price: 90000.0,
+                    mark_price: 90166.0,
+                    unrealized_pnl: 50.0,
+                    liquidation_price: None,
+                    margin_used: None,
+                    is_isolated: Some(false),
+                    leverage: Some(10.0),
+                }],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: now_ms(),
+            },
+        );
+        *a.last_error.lock().unwrap() = Some("timeout".to_string());
+        a.set_rest(false, None);
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-arcus-patch").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.3).abs() < 1e-12);
+            assert_eq!(entry.error.as_deref(), Some("timeout"));
+        }
+        a.set_ws_degraded("WS 已断开");
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-arcus-patch").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.3).abs() < 1e-12);
+        }
     }
 }

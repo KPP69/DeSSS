@@ -149,6 +149,40 @@ fn with_rollback_error(main_err: String, rollback: Result<(), VaultError>) -> St
     }
 }
 
+/// RAII guard that recursively zeroizes any remaining secret strings inside a
+/// `serde_json::Value` when dropped (covering all early-return error paths).
+struct ZeroizeValueGuard(Option<Value>);
+
+impl ZeroizeValueGuard {
+    fn from_map(m: Map<String, Value>) -> Self {
+        Self(Some(Value::Object(m)))
+    }
+
+    fn from_opt_map(m: Option<Map<String, Value>>) -> Self {
+        Self(m.map(Value::Object))
+    }
+
+    fn from_opt(v: Option<Value>) -> Self {
+        Self(v)
+    }
+
+    fn as_object(&self) -> Option<&Map<String, Value>> {
+        self.0.as_ref().and_then(Value::as_object)
+    }
+
+    fn take(&mut self) -> Option<Value> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizeValueGuard {
+    fn drop(&mut self) {
+        if let Some(mut v) = self.0.take() {
+            crate::vault::zeroize_json_value(&mut v);
+        }
+    }
+}
+
 pub fn list_accounts(db: &DataEngine) -> Result<Vec<AccountView>, String> {
     Ok(db.list_accounts()?.iter().map(AccountView::from).collect())
 }
@@ -162,23 +196,26 @@ pub fn create_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
+    let mut creds_guard = ZeroizeValueGuard::from_map(credentials);
     let label = validate_label(label)?;
     let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率")?;
     let taker_fee_pct = validate_fee_pct(taker_fee_pct.unwrap_or(0.0), "Taker 费率")?;
-    if crate::venues::all()
-        .iter()
-        .find(|v| v.id() == exchange_id)
-        .is_none()
-    {
+    if !crate::venues::all().iter().any(|v| v.id() == exchange_id) {
         return Err(format!("不支持的交易所：{exchange_id}"));
     }
-    let masked = validate_credentials(exchange_id, &credentials)?;
+    let creds_map = creds_guard
+        .as_object()
+        .ok_or_else(|| "凭证不能为空".to_string())?;
+    let masked = validate_credentials(exchange_id, creds_map)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     // Vault first: if the DB insert then fails, the vault entry is removed
     // again so the two stores never disagree.
+    let creds_val = creds_guard
+        .take()
+        .ok_or_else(|| "凭证不能为空".to_string())?;
     vault
-        .set(&id, Value::Object(credentials))
+        .set(&id, creds_val)
         .map_err(|e| format!("保存凭证失败：{e}"))?;
     let row = AccountRow {
         id: id.clone(),
@@ -193,7 +230,10 @@ pub fn create_account(
         taker_fee_pct,
     };
     if let Err(e) = db.insert_account(&row) {
-        return Err(with_rollback_error(e, vault.remove(&id).map(|_| ())));
+        return Err(with_rollback_error(
+            e,
+            vault.remove_and_zeroize(&id).map(|_| ()),
+        ));
     }
     Ok(AccountView::from(&row))
 }
@@ -209,6 +249,7 @@ pub fn update_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
+    let mut creds_guard = ZeroizeValueGuard::from_opt_map(credentials);
     let existing = db
         .get_account(id)?
         .ok_or_else(|| "找不到该账户".to_string())?;
@@ -224,30 +265,34 @@ pub fn update_account(
         validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率")?;
     let now = now_ms();
 
-    let replacing = credentials
-        .as_ref()
+    let replacing = creds_guard
+        .as_object()
         .map(has_new_credentials)
         .unwrap_or(false);
 
     if replacing {
-        let Some(creds) = credentials else {
-            return Err("凭证不能为空".to_string());
-        };
-        let masked = validate_credentials(&existing.exchange_id, &creds)?;
-        let old_creds = vault.get(id);
+        let creds_map = creds_guard
+            .as_object()
+            .ok_or_else(|| "凭证不能为空".to_string())?;
+        let masked = validate_credentials(&existing.exchange_id, creds_map)?;
+        let mut old_creds_guard = ZeroizeValueGuard::from_opt(vault.get(id));
+        let creds_val = creds_guard
+            .take()
+            .ok_or_else(|| "凭证不能为空".to_string())?;
         vault
-            .set(id, Value::Object(creds))
+            .set(id, creds_val)
             .map_err(|e| format!("保存凭证失败：{e}"))?;
         if let Err(e) =
             db.update_account_meta(id, &label, &masked, true, maker_fee_pct, taker_fee_pct, now)
         {
             // Roll the vault back to the previous credentials.
-            let rollback = match old_creds {
+            let rollback = match old_creds_guard.take() {
                 Some(old) => vault.set(id, old),
-                None => vault.remove(id).map(|_| ()),
+                None => vault.remove_and_zeroize(id).map(|_| ()),
             };
             return Err(with_rollback_error(e, rollback));
         }
+        drop(old_creds_guard);
         let mut view = AccountView::from(&existing);
         view.label = label;
         view.masked_identifier = masked;
@@ -257,6 +302,7 @@ pub fn update_account(
         view.updated_at = now;
         Ok(view)
     } else {
+        drop(creds_guard);
         // Empty credential fields mean: keep the stored credentials as-is.
         db.update_account_meta(
             id,
@@ -277,17 +323,19 @@ pub fn update_account(
 }
 
 pub fn delete_account(db: &DataEngine, vault: &VaultStore, id: &str) -> Result<(), String> {
-    let _existing = db
+    let existing = db
         .get_account(id)?
         .ok_or_else(|| "找不到该账户".to_string())?;
-    // Remove the vault entry first; if the DB delete then fails, restore it.
-    let old_creds = vault.remove(id).map_err(|e| format!("删除凭证失败：{e}"))?;
-    if let Err(e) = db.delete_account(id) {
-        let rollback = match old_creds {
-            Some(old) => vault.set(id, old),
-            None => Ok(()),
-        };
-        return Err(with_rollback_error(e, rollback));
+    // Delete the DB row first, then remove and immediately zeroize the vault
+    // entry without holding decrypted secrets in memory; if vault removal fails,
+    // restore the DB row so SQLite and vault stay consistent.
+    db.delete_account(id)?;
+    if let Err(e) = vault.remove_and_zeroize(id) {
+        let msg = format!("删除凭证失败：{e}");
+        return Err(match db.insert_account(&existing) {
+            Ok(()) => msg,
+            Err(rb) => format!("{msg} （回滚也失败：{rb}）"),
+        });
     }
     Ok(())
 }

@@ -40,11 +40,12 @@ export function useLiveStream() {
       })
       .catch(() => {});
 
+    const requestStartedAt = Date.now();
     api
       .getRuntimeSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        useLiveStore.getState().hydrateLiveBatch(snap.live);
+        useLiveStore.getState().hydrateLiveBatch(snap.live, requestStartedAt);
         useLiveStore.getState().pushBookBatch(snap.books);
         useConsoleStore.getState().addLogs(snap.logs ?? []);
       })

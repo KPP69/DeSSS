@@ -16,6 +16,16 @@ export const REASON_LABEL: Record<string, string> = {
   orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
+  corridor_breach: "突破价格走廊",
+  negative_funding: "费率转负退出",
+  take_profit: "达到止盈目标",
+  breakeven_decay: "保本衰减退出",
+  migration_switch: "费率迁移轮换",
+  max_hold: "到达最大持仓时长",
+  external_flat: "外部平仓归零",
+  imbalance_reconcile: "不平衡补平",
+  emergency_stop: "紧急停止",
+  risk_stop: "风控止损",
 };
 
 function fmtDuration(openedAt: number, closedAt: number): string {

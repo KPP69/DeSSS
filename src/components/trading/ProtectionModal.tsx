@@ -17,6 +17,33 @@ export function parseQty(raw: string, maxQty: number): { val: number; err?: stri
   return { val: n };
 }
 
+/** Partition existing trigger orders on (accountId, symbol) into replaceable manual/external orders and skipped `protect:*` orders. */
+export function selectReplaceableProtectionOrders(
+  accountId: string,
+  symbol: string,
+  openOrders: readonly OrderInfo[],
+): { replaceable: OrderInfo[]; skippedProtected: OrderInfo[] } {
+  const replaceable: OrderInfo[] = [];
+  const skippedProtected: OrderInfo[] = [];
+  for (const o of openOrders) {
+    if (o.accountId !== accountId || o.symbol !== symbol || o.triggerPx == null) continue;
+    if (o.origin === "manual" || o.origin === "external") {
+      replaceable.push(o);
+    } else {
+      skippedProtected.push(o);
+    }
+  }
+  return { replaceable, skippedProtected };
+}
+
+/** True only when a cancel response confirms the old order is no longer active. */
+export function isCancelConfirmed(info: Pick<OrderInfo, "error" | "status">): boolean {
+  return (
+    !info.error &&
+    (info.status === "canceled" || info.status === "filled" || info.status === "expired")
+  );
+}
+
 /** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
   target,
@@ -41,11 +68,12 @@ export default function ProtectionModal({
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const venueSchemas = useVenueStore((s) => s.schemas);
-  const supportsLimitTrigger =
+  const venueCaps =
     target == null
-      ? true
-      : (venueSchemas?.find((v) => v.id === target.adapterId)?.capabilities?.triggerLimitOrders ??
-        true);
+      ? undefined
+      : venueSchemas?.find((v) => v.id === target.adapterId)?.capabilities;
+  const supportsLimitTrigger = venueCaps?.triggerLimitOrders ?? true;
+  const atomicTpslPair = venueCaps?.atomicTpslPair ?? false;
 
   useEffect(() => {
     if (!target) return;
@@ -64,11 +92,13 @@ export default function ProtectionModal({
   }, [target]);
 
   const save = async () => {
-    if (!target) return;
+    if (!target || busy) return;
     const maxQty = Math.abs(target.qty);
     const errs = validateProtect(target.side, target.markPrice, tpInput, slInput);
-    const tpQ = tpInput.trim() ? parseQty(tpQtyInput, maxQty) : { val: maxQty };
-    const slQ = slInput.trim() ? parseQty(slQtyInput, maxQty) : { val: maxQty };
+    const tpQ =
+      !atomicTpslPair && tpInput.trim() ? parseQty(tpQtyInput, maxQty) : { val: maxQty };
+    const slQ =
+      !atomicTpslPair && slInput.trim() ? parseQty(slQtyInput, maxQty) : { val: maxQty };
     setTpError(errs.tp);
     setSlError(errs.sl);
     setTpQtyError(tpQ.err);
@@ -86,47 +116,133 @@ export default function ProtectionModal({
     let cancelled = 0;
 
     try {
-      const manual = openOrders.filter(
-        (o) =>
-          o.accountId === accountId &&
-          o.symbol === symbol &&
-          o.origin === "manual" &&
-          o.triggerPx != null,
-      );
-      for (const o of manual) {
-        await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
-        cancelled++;
-      }
+      const { replaceable } = selectReplaceableProtectionOrders(accountId, symbol, openOrders);
       let firstErr: string | null = null;
-      for (const [px, qty, tpsl] of [
-        [tpNum, tpQ.val, "tp"],
-        [slNum, slQ.val, "sl"],
-      ] as const) {
-        if (px == null) continue;
-        const placed = await api.placeOrder({
-          accountId,
-          symbol,
-          side: closeSide,
-          orderType: "trigger",
-          quantity: qty,
-          price: px,
-          reduceOnly: true,
-          triggerPx: px,
-          tpsl,
-          isMarket,
-          triggerIsMarket: isMarket,
-        });
-        // H19: backend returns Ok(OrderInfo) with `error` set for `unresolved`
-        // trigger orders — surface it and keep the modal open instead of silently closing.
-        if (placed.error || placed.status === "unresolved" || placed.status === "rejected" || placed.status === "failed") {
-          firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+      if (atomicTpslPair && tpNum != null && slNum != null) {
+        for (const o of replaceable) {
+          const res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
+          if (!isCancelConfirmed(res)) {
+            const reason = res.error ?? `撤单未确认（状态：${res.status}），已中止替换保护单`;
+            toast.error(reason);
+            onSaved();
+            setNote(
+              cancelled > 0
+                ? `已撤 ${cancelled} 笔旧单，后续撤单未确认，已中止下新单：${reason}`
+                : reason,
+            );
+            return;
+          }
+          cancelled++;
+        }
+        const placedList = await api.placeTpslPair(
+          {
+            accountId,
+            symbol,
+            side: closeSide,
+            orderType: "trigger",
+            quantity: maxQty,
+            price: slNum,
+            reduceOnly: true,
+            triggerPx: slNum,
+            tpsl: "sl",
+            isMarket,
+            triggerIsMarket: isMarket,
+          },
+          {
+            accountId,
+            symbol,
+            side: closeSide,
+            orderType: "trigger",
+            quantity: maxQty,
+            price: tpNum,
+            reduceOnly: true,
+            triggerPx: tpNum,
+            tpsl: "tp",
+            isMarket,
+            triggerIsMarket: isMarket,
+          },
+        );
+        for (const placed of placedList) {
+          if (
+            placed.error ||
+            placed.status === "unresolved" ||
+            placed.status === "rejected" ||
+            placed.status === "failed"
+          ) {
+            firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+          }
+        }
+      } else {
+        // Non-atomic venues: place replacement SL/TP FIRST inside per-order try/catch
+        // so a TP failure never skips SL, and only cancel superseded orders for legs
+        // whose replacement succeeded (or that the user explicitly cleared).
+        const legOk: Record<"tp" | "sl", boolean> = {
+          tp: tpNum == null,
+          sl: slNum == null,
+        };
+        for (const [px, qty, tpsl] of [
+          [tpNum, tpQ.val, "tp"],
+          [slNum, slQ.val, "sl"],
+        ] as const) {
+          if (px == null) continue;
+          try {
+            const placed = await api.placeOrder({
+              accountId,
+              symbol,
+              side: closeSide,
+              orderType: "trigger",
+              quantity: qty,
+              price: px,
+              reduceOnly: true,
+              triggerPx: px,
+              tpsl,
+              isMarket,
+              triggerIsMarket: isMarket,
+            });
+            // H19: backend returns Ok(OrderInfo) with `error` set for `unresolved`
+            // trigger orders — surface it and keep the modal open instead of silently closing.
+            if (
+              placed.error ||
+              placed.status === "unresolved" ||
+              placed.status === "rejected" ||
+              placed.status === "failed"
+            ) {
+              if (!firstErr) {
+                firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+              }
+            } else {
+              legOk[tpsl] = true;
+            }
+          } catch (e) {
+            if (!firstErr) {
+              firstErr = e instanceof Error ? e.message : String(e);
+            }
+          }
+        }
+        for (const o of replaceable) {
+          const allowCancel =
+            o.tpsl === "tp" ? legOk.tp : o.tpsl === "sl" ? legOk.sl : legOk.tp && legOk.sl;
+          if (!allowCancel) continue;
+          try {
+            const res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
+            if (!isCancelConfirmed(res)) {
+              const reason = res.error ?? `旧保护单撤单未确认（状态：${res.status}）`;
+              if (!firstErr) firstErr = reason;
+            } else {
+              cancelled++;
+            }
+          } catch (e) {
+            if (!firstErr) {
+              firstErr = e instanceof Error ? e.message : String(e);
+            }
+          }
         }
       }
       if (firstErr) {
         toast.error(firstErr);
         onSaved();
         if (cancelled > 0) {
-          setNote(`已撤 ${cancelled} 笔旧单，新保护单未确认：${firstErr}`);
+          setNote(`已撤 ${cancelled} 笔旧单，存在未确认保护单：${firstErr}`);
         } else {
           setNote(firstErr);
         }
@@ -143,6 +259,10 @@ export default function ProtectionModal({
       setBusy(false);
     }
   };
+
+  const { skippedProtected } = target
+    ? selectReplaceableProtectionOrders(target.accountId, target.symbol, openOrders)
+    : { skippedProtected: [] };
 
   return (
     <Modal
@@ -208,13 +328,15 @@ export default function ProtectionModal({
               />
             </div>
             <div>
-              <label className="block text-xs text-ds-text-2 mb-1">数量</label>
+              <label className="block text-xs text-ds-text-2 mb-1">
+                {atomicTpslPair ? "数量（整仓）" : "数量"}
+              </label>
               <Input
                 type="number"
                 inputMode="decimal"
-                placeholder="默认全部"
-                value={tpQtyInput}
-                disabled={busy}
+                placeholder={atomicTpslPair ? "仅支持整仓" : "默认全部"}
+                value={atomicTpslPair ? "" : tpQtyInput}
+                disabled={busy || atomicTpslPair}
                 error={tpQtyError}
                 onChange={(e) => setTpQtyInput(e.target.value)}
               />
@@ -235,18 +357,26 @@ export default function ProtectionModal({
               />
             </div>
             <div>
-              <label className="block text-xs text-ds-text-2 mb-1">数量</label>
+              <label className="block text-xs text-ds-text-2 mb-1">
+                {atomicTpslPair ? "数量（整仓）" : "数量"}
+              </label>
               <Input
                 type="number"
                 inputMode="decimal"
-                placeholder="默认全部"
-                value={slQtyInput}
-                disabled={busy}
+                placeholder={atomicTpslPair ? "仅支持整仓" : "默认全部"}
+                value={atomicTpslPair ? "" : slQtyInput}
+                disabled={busy || atomicTpslPair}
                 error={slQtyError}
                 onChange={(e) => setSlQtyInput(e.target.value)}
               />
             </div>
           </div>
+
+          {skippedProtected.length > 0 && (
+            <div className="text-xs text-ds-warn">
+              当前有 {skippedProtected.length} 笔策略自动保护单，保存手动止盈止损时不会自动撤销它们。
+            </div>
+          )}
 
           {note && <div className="text-xs text-ds-down">{note}</div>}
         </div>

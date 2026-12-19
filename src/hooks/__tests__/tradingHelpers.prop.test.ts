@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
   closePrice,
+  deriveVisiblePositions,
   fetchOpenOrdersSafe,
+  originLabel,
   mergeRestOpenOrders,
   orderMapKey,
   validateProtect,
   type PositionRow,
 } from "../useTradingData";
-import type { OrderBook, OrderInfo, OrderStatus } from "../../lib/types";
+import { shouldAcceptOrderUpdate } from "../../store/useLiveStore";
+import type { AccountLive, OrderBook, OrderInfo, OrderStatus } from "../../lib/types";
 
 const ACTIVE_STATUSES: readonly OrderStatus[] = [
   "pending",
@@ -352,5 +355,101 @@ describe("useTradingData pure helper property tests", () => {
         },
       ),
     );
+  });
+
+  it("validateProtect guards mark <= 0 and non-finite mark while still allowing empty clear", () => {
+    for (const badMark of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(validateProtect("long", badMark, "", "")).toEqual({});
+      expect(validateProtect("short", badMark, "   ", "")).toEqual({});
+      const tpOnly = validateProtect("long", badMark, "100", "");
+      expect(tpOnly.tp).toBeTruthy();
+      expect(tpOnly.sl).toBeUndefined();
+      const slOnly = validateProtect("short", badMark, "", "90");
+      expect(slOnly.sl).toBeTruthy();
+      expect(slOnly.tp).toBeUndefined();
+    }
+  });
+
+  it("deriveVisiblePositions filters out positions belonging to unknown/deleted account IDs", () => {
+    const mkLive = (accountId: string, symbol: string): AccountLive => ({
+      accountId,
+      adapterId: "hyperliquid",
+      status: "connected",
+      latencyMs: 10,
+      equityUsd: 1000,
+      availableUsd: 800,
+      pnlUsd: 0,
+      currency: "USD",
+      positions: [
+        { symbol, side: "long", qty: 1, entryPrice: 100, markPrice: 105, unrealizedPnl: 5 },
+      ],
+      error: null,
+      source: "ws",
+      degraded: false,
+      ts: 1000,
+    });
+    const live = {
+      "acc-known": mkLive("acc-known", "BTC"),
+      "acc-deleted": mkLive("acc-deleted", "ETH"),
+    };
+    const visible = deriveVisiblePositions(live, [{ id: "acc-known" }]);
+    expect(visible).toHaveLength(1);
+    expect(visible[0].accountId).toBe("acc-known");
+    expect(visible[0].symbol).toBe("BTC");
+  });
+
+  it("originLabel maps protect:* and rescue:* prefixes to Chinese labels", () => {
+    expect(originLabel("protect:abcdef123456")).toBe("保护 abcdef12");
+    expect(originLabel("rescue:123456789abc")).toBe("救援 12345678");
+  });
+
+  it("shouldAcceptOrderUpdate prevents same-ms or stale non-terminal REST record from overwriting a terminal WS record", () => {
+    const wsTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "filled",
+      filledQuantity: 1,
+      remainingQuantity: 0,
+      updatedAt: 50_000,
+    });
+    const sameMsNonTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "open",
+      updatedAt: 50_000,
+    });
+    const olderNonTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "partially_filled",
+      updatedAt: 49_999,
+    });
+    const newerNonTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "open",
+      updatedAt: 50_001,
+    });
+    const olderTerminalToTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "canceled",
+      updatedAt: 49_999,
+    });
+    const newerTerminal = makeOrder({
+      clientOrderId: "cid-term-1",
+      orderId: "oid-term-1",
+      status: "filled",
+      filledQuantity: 1,
+      remainingQuantity: 0,
+      updatedAt: 50_001,
+    });
+
+    expect(shouldAcceptOrderUpdate(wsTerminal, sameMsNonTerminal)).toBe(false);
+    expect(shouldAcceptOrderUpdate(wsTerminal, olderNonTerminal)).toBe(false);
+    expect(shouldAcceptOrderUpdate(wsTerminal, newerNonTerminal)).toBe(false);
+    expect(shouldAcceptOrderUpdate(wsTerminal, olderTerminalToTerminal)).toBe(false);
+    expect(shouldAcceptOrderUpdate(wsTerminal, newerTerminal)).toBe(true);
+    expect(shouldAcceptOrderUpdate(olderNonTerminal, wsTerminal)).toBe(true);
   });
 });

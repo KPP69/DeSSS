@@ -381,6 +381,8 @@ fn build_event_alphabet(
             RotationEvent::CandidateSelected {
                 now_ms: base_now_ms,
                 symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: "BTC".into(),
                 direction: DirectionChoice::LongAShortB,
                 anchor_px: 100_000.0,
                 safe_leverage: 10.0,
@@ -407,7 +409,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 60_000,
                 legs: ObservedLegs::default(),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -420,7 +423,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 60_000,
                 legs: imbalanced_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -433,7 +437,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 60_000,
                 legs: breached_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -446,7 +451,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 121 * 60_000,
                 legs: hedged_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -459,7 +465,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 180_000,
                 legs: tp_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -472,7 +479,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 61 * 60_000,
                 legs: hedged_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -485,7 +493,8 @@ fn build_event_alphabet(
             RotationEvent::HoldingTick {
                 now_ms: opened + 30_000,
                 legs: hedged_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -551,7 +560,6 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
 
     let mut transitions_checked = 0usize;
     let mut phases_reached: HashSet<u8> = HashSet::new();
-    let mut idle_with_stale_symbol_sources: Vec<(RotationPhase, &'static str)> = Vec::new();
 
     while let Some(state) = queue.pop_front() {
         phases_reached.insert(phase_id(state.phase));
@@ -567,7 +575,7 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
             let ev_is_close_completed = matches!(ev, RotationEvent::CloseCompleted { .. });
             let ev_is_flat_holding = matches!(
                 &ev,
-                RotationEvent::HoldingTick { legs, step_size, .. } if legs.both_flat(*step_size)
+                RotationEvent::HoldingTick { legs, step_a, step_b, .. } if legs.both_flat(*step_a, *step_b)
             );
 
             let (next, cmds) = step(&state, ev, &params);
@@ -627,18 +635,13 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
             }
 
             // Invariant 5: Idle NEVER retains a stale active_symbol on any non-Paused path.
-            // (Counterexample tracking: `Paused` preserves `active_symbol` across `TradingBoundHit`,
-            // and `TimerTick` transitions `Paused -> Idle` without clearing `active_symbol`.)
-            if state.phase != RotationPhase::Idle
-                && next.phase == RotationPhase::Idle
-                && next.active_symbol.is_some()
-            {
+            // Invariant 5 (unconditional): no transition may enter `Idle` with a stale `active_symbol`.
+            if next.phase == RotationPhase::Idle {
                 assert!(
-                    state.phase == RotationPhase::Paused && ev_name.starts_with("TimerTick"),
+                    next.active_symbol.is_none(),
                     "unexpected transition into Idle with stale active_symbol from {:?} + {ev_name}",
                     state.phase
                 );
-                idle_with_stale_symbol_sources.push((state.phase, ev_name));
             }
 
             let key = abstract_key(&next);
@@ -657,18 +660,16 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
     );
     assert!(transitions_checked >= 7 * 16);
 
-    // Documented state-machine finding: verify the minimal counterexample witness where
-    // `Idle` retains `active_symbol` via `Opening -> TradingBoundHit -> Paused -> TimerTick -> Idle`.
-    assert!(
-        !idle_with_stale_symbol_sources.is_empty(),
-        "expected Paused -> TimerTick witness to be observed; if fixed in state_machine.rs, tighten Invariant 5 unconditionally"
-    );
+    // Verify fixed transition: `Opening -> TradingBoundHit -> Paused -> TimerTick -> Reconciling`
+    // (never `Idle` with a stale `active_symbol`).
     let s0 = RotationState::default();
     let (s1, _) = step(
         &s0,
         RotationEvent::CandidateSelected {
             now_ms: 1_000,
             symbol: "ETH".into(),
+            leg_a_symbol: "ETH".into(),
+            leg_b_symbol: "ETH".into(),
             direction: DirectionChoice::LongAShortB,
             anchor_px: 3_000.0,
             safe_leverage: 10.0,
@@ -691,7 +692,7 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
         },
         &params,
     );
-    assert_eq!(s3.phase, RotationPhase::Idle);
+    assert_eq!(s3.phase, RotationPhase::Reconciling);
     assert_eq!(s3.active_symbol.as_deref(), Some("ETH"));
 }
 
@@ -760,7 +761,7 @@ fn orderbook_exhaustive_2level_snapshots_ordering_and_dedup() {
             for &q1 in &qtys {
                 for &q2 in &qtys {
                     let mut st = BookState::new();
-                    st.apply_snapshot(&[(p1, q1), (p2, q2)], &[(p2, q2), (p1, q1)]);
+                    let _ = st.apply_snapshot(&[(p1, q1), (p2, q2)], &[(p2, q2), (p1, q1)]);
                     assert_book_ordering_and_uniqueness(&st, false);
 
                     let book = st.to_book("formal", "BTC", 10, 0);
@@ -815,7 +816,7 @@ fn orderbook_exhaustive_small_universe_deltas_nonces_and_crossed_rollback() {
                         for &(begin_nonce, end_nonce) in nonce_pairs {
                             total_cases += 1;
                             let mut st = BookState::new();
-                            st.apply_snapshot_with_nonce(Some(10), init_bids, init_asks);
+                            let _ = st.apply_snapshot_with_nonce(Some(10), init_bids, init_asks);
                             assert_book_ordering_and_uniqueness(&st, true);
 
                             let before = st.to_book("formal", "BTC", 64, 0);

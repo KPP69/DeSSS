@@ -165,10 +165,14 @@ impl BookState {
     }
 
     /// Full-book frame (Hyperliquid l2Book): replace both sides.
-    pub fn apply_snapshot(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
-        self.bids.replace(bids);
-        self.asks.replace(asks);
-        self.sync = SyncState::Synced { last_nonce: None };
+    /// Validates `best_bid < best_ask` when both sides are non-empty; a crossed
+    /// snapshot returns `Err(BookGap::Crossed)` without mutating `self`.
+    pub fn apply_snapshot(
+        &mut self,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+    ) -> Result<(), BookGap> {
+        self.apply_snapshot_with_nonce(None, bids, asks)
     }
 
     /// Incremental frame (Lighter order_book). Continuity is checked with
@@ -229,16 +233,30 @@ impl BookState {
     }
 
     /// Snapshot frame with a nonce (Lighter resync): replace both sides
-    /// and record the nonce as the new baseline.
+    /// and record the nonce as the new baseline. Validates `best_bid < best_ask`
+    /// when both sides are non-empty; a crossed snapshot returns
+    /// `Err(BookGap::Crossed)` without mutating `self`.
     pub fn apply_snapshot_with_nonce(
         &mut self,
         nonce: Option<u64>,
         bids: &[(f64, f64)],
         asks: &[(f64, f64)],
-    ) {
-        self.bids.replace(bids);
-        self.asks.replace(asks);
+    ) -> Result<(), BookGap> {
+        let mut next_bids = Side::new(true);
+        let mut next_asks = Side::new(false);
+        next_bids.replace(bids);
+        next_asks.replace(asks);
+        if let (Some(&(best_bid, _)), Some(&(best_ask, _))) =
+            (next_bids.levels.first(), next_asks.levels.first())
+        {
+            if best_bid >= best_ask {
+                return Err(BookGap::Crossed { best_bid, best_ask });
+            }
+        }
+        self.bids = next_bids;
+        self.asks = next_asks;
         self.sync = SyncState::Synced { last_nonce: nonce };
+        Ok(())
     }
 
     pub fn to_book(&self, adapter_id: &str, symbol: &str, depth: usize, ts: i64) -> OrderBook {
@@ -402,7 +420,8 @@ mod tests {
     #[test]
     fn snapshot_sorts_best_first() {
         let mut b = state();
-        b.apply_snapshot(&[(100.0, 1.0), (99.5, 2.0)], &[(101.0, 1.0), (100.5, 3.0)]);
+        b.apply_snapshot(&[(100.0, 1.0), (99.5, 2.0)], &[(101.0, 1.0), (100.5, 3.0)])
+            .expect("snapshot");
         let book = b.to_book("hl", "BTC", 10, 0);
         assert_eq!(book.bids[0].0, 100.0);
         assert_eq!(book.asks[0].0, 100.5);
@@ -411,7 +430,8 @@ mod tests {
     #[test]
     fn delta_upserts_and_removes_zero_qty() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)])
+            .expect("snapshot");
         b.apply_delta(
             &[(100.0, 0.0), (99.0, 5.0)],
             &[(101.0, 2.0)],
@@ -428,7 +448,8 @@ mod tests {
     #[test]
     fn delta_rejects_nonce_gap() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[], &[]);
+        b.apply_snapshot_with_nonce(Some(10), &[], &[])
+            .expect("snapshot");
         assert!(b.apply_delta(&[], &[], Some(9), Some(11)).is_err());
         assert!(b.apply_delta(&[], &[], Some(10), Some(11)).is_ok());
         // After the accepted frame the baseline is its nonce (11).
@@ -439,7 +460,8 @@ mod tests {
     #[test]
     fn clear_resets_nonce_baseline() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[]);
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[])
+            .expect("snapshot");
         b.clear();
         assert!(b.is_empty());
         assert!(b
@@ -460,7 +482,8 @@ mod tests {
                 (99.0, 2.5),
             ],
             &[(101.0, f64::NAN), (102.0, 1.5)],
-        );
+        )
+        .expect("snapshot");
         let book = b.to_book("hl", "BTC", 10, 0);
         assert_eq!(book.bids.len(), 1);
         assert_eq!(book.bids[0].0, 99.0);
@@ -483,7 +506,8 @@ mod tests {
     #[test]
     fn delta_detects_crossed_book_even_when_nonce_is_contiguous() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)])
+            .expect("snapshot");
         // Server pushes a lower ask (99.5) without deleting stale bid (100.0).
         let err = b
             .apply_delta(&[], &[(99.5, 2.0)], Some(10), Some(11))
@@ -509,7 +533,8 @@ mod tests {
                 (99.0, 3.0),
             ],
             &[(101.0, 2.0), (101.0, 6.0), (102.0, 1.5)],
-        );
+        )
+        .expect("snapshot");
         let book = b.to_book("hl", "BTC", 10, 0);
         assert_eq!(book.bids.len(), 2);
         assert_eq!((book.bids[0].0, book.bids[0].1), (100.0, 4.5));
@@ -531,7 +556,8 @@ mod tests {
     #[test]
     fn delta_rejects_missing_begin_nonce_when_synced_with_nonce() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)])
+            .expect("snapshot");
         let err = b
             .apply_delta(&[(99.0, 2.0)], &[], None, Some(15))
             .expect_err("missing begin_nonce must not silently advance last_nonce");
@@ -554,7 +580,8 @@ mod tests {
     #[test]
     fn delta_crossed_error_leaves_book_and_nonce_untouched() {
         let mut b = state();
-        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)]);
+        b.apply_snapshot_with_nonce(Some(10), &[(100.0, 1.0)], &[(101.0, 1.0)])
+            .expect("snapshot");
         let err = b
             .apply_delta(&[(99.0, 5.0)], &[(99.5, 2.0)], Some(10), Some(11))
             .expect_err("crossed delta must fail");
@@ -577,6 +604,62 @@ mod tests {
             .apply_delta(&[(99.0, 5.0)], &[], Some(10), Some(11))
             .is_ok());
     }
+
+    #[test]
+    fn snapshot_rejects_crossed_book_and_preserves_prior_state() {
+        // Fresh AwaitingSnapshot state stays unsynced and empty on a crossed snapshot.
+        let mut fresh = state();
+        let err = fresh
+            .apply_snapshot(&[(101.0, 1.0)], &[(100.5, 1.0)])
+            .expect_err("crossed snapshot must fail");
+        assert_eq!(
+            err,
+            BookGap::Crossed {
+                best_bid: 101.0,
+                best_ask: 100.5,
+            }
+        );
+        assert!(!fresh.is_synced());
+        assert!(fresh.is_empty());
+
+        // Seeded synced state keeps prior levels and nonce when a crossed snapshot arrives.
+        let mut b = state();
+        b.apply_snapshot_with_nonce(Some(42), &[(100.0, 2.0)], &[(101.0, 3.0)])
+            .expect("valid initial snapshot");
+
+        // Strictly crossed (best_bid > best_ask).
+        let err_gt = b
+            .apply_snapshot_with_nonce(Some(99), &[(105.0, 1.0)], &[(104.0, 1.0)])
+            .expect_err("best_bid > best_ask must fail");
+        assert_eq!(
+            err_gt,
+            BookGap::Crossed {
+                best_bid: 105.0,
+                best_ask: 104.0,
+            }
+        );
+
+        // Locked book (best_bid == best_ask).
+        let err_eq = b
+            .apply_snapshot(&[(102.0, 1.0)], &[(102.0, 1.0)])
+            .expect_err("best_bid == best_ask must fail");
+        assert_eq!(
+            err_eq,
+            BookGap::Crossed {
+                best_bid: 102.0,
+                best_ask: 102.0,
+            }
+        );
+
+        // Prior book levels and nonce baseline (42) remain completely intact.
+        let snap = b.to_book("li", "BTC", 10, 0);
+        assert_eq!(snap.bids.len(), 1);
+        assert_eq!((snap.bids[0].0, snap.bids[0].1), (100.0, 2.0));
+        assert_eq!(snap.asks.len(), 1);
+        assert_eq!((snap.asks[0].0, snap.asks[0].1), (101.0, 3.0));
+        assert!(b.apply_delta(&[], &[], Some(99), Some(100)).is_err());
+        assert!(b.apply_delta(&[], &[], Some(42), Some(43)).is_ok());
+    }
 }
 
 
@@ -595,7 +678,7 @@ mod prop_tests {
             delta_asks in prop::collection::vec((prop::num::f64::ANY, prop::num::f64::ANY), 0..20),
         ) {
             let mut book = BookState::new();
-            book.apply_snapshot(&snap_bids, &snap_asks);
+            let _ = book.apply_snapshot(&snap_bids, &snap_asks);
             let _ = book.apply_delta(&delta_bids, &delta_asks, None, None);
             let out = book.to_book("hl", "BTC", 20, 1);
 
@@ -622,7 +705,9 @@ mod prop_tests {
             prop_assert!(book.apply_delta(&[(px, qty)], &[(px + 1.0, qty)], Some(nonce), Some(nonce + 1)).is_ok());
             prop_assert!(book.is_empty());
 
-            book.apply_snapshot_with_nonce(Some(nonce), &[(px, qty)], &[(px + 1.0, qty)]);
+            prop_assert!(book
+                .apply_snapshot_with_nonce(Some(nonce), &[(px, qty)], &[(px + 1.0, qty)])
+                .is_ok());
             prop_assert!(book.is_synced());
             prop_assert!(!book.is_empty());
 
@@ -647,7 +732,9 @@ mod prop_tests {
             let asks: Vec<(f64, f64)> = (1..=n_levels)
                 .map(|i| (mid + i as f64 * 0.01, 1.0))
                 .collect();
-            st.apply_snapshot_with_nonce(Some(nonce), &bids, &asks);
+            prop_assert!(st
+                .apply_snapshot_with_nonce(Some(nonce), &bids, &asks)
+                .is_ok());
             let snap = st.to_book("lighter", "BTC", 500, 1000);
             prop_assert!(snap.bids.len() <= 200, "bids exceeded 200 cap: {}", snap.bids.len());
             prop_assert!(snap.asks.len() <= 200, "asks exceeded 200 cap: {}", snap.asks.len());
@@ -677,7 +764,7 @@ mod prop_tests {
             let bids: Vec<(f64, f64)> = bid_ticks.into_iter().map(|(p, q)| (p as f64, q)).collect();
             let asks: Vec<(f64, f64)> = ask_ticks.into_iter().map(|(p, q)| (p as f64, q)).collect();
             let mut st = BookState::new();
-            st.apply_snapshot(&bids, &asks);
+            prop_assert!(st.apply_snapshot(&bids, &asks).is_ok());
             let out = st.to_book("hl", "BTC", 100, 1);
             for w in out.bids.windows(2) {
                 prop_assert!(w[0].0 > w[1].0, "duplicate or unsorted bid prices: {} vs {}", w[0].0, w[1].0);
@@ -685,6 +772,34 @@ mod prop_tests {
             for w in out.asks.windows(2) {
                 prop_assert!(w[0].0 < w[1].0, "duplicate or unsorted ask prices: {} vs {}", w[0].0, w[1].0);
             }
+        }
+
+        #[test]
+        fn prop_crossed_snapshot_never_mutates_prior_state(
+            bid in 10.0f64..10_000.0,
+            spread in 0.01f64..100.0,
+            cross_px in 10.0f64..10_000.0,
+            cross_excess in 0.0f64..100.0,
+            nonce in 1u64..100_000,
+        ) {
+            let mut st = BookState::new();
+            let ask = bid + spread;
+            prop_assert!(st
+                .apply_snapshot_with_nonce(Some(nonce), &[(bid, 1.5)], &[(ask, 2.5)])
+                .is_ok());
+            let crossed_res = st.apply_snapshot_with_nonce(
+                Some(nonce + 5),
+                &[(cross_px + cross_excess, 1.0)],
+                &[(cross_px, 1.0)],
+            );
+            let is_crossed = matches!(crossed_res, Err(BookGap::Crossed { .. }));
+            prop_assert!(is_crossed);
+            let snap = st.to_book("li", "BTC", 10, 0);
+            prop_assert_eq!(snap.bids.len(), 1);
+            prop_assert_eq!(snap.bids[0].0, bid);
+            prop_assert_eq!(snap.asks.len(), 1);
+            prop_assert_eq!(snap.asks[0].0, ask);
+            prop_assert!(st.apply_delta(&[], &[], Some(nonce), Some(nonce + 1)).is_ok());
         }
     }
 }

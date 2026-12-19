@@ -47,9 +47,12 @@ pub struct AppState {
     pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared single-shot naked-dust bump guard cleared on manual close.
     pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub dust_bump_tried_qty: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
     /// so `analyze_auto_pool` inspects the exact live recording pool.
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// Shared in-memory runtime cache for rotation strategies (`states` / `rings` / `last_persisted`).
+    pub rotation_cache: Arc<crate::strategy::rotation::exec::RotationRuntimeCache>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -92,7 +95,9 @@ pub fn run() {
     ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let dust_bump_tried_qty = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let rotation_cache = crate::strategy::rotation::RotationRuntimeCache::new();
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -107,7 +112,9 @@ pub fn run() {
         open_rounds,
         dust_exempt,
         dust_bump_tried,
+        dust_bump_tried_qty,
         auto_pools,
+        rotation_cache,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -148,6 +155,41 @@ pub fn run() {
             .build()?;
             let handle = app.handle().clone();
             commands::spawn_bus_forwarder(handle, s2.clone());
+            // P0 #1: Enforce startup account exclusivity and auto-connect all
+            // stored credentialed accounts in the background on cold boot,
+            // regardless of which UI page mounts first.
+            if crate::strategy::enforce_startup_account_exclusivity(&s2.db, &s2.bus) > 0 {
+                crate::strategy::runtime::invalidate_strategy_cache(&s2.db);
+            }
+            {
+                let boot_state = s2.clone();
+                tauri::async_runtime::spawn(async move {
+                    if boot_state.vault.store().is_err() {
+                        return;
+                    }
+                    let stored = match accounts::list_accounts(&boot_state.db) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            tracing::warn!("[boot] list_accounts failed: {e}");
+                            return;
+                        }
+                    };
+                    for acc in stored {
+                        if !acc.credential_configured {
+                            continue;
+                        }
+                        let st = boot_state.clone();
+                        let id = acc.id;
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(e) =
+                                commands::accounts::connect_account_internal(&st, &id).await
+                            {
+                                tracing::warn!("[boot] auto-connect account {id} failed: {e}");
+                            }
+                        });
+                    }
+                });
+            }
             // Market catalog & metadata refresh: one async REST pull at
             // startup (10s timeout + 1 automatic retry for any failed venue),
             // then every 6h (catalog / funding / 24h volume).
@@ -169,9 +211,28 @@ pub fn run() {
                     if !failed.is_empty() {
                         state.catalog.refresh_exchanges(&failed, true).await;
                     }
+                    let mut full_tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                    full_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    full_tick.tick().await;
+                    let mut quote_tick = tokio::time::interval(Duration::from_secs(60));
+                    quote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    quote_tick.tick().await;
                     loop {
-                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-                        state.catalog.refresh_exchanges(&ids, false).await;
+                        tokio::select! {
+                            _ = full_tick.tick() => {
+                                state.catalog.refresh_exchanges(&ids, false).await;
+                            }
+                            _ = quote_tick.tick() => {
+                                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                                let missing = state.catalog.empty_exchanges(&id_refs);
+                                if !missing.is_empty() {
+                                    // P2: force=true bypasses 60s error backoff on empty venues so a 10s
+                                    // timeout does not degrade the 60s retry cadence to 120s.
+                                    state.catalog.refresh_exchanges(&missing, true).await;
+                                }
+                                let _ = state.catalog.refresh_quotes(&ids, false).await;
+                            }
+                        }
                     }
                 });
             }
@@ -195,7 +256,9 @@ pub fn run() {
                     deps.open_rounds = state.open_rounds.clone();
                     deps.dust_exempt = state.dust_exempt.clone();
                     deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    deps.dust_bump_tried_qty = state.dust_bump_tried_qty.clone();
                     deps.auto_pools = state.auto_pools.clone();
+                    deps.rotation_cache = state.rotation_cache.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
             }
@@ -222,6 +285,7 @@ pub fn run() {
             commands::market::set_stream_symbols,
             commands::market::rank_common_symbols,
             commands::orders::place_order,
+            commands::orders::place_tpsl_pair,
             commands::orders::cancel_order,
             commands::orders::list_open_orders,
             commands::orders::list_order_records,
@@ -244,30 +308,61 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                    // C17: stop strategy runner and drain in-flight rounds
-                    // before aborting/disconnecting venue sync adapters.
+                    // P1 #4 / #7 / #8: stop strategy runner and drain in-flight rounds
+                    // while orderbooks remain live, then shut down public WS streams
+                    // before disconnecting sync adapters.
                     state.runner_shutdown.request_stop();
+                    let drain_start = std::time::Instant::now();
                     tauri::async_runtime::block_on(
                         state.runner_shutdown.wait_drained(Duration::from_secs(7)),
                     );
-                    for (account_id, _) in state.sync.connected_accounts() {
-                        state.sync.abort_task(&account_id);
-                        if let Some(adapter) = state.sync.remove(&account_id) {
-                            tauri::async_runtime::block_on(async {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    adapter.disconnect(),
-                                )
-                                .await;
-                            });
-                        }
-                        state.sync.remove_live(&account_id);
+                    if drain_start.elapsed() >= Duration::from_secs(7) {
+                        tracing::warn!("[shutdown] strategy runner did not drain within 7s");
+                    }
+                    if let Err(e) = state.db.flush_order_history() {
+                        tracing::error!(
+                            "[shutdown] pre-disconnect flush_order_history failed: {e}"
+                        );
+                    }
+                    state.streams.shutdown();
+                    let account_ids: Vec<String> = state
+                        .sync
+                        .connected_accounts()
+                        .into_iter()
+                        .map(|(account_id, _)| account_id)
+                        .collect();
+                    if !account_ids.is_empty() {
+                        tauri::async_runtime::block_on(futures_util::future::join_all(
+                            account_ids.into_iter().map(|account_id| {
+                                let sync = state.sync.clone();
+                                async move {
+                                    if let Some(adapter) = sync.remove(&account_id) {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            adapter.disconnect(),
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(mut handle) = sync.take_task(&account_id) {
+                                        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                                            .await
+                                            .is_err()
+                                        {
+                                            handle.abort();
+                                            let _ = handle.await;
+                                        }
+                                    }
+                                    sync.remove_live(&account_id);
+                                }
+                            }),
+                        ));
                     }
                     // H3: flush queued terminal orders & trade fills to SQLite
-                    // before process exit so drained final-round orders are never lost.
+                    // and checkpoint WAL before process exit.
                     if let Err(e) = state.db.flush_order_history() {
                         tracing::error!("[shutdown] flush_order_history failed: {e}");
                     }
+                    state.db.checkpoint_wal();
                 }
             }
         });

@@ -296,15 +296,25 @@ async fn connect_via_proxy(
     host: &str,
     port: u16,
 ) -> Result<BufReader<TcpStream>, String> {
-    let (phost, pport) = super::proxy::parse_proxy_url(proxy_url)?;
-    let stream = TcpStream::connect((phost.as_str(), pport))
+    let cfg = super::proxy::parse_proxy_url(proxy_url)?;
+    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))
         .await
         .map_err(|e| {
             let safe_proxy = super::redact_url_for_log(proxy_url);
             format!("代理 TCP 连接失败（{safe_proxy}）：{e:?}")
         })?;
     let mut reader = BufReader::new(stream);
-    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let req = match &cfg.basic_auth {
+        Some(token) => format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        ),
+        None => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+    };
     reader
         .write_all(req.as_bytes())
         .await
@@ -441,6 +451,36 @@ mod tests {
         assert!(
             req.starts_with("CONNECT api.rh.lighter.xyz:443 HTTP/1.1\r\n"),
             "unexpected CONNECT request: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_sends_basic_auth_and_brackets_ipv6_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            req
+        });
+        let proxy_url = format!("http://user:pass@127.0.0.1:{}", addr.port());
+        let reader = connect_via_proxy(&proxy_url, "::1", 443)
+            .await
+            .expect("connect");
+        drop(reader);
+        let req = server.await.unwrap();
+        assert!(
+            req.starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n"),
+            "unexpected IPv6 CONNECT request: {req}"
+        );
+        assert!(
+            req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+            "missing Proxy-Authorization header: {req}"
         );
     }
 

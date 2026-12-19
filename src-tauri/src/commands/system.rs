@@ -61,7 +61,15 @@ pub fn spawn_bus_forwarder(handle: AppHandle, state: Arc<AppState>) {
                         Ok(b) => {
                             dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(
+                                "[bus] book forwarder lagged, skipped {n} book updates; re-hydrating snapshot"
+                            );
+                            for b in state.bus.snapshot_books_arc() {
+                                dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                            }
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -135,10 +143,11 @@ pub fn get_proxy() -> ProxyState {
 }
 
 /// Set (or clear with an empty string) the custom local proxy, e.g.
-/// `http://127.0.0.1:7897` for Clash Verge. Resets the shared HTTP client so
-/// all connected adapters pick up the new proxy immediately.
+/// `http://127.0.0.1:7897` for Clash Verge. Resets the shared HTTP client,
+/// reconnects public & private WS streams, and clears catalog error backoffs
+/// so all connected adapters pick up the new proxy immediately.
 #[tauri::command]
-pub fn set_proxy(url: String) -> Result<ProxyState, String> {
+pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
     let trimmed = url.trim();
     crate::net::proxy::write_proxy_file(if trimmed.is_empty() {
         None
@@ -146,6 +155,9 @@ pub fn set_proxy(url: String) -> Result<ProxyState, String> {
         Some(trimmed)
     })?;
     crate::net::reset_http_client();
+    state.streams.reconnect_all();
+    state.sync.reconnect_all_ws();
+    state.catalog.clear_error_backoffs();
     Ok(ProxyState {
         custom: crate::net::proxy::read_proxy_file_pub(),
         effective: crate::net::proxy::resolve_proxy(),

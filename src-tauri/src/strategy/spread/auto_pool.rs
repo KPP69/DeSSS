@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
 use crate::strategy::pool::AutoPoolCacheEntry;
 use crate::strategy::runtime::{
@@ -116,6 +115,8 @@ fn cached_auto_pool_hit(
         .unwrap_or_else(|e| e.into_inner());
     cache.get(&inst.id).and_then(|e| {
         if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
+            && e.exchange_a == inst.leg_a.exchange_id
+            && e.exchange_b == inst.leg_b.exchange_id
             && &e.extra_pair == extra_owned
             && e.auto_pool_size == eff_pool_size
             && e.max_price_diff_bps_bits == eff_max_diff_bits
@@ -160,6 +161,20 @@ fn sync_auto_spread_pool_and_sample(
             }
         };
         if ranked.is_empty() {
+            let owner = format!("strategy:{}", inst.id);
+            let keep = match extra_pair {
+                Some((sa, sb)) => {
+                    let ka = (inst.leg_a.exchange_id.clone(), sa.to_string());
+                    let kb = (inst.leg_b.exchange_id.clone(), sb.to_string());
+                    if ka == kb {
+                        vec![ka]
+                    } else {
+                        vec![ka, kb]
+                    }
+                }
+                None => Vec::new(),
+            };
+            deps.exec.streams.replace_wanted_for(&owner, keep);
             return Vec::new();
         }
         let ranked_by_base: HashMap<&str, _> = ranked
@@ -219,6 +234,8 @@ fn sync_auto_spread_pool_and_sample(
                 inst.id.clone(),
                 AutoPoolCacheEntry {
                     ts_ms: now,
+                    exchange_a: inst.leg_a.exchange_id.clone(),
+                    exchange_b: inst.leg_b.exchange_id.clone(),
                     extra_pair: extra_owned,
                     auto_pool_size: eff_pool_size,
                     max_price_diff_bps_bits: eff_max_diff_bits,
@@ -319,7 +336,7 @@ pub(crate) fn resolve_auto(
             let mut missing = Vec::new();
             for leg in [&inst.leg_a, &inst.leg_b] {
                 let key = (leg.exchange_id.clone(), leg.symbol.clone());
-                if !deps.exec.streams.is_wanted(&key) {
+                if !deps.exec.streams.is_wanted_by(&owner, &key) {
                     missing.push(key);
                 }
             }
@@ -366,8 +383,8 @@ pub(crate) fn resolve_auto(
                     let step_b = spec_for(&deps.exec, &inst.leg_b)
                         .map(|s| s.step_size)
                         .unwrap_or(0.0);
-                    !is_flat(net_qty(&la, &inst.leg_a.symbol), step_a)
-                        || !is_flat(net_qty(&lb, &inst.leg_b.symbol), step_b)
+                    !super::signal::is_flat_pos(net_qty(&la, &inst.leg_a.symbol), step_a)
+                        || !super::signal::is_flat_pos(net_qty(&lb, &inst.leg_b.symbol), step_b)
                 }
                 _ => false,
             };
@@ -493,8 +510,8 @@ pub(crate) fn resolve_auto(
         let step_b = spec_for(&deps.exec, &inst.leg_b)
             .map(|s| s.step_size)
             .unwrap_or(0.0);
-        let holding_a = !is_flat(net_qty(&live_a, &inst.leg_a.symbol), step_a);
-        let holding_b = !is_flat(net_qty(&live_b, &inst.leg_b.symbol), step_b);
+        let holding_a = !super::signal::is_flat_pos(net_qty(&live_a, &inst.leg_a.symbol), step_a);
+        let holding_b = !super::signal::is_flat_pos(net_qty(&live_b, &inst.leg_b.symbol), step_b);
         if holding_a || holding_b {
             let mut locked = inst.clone();
             let auto_lev = runtime::auto_leverage_for_pair(deps, &locked);
@@ -575,9 +592,40 @@ pub(crate) fn resolve_auto(
                 precomputed: None,
             });
         }
-        // Confirmed flat on both healthy legs: release lock and clear any stale dust flags.
+        // Do NOT clear dust state, open_rounds, or active_symbol while an order is
+        // still in-flight or freshly unresolved — keep the current symbol locked.
+        if guard::has_inflight_order(&deps.exec, &inst.id)
+            || guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+        {
+            return Some(ResolvedSpreadAuto {
+                inst: inst.clone(),
+                precomputed: None,
+            });
+        }
+        // Confirmed flat on both healthy legs with no inflight/unresolved orders:
+        // release lock, clear stale dust flags, and remove any stale open_rounds entry.
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
+        if deps
+            .open_rounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&inst.id)
+        {
+            crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+                &deps.db,
+                &deps.open_rounds,
+                |rounds| {
+                    rounds.remove(&inst.id);
+                },
+            );
+        }
+        let _ = update_active_symbol(
+            &deps.db,
+            &inst.id,
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        );
         invalidate_strategy_cache(&deps.db);
     }
 
@@ -634,8 +682,8 @@ pub(crate) fn resolve_auto(
                     .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
                     .and_then(|i| i.step_size)
                     .unwrap_or(0.0);
-                let flat_a = is_flat(net_qty(live_a, &cand.symbol_a), step_a);
-                let flat_b = is_flat(net_qty(live_b, &cand.symbol_b), step_b);
+                let flat_a = super::signal::is_flat_pos(net_qty(live_a, &cand.symbol_a), step_a);
+                let flat_b = super::signal::is_flat_pos(net_qty(live_b, &cand.symbol_b), step_b);
                 should_recover_auto_candidate(
                     &claimed,
                     &inst.leg_a.account_id,
@@ -660,7 +708,9 @@ pub(crate) fn resolve_auto(
                     inst.params.effective_auto_min_upper_bps(),
                     inst.params.effective_auto_min_lower_bps(),
                 );
-                let locked = apply_candidate(inst, existing, prof);
+                let close_only = prof.as_ref().is_none_or(|p| p.drifting || !p.qualified);
+                let mut locked = apply_candidate(inst, existing, prof);
+                locked.params.close_only = close_only;
                 let _ = update_active_symbol(
                     &deps.db,
                     &inst.id,
@@ -841,13 +891,13 @@ pub(crate) fn resolve_auto(
         {
             continue;
         }
-        if let Some(last_ts) = deps
+        if let Some((ts_a, ts_b)) = deps
             .spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_send_book_ts(&inst.id, &item.pk)
         {
-            if ba.ts <= last_ts || bb.ts <= last_ts {
+            if ba.ts <= ts_a && bb.ts <= ts_b {
                 continue;
             }
         }
@@ -901,15 +951,13 @@ pub(crate) fn resolve_auto(
             let ib = &detail.intents[1];
             let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
             let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
-            if let Some(avail_a) = live_a.available_usd {
-                if margin_a > avail_a {
-                    continue;
-                }
-            }
-            if let Some(avail_b) = live_b.available_usd {
-                if margin_b > avail_b {
-                    continue;
-                }
+            let insuff_a = live_a.available_usd.is_some_and(|avail_a| margin_a > avail_a);
+            let insuff_b = live_b.available_usd.is_some_and(|avail_b| margin_b > avail_b);
+            if insuff_a || insuff_b {
+                st_probe.clear();
+                let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.insert(skey, st_probe);
+                continue;
             }
         }
         {
@@ -1116,5 +1164,279 @@ mod tests {
         ));
         assert!(origin_matches_strategy("strategy:strat-1", "strat-1"));
         assert!(origin_matches_strategy("strategy:strat-1:rescue", "strat-1"));
+    }
+
+    #[test]
+    fn cached_auto_pool_hit_misses_when_exchanges_change() {
+        let now = crate::core::util::now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let mut inst = env.instance.clone();
+        inst.leg_a.exchange_id = "hyperliquid".into();
+        inst.leg_b.exchange_id = "entropy".into();
+        let rank = crate::market::catalog::CommonSymbolRank {
+            base_symbol: "BTC".into(),
+            symbol_a: "BTC".into(),
+            symbol_b: "io:BTC".into(),
+            spread_bps: 10.0,
+            max_leverage_a: Some(20),
+            max_leverage_b: Some(20),
+            max_leverage: Some(20),
+            price_a: Some(90_000.0),
+            price_b: Some(90_000.0),
+            volume_24h_usd: 1_000_000.0,
+        };
+        deps.auto_pool_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                inst.id.clone(),
+                AutoPoolCacheEntry {
+                    ts_ms: now,
+                    exchange_a: "hyperliquid".into(),
+                    exchange_b: "entropy".into(),
+                    extra_pair: None,
+                    auto_pool_size: inst.params.effective_auto_pool_size(),
+                    max_price_diff_bps_bits: inst.params.effective_max_price_diff_bps().to_bits(),
+                    top5: vec![rank],
+                },
+            );
+        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_some());
+        inst.leg_b.exchange_id = "lighter".into();
+        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_none());
+    }
+
+    #[test]
+    fn sub_step_dust_between_half_and_full_step_unlocks_instead_of_holding() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        // `pair_env` seeds both instruments with `step_size = 0.001`.
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        // Lock active_symbol = Some("BTC") in DB and reload instance so leg symbols match DB.
+        let mut inst = env.instance.clone();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.leg_a.symbol = "BTC".to_string();
+        inst.leg_b.symbol = "io:BTC".to_string();
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            Some("BTC".to_string()),
+            Some("BTC".to_string()),
+            Some("io:BTC".to_string()),
+        )
+        .unwrap();
+
+        // Place sub-1-step dust (0.0007 in [0.5*step, 1.0*step) = [0.0005, 0.001)) on both legs:
+        // old `is_flat` (0.5*step) would falsely lock `holding`; unified `is_flat_pos` (1.0*step)
+        // must treat it as flat and release the `active_symbol` lock cleanly.
+        let dust_pos = |sym: &str, side: &str| crate::core::types::LivePosition {
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            qty: 0.0007,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "acc-a".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![dust_pos("BTC", "long")],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![dust_pos("io:BTC", "short")],
+                    now,
+                ),
+            );
+        }
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        let phase = deps
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&inst.id)
+            .and_then(|s| s.status_phase.clone());
+        assert_ne!(
+            phase.as_deref(),
+            Some("holding"),
+            "[0.5*step, 1.0*step) dust must not lock holding phase"
+        );
+        let reloaded = crate::strategy::load_strategies(&env.db)
+            .expect("reload strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("instance exists");
+        assert!(
+            reloaded.active_symbol.is_none(),
+            "[0.5*step, 1.0*step) dust must unlock active_symbol in DB"
+        );
+    }
+
+    #[test]
+    fn manual_mode_pins_strategy_owner_even_when_page_data_pins_same_key() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "manual".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let inst = env.instance.clone();
+        let key_a = (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone());
+        let key_b = (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone());
+        env.exec
+            .streams
+            .ensure_wanted_for("page:data", vec![key_a.clone(), key_b.clone()]);
+        let owner = format!("strategy:{}", inst.id);
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_a));
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_b));
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_a),
+            "manual mode must hold its own strategy owner pin on leg A"
+        );
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_b),
+            "manual mode must hold its own strategy owner pin on leg B"
+        );
+    }
+
+    #[test]
+    fn flat_unlock_clears_stale_open_rounds() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.leg_a.symbol = "BTC".to_string();
+        inst.leg_b.symbol = "io:BTC".to_string();
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            Some("BTC".to_string()),
+            Some("BTC".to_string()),
+            Some("io:BTC".to_string()),
+        )
+        .expect("lock active symbol");
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+            &deps.db,
+            &deps.open_rounds,
+            |rounds| {
+                rounds.insert(
+                    inst.id.clone(),
+                    crate::strategy::round_tracker::OpenRound {
+                        opened_at: now - 60_000,
+                        symbol: "BTC".to_string(),
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        entry_px_a: 90_000.0,
+                        entry_px_b: 90_010.0,
+                        qty: 0.01,
+                        side_a: "sell".to_string(),
+                        notional_usd: 900.0,
+                        entry_fee_usd: 0.5,
+                    },
+                );
+            },
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        assert!(
+            !deps
+                .open_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&inst.id),
+            "flat unlock must remove stale open_rounds from memory"
+        );
+        assert!(
+            !crate::strategy::round_tracker::load_open_rounds(&env.db).contains_key(&inst.id),
+            "flat unlock must persist stale open_rounds removal to DB"
+        );
+    }
+
+    #[test]
+    fn empty_ranked_preserves_extra_pair_ws_pins() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let inst = env.instance.clone();
+        let owner = format!("strategy:{}", inst.id);
+        let key_a = (inst.leg_a.exchange_id.clone(), "BTC".to_string());
+        let key_b = (inst.leg_b.exchange_id.clone(), "io:BTC".to_string());
+        let stale_key = (inst.leg_a.exchange_id.clone(), "ETH".to_string());
+        env.exec.streams.replace_wanted_for(
+            &owner,
+            vec![key_a.clone(), key_b.clone(), stale_key.clone()],
+        );
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let res = sync_auto_spread_pool_and_sample(
+            &deps,
+            &inst,
+            Some(&[]),
+            Some(("BTC", "io:BTC")),
+            now,
+        );
+        assert!(res.is_empty());
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_a),
+            "empty ranked with extra_pair must preserve leg A WS pin"
+        );
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_b),
+            "empty ranked with extra_pair must preserve leg B WS pin"
+        );
+        assert!(
+            !env.exec.streams.is_wanted_by(&owner, &stale_key),
+            "empty ranked with extra_pair must drop non-holding stale pins"
+        );
+
+        let res_none = sync_auto_spread_pool_and_sample(&deps, &inst, Some(&[]), None, now);
+        assert!(res_none.is_empty());
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_a));
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_b));
     }
 }

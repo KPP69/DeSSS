@@ -115,11 +115,11 @@ impl SyncManager {
             "sell" => -qty,
             _ => return None,
         };
-        self.reconcile.note_fill(account_id);
-        let Ok(mut live) = self.live.write() else {
-            return None;
-        };
+        let mut live = crate::core::util::write_recover(&self.live);
         let entry = live.get_mut(account_id)?;
+        // Strictly acyclic lock order: `live -> reconcile`, and never mutate
+        // `reconcile` for an unknown account.
+        self.reconcile.note_fill(account_id);
         let idx = entry.positions.iter().position(|p| p.symbol == symbol);
         match idx {
             Some(i) => {
@@ -173,6 +173,41 @@ impl SyncManager {
                 });
             }
         }
+        Some(entry.clone())
+    }
+
+    /// Replace the live positions for an existing account snapshot and update
+    /// its timestamp, returning the updated snapshot (or `None` if unknown).
+    pub fn replace_positions(
+        &self,
+        account_id: &str,
+        positions: Vec<LivePosition>,
+        now_ms: i64,
+    ) -> Option<AccountLive> {
+        let mut live = crate::core::util::write_recover(&self.live);
+        let entry = live.get_mut(account_id)?;
+        entry.positions = positions;
+        entry.ts = now_ms;
+        Some(entry.clone())
+    }
+
+    /// Atomically replace live positions iff `fetched_at` is accepted by
+    /// `self.reconcile.accept_snapshot` under the `live` write guard
+    /// (preserving strict `live -> reconcile` lock ordering).
+    pub fn replace_positions_if_fresh(
+        &self,
+        account_id: &str,
+        positions: Vec<LivePosition>,
+        fetched_at: std::time::Instant,
+        now_ms: i64,
+    ) -> Option<AccountLive> {
+        let mut live = crate::core::util::write_recover(&self.live);
+        let entry = live.get_mut(account_id)?;
+        if !self.reconcile.accept_snapshot(account_id, fetched_at) {
+            return None;
+        }
+        entry.positions = positions;
+        entry.ts = now_ms;
         Some(entry.clone())
     }
 
@@ -257,18 +292,43 @@ impl SyncManager {
         crate::core::util::lock_recover(&self.tasks).insert(account_id, handle);
     }
 
+    /// Remove and return the spawned run-loop join handle for an account so
+    /// lifecycle callers can call `adapter.disconnect()` first, await clean
+    /// exit with a bounded timeout, and fall back to `abort()` + await before
+    /// `remove_live`.
+    pub fn take_task(&self, account_id: &str) -> Option<tauri::async_runtime::JoinHandle<()>> {
+        crate::core::util::lock_recover(&self.tasks).remove(account_id)
+    }
+
     /// Abort the run loop for an account, if one is registered, and drop
     /// its handle: after this returns no task holds the adapter anymore.
     pub fn abort_task(&self, account_id: &str) {
-        let handle = crate::core::util::lock_recover(&self.tasks).remove(account_id);
-        if let Some(h) = handle {
+        if let Some(h) = self.take_task(account_id) {
             h.abort();
         }
     }
 
+    /// Snapshot all running adapters and trigger an immediate WS reconnect on
+    /// each (e.g. after system sleep/wake or network change). Drops the
+    /// `running` lock before calling into any adapter.
+    pub fn reconnect_all_ws(&self) {
+        let adapters: Vec<Arc<dyn ExchangeAdapter>> =
+            crate::core::util::lock_recover(&self.running)
+                .values()
+                .cloned()
+                .collect();
+        for adapter in adapters {
+            adapter.trigger_ws_reconnect();
+        }
+    }
+
     pub fn remove_live(&self, account_id: &str) {
+        // Strict `live -> reconcile` lock order (matching `apply_fill` and
+        // `replace_positions_if_fresh`) so a concurrent `apply_fill` cannot
+        // re-seed `reconcile` between removing `reconcile` and removing `live`.
+        let mut live = crate::core::util::write_recover(&self.live);
+        live.remove(account_id);
         self.reconcile.remove_account(account_id);
-        crate::core::util::write_recover(&self.live).remove(account_id);
     }
 }
 
@@ -832,6 +892,96 @@ mod tests {
         assert!(!m.reconcile.in_grace("acc-1"));
         m.note_fill("acc-1");
         assert!(m.reconcile.in_grace("acc-1"));
+    }
+
+    #[test]
+    fn replace_positions_updates_positions_and_ts_and_ignores_unknown() {
+        let m = manager_with_live();
+        assert!(m.replace_positions("missing", vec![], 9999).is_none());
+
+        let replacement = vec![LivePosition {
+            symbol: "ETH".to_string(),
+            side: "short".to_string(),
+            qty: 2.5,
+            entry_price: 3200.0,
+            mark_price: 3150.0,
+            unrealized_pnl: 125.0,
+            liquidation_price: Some(4500.0),
+            margin_used: Some(800.0),
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        }];
+        let updated = m
+            .replace_positions("acc-1", replacement, 1_700_000_123_000)
+            .expect("existing account");
+        assert_eq!(updated.ts, 1_700_000_123_000);
+        assert_eq!(updated.equity_usd, 10000.0);
+        assert_eq!(updated.positions.len(), 1);
+        assert_eq!(updated.positions[0].symbol, "ETH");
+        assert_eq!(updated.positions[0].side, "short");
+        assert!((updated.positions[0].qty - 2.5).abs() < 1e-12);
+
+        // Persisted in the live map and can be cleared to empty.
+        let cleared = m
+            .replace_positions("acc-1", vec![], 1_700_000_456_000)
+            .expect("clear positions");
+        assert!(cleared.positions.is_empty());
+        assert_eq!(cleared.ts, 1_700_000_456_000);
+        let stored = m.get_live("acc-1").expect("stored");
+        assert!(stored.positions.is_empty());
+        assert_eq!(stored.ts, 1_700_000_456_000);
+    }
+
+    #[test]
+    fn replace_positions_if_fresh_rejects_stale_snapshot_after_fill_and_preserves_position() {
+        let m = manager_with_live();
+        let stale_fetched_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(|| {
+                let t = std::time::Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                t
+            });
+
+        // Fill increases BTC long from 0.1 -> 0.25 and advances reconcile watermark.
+        let filled = m
+            .apply_fill("acc-1", "BTC", "buy", 0.15, 92_000.0)
+            .expect("fill applied");
+        assert!((filled.positions[0].qty - 0.25).abs() < 1e-12);
+
+        // Stale snapshot (fetched before the fill) must be rejected and preserve 0.25 BTC.
+        assert!(
+            m.replace_positions_if_fresh("acc-1", vec![], stale_fetched_at, 9_999)
+                .is_none(),
+            "stale snapshot after apply_fill must be rejected"
+        );
+        let preserved = m.get_live("acc-1").expect("account still present");
+        assert_eq!(preserved.positions.len(), 1);
+        assert!((preserved.positions[0].qty - 0.25).abs() < 1e-12);
+        assert_eq!(preserved.ts, 0);
+
+        // Fresh snapshot fetched at/after the fill is accepted.
+        let fresh_at = std::time::Instant::now();
+        let replaced = m
+            .replace_positions_if_fresh("acc-1", vec![], fresh_at, 12_345)
+            .expect("fresh snapshot accepted");
+        assert!(replaced.positions.is_empty());
+        assert_eq!(replaced.ts, 12_345);
+    }
+
+    #[test]
+    fn apply_fill_unknown_account_does_not_mutate_reconcile() {
+        let m = SyncManager::new();
+        assert!(m.apply_fill("unknown-acc", "BTC", "buy", 0.5, 90_000.0).is_none());
+        assert!(
+            !m.reconcile.in_grace("unknown-acc"),
+            "unknown account fill must not start grace window"
+        );
+        assert_eq!(
+            m.reconcile.last_watermark("unknown-acc"),
+            None,
+            "unknown account fill must not advance watermark"
+        );
     }
 }
 

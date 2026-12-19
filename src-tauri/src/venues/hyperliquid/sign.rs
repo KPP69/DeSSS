@@ -8,6 +8,12 @@ use super::{HyperliquidAdapter, HL_EXCHANGE_URL};
 use crate::core::error::VenueError;
 use crate::core::signing::{self, Mp};
 
+/// True when a Hyperliquid WS RPC error payload indicates rate limiting.
+pub(crate) fn is_rate_limit_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("429") || lower.contains("rate limit") || lower.contains("too many")
+}
+
 impl HyperliquidAdapter {
     /// The agent key, or a clear error when the account never saved
     /// one (read-only account).
@@ -30,6 +36,7 @@ impl HyperliquidAdapter {
         action_mp: &Mp<'_>,
         nonce: u64,
     ) -> Result<Value, VenueError> {
+        self.cool_down.check("Hyperliquid")?;
         let (secret, _) = self.signing_key()?;
         let sig =
             signing::sign_l1_action(&secret, action_mp, nonce).map_err(VenueError::rejected)?;
@@ -67,6 +74,13 @@ impl HyperliquidAdapter {
                             .as_str()
                             .unwrap_or("Hyperliquid WS 请求被拒")
                             .to_string();
+                        if is_rate_limit_msg(&msg) {
+                            self.cool_down.note(Some(429), 30);
+                            return Err(VenueError::RateLimited {
+                                code: Some(429),
+                                msg,
+                            });
+                        }
                         return Err(VenueError::rejected(msg));
                     }
                     if let Some(payload) = resp.get("payload").filter(|p| !p.is_null()) {
@@ -108,14 +122,17 @@ impl HyperliquidAdapter {
             })?;
             let snippet: String = text.chars().take(200).collect();
             return Err(match status.as_u16() {
-                429 => VenueError::RateLimited {
-                    code: Some(429),
-                    msg: if snippet.is_empty() {
-                        "Hyperliquid 请求过于频繁".to_string()
-                    } else {
-                        snippet
-                    },
-                },
+                code @ (418 | 429) => {
+                    self.cool_down.note(Some(code as i64), 30);
+                    VenueError::RateLimited {
+                        code: Some(code as i64),
+                        msg: if snippet.is_empty() {
+                            "Hyperliquid 请求过于频繁".to_string()
+                        } else {
+                            snippet
+                        },
+                    }
+                }
                 400 => VenueError::Rejected {
                     code: Some(400),
                     msg: if snippet.is_empty() {
@@ -317,5 +334,13 @@ mod tests {
                 "leverage": 5,
             })
         );
+    }
+
+    #[test]
+    fn detects_ws_rate_limit_messages_case_insensitively() {
+        assert!(is_rate_limit_msg("HTTP 429 error"));
+        assert!(is_rate_limit_msg("Rate Limit Exceeded"));
+        assert!(is_rate_limit_msg("Too Many Requests"));
+        assert!(!is_rate_limit_msg("Order must have a valid price"));
     }
 }

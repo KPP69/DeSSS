@@ -138,7 +138,7 @@ pub fn map_order_status(s: &str, filled: f64) -> OrderStatus {
     match s {
         "PENDING" => OrderStatus::Pending,
         "ACK" => OrderStatus::Submitted,
-        "OPEN" | "UNTRIGGERED" | "TPSL_PLACED" | "TPSL_TRIGGERED" => {
+        "OPEN" | "UNTRIGGERED" | "TPSL_PLACED" | "TPSL_TRIGGERED" | "CANCEL_PENDING" => {
             if filled > 0.0 {
                 OrderStatus::PartiallyFilled
             } else {
@@ -153,8 +153,7 @@ pub fn map_order_status(s: &str, filled: f64) -> OrderStatus {
         | "LIQUIDATED"
         | "ADL"
         | "CANCEL_ACKNOWLEDGED"
-        | "CANCEL_ALL_ACKNOWLEDGED"
-        | "CANCEL_PENDING" => OrderStatus::Canceled,
+        | "CANCEL_ALL_ACKNOWLEDGED" => OrderStatus::Canceled,
         "REJECTED" => OrderStatus::Rejected,
         "ERROR" => OrderStatus::Failed,
         _ => OrderStatus::Unresolved,
@@ -167,22 +166,45 @@ pub fn map_order_status(s: &str, filled: f64) -> OrderStatus {
 /// order is HTTP 404 on `GET /v1/order` or a
 /// `rejectionReason` of `ORDER_NOT_FOUND` — both map to the
 /// UNKNOWN_OID sentinel so reconcile counts strikes.
-pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
+fn map_order_error_inner(
+    status: reqwest::StatusCode,
+    body: &str,
+    map_404_to_unknown_oid: bool,
+) -> VenueError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let msg = v["error"].as_str().unwrap_or("").to_string();
-    let reason = v["rejectionReason"].as_str().unwrap_or("");
-    if reason == "ORDER_NOT_FOUND" {
+    let inner = v.get("order").filter(|o| o.is_object());
+    let err_str = v["error"]
+        .as_str()
+        .or_else(|| inner.and_then(|o| o["error"].as_str()))
+        .unwrap_or("");
+    let message_str = v["message"]
+        .as_str()
+        .or_else(|| inner.and_then(|o| o["message"].as_str()))
+        .unwrap_or("");
+    let msg = if !err_str.is_empty() {
+        err_str.to_string()
+    } else {
+        message_str.to_string()
+    };
+    let reason = v["rejectionReason"]
+        .as_str()
+        .or_else(|| v["rejectReason"].as_str())
+        .or_else(|| inner.and_then(|o| o["rejectionReason"].as_str()))
+        .or_else(|| inner.and_then(|o| o["rejectReason"].as_str()))
+        .unwrap_or("");
+    if reason == "ORDER_NOT_FOUND" || msg == "ORDER_NOT_FOUND" {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
     if reason == "FILL_WILL_EXCEED_TRADING_BOUND"
-        || msg.contains("FILL_WILL_EXCEED_TRADING_BOUND")
+        || err_str.contains("FILL_WILL_EXCEED_TRADING_BOUND")
+        || message_str.contains("FILL_WILL_EXCEED_TRADING_BOUND")
     {
         return VenueError::Rejected {
             code: None,
             msg: "超出 Arcus 盘后交易价格限制（FILL_WILL_EXCEED_TRADING_BOUND）".to_string(),
         };
     }
-    if status.as_u16() == 404 {
+    if map_404_to_unknown_oid && status.as_u16() == 404 {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
     if status.is_success() {
@@ -190,7 +212,7 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
             reason.to_string()
         } else if !msg.is_empty() {
             msg
-        } else if let Some(st) = v["status"].as_str() {
+        } else if let Some(st) = v.get("order").unwrap_or(&v)["status"].as_str() {
             st.to_string()
         } else {
             body.chars().take(200).collect()
@@ -211,7 +233,9 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         },
         _ if status.is_client_error() => VenueError::Rejected {
             code: None,
-            msg: if msg.is_empty() {
+            msg: if !reason.is_empty() && msg.is_empty() {
+                reason.to_string()
+            } else if msg.is_empty() {
                 body.chars().take(200).collect()
             } else {
                 msg
@@ -219,6 +243,18 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         },
         _ => VenueError::transport(format!("Arcus 接口返回 HTTP {status}")),
     }
+}
+
+/// Error mapper for order query and cancel paths where HTTP 404 means the order
+/// does not exist (`UNKNOWN_OID`).
+pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
+    map_order_error_inner(status, body, true)
+}
+
+/// Error mapper for order placement / leverage paths where HTTP 404 must NOT be
+/// collapsed into `UNKNOWN_OID`.
+pub(crate) fn map_place_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
+    map_order_error_inner(status, body, false)
 }
 
 /// One market's order precision, from `GET /v1/markets?market=`.
@@ -359,44 +395,137 @@ fn build_position_tpsl_order_entry(
     order_obj
 }
 
-fn parse_batch_tpsl_first_response(v: &Value) -> VenueResult<&Value> {
-    let first = if let Some(arr) = v.get("responses").and_then(|r| r.as_array()) {
-        arr.first()
-            .ok_or_else(|| map_order_error(reqwest::StatusCode::BAD_REQUEST, &v.to_string()))?
-    } else if let Some(arr) = v.get("orders").and_then(|o| o.as_array()) {
-        arr.first()
-            .ok_or_else(|| map_order_error(reqwest::StatusCode::BAD_REQUEST, &v.to_string()))?
-    } else {
-        v
-    };
-    if first.get("success").and_then(|b| b.as_bool()) == Some(false) {
-        return Err(map_order_error(
+fn check_batch_tpsl_leg(leg: &Value) -> VenueResult<()> {
+    let inner = leg.get("order").unwrap_or(leg);
+    if leg.get("success").and_then(|b| b.as_bool()) == Some(false)
+        || inner.get("success").and_then(|b| b.as_bool()) == Some(false)
+    {
+        return Err(map_place_order_error(
             reqwest::StatusCode::BAD_REQUEST,
-            &first.to_string(),
+            &leg.to_string(),
         ));
     }
-    if first
+    if leg
         .get("error")
+        .or_else(|| inner.get("error"))
         .and_then(|e| e.as_str())
         .is_some_and(|e| !e.is_empty())
     {
-        return Err(map_order_error(
+        return Err(map_place_order_error(
             reqwest::StatusCode::BAD_REQUEST,
-            &first.to_string(),
+            &leg.to_string(),
         ));
     }
-    if let Some(st) = first.get("status").and_then(|s| s.as_str()) {
+    if inner
+        .get("rejectReason")
+        .or_else(|| inner.get("rejectionReason"))
+        .or_else(|| leg.get("rejectReason"))
+        .or_else(|| leg.get("rejectionReason"))
+        .and_then(|e| e.as_str())
+        .is_some_and(|e| !e.is_empty())
+    {
+        return Err(map_place_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &leg.to_string(),
+        ));
+    }
+    if let Some(st) = inner
+        .get("status")
+        .or_else(|| leg.get("status"))
+        .and_then(|s| s.as_str())
+    {
         if matches!(
             st.to_ascii_uppercase().as_str(),
             "REJECTED" | "ERROR" | "FAILED" | "MARGIN_CANCELED"
         ) {
-            return Err(map_order_error(
+            return Err(map_place_order_error(
                 reqwest::StatusCode::BAD_REQUEST,
-                &first.to_string(),
+                &leg.to_string(),
             ));
         }
     }
+    Ok(())
+}
+
+fn parse_batch_tpsl_first_response(v: &Value) -> VenueResult<&Value> {
+    let first = if let Some(arr) = v
+        .get("responses")
+        .or_else(|| v.get("orders"))
+        .or_else(|| v.get("results"))
+        .and_then(|r| r.as_array())
+    {
+        arr.first()
+            .ok_or_else(|| map_place_order_error(reqwest::StatusCode::BAD_REQUEST, &v.to_string()))?
+    } else {
+        v
+    };
+    check_batch_tpsl_leg(first)?;
     Ok(first)
+}
+
+enum BatchTpslPairOutcome<'a> {
+    BothOk(&'a Value, &'a Value),
+    Partial {
+        succeeded_idx: usize,
+        succeeded_leg: &'a Value,
+        failed_err: VenueError,
+    },
+}
+
+fn inspect_batch_tpsl_pair_responses(v: &Value) -> VenueResult<BatchTpslPairOutcome<'_>> {
+    let arr = v
+        .get("responses")
+        .or_else(|| v.get("orders"))
+        .or_else(|| v.get("results"))
+        .and_then(|x| x.as_array())
+        .filter(|a| a.len() >= 2)
+        .ok_or_else(|| {
+            VenueError::UnknownOutcome("Arcus batchPlaceOrders 返回结果不足 2 条".to_string())
+        })?;
+    match (check_batch_tpsl_leg(&arr[0]), check_batch_tpsl_leg(&arr[1])) {
+        (Ok(()), Ok(())) => Ok(BatchTpslPairOutcome::BothOk(&arr[0], &arr[1])),
+        (Ok(()), Err(failed_err)) => Ok(BatchTpslPairOutcome::Partial {
+            succeeded_idx: 0,
+            succeeded_leg: &arr[0],
+            failed_err,
+        }),
+        (Err(failed_err), Ok(())) => Ok(BatchTpslPairOutcome::Partial {
+            succeeded_idx: 1,
+            succeeded_leg: &arr[1],
+            failed_err,
+        }),
+        (Err(first_err), Err(_)) => Err(first_err),
+    }
+}
+
+fn extract_batch_leg_cancel_id(leg: &Value, fallback_cloid: &str) -> Option<String> {
+    let inner = leg.get("order").unwrap_or(leg);
+    let oid = id_str(&inner["orderId"]);
+    if !oid.is_empty() {
+        return Some(oid);
+    }
+    if let Some(c) = inner["clientId"]
+        .as_str()
+        .or_else(|| inner["clientOrderId"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(c.to_string());
+    }
+    let fb = fallback_cloid.trim();
+    if !fb.is_empty() {
+        Some(fb.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn parse_batch_tpsl_pair_responses(v: &Value) -> VenueResult<(&Value, &Value)> {
+    match inspect_batch_tpsl_pair_responses(v)? {
+        BatchTpslPairOutcome::BothOk(sl, tp) => Ok((sl, tp)),
+        BatchTpslPairOutcome::Partial { failed_err, .. } => Err(failed_err),
+    }
 }
 
 fn merge_arcus_open_order_values(active: Vec<Value>, untriggered: Vec<Value>) -> Vec<Value> {
@@ -422,12 +551,12 @@ fn merge_arcus_open_order_values(active: Vec<Value>, untriggered: Vec<Value>) ->
     out
 }
 
-async fn market_row_swr<F, Fut>(
+async fn market_row_swr_with_freshness<F, Fut>(
     markets: &super::MarketCache,
     refreshing: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     symbol: &str,
     fetch: F,
-) -> VenueResult<Arc<MarketRow>>
+) -> VenueResult<(Arc<MarketRow>, bool)>
 where
     F: FnOnce(String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = VenueResult<MarketRow>> + Send + 'static,
@@ -458,14 +587,28 @@ where
                 });
             }
         }
-        return Ok(row);
+        return Ok((row, !stale));
     }
     let row = Arc::new(fetch(symbol.to_string()).await?);
     markets
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(symbol.to_string(), (Arc::clone(&row), Instant::now()));
-    Ok(row)
+    Ok((row, true))
+}
+
+#[cfg(test)]
+async fn market_row_swr<F, Fut>(
+    markets: &super::MarketCache,
+    refreshing: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    symbol: &str,
+    fetch: F,
+) -> VenueResult<Arc<MarketRow>>
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = VenueResult<MarketRow>> + Send + 'static,
+{
+    Ok(market_row_swr_with_freshness(markets, refreshing, symbol, fetch).await?.0)
 }
 
 async fn await_arcus_cancel_settle<'a>(
@@ -518,8 +661,12 @@ impl ArcusAdapter {
     /// returns cached specs immediately with 0 blocking REST even past TTL,
     /// refreshing asynchronously via a per-symbol single-flight task.
     pub(crate) async fn market_row(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
+        Ok(self.market_row_with_freshness(symbol).await?.0)
+    }
+
+    async fn market_row_with_freshness(&self, symbol: &str) -> VenueResult<(Arc<MarketRow>, bool)> {
         let http = self.http();
-        market_row_swr(&self.markets, &self.markets_refreshing, symbol, move |sym| {
+        market_row_swr_with_freshness(&self.markets, &self.markets_refreshing, symbol, move |sym| {
             let http = http.clone();
             async move {
                 let v = crate::core::market::get_json(
@@ -534,6 +681,24 @@ impl ArcusAdapter {
             }
         })
         .await
+    }
+
+    async fn refresh_market_row_sync(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
+        let http = self.http();
+        let v = crate::core::market::get_json(
+            &http,
+            &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
+        )
+        .await
+        .map_err(VenueError::transport)?;
+        let row = Arc::new(parse_market_row(&v, symbol).ok_or_else(|| {
+            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
+        })?);
+        self.markets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(symbol.to_string(), (Arc::clone(&row), Instant::now()));
+        Ok(row)
     }
 
     /// The signed canonical payload for a place (op 1). Pure: the
@@ -725,18 +890,45 @@ impl ArcusAdapter {
                 .await?;
             (ts, v)
         };
-        let arr = v
-            .get("orders")
-            .or_else(|| v.get("results"))
-            .and_then(|x| x.as_array())
-            .filter(|a| a.len() >= 2)
-            .ok_or_else(|| VenueError::UnknownOutcome("Arcus batchPlaceOrders 返回结果不足 2 条".to_string()))?;
-        let mut sl_info = self.parse_place_response(&arr[0], &sl, sl_p.5.to_f64().unwrap_or(0.0), ts);
+        let (sl_resp, tp_resp) = match inspect_batch_tpsl_pair_responses(&v)? {
+            BatchTpslPairOutcome::BothOk(sl_r, tp_r) => (sl_r, tp_r),
+            BatchTpslPairOutcome::Partial {
+                succeeded_idx,
+                succeeded_leg,
+                failed_err,
+            } => {
+                let (succeeded_label, fallback_cloid) = if succeeded_idx == 0 {
+                    ("SL", sl_p.9.as_str())
+                } else {
+                    ("TP", tp_p.9.as_str())
+                };
+                let Some(cancel_target) =
+                    extract_batch_leg_cancel_id(succeeded_leg, fallback_cloid)
+                else {
+                    return Err(VenueError::UnknownOutcome(format!(
+                        "Arcus positionTpsl 配对单部分失败（{failed_err}），且成功侧（{succeeded_label}）缺少可撤单 ID"
+                    )));
+                };
+                match self.cancel_order_arcus(&cancel_target, &sl.symbol).await {
+                    Ok(()) => {
+                        return Err(VenueError::rejected(format!(
+                            "Arcus positionTpsl 配对单部分失败，已自动撤销成功侧（{succeeded_label} {cancel_target}）：{failed_err}"
+                        )));
+                    }
+                    Err(cancel_err) => {
+                        return Err(VenueError::UnknownOutcome(format!(
+                            "Arcus positionTpsl 配对单部分失败（{failed_err}），自动撤销成功侧（{succeeded_label} {cancel_target}）失败：{cancel_err}"
+                        )));
+                    }
+                }
+            }
+        };
+        let mut sl_info = self.parse_place_response(sl_resp, &sl, sl_p.5.to_f64().unwrap_or(0.0), ts);
         sl_info.trigger_px = Some(sl_p.6.to_f64().unwrap_or(0.0));
         sl_info.tpsl = Some("sl".to_string());
         sl_info.reduce_only = true;
         sl_info.is_position_tpsl = true;
-        let mut tp_info = self.parse_place_response(&arr[1], &tp, tp_p.5.to_f64().unwrap_or(0.0), ts);
+        let mut tp_info = self.parse_place_response(tp_resp, &tp, tp_p.5.to_f64().unwrap_or(0.0), ts);
         tp_info.trigger_px = Some(tp_p.6.to_f64().unwrap_or(0.0));
         tp_info.tpsl = Some("tp".to_string());
         tp_info.reduce_only = true;
@@ -812,7 +1004,8 @@ impl ArcusAdapter {
                     ts,
                     good_til,
                 );
-                let order_obj = build_position_tpsl_order_entry(
+                let order_sig = self.signer.sign_hex(msg.as_bytes());
+                let mut order_obj = build_position_tpsl_order_entry(
                     market.market_id,
                     side_str,
                     order_type,
@@ -823,6 +1016,12 @@ impl ArcusAdapter {
                     good_til,
                     &cloid,
                 );
+                if let Some(m) = order_obj.as_object_mut() {
+                    m.insert("address".into(), json!(self.address));
+                    m.insert("accountIndex".into(), json!(0));
+                    m.insert("timestamp".into(), json!(ts));
+                    m.insert("signature".into(), json!(order_sig));
+                }
                 let body = json!({
                     "address": self.address,
                     "accountIndex": 0,
@@ -841,6 +1040,8 @@ impl ArcusAdapter {
             let mut info = self.parse_place_response(first, &req, rounded, ts);
             info.trigger_px = Some(trigger_dec.to_f64().unwrap_or(trigger_px));
             info.tpsl = Some(tpsl.to_string());
+            info.reduce_only = true;
+            info.is_position_tpsl = true;
             return Ok(Order::from(&info));
         }
         let (tif, order_type, time_in_force) = match req.order_type.as_str() {
@@ -854,7 +1055,7 @@ impl ArcusAdapter {
             .price
             .filter(|p| *p > 0.0)
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
-        let market = self.market_row(&req.symbol).await?;
+        let (mut market, mut mark_fresh) = self.market_row_with_freshness(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
             .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
@@ -867,9 +1068,20 @@ impl ArcusAdapter {
         }
         if market.mark_price > 0.0 && (rounded - market.mark_price).abs() / market.mark_price > 0.10
         {
-            return Err(VenueError::rejected(
-                "归整后价格偏离标记价超过 10%，无法下单".to_string(),
-            ));
+            if !mark_fresh {
+                if let Ok(fresh) = self.refresh_market_row_sync(&req.symbol).await {
+                    market = fresh;
+                    mark_fresh = true;
+                }
+            }
+            if mark_fresh
+                && market.mark_price > 0.0
+                && (rounded - market.mark_price).abs() / market.mark_price > 0.10
+            {
+                return Err(VenueError::rejected(
+                    "归整后价格偏离标记价超过 10%，无法下单".to_string(),
+                ));
+            }
         }
         let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
@@ -910,7 +1122,7 @@ impl ArcusAdapter {
                 .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
             if let Some(waiter) = self.try_enqueue_ws_post("placeOrder", &msg, &body_str, ts)? {
                 drop(_write_guard);
-                let v = Self::await_ws_post("placeOrder", waiter).await?;
+                let v = self.await_ws_post("placeOrder", waiter).await?;
                 (ts, v)
             } else {
                 let v = self
@@ -933,6 +1145,7 @@ impl ArcusAdapter {
         price: f64,
         ts_ns: i64,
     ) -> OrderInfo {
+        let v = v.get("order").unwrap_or(v);
         let status_raw = v["status"].as_str().unwrap_or("");
         let filled = f64_from(&v["filledSize"]);
         let status = if status_raw.is_empty() {
@@ -1008,7 +1221,15 @@ impl ArcusAdapter {
             }
         } else {
             match cancel_id(order_id)? {
-                CancelId::Client => ("c", "clientId", order_id.trim().to_string()),
+                CancelId::Client => {
+                    let trimmed = order_id.trim();
+                    let normalized = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+                        trimmed.to_ascii_lowercase()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    ("c", "clientId", normalized)
+                }
                 CancelId::Order => ("id", "orderId", order_id.trim().to_string()),
             }
         };
@@ -1050,7 +1271,7 @@ impl ArcusAdapter {
                 .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
             if let Some(waiter) = self.try_enqueue_ws_post("cancelOrder", &msg, &body_str, ts)? {
                 drop(_write_guard);
-                Self::await_ws_post("cancelOrder", waiter).await?;
+                self.await_ws_post("cancelOrder", waiter).await?;
             } else {
                 self.signed_post("/v1/cancelOrder", &msg, &body_str, ts)
                     .await?;
@@ -1095,7 +1316,7 @@ impl ArcusAdapter {
                 self.try_enqueue_ws_post_signed("setLeverage", &body_json, ts, &sig)?
             {
                 drop(_write_guard);
-                Self::await_ws_post("setLeverage", waiter).await?;
+                self.await_ws_post("setLeverage", waiter).await?;
             } else {
                 self.signed_legacy_post("/v1/setLeverage", "setLeverage", &body_json, ts)
                     .await?;
@@ -1173,6 +1394,7 @@ impl ArcusAdapter {
             Ok(v) => v["orders"].as_array().cloned().unwrap_or_default(),
             Err(VenueError::Rejected { code, ref msg })
                 if code == Some(404)
+                    || msg == UNKNOWN_OID
                     || msg.to_ascii_lowercase().contains("not found")
                     || msg.to_ascii_lowercase().contains("no orders") =>
             {
@@ -2187,5 +2409,214 @@ mod tests {
                 prop_assert!(msg.contains(&needle));
             }
         }
+    }
+
+    #[test]
+    fn batch_tpsl_pair_inspects_both_legs_across_response_shapes() {
+        for key in ["responses", "orders", "results"] {
+            let ok_body = json!({
+                key: [
+                    {"orderId": "sl-1", "status": "UNTRIGGERED"},
+                    {"orderId": "tp-1", "status": "UNTRIGGERED"}
+                ]
+            });
+            let (sl, tp) = parse_batch_tpsl_pair_responses(&ok_body).expect("both legs ok");
+            assert_eq!(sl["orderId"], "sl-1");
+            assert_eq!(tp["orderId"], "tp-1");
+
+            let bad_second = json!({
+                key: [
+                    {"orderId": "sl-1", "status": "UNTRIGGERED"},
+                    {"success": false, "rejectReason": "INVALID_TRIGGER"}
+                ]
+            });
+            assert!(parse_batch_tpsl_pair_responses(&bad_second).is_err());
+
+            let bad_first = json!({
+                key: [
+                    {"orderId": "sl-1", "status": "REJECTED", "error": "margin"},
+                    {"orderId": "tp-1", "status": "UNTRIGGERED"}
+                ]
+            });
+            assert!(parse_batch_tpsl_pair_responses(&bad_first).is_err());
+        }
+    }
+
+    #[test]
+    fn map_place_order_error_does_not_map_404_to_unknown_oid() {
+        let e_query = map_order_error(reqwest::StatusCode::NOT_FOUND, r#"{"error":"route"}"#);
+        assert_eq!(e_query, VenueError::rejected(UNKNOWN_OID.to_string()));
+        let e_place = map_place_order_error(reqwest::StatusCode::NOT_FOUND, r#"{"error":"route"}"#);
+        assert_eq!(e_place, VenueError::rejected("route".to_string()));
+    }
+
+    #[test]
+    fn parse_place_response_leaves_average_fill_price_none_when_ack_has_none() {
+        let a = adapter();
+        let req = OrderRequest {
+            exchange_id: "arcus".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC-USD".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: 0.1,
+            price: Some(90000.0),
+            client_order_id: Some("0x01".into()),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+        };
+        let ack = json!({"orderId": "ord-1", "status": "FILLED", "filledSize": "0.1"});
+        let info = a.parse_place_response(&ack, &req, 90000.0, 1_000_000_000);
+        assert_eq!(info.average_fill_price, None);
+    }
+
+    #[test]
+    fn map_order_error_extracts_message_field_for_trading_bound_and_rejections() {
+        let e = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status": "REJECTED", "message": "FILL_WILL_EXCEED_TRADING_BOUND"}"#,
+        );
+        assert!(matches!(e, VenueError::Rejected { code: None, .. }));
+        assert!(
+            e.to_string().contains("FILL_WILL_EXCEED_TRADING_BOUND"),
+            "expected TradingBound classification, got {e}"
+        );
+
+        let e_msg = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status": "REJECTED", "message": "INSUFFICIENT_MARGIN"}"#,
+        );
+        assert_eq!(
+            e_msg,
+            VenueError::Rejected {
+                code: None,
+                msg: "INSUFFICIENT_MARGIN".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn batch_tpsl_pair_partial_failure_identifies_succeeded_leg_and_cancel_target() {
+        let partial_second_failed = json!({
+            "responses": [
+                {"orderId": "e394ef1516284e61", "status": "UNTRIGGERED"},
+                {"status": "REJECTED", "message": "FILL_WILL_EXCEED_TRADING_BOUND"}
+            ]
+        });
+        match inspect_batch_tpsl_pair_responses(&partial_second_failed).expect("partial outcome") {
+            BatchTpslPairOutcome::Partial {
+                succeeded_idx,
+                succeeded_leg,
+                failed_err,
+            } => {
+                assert_eq!(succeeded_idx, 0);
+                assert_eq!(
+                    extract_batch_leg_cancel_id(succeeded_leg, "0xabc").as_deref(),
+                    Some("e394ef1516284e61")
+                );
+                assert!(failed_err.to_string().contains("FILL_WILL_EXCEED_TRADING_BOUND"));
+            }
+            BatchTpslPairOutcome::BothOk(_, _) => panic!("expected Partial outcome"),
+        }
+
+        let partial_first_failed = json!({
+            "responses": [
+                {"status": "REJECTED", "error": "invalid trigger"},
+                {"status": "UNTRIGGERED"}
+            ]
+        });
+        match inspect_batch_tpsl_pair_responses(&partial_first_failed).expect("partial outcome") {
+            BatchTpslPairOutcome::Partial {
+                succeeded_idx,
+                succeeded_leg,
+                ..
+            } => {
+                assert_eq!(succeeded_idx, 1);
+                assert_eq!(
+                    extract_batch_leg_cancel_id(succeeded_leg, "0xdeadbeef").as_deref(),
+                    Some("0xdeadbeef")
+                );
+            }
+            BatchTpslPairOutcome::BothOk(_, _) => panic!("expected Partial outcome"),
+        }
+    }
+
+    #[test]
+    fn check_batch_tpsl_leg_inspects_nested_order_object() {
+        let ok_leg = json!({
+            "order": {
+                "orderId": "ord-nested-ok",
+                "status": "UNTRIGGERED"
+            }
+        });
+        assert!(check_batch_tpsl_leg(&ok_leg).is_ok());
+
+        let nested_rejected = json!({
+            "order": {
+                "orderId": "ord-nested-rej",
+                "status": "REJECTED",
+                "rejectReason": "INVALID_TRIGGER"
+            }
+        });
+        assert!(check_batch_tpsl_leg(&nested_rejected).is_err());
+
+        let nested_reason_only = json!({
+            "order": {
+                "rejectionReason": "POST_ONLY_CROSS"
+            }
+        });
+        assert!(check_batch_tpsl_leg(&nested_reason_only).is_err());
+
+        let outer_success_false = json!({
+            "success": false,
+            "order": {
+                "status": "UNTRIGGERED"
+            }
+        });
+        assert!(check_batch_tpsl_leg(&outer_success_false).is_err());
+
+        let outer_error = json!({
+            "error": "upstream failure",
+            "order": {
+                "status": "UNTRIGGERED"
+            }
+        });
+        assert!(check_batch_tpsl_leg(&outer_error).is_err());
+    }
+
+    #[test]
+    fn parse_place_response_unwraps_nested_order_object() {
+        let a = adapter();
+        let req = OrderRequest {
+            exchange_id: "arcus".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC-USD".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: 0.5,
+            price: Some(92000.0),
+            client_order_id: Some("0x02".into()),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+        };
+        let nested_ack = json!({
+            "order": {
+                "orderId": "ord-nested-1",
+                "status": "FILLED",
+                "filledSize": "0.25",
+                "averageFillPrice": "91234.5"
+            }
+        });
+        let info = a.parse_place_response(&nested_ack, &req, 92000.0, 2_000_000_000);
+        assert_eq!(info.order_id, "ord-nested-1");
+        assert_eq!(info.status, OrderStatus::Filled);
+        assert!((info.filled_quantity - 0.25).abs() < 1e-9);
+        assert_eq!(info.average_fill_price, Some(91234.5));
     }
 }

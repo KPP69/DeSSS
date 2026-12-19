@@ -69,6 +69,12 @@ impl RotationPhase {
 pub struct RotationState {
     pub phase: RotationPhase,
     pub active_symbol: Option<String>,
+    #[serde(default)]
+    pub leg_a_symbol: Option<String>,
+    #[serde(default)]
+    pub leg_b_symbol: Option<String>,
+    #[serde(default)]
+    pub close_urgent: bool,
     pub direction: Option<DirectionChoice>,
     pub anchor_px: Option<f64>,
     pub safe_leverage: Option<f64>,
@@ -102,15 +108,17 @@ pub struct ObservedLegs {
 }
 
 impl ObservedLegs {
-    pub fn both_flat(&self, step_size: f64) -> bool {
-        let eps = step_size.max(1e-9);
-        self.qty_a.abs() < eps && self.qty_b.abs() < eps
+    pub fn both_flat(&self, step_a: f64, step_b: f64) -> bool {
+        let eps_a = step_a.max(1e-9);
+        let eps_b = step_b.max(1e-9);
+        self.qty_a.abs() < eps_a && self.qty_b.abs() < eps_b
     }
 
     /// True if both legs are non-zero, opposite sign, and within `HEDGED_SIZE_TOLERANCE`.
-    pub fn is_hedged(&self, step_size: f64) -> bool {
-        let eps = step_size.max(1e-9);
-        if self.qty_a.abs() < eps || self.qty_b.abs() < eps {
+    pub fn is_hedged(&self, step_a: f64, step_b: f64) -> bool {
+        let eps_a = step_a.max(1e-9);
+        let eps_b = step_b.max(1e-9);
+        if self.qty_a.abs() < eps_a || self.qty_b.abs() < eps_b {
             return false;
         }
         if self.qty_a.signum() == self.qty_b.signum() {
@@ -129,6 +137,8 @@ pub enum RotationEvent {
     CandidateSelected {
         now_ms: i64,
         symbol: String,
+        leg_a_symbol: String,
+        leg_b_symbol: String,
         direction: DirectionChoice,
         anchor_px: f64,
         safe_leverage: f64,
@@ -146,7 +156,8 @@ pub enum RotationEvent {
     HoldingTick {
         now_ms: i64,
         legs: ObservedLegs,
-        step_size: f64,
+        step_a: f64,
+        step_b: f64,
         corridor: Option<CorridorPlan>,
         current_gross_apr_pct: Option<f64>,
         current_net_apr_pct: Option<f64>,
@@ -217,6 +228,9 @@ pub fn step(
         RotationEvent::ReconcileCompleted { now_ms, reason } => {
             next.phase = RotationPhase::Cooldown;
             next.active_symbol = None;
+            next.leg_a_symbol = None;
+            next.leg_b_symbol = None;
+            next.close_urgent = false;
             next.direction = None;
             next.anchor_px = None;
             next.target_qty = None;
@@ -230,15 +244,21 @@ pub fn step(
 
         RotationEvent::TimerTick { now_ms } => {
             if matches!(next.phase, RotationPhase::Paused | RotationPhase::Cooldown) {
-                if let Some(resume_at) = next.resume_at_ms {
-                    if now_ms >= resume_at {
-                        let prev = next.phase;
+                let expired = next
+                    .resume_at_ms
+                    .map(|resume_at| now_ms >= resume_at)
+                    .unwrap_or(true);
+                if expired {
+                    let prev = next.phase;
+                    next.resume_at_ms = None;
+                    if prev == RotationPhase::Paused && next.active_symbol.is_some() {
+                        next.phase = RotationPhase::Reconciling;
+                        next.wait_started_ms = Some(now_ms);
+                        next.last_reason = Some("暂停保护结束，恢复单腿修复检查".into());
+                    } else {
                         next.phase = RotationPhase::Idle;
-                        next.resume_at_ms = None;
                         next.last_reason = Some(format!("{}结束，恢复扫描", prev.label_cn()));
                     }
-                } else {
-                    next.phase = RotationPhase::Idle;
                 }
             }
         }
@@ -246,6 +266,8 @@ pub fn step(
         RotationEvent::CandidateSelected {
             now_ms,
             symbol,
+            leg_a_symbol,
+            leg_b_symbol,
             direction,
             anchor_px,
             safe_leverage,
@@ -254,6 +276,9 @@ pub fn step(
             if next.phase == RotationPhase::Idle {
                 next.phase = RotationPhase::Opening;
                 next.active_symbol = Some(symbol.clone());
+                next.leg_a_symbol = Some(leg_a_symbol);
+                next.leg_b_symbol = Some(leg_b_symbol);
+                next.close_urgent = false;
                 next.direction = Some(direction);
                 next.anchor_px = Some(anchor_px);
                 next.safe_leverage = Some(safe_leverage);
@@ -295,6 +320,9 @@ pub fn step(
             if next.phase == RotationPhase::Opening {
                 next.phase = RotationPhase::Cooldown;
                 next.active_symbol = None;
+                next.leg_a_symbol = None;
+                next.leg_b_symbol = None;
+                next.close_urgent = false;
                 next.direction = None;
                 next.anchor_px = None;
                 next.target_qty = None;
@@ -311,7 +339,8 @@ pub fn step(
         RotationEvent::HoldingTick {
             now_ms,
             legs,
-            step_size,
+            step_a,
+            step_b,
             corridor,
             current_gross_apr_pct,
             current_net_apr_pct,
@@ -322,9 +351,12 @@ pub fn step(
                 return (next, cmds);
             }
             // 1. Check live position integrity first.
-            if legs.both_flat(step_size) {
+            if legs.both_flat(step_a, step_b) {
                 next.phase = RotationPhase::Cooldown;
                 next.active_symbol = None;
+                next.leg_a_symbol = None;
+                next.leg_b_symbol = None;
+                next.close_urgent = false;
                 next.direction = None;
                 next.anchor_px = None;
                 next.target_qty = None;
@@ -340,7 +372,7 @@ pub fn step(
                 });
                 return (next, cmds);
             }
-            if !legs.is_hedged(step_size) {
+            if !legs.is_hedged(step_a, step_b) {
                 next.phase = RotationPhase::Reconciling;
                 next.wait_started_ms = Some(now_ms);
                 let reason = format!(
@@ -366,6 +398,7 @@ pub fn step(
                     &plan,
                 ) {
                     next.phase = RotationPhase::Closing;
+                    next.close_urgent = true;
                     next.wait_started_ms = Some(now_ms);
                     let reason = format!(
                         "价格触及平仓走廊 (mark={:.4}, [{:.4}, {:.4}])",
@@ -383,6 +416,7 @@ pub fn step(
             // 3. Funding reversal fast-exit (bypasses min_hold_sec).
             if current_gross_apr_pct.is_some_and(|g| g < 0.0) {
                 next.phase = RotationPhase::Closing;
+                next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
                 let reason = "实时费率差反转倒贴，提前平仓避险".to_string();
                 next.last_reason = Some(reason.clone());
@@ -417,6 +451,7 @@ pub fn step(
                 && real_net_pnl >= params.take_profit_min_usd
             {
                 next.phase = RotationPhase::Closing;
+                next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
                 let reason = format!(
                     "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
@@ -437,6 +472,7 @@ pub fn step(
                     .unwrap_or(false);
                 if apr_dropped && real_net_pnl >= 0.0 {
                     next.phase = RotationPhase::Closing;
+                    next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
                     let reason = "已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string();
                     next.last_reason = Some(reason.clone());
@@ -447,6 +483,7 @@ pub fn step(
                     return (next, cmds);
                 } else if switch_migration_justified && real_net_pnl >= 0.0 {
                     next.phase = RotationPhase::Closing;
+                    next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
                     let reason = "已满最短持仓且发现迁移回本更优标的，保本轮换".to_string();
                     next.last_reason = Some(reason.clone());
@@ -461,6 +498,7 @@ pub fn step(
             // 8. Max hold hard cap exit.
             if held_sec >= max_hold_sec {
                 next.phase = RotationPhase::Closing;
+                next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
                 let reason = format!("达到轮换周期上限 ({:.0} 分钟)", params.hold_minutes_max);
                 next.last_reason = Some(reason.clone());
@@ -481,6 +519,9 @@ pub fn step(
             if next.phase == RotationPhase::Closing {
                 next.phase = RotationPhase::Cooldown;
                 next.active_symbol = None;
+                next.leg_a_symbol = None;
+                next.leg_b_symbol = None;
+                next.close_urgent = false;
                 next.direction = None;
                 next.anchor_px = None;
                 next.target_qty = None;
@@ -519,6 +560,9 @@ mod tests {
         RotationState {
             phase,
             active_symbol: Some("ETH".into()),
+            leg_a_symbol: Some("ETH".into()),
+            leg_b_symbol: Some("ETH-USD".into()),
+            close_urgent: false,
             direction: Some(DirectionChoice::LongAShortB),
             anchor_px: Some(3_000.0),
             safe_leverage: Some(10.0),
@@ -569,6 +613,8 @@ mod tests {
             RotationEvent::CandidateSelected {
                 now_ms: 1_000,
                 symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: format!("{}-USD", "BTC"),
                 direction: DirectionChoice::LongAShortB,
                 anchor_px: 100_000.0,
                 safe_leverage: 10.0,
@@ -604,7 +650,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -659,7 +706,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(20.0),
@@ -707,14 +755,14 @@ mod tests {
             qty_b: 0.0,
             ..Default::default()
         };
-        assert!(flat.both_flat(0.01));
+        assert!(flat.both_flat(0.01, 0.01));
 
         let below_eps = ObservedLegs {
             qty_a: 0.009999,
             qty_b: -0.009999,
             ..Default::default()
         };
-        assert!(below_eps.both_flat(0.01));
+        assert!(below_eps.both_flat(0.01, 0.01));
 
         // Exact boundary `== eps` must NOT be flat (kills `<` -> `<=`).
         assert!(!ObservedLegs {
@@ -722,13 +770,13 @@ mod tests {
             qty_b: 0.0,
             ..Default::default()
         }
-        .both_flat(0.01));
+        .both_flat(0.01, 0.01));
         assert!(!ObservedLegs {
             qty_a: 0.0,
             qty_b: -0.01,
             ..Default::default()
         }
-        .both_flat(0.01));
+        .both_flat(0.01, 0.01));
 
         // Zero/negative step_size falls back to 1e-9 floor.
         assert!(ObservedLegs {
@@ -736,13 +784,13 @@ mod tests {
             qty_b: -0.5e-9,
             ..Default::default()
         }
-        .both_flat(0.0));
+        .both_flat(0.0, 0.0));
         assert!(!ObservedLegs {
             qty_a: 1e-9,
             qty_b: 0.0,
             ..Default::default()
         }
-        .both_flat(-1.0));
+        .both_flat(-1.0, -1.0));
     }
 
     #[test]
@@ -753,13 +801,13 @@ mod tests {
             qty_b: -0.009,
             ..Default::default()
         }
-        .is_hedged(0.01));
+        .is_hedged(0.01, 0.01));
         assert!(ObservedLegs {
             qty_a: 0.01,
             qty_b: -0.01,
             ..Default::default()
         }
-        .is_hedged(0.01));
+        .is_hedged(0.01, 0.01));
 
         // Same-sign legs are NEVER hedged.
         assert!(!ObservedLegs {
@@ -767,13 +815,13 @@ mod tests {
             qty_b: 1.0,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
         assert!(!ObservedLegs {
             qty_a: -1.0,
             qty_b: -1.0,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
 
         // Exact HEDGED_SIZE_TOLERANCE (2%): diff / max_q == 0.02 -> hedged; 0.0201 -> unhedged.
         assert!(ObservedLegs {
@@ -781,26 +829,26 @@ mod tests {
             qty_b: -98.0,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
         assert!(!ObservedLegs {
             qty_a: 100.0,
             qty_b: -97.99,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
         // Symmetric swap.
         assert!(ObservedLegs {
             qty_a: -98.0,
             qty_b: 100.0,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
         assert!(!ObservedLegs {
             qty_a: -97.99,
             qty_b: 100.0,
             ..Default::default()
         }
-        .is_hedged(0.001));
+        .is_hedged(0.001, 0.001));
     }
 
     #[test]
@@ -817,6 +865,8 @@ mod tests {
                     RotationEvent::CandidateSelected {
                         now_ms: 100_000,
                         symbol: "SOL".into(),
+                leg_a_symbol: "SOL".into(),
+                leg_b_symbol: format!("{}-USD", "SOL"),
                         direction: DirectionChoice::ShortALongB,
                         anchor_px: 200.0,
                         safe_leverage: 5.0,
@@ -864,7 +914,8 @@ mod tests {
                     RotationEvent::HoldingTick {
                         now_ms: 9_999_999,
                         legs: ObservedLegs::default(),
-                        step_size: 0.001,
+                        step_a: 0.001,
+                step_b: 0.001,
                         corridor: Some(sample_corridor(3_000.0)),
                         current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-100.0),
@@ -944,8 +995,12 @@ mod tests {
         let params = RotationParams::default();
         let until = 2_000_000i64;
 
+        // Cooldown expires into Idle; Paused with active_symbol == None also expires into Idle.
         for phase in [RotationPhase::Paused, RotationPhase::Cooldown] {
             let mut st = populated_state(phase);
+            st.active_symbol = None;
+            st.leg_a_symbol = None;
+            st.leg_b_symbol = None;
             st.resume_at_ms = Some(until);
 
             // now < until (until - 1): stays in phase, resume_at_ms untouched.
@@ -980,6 +1035,90 @@ mod tests {
             assert_eq!(s_none.phase, RotationPhase::Idle);
             assert!(c_none.is_empty());
         }
+    }
+
+    #[test]
+    fn trading_bound_paused_expiry_reconciles_when_active_symbol_is_present_and_idles_when_none() {
+        let params = RotationParams::default();
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.active_symbol = Some("SOL".into());
+        holding.leg_a_symbol = Some("SOL".into());
+        holding.leg_b_symbol = Some("SOL-PERP".into());
+
+        let (paused, _) = step(
+            &holding,
+            RotationEvent::TradingBoundHit {
+                now_ms: 100_000,
+                reason: "price band".into(),
+            },
+            &params,
+        );
+        assert_eq!(paused.phase, RotationPhase::Paused);
+        let resume_at = paused.resume_at_ms.expect("resume_at_ms");
+
+        // Before expiry: remains Paused.
+        let (still_paused, _) =
+            step(&paused, RotationEvent::TimerTick { now_ms: resume_at - 1 }, &params);
+        assert_eq!(still_paused.phase, RotationPhase::Paused);
+
+        // At expiry with active_symbol present: MUST enter Reconciling and keep active_symbol + leg symbols.
+        let (resumed, _) =
+            step(&paused, RotationEvent::TimerTick { now_ms: resume_at }, &params);
+        assert_eq!(resumed.phase, RotationPhase::Reconciling);
+        assert_eq!(resumed.active_symbol.as_deref(), Some("SOL"));
+        assert_eq!(resumed.leg_a_symbol.as_deref(), Some("SOL"));
+        assert_eq!(resumed.leg_b_symbol.as_deref(), Some("SOL-PERP"));
+        assert_eq!(resumed.resume_at_ms, None);
+
+        // At expiry with active_symbol == None: MUST enter Idle.
+        let mut paused_flat = paused;
+        paused_flat.active_symbol = None;
+        paused_flat.leg_a_symbol = None;
+        paused_flat.leg_b_symbol = None;
+        let (resumed_idle, _) =
+            step(&paused_flat, RotationEvent::TimerTick { now_ms: resume_at }, &params);
+        assert_eq!(resumed_idle.phase, RotationPhase::Idle);
+        assert_eq!(resumed_idle.active_symbol, None);
+    }
+
+    #[test]
+    fn both_flat_and_is_hedged_respect_asymmetric_per_leg_step_sizes() {
+        // Leg A step_a = 0.001, Leg B step_b = 0.1.
+        // qty_a = 0.0005 (< 0.001, dust) and qty_b = -0.05 (< 0.1, dust) => both_flat == true!
+        let dust = ObservedLegs {
+            qty_a: 0.0005,
+            qty_b: -0.05,
+            ..Default::default()
+        };
+        assert!(dust.both_flat(0.001, 0.1));
+        assert!(!dust.is_hedged(0.001, 0.1));
+
+        // qty_a = 0.001 (== step_a, NOT dust) and qty_b = -0.05 (< step_b, dust) => NOT flat and NOT hedged!
+        let leg_a_open = ObservedLegs {
+            qty_a: 0.001,
+            qty_b: -0.05,
+            ..Default::default()
+        };
+        assert!(!leg_a_open.both_flat(0.001, 0.1));
+        assert!(!leg_a_open.is_hedged(0.001, 0.1));
+
+        // qty_a = 0.0005 (< step_a, dust) and qty_b = -0.1 (== step_b, NOT dust) => NOT flat!
+        let leg_b_open = ObservedLegs {
+            qty_a: 0.0005,
+            qty_b: -0.1,
+            ..Default::default()
+        };
+        assert!(!leg_b_open.both_flat(0.001, 0.1));
+        assert!(!leg_b_open.is_hedged(0.001, 0.1));
+
+        // Both legs >= their respective step sizes and opposite within 2% => hedged!
+        let hedged = ObservedLegs {
+            qty_a: 0.1,
+            qty_b: -0.1,
+            ..Default::default()
+        };
+        assert!(!hedged.both_flat(0.001, 0.1));
+        assert!(hedged.is_hedged(0.001, 0.1));
     }
 
     #[test]
@@ -1132,7 +1271,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
@@ -1164,7 +1304,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
@@ -1184,7 +1325,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 99_999_999,
                 legs: hedged_legs(corridor.upper_close_px),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-10.0),
@@ -1194,6 +1336,7 @@ mod tests {
             &params,
         );
         assert_eq!(s_corr.phase, RotationPhase::Closing);
+        assert!(s_corr.close_urgent);
         assert_eq!(s_corr.active_symbol, holding.active_symbol);
         assert_eq!(s_corr.cycle_count, holding.cycle_count);
         assert!(matches!(
@@ -1214,7 +1357,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 20_000,
                 legs: hedged_legs(3_059.99),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1233,7 +1377,8 @@ mod tests {
                 RotationEvent::HoldingTick {
                     now_ms: 20_000,
                     legs: hedged_legs(px),
-                    step_size: 0.001,
+                    step_a: 0.001,
+                step_b: 0.001,
                     corridor: Some(corridor),
                     current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1268,7 +1413,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + max_hold_ms - 1_000,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1285,7 +1431,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + max_hold_ms,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1295,6 +1442,7 @@ mod tests {
             &params,
         );
         assert_eq!(s_exact.phase, RotationPhase::Closing);
+        assert!(!s_exact.close_urgent);
         assert!(matches!(
             c_exact[0],
             RotationCommand::StartClose { urgent: false, .. }
@@ -1306,7 +1454,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 5_000,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-50.0),
@@ -1324,7 +1473,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 99_999_999,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(-50.0),
@@ -1365,7 +1515,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + (TAKE_PROFIT_MIN_HOLD_SEC - 1) * 1_000,
                 legs: tp_legs(100.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1382,7 +1533,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
                 legs: tp_legs(17.999),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1399,7 +1551,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
                 legs: tp_legs(18.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1424,7 +1577,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
                 legs: tp_legs(500.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1455,7 +1609,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms - 1_000,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(0.0),
@@ -1473,7 +1628,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(15.0),
@@ -1490,7 +1646,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: None,
@@ -1507,7 +1664,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
                 legs: hedged_legs(3_000.0), // buffer_usd = 1.5 => real_net_pnl = -1.5 < 0
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(14.99),
@@ -1526,7 +1684,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
                 legs: be_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(14.99),
@@ -1547,7 +1706,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + min_hold_ms,
                 legs: be_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(40.0),
@@ -1619,7 +1779,8 @@ mod tests {
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 0.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1643,7 +1804,8 @@ mod tests {
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 7.0,
                 },
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1674,7 +1836,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: now,
                 legs: hedged_legs(3_000.0),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: Some(-12.5),
                 current_net_apr_pct: Some(-20.0),
@@ -1713,7 +1876,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: now,
                 legs: profitable_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(40.0),
                 current_net_apr_pct: Some(30.0),
@@ -1731,7 +1895,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: now,
                 legs: profitable_legs,
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(40.0),
                 current_net_apr_pct: Some(30.0),
@@ -1749,7 +1914,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: now,
                 legs: hedged_legs(corridor.upper_close_px),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: Some(corridor),
                 current_gross_apr_pct: Some(40.0),
                 current_net_apr_pct: Some(30.0),
@@ -1771,6 +1937,8 @@ mod tests {
             RotationEvent::CandidateSelected {
                 now_ms: 1_000,
                 symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: format!("{}-USD", "BTC"),
                 direction: DirectionChoice::LongAShortB,
                 anchor_px: 100_000.0,
                 safe_leverage: 10.0,
@@ -1831,7 +1999,8 @@ mod tests {
             RotationEvent::HoldingTick {
                 now_ms: 5_000,
                 legs: ObservedLegs::default(),
-                step_size: 0.001,
+                step_a: 0.001,
+                step_b: 0.001,
                 corridor: None,
                 current_gross_apr_pct: None,
                 current_net_apr_pct: None,
@@ -1859,6 +2028,8 @@ mod tests {
                     0 => RotationEvent::CandidateSelected {
                         now_ms: now,
                         symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: format!("{}-USD", "BTC"),
                         direction: DirectionChoice::LongAShortB,
                         anchor_px: 100_000.0,
                         safe_leverage: 10.0,
@@ -1900,6 +2071,8 @@ mod tests {
                         RotationEvent::CandidateSelected {
                             now_ms: now,
                             symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: format!("{}-USD", "BTC"),
                             direction: DirectionChoice::LongAShortB,
                             anchor_px: 100_000.0,
                             safe_leverage: 10.0,
@@ -1939,7 +2112,8 @@ mod tests {
                         RotationEvent::HoldingTick {
                             now_ms: now,
                             legs: ObservedLegs::default(), // both flat
-                            step_size: 0.001,
+                            step_a: 0.001,
+                step_b: 0.001,
                             corridor: None,
                             current_gross_apr_pct: Some(50.0),
                 current_net_apr_pct: Some(50.0),
@@ -1959,7 +2133,8 @@ mod tests {
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                             },
-                            step_size: 0.001,
+                            step_a: 0.001,
+                step_b: 0.001,
                             corridor: None,
                             current_gross_apr_pct: Some(50.0),
                             current_net_apr_pct: Some(50.0),
@@ -1979,7 +2154,8 @@ mod tests {
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                             },
-                            step_size: 0.001,
+                            step_a: 0.001,
+                step_b: 0.001,
                             corridor: None,
                             current_gross_apr_pct: Some(50.0),
                             current_net_apr_pct: Some(50.0),
@@ -2041,10 +2217,10 @@ mod tests {
                 qty_b: -qty_b,
                 ..Default::default()
             };
-            prop_assert!(!(legs.both_flat(step_size) && legs.is_hedged(step_size)));
-            prop_assert_eq!(legs.both_flat(step_size), swapped.both_flat(step_size));
-            prop_assert_eq!(legs.is_hedged(step_size), swapped.is_hedged(step_size));
-            prop_assert_eq!(legs.is_hedged(step_size), negated.is_hedged(step_size));
+            prop_assert!(!(legs.both_flat(step_size, step_size) && legs.is_hedged(step_size, step_size)));
+            prop_assert_eq!(legs.both_flat(step_size, step_size), swapped.both_flat(step_size, step_size));
+            prop_assert_eq!(legs.is_hedged(step_size, step_size), swapped.is_hedged(step_size, step_size));
+            prop_assert_eq!(legs.is_hedged(step_size, step_size), negated.is_hedged(step_size, step_size));
         }
     }
 }

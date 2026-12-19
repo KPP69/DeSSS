@@ -32,6 +32,35 @@ fn validate_account_and_symbol(account_id: &str, symbol: &str) -> Result<(String
     Ok((account_id.to_string(), symbol.to_string()))
 }
 
+fn intent_from_input(
+    input: crate::core::types::PlaceOrderInput,
+) -> Result<crate::execution::PlaceIntent, String> {
+    let (account_id, symbol) = validate_account_and_symbol(&input.account_id, &input.symbol)?;
+    Ok(crate::execution::PlaceIntent {
+        account_id,
+        // No case rewrite here either: the execution layer looks
+        // the symbol up case-insensitively and uses the catalog
+        // row's symbol verbatim downstream (rule 2.2).
+        symbol,
+        side: input.side,
+        order_type: input.order_type,
+        quantity: input.quantity,
+        price: input.price,
+        // Manual orders pass false unless this is a close / TP/SL
+        // (reduceOnly) — the strategy runner sets it for its own
+        // balancing orders; the trigger fields ride through as-is
+        // (None for ordinary orders).
+        reduce_only: input.reduce_only.unwrap_or(false),
+        trigger_px: input.trigger_px,
+        tpsl: input.tpsl,
+        is_market: input.is_market,
+        trigger_is_market: input.trigger_is_market,
+        origin: "manual".to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    })
+}
+
 /// Place one order. Returns the order record — Open / Filled /
 /// Unresolved are all Ok (Unresolved is a result the user must see,
 /// with the reason in `error`); definite failures are Err.
@@ -40,35 +69,30 @@ pub async fn place_order(
     state: State<'_, Arc<AppState>>,
     input: crate::core::types::PlaceOrderInput,
 ) -> Result<crate::core::types::OrderInfo, String> {
-    let (account_id, symbol) = validate_account_and_symbol(&input.account_id, &input.symbol)?;
+    let intent = intent_from_input(input)?;
     let deps = exec_deps(&state);
-    crate::execution::place_order(
-        &deps,
-        crate::execution::PlaceIntent {
-            account_id,
-            // No case rewrite here either: the execution layer looks
-            // the symbol up case-insensitively and uses the catalog
-            // row's symbol verbatim downstream (rule 2.2).
-            symbol,
-            side: input.side,
-            order_type: input.order_type,
-            quantity: input.quantity,
-            price: input.price,
-            // Manual orders pass false unless this is a close / TP/SL
-            // (reduceOnly) — the strategy runner sets it for its own
-            // balancing orders; the trigger fields ride through as-is
-            // (None for ordinary orders).
-            reduce_only: input.reduce_only.unwrap_or(false),
-            trigger_px: input.trigger_px,
-            tpsl: input.tpsl,
-            is_market: input.is_market,
-            trigger_is_market: input.trigger_is_market,
-            origin: "manual".to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        },
-    )
-    .await
+    crate::execution::place_order(&deps, intent).await
+}
+
+/// Atomically place a paired `(SL, TP)` protection bracket on venues that
+/// require whole-position atomic TP/SL (e.g. Arcus), or fall back to two
+/// independent trigger orders on all other venues.
+#[tauri::command]
+pub async fn place_tpsl_pair(
+    state: State<'_, Arc<AppState>>,
+    sl: crate::core::types::PlaceOrderInput,
+    tp: crate::core::types::PlaceOrderInput,
+) -> Result<Vec<crate::core::types::OrderInfo>, String> {
+    let mut sl_intent = intent_from_input(sl)?;
+    let mut tp_intent = intent_from_input(tp)?;
+    sl_intent.reduce_only = true;
+    tp_intent.reduce_only = true;
+    sl_intent.tpsl = Some("sl".to_string());
+    tp_intent.tpsl = Some("tp".to_string());
+    let deps = exec_deps(&state);
+    let (sl_info, tp_info) =
+        crate::execution::place_position_tpsl_pair(&deps, sl_intent, tp_intent).await?;
+    Ok(vec![sl_info, tp_info])
 }
 
 /// Cancel one order and wait for the result. `order_id` is the

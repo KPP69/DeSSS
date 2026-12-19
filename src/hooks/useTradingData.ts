@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
-import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
+import type { AccountLive, AccountView, OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import {
   isTerminalOrderStatus,
@@ -213,6 +213,8 @@ export function originLabel(origin: string): string {
   if (origin === "manual") return "手动";
   if (origin === "external") return "外部";
   if (origin.startsWith("strategy:")) return `策略 ${origin.slice(9, 17)}`;
+  if (origin.startsWith("protect:")) return `保护 ${origin.slice(8, 16)}`;
+  if (origin.startsWith("rescue:")) return `救援 ${origin.slice(7, 15)}`;
   return origin;
 }
 
@@ -326,6 +328,11 @@ export function validateProtect(
   };
   const tpNum = check(tp, "tp");
   const slNum = check(sl, "sl");
+  if ((tpNum != null || slNum != null) && (!Number.isFinite(mark) || mark <= 0)) {
+    if (tpNum != null) out.tp = "当前标记价无效，暂无法校验止盈价";
+    if (slNum != null) out.sl = "当前标记价无效，暂无法校验止损价";
+    return out;
+  }
   if (tpNum != null && out.tp == null) {
     if (side === "long" && tpNum <= mark) out.tp = `多仓止盈价必须高于现价 ${mark}`;
     if (side !== "long" && tpNum >= mark) out.tp = `空仓止盈价必须低于现价 ${mark}`;
@@ -337,13 +344,29 @@ export function validateProtect(
   return out;
 }
 
+/** Derive visible positions strictly for accounts present in `accounts` (filters out deleted/unknown account IDs). */
+export function deriveVisiblePositions(
+  live: Record<string, AccountLive>,
+  accounts: readonly Pick<AccountView, "id">[],
+): PositionRow[] {
+  const knownIds = accounts.length > 0 ? new Set(accounts.map((a) => a.id)) : null;
+  return Object.values(live)
+    .filter((a) => (knownIds ? knownIds.has(a.accountId) : true))
+    .flatMap((a) =>
+      a.positions.map((p) => ({
+        ...p,
+        accountId: a.accountId,
+        adapterId: a.adapterId,
+        currency: a.currency,
+      })),
+    );
+}
+
 export function useTradingData() {
   const live = useLiveStore((s) => s.live);
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
-  const positions: PositionRow[] = Object.values(live).flatMap((a) =>
-    a.positions.map((p) => ({ ...p, accountId: a.accountId, adapterId: a.adapterId, currency: a.currency })),
-  );
+  const positions = useMemo(() => deriveVisiblePositions(live, accounts), [live, accounts]);
   const labelOf = (accountId: string) =>
     accounts.find((a) => a.id === accountId)?.label ?? accountId;
 
@@ -401,7 +424,7 @@ export function useTradingData() {
     setRecords((prev) => {
       const merged = restRecords.map((r) => {
         const ws = lookupOrderMap(wsLatestByKey, r);
-        if (ws && ws.updatedAt > r.updatedAt) return ws;
+        if (ws && !shouldAcceptOrderUpdate(ws, r)) return ws;
         return r;
       });
       for (const p of prev) {
@@ -569,13 +592,18 @@ export function useTradingData() {
       .filter((p) => tradable.has(p.adapterId))
       .map((p) => ({ exchangeId: p.adapterId, symbol: p.symbol }));
     void api.setStreamSymbols(keys, "page:trading").catch(() => {});
-    return () => {
-      void api.setStreamSymbols([], "page:trading").catch(() => {});
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);
 
-  const [cancelingId, setCancelingId] = useState<string | null>(null);
+  useEffect(
+    () => () => {
+      void api.setStreamSymbols([], "page:trading").catch(() => {});
+    },
+    [],
+  );
+
+  const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set());
+  const cancelingRef = useRef<Set<string>>(new Set());
   const [closingStrategyId, setClosingStrategyId] = useState<string | null>(null);
 
   const closeStrategy = async (strategyId: string) => {
@@ -592,7 +620,15 @@ export function useTradingData() {
   };
 
   const cancel = async (order: OrderInfo) => {
-    setCancelingId(order.orderId || order.clientOrderId);
+    const key = orderMapKey(order.accountId, order.orderId || order.clientOrderId);
+    if (cancelingRef.current.has(key)) return;
+    cancelingRef.current.add(key);
+    setCancelingIds((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
     try {
       const info = await api.cancelOrder(
         order.accountId,
@@ -607,14 +643,24 @@ export function useTradingData() {
       const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
       if (info.error) {
         toast.error(`${summary}：${info.error}`);
-      } else if (info.status !== "canceled" && info.status !== "filled") {
+      } else if (
+        info.status !== "canceled" &&
+        info.status !== "filled" &&
+        info.status !== "expired"
+      ) {
         const st = STATUS_LABEL[info.status] ?? info.status;
         toast.error(`撤单未完成（当前${st}）：${summary}`);
       }
     } catch (e) {
       toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setCancelingId(null);
+      cancelingRef.current.delete(key);
+      setCancelingIds((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
       lists.refresh();
     }
   };
@@ -655,7 +701,7 @@ export function useTradingData() {
     refreshManual,
     refresh: lists.refresh,
     cancel,
-    cancelingId,
+    cancelingIds,
     askClose,
     closeStrategy,
     closingStrategyId,

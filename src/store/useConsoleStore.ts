@@ -213,15 +213,21 @@ export const useConsoleStore = create<S>((set) => ({
         seen.add(`${l.ts}|${l.level}|${l.source}|${l.message}`);
       }
       const fresh: ConsoleLogItem[] = [];
-      for (let i = 0; i < ls.length; i++) {
+      // Stamp from oldest to newest so same-ms newest-first snapshot batches
+      // assign larger seq to newer items (ls[0]) and keep their order under b.seq - a.seq.
+      for (let i = ls.length - 1; i >= 0; i--) {
         const l = ls[i];
-        if (!seen.has(`${l.ts}|${l.level}|${l.source}|${l.message}`)) {
+        const key = `${l.ts}|${l.level}|${l.source}|${l.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
           fresh.push(stampSeq(l));
         }
       }
       if (fresh.length === 0) return s;
-      const nextLogs = trimMergedLogsPreservingBusiness(fresh, s.logs, MAX_CONSOLE_LOGS);
-      if (nextLogs === s.logs) return s;
+      const combined = [...fresh, ...s.logs].sort((a, b) =>
+        b.ts !== a.ts ? b.ts - a.ts : b.seq - a.seq,
+      );
+      const nextLogs = trimMergedLogsPreservingBusiness(combined, [], MAX_CONSOLE_LOGS);
       return { logs: nextLogs };
     }),
   setFilter: (filter) => set((s) => (s.filter === filter ? s : { filter })),
