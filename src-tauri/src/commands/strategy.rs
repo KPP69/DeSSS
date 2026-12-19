@@ -21,7 +21,11 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     let (ids, epochs) = {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
         let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
-        crate::strategy::runtime::bump_all_strategy_control_epochs();
+        if let Ok(all) = crate::strategy::load_strategies(&state.db) {
+            for s in &all {
+                let _ = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
+            }
+        }
         let mut epochs = std::collections::HashMap::with_capacity(ids.len());
         for id in &ids {
             let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
@@ -1663,7 +1667,11 @@ mod lock_concurrency_tests {
             for _ in 0..25 {
                 let _ctl = crate::strategy::runtime::strategy_control_lock();
                 if let Ok(ids) = crate::strategy::disable_all_strategies_db_only(&db_all) {
-                    crate::strategy::runtime::bump_all_strategy_control_epochs();
+                    if let Ok(all) = crate::strategy::load_strategies(&db_all) {
+                        for s in &all {
+                            let _ = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
+                        }
+                    }
                     for sid in &ids {
                         let _ = crate::strategy::runtime::bump_epoch_and_signal_cancel(sid);
                     }

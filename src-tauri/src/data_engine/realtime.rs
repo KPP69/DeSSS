@@ -454,6 +454,8 @@ pub struct RealtimeEngine {
     /// P1 #4: set once in `shutdown()` so late `ensure_wanted_for` / `replace_wanted_for`
     /// calls cannot spawn orphan mux tasks after shutdown begins.
     shutting_down: AtomicBool,
+    #[cfg(test)]
+    offline: AtomicBool,
 }
 
 impl RealtimeEngine {
@@ -469,6 +471,8 @@ impl RealtimeEngine {
             last_failed: Mutex::new(HashMap::new()),
             first_frame_notify: tokio::sync::Notify::new(),
             shutting_down: AtomicBool::new(false),
+            #[cfg(test)]
+            offline: AtomicBool::new(false),
         }
     }
 
@@ -853,6 +857,13 @@ impl RealtimeEngine {
         exchange_id: String,
         mut cmd_rx: mpsc::UnboundedReceiver<MuxCmd>,
     ) {
+        #[cfg(test)]
+        if self.offline.load(Ordering::Acquire) {
+            // Keep mux handle alive without dialing live external WebSockets
+            // so test-injected mock books are never overwritten or cleared.
+            while cmd_rx.recv().await.is_some() {}
+            return;
+        }
         let Some((kind, url)) = exchange_mux_endpoint(&exchange_id) else {
             self.log_failed(&exchange_id, &format!("不支持的交易所 {exchange_id}"));
             return;
@@ -1336,6 +1347,7 @@ impl RealtimeEngine {
     /// live bids/asks without dialing a WebSocket.
     #[cfg(test)]
     pub fn inject_book(&self, key: &StreamKey, book: OrderBook) {
+        self.offline.store(true, Ordering::Release);
         self.publish_raw(key, book);
     }
 
