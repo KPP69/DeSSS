@@ -193,6 +193,10 @@ export type OrderInfo = {
   triggerPx: number | null;
   /** Trigger purpose: "tp" | "sl", null for non-trigger orders. */
   tpsl: string | null;
+  /** Whether the order can only reduce an existing position. */
+  reduceOnly?: boolean;
+  /** Whether the order is a position-scoped TP/SL trigger. */
+  isPositionTpsl?: boolean;
   /** Where the order came from: "manual", or "strategy:<id>". */
   origin: string;
   createdAt: number;
@@ -433,12 +437,25 @@ export type StrategyInstance = {
 };
 
 /** One instance plus its live view state (Phase 3.1, commit 2). */
+export type RotationLiveSummary = {
+  phase: string;
+  accruedFundingUsd: number;
+  openedAtMs?: number | null;
+  netAprPct?: number | null;
+  nextFundingTimeMs?: number | null;
+  rateA1hBps?: number | null;
+  rateB1hBps?: number | null;
+  corridorLowerPx?: number | null;
+  corridorUpperPx?: number | null;
+};
+
 export type StrategyView = StrategyInstance & {
   lastEvalMs: number | null;
   lastError: string | null;
   statusPhase?: string;
   statusNote?: string | null;
   ordersPlaced: number;
+  rotationLive?: RotationLiveSummary | null;
 };
 
 export type SaveStrategyInput = {

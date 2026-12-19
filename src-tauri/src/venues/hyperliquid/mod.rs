@@ -29,7 +29,7 @@ pub mod sign;
 pub mod stream;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,7 @@ pub(crate) struct Snapshot {
 }
 
 pub struct HyperliquidAdapter {
+    instance_id: u64,
     id: String,
     dex: Option<String>,
     address: String,
@@ -170,6 +171,7 @@ impl HyperliquidAdapter {
             .as_ref()
             .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
         Self {
+            instance_id: NEXT_HL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             id: id.to_string(),
             dex: dex.map(|d| d.to_string()),
             address: address.to_lowercase(),
@@ -221,16 +223,31 @@ pub struct HyperliquidVenue {
     dex: Option<&'static str>,
 }
 
-static ACTIVE_HL_ADAPTERS: std::sync::OnceLock<Mutex<HashMap<String, (String, String)>>> =
+static NEXT_HL_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) type ActiveHlAdapterEntry = (u64, String, String);
+static ACTIVE_HL_ADAPTERS: std::sync::OnceLock<Mutex<HashMap<String, ActiveHlAdapterEntry>>> =
     std::sync::OnceLock::new();
 
-pub(super) fn active_hl_adapters() -> &'static Mutex<HashMap<String, (String, String)>> {
+pub(super) fn active_hl_adapters() -> &'static Mutex<HashMap<String, ActiveHlAdapterEntry>> {
     ACTIVE_HL_ADAPTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl HyperliquidAdapter {
+    pub(super) fn unregister_active_adapter(&self) {
+        let mut reg = crate::core::util::lock_recover(active_hl_adapters());
+        if reg
+            .get(&self.account_id)
+            .is_some_and(|(id, _, _)| *id == self.instance_id)
+        {
+            reg.remove(&self.account_id);
+        }
+    }
 }
 
 impl Drop for HyperliquidAdapter {
     fn drop(&mut self) {
-        crate::core::util::lock_recover(active_hl_adapters()).remove(&self.account_id);
+        self.unregister_active_adapter();
     }
 }
 
@@ -397,5 +414,56 @@ impl Venue for HyperliquidVenue {
             row.mid_px = Some((b + a) / 2.0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_adapter(account_id: &str) -> HyperliquidAdapter {
+        HyperliquidAdapter::new(
+            "hyperliquid",
+            None,
+            "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
+            account_id.to_string(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(ReconcileState::new()),
+            None,
+            Arc::new(OrderStore::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
+        )
+    }
+
+    #[test]
+    fn dropping_old_adapter_does_not_evict_newer_instance() {
+        let acc = "acc-hl-instance-evict-test";
+        let old = mk_adapter(acc);
+        let new = mk_adapter(acc);
+        assert_ne!(old.instance_id, new.instance_id);
+
+        {
+            let mut reg = crate::core::util::lock_recover(active_hl_adapters());
+            reg.insert(
+                acc.to_string(),
+                (old.instance_id, old.address.clone(), old.id.clone()),
+            );
+            reg.insert(
+                acc.to_string(),
+                (new.instance_id, new.address.clone(), new.id.clone()),
+            );
+        }
+
+        drop(old);
+        {
+            let reg = crate::core::util::lock_recover(active_hl_adapters());
+            let entry = reg.get(acc).expect("newer instance must remain registered");
+            assert_eq!(entry.0, new.instance_id);
+        }
+
+        drop(new);
+        let reg = crate::core::util::lock_recover(active_hl_adapters());
+        assert!(!reg.contains_key(acc));
     }
 }

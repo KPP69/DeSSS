@@ -15,8 +15,12 @@ import {
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const isActiveOrderStatus = (st: string) =>
-  st === "pending" || st === "submitted" || st === "open" || st === "partially_filled";
+export const isActiveOrderStatus = (st: string) =>
+  st === "pending" ||
+  st === "submitted" ||
+  st === "open" ||
+  st === "partially_filled" ||
+  st === "unresolved";
 
 export function orderMapKey(accountId: string, id: string): string {
   return `${accountId}:${id}`;
@@ -35,6 +39,36 @@ function lookupOrderMap<T>(
     if (byOrder !== undefined) return byOrder;
   }
   return undefined;
+}
+
+const ORDER_EQ_KEYS = [
+  "orderId",
+  "clientOrderId",
+  "status",
+  "price",
+  "quantity",
+  "filledQuantity",
+  "remainingQuantity",
+  "averageFillPrice",
+  "triggerPx",
+  "tpsl",
+  "reduceOnly",
+  "isPositionTpsl",
+  "error",
+  "origin",
+  "updatedAt",
+] as const;
+
+function orderFieldsEqual(a: OrderInfo, b: OrderInfo): boolean {
+  return ORDER_EQ_KEYS.every((k) => a[k] === b[k]);
+}
+
+function withSetMember(prev: Set<string>, key: string, add: boolean): Set<string> {
+  if (prev.has(key) === add) return prev;
+  const next = new Set(prev);
+  if (add) next.add(key);
+  else next.delete(key);
+  return next;
 }
 
 /**
@@ -70,6 +104,7 @@ export function mergeRestOpenOrders(
   wsLatestByKey: ReadonlyMap<string, OrderInfo>,
   pollStartedAt: number,
   failedAccountIds?: ReadonlySet<string>,
+  wsSeenAt?: ReadonlyMap<string, number>,
 ): OrderInfo[] {
   const merged: OrderInfo[] = [];
 
@@ -115,7 +150,8 @@ export function mergeRestOpenOrders(
       );
       continue;
     }
-    if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt >= pollStartedAt) {
+    const seenAt = wsSeenAt ? lookupOrderMap(wsSeenAt, prevOrder) : wsOrder?.updatedAt;
+    if (wsOrder && isActiveOrderStatus(wsOrder.status) && seenAt !== undefined && seenAt >= pollStartedAt) {
       merged.unshift(wsOrder.updatedAt > prevOrder.updatedAt ? wsOrder : prevOrder);
     }
   }
@@ -240,9 +276,13 @@ export function statusTone(status: string): "up" | "down" | "warn" | "info" | "n
   }
 }
 
-/** A trigger (TP/SL) order carries a trigger price. */
-function isTriggerOrder(o: OrderInfo): boolean {
-  return o.triggerPx != null;
+/** A protective trigger (TP/SL) order carries a trigger price and either
+ * explicit `tpsl` tag or `reduceOnly === true` (excluding stop-entry orders). */
+export function isTriggerOrder(o: OrderInfo): boolean {
+  return (
+    o.triggerPx != null &&
+    (o.reduceOnly === true || o.isPositionTpsl === true || o.tpsl === "tp" || o.tpsl === "sl")
+  );
 }
 
 /** TP/SL label for one trigger order. The exchange reports it when
@@ -257,6 +297,7 @@ export function tpslLabel(
 ): "tp" | "sl" | null {
   if (o.tpsl === "tp" || o.tpsl === "sl") return o.tpsl;
   if (o.triggerPx == null) return null;
+  if (!(position.markPrice > 0) || !Number.isFinite(position.markPrice)) return null;
   const above = o.triggerPx > position.markPrice;
   if (position.side === "long") return above ? "tp" : "sl";
   return above ? "sl" : "tp";
@@ -269,14 +310,16 @@ export function protectionFor(
   open: OrderInfo[],
   position: PositionRow,
 ): { tp: number | null; sl: number | null; tpCount: number; slCount: number; orders: OrderInfo[] } {
+  const symUpper = symbol.toUpperCase();
   const orders = open.filter(
-    (o) => o.accountId === accountId && o.symbol === symbol && isTriggerOrder(o),
+    (o) => o.accountId === accountId && o.symbol.toUpperCase() === symUpper && isTriggerOrder(o),
   );
   let tp: number | null = null;
   let sl: number | null = null;
   let tpCount = 0;
   let slCount = 0;
   for (const o of orders) {
+    if (o.status === "unresolved" || o.status === "pending") continue;
     const label = tpslLabel(o, position);
     if (label === "tp") {
       tp = o.triggerPx;
@@ -349,9 +392,9 @@ export function deriveVisiblePositions(
   live: Record<string, AccountLive>,
   accounts: readonly Pick<AccountView, "id">[],
 ): PositionRow[] {
-  const knownIds = accounts.length > 0 ? new Set(accounts.map((a) => a.id)) : null;
+  const knownIds = new Set(accounts.map((a) => a.id));
   return Object.values(live)
-    .filter((a) => (knownIds ? knownIds.has(a.accountId) : true))
+    .filter((a) => knownIds.has(a.accountId))
     .flatMap((a) =>
       a.positions.map((p) => ({
         ...p,
@@ -360,6 +403,15 @@ export function deriveVisiblePositions(
         currency: a.currency,
       })),
     );
+}
+
+/** Whether a REST poll snapshot is fresh enough to apply fills / strategyRecords
+ * and advance the WS fill-refresh generation counter. */
+export function shouldApplyRestFills(
+  pollStartedAt: number,
+  lastWsFillTriggerAt: number,
+): boolean {
+  return pollStartedAt >= lastWsFillTriggerAt;
 }
 
 export function useTradingData() {
@@ -379,8 +431,10 @@ export function useTradingData() {
   const tradableKey = [...tradable].sort().join(",");
   const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
   const pollStartedAtRef = useRef<number>(0);
+  const lastWsFillTriggerAtRef = useRef<number>(0);
   const wsTerminalAtRef = useRef<Map<string, number>>(new Map());
   const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
+  const wsSeenAtRef = useRef<Map<string, number>>(new Map());
 
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
@@ -392,7 +446,7 @@ export function useTradingData() {
       fetchOpenOrdersSafe(ids),
       api.listOrderRecords(),
       api.listOrderFills(),
-      api.listStrategyRecords(200).catch(() => [] as StrategyRecord[]),
+      api.listStrategyRecords(200).catch(() => null as StrategyRecord[] | null),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
   }, [accounts, tradableKey]);
@@ -401,6 +455,10 @@ export function useTradingData() {
   const [records, setRecords] = useState<OrderInfo[]>([]);
   const [fills, setFills] = useState<TradeInfo[]>([]);
   const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
+  const openOrdersRef = useRef<OrderInfo[]>(openOrders);
+  const recordsRef = useRef<OrderInfo[]>(records);
+  openOrdersRef.current = openOrders;
+  recordsRef.current = records;
 
   useEffect(() => {
     if (!lists.data) return;
@@ -410,6 +468,7 @@ export function useTradingData() {
     const restRecords = lists.data.records;
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
+    const wsSeenAt = wsSeenAtRef.current;
 
     setOpenOrders((prev) =>
       mergeRestOpenOrders(
@@ -419,6 +478,7 @@ export function useTradingData() {
         wsLatestByKey,
         pollStartedAt,
         failedAccountIds,
+        wsSeenAt,
       ),
     );
     setRecords((prev) => {
@@ -429,42 +489,66 @@ export function useTradingData() {
       });
       for (const p of prev) {
         const ws = lookupOrderMap(wsLatestByKey, p);
-        if (ws && ws.updatedAt >= pollStartedAt && !merged.some((m) => sameOrder(m, ws))) {
+        const seenAt = ws ? lookupOrderMap(wsSeenAt, ws) : undefined;
+        if (ws && seenAt !== undefined && seenAt >= pollStartedAt && !merged.some((m) => sameOrder(m, ws))) {
           merged.unshift(ws);
         }
       }
       return merged;
     });
-    setFills(lists.data.fills);
-    setStrategyRecords(lists.data.strategyRecords);
+    if (shouldApplyRestFills(pollStartedAt, lastWsFillTriggerAtRef.current)) {
+      fillsGenRef.current += 1;
+      setFills(lists.data.fills);
+      if (lists.data.strategyRecords !== null) {
+        setStrategyRecords(lists.data.strategyRecords);
+      }
+    }
 
     const cutoff = Date.now() - 5 * 60_000;
     for (const [k, ts] of wsTerminalAt) {
       if (ts < cutoff) wsTerminalAt.delete(k);
     }
     for (const [k, o] of wsLatestByKey) {
-      if (o.updatedAt > 0 && o.updatedAt < cutoff) wsLatestByKey.delete(k);
+      const seen = wsSeenAt.get(k) ?? 0;
+      if (Math.max(seen, o.updatedAt) < cutoff) {
+        wsLatestByKey.delete(k);
+        wsSeenAt.delete(k);
+      }
+    }
+    for (const [k, ts] of wsSeenAt) {
+      if (ts < cutoff) wsSeenAt.delete(k);
     }
   }, [lists.data]);
 
   // Upsert pushed `order://update` directly in memory (zero IPC storm);
   // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fillsGenRef = useRef<number>(0);
+  const unmountedRef = useRef<boolean>(false);
   useEffect(() => {
     const state = useLiveStore.getState();
     const batch = state.drainOrderUpdates();
     const sawFill = state.consumeOrderFillFlag();
     if (batch.length === 0 && !sawFill) return;
 
+    const acceptedBatch: OrderInfo[] = [];
     if (batch.length > 0) {
       const now = Date.now();
       const wsTerminalAt = wsTerminalAtRef.current;
       const wsLatestByKey = wsLatestByKeyRef.current;
-      const acceptedBatch: OrderInfo[] = [];
+      const wsSeenAt = wsSeenAtRef.current;
+      const localRecords = recordsRef.current;
+      const localOpenOrders = openOrdersRef.current;
       for (const o of batch) {
-        const existing = lookupOrderMap(wsLatestByKey, o);
+        const existing =
+          lookupOrderMap(wsLatestByKey, o) ??
+          localRecords.find((x) => sameOrder(x, o)) ??
+          localOpenOrders.find((x) => sameOrder(x, o));
         const terminalTs = lookupOrderMap(wsTerminalAt, o);
         if (terminalTs !== undefined && !isTerminalOrderStatus(o.status)) {
+          continue;
+        }
+        if (existing && orderFieldsEqual(existing, o)) {
           continue;
         }
         if (!shouldAcceptOrderUpdate(existing, o)) {
@@ -476,6 +560,7 @@ export function useTradingData() {
           .map((id) => orderMapKey(o.accountId, id));
         for (const k of keys) {
           wsLatestByKey.set(k, o);
+          wsSeenAt.set(k, now);
           if (isTerminalOrderStatus(o.status)) {
             wsTerminalAt.set(k, Math.max(now, o.updatedAt));
           }
@@ -487,24 +572,39 @@ export function useTradingData() {
       }
     }
 
-    if (sawFill || batch.some((o) => o.status === "filled" || o.status === "partially_filled")) {
+    if (
+      sawFill ||
+      acceptedBatch.some(
+        (o) =>
+          o.status === "filled" ||
+          o.status === "partially_filled" ||
+          o.filledQuantity > 0,
+      )
+    ) {
+      lastWsFillTriggerAtRef.current = Date.now();
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
+        const gen = ++fillsGenRef.current;
         void Promise.all([
-          api.listOrderFills().then(setFills),
-          api.listStrategyRecords(200).then(setStrategyRecords),
+          api.listOrderFills().then((next) => {
+            if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next);
+          }),
+          api.listStrategyRecords(200).then((next) => {
+            if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next);
+          }),
         ]).catch(() => {});
       }, 500);
     }
   }, [orderUpdateSeq]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const listsLoading = lists.loading && lists.data == null;
   const listsError = lists.error;
@@ -517,15 +617,23 @@ export function useTradingData() {
   // (loading false). The seenLoading guard stops the flag clearing
   // in the same render as the click, before the fetch has started.
   const [manualRefreshing, setManualRefreshing] = useState(false);
+  // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
+  // strategies and preserving a stable `strategyFor` reference for memoized children.
+  const strategies = useInvoke(() => api.listStrategies(), []);
+  const refreshAll = useCallback(() => {
+    lists.refresh();
+    strategies.refresh();
+  }, [lists.refresh, strategies.refresh]);
+
   const manualSeenLoadingRef = useRef(false);
   const refreshManual = useCallback(() => {
     manualSeenLoadingRef.current = false;
     setManualRefreshing(true);
-    lists.refresh();
-  }, [lists.refresh]);
+    refreshAll();
+  }, [refreshAll]);
   useEffect(() => {
     if (!manualRefreshing) return;
-    if (lists.loading) {
+    if (lists.loading || strategies.loading) {
       manualSeenLoadingRef.current = true;
       return;
     }
@@ -533,11 +641,8 @@ export function useTradingData() {
       manualSeenLoadingRef.current = false;
       setManualRefreshing(false);
     }
-  }, [manualRefreshing, lists.loading]);
+  }, [manualRefreshing, lists.loading, strategies.loading]);
 
-  // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
-  // strategies and preserving a stable `strategyFor` reference for memoized children.
-  const strategies = useInvoke(() => api.listStrategies(), []);
   const strategyByLeg = useMemo(() => {
     const map = new Map<string, StrategyView>();
     const list = strategies.data ?? [];
@@ -547,10 +652,10 @@ export function useTradingData() {
         if (Boolean(v.enabled) !== pass) continue;
         if (v.mode === "auto" && !v.activeSymbol) continue;
         if (v.legA.accountId && v.legA.symbol) {
-          map.set(`${v.legA.accountId}:${v.legA.symbol}`, v);
+          map.set(`${v.legA.accountId}:${v.legA.symbol.toLowerCase()}`, v);
         }
         if (v.legB.accountId && v.legB.symbol) {
-          map.set(`${v.legB.accountId}:${v.legB.symbol}`, v);
+          map.set(`${v.legB.accountId}:${v.legB.symbol.toLowerCase()}`, v);
         }
       }
     }
@@ -558,7 +663,7 @@ export function useTradingData() {
   }, [strategies.data]);
   const strategyFor = useCallback(
     (accountId: string, symbol: string): StrategyView | null =>
-      strategyByLeg.get(`${accountId}:${symbol}`) ?? null,
+      strategyByLeg.get(`${accountId}:${symbol.toLowerCase()}`) ?? null,
     [strategyByLeg],
   );
 
@@ -595,6 +700,11 @@ export function useTradingData() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);
 
+  useEffect(() => {
+    strategies.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [positionKeys]);
+
   useEffect(
     () => () => {
       void api.setStreamSymbols([], "page:trading").catch(() => {});
@@ -605,17 +715,20 @@ export function useTradingData() {
   const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set());
   const cancelingRef = useRef<Set<string>>(new Set());
   const [closingStrategyId, setClosingStrategyId] = useState<string | null>(null);
+  const closingStrategyRef = useRef<string | null>(null);
 
   const closeStrategy = async (strategyId: string) => {
-    if (closingStrategyId) return;
+    if (closingStrategyRef.current) return;
+    closingStrategyRef.current = strategyId;
     setClosingStrategyId(strategyId);
     try {
       await api.closeStrategyPositions(strategyId);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      closingStrategyRef.current = null;
       setClosingStrategyId(null);
-      lists.refresh();
+      refreshAll();
     }
   };
 
@@ -623,12 +736,7 @@ export function useTradingData() {
     const key = orderMapKey(order.accountId, order.orderId || order.clientOrderId);
     if (cancelingRef.current.has(key)) return;
     cancelingRef.current.add(key);
-    setCancelingIds((prev) => {
-      if (prev.has(key)) return prev;
-      const next = new Set(prev);
-      next.add(key);
-      return next;
-    });
+    setCancelingIds((prev) => withSetMember(prev, key, true));
     try {
       const info = await api.cancelOrder(
         order.accountId,
@@ -655,12 +763,7 @@ export function useTradingData() {
       toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       cancelingRef.current.delete(key);
-      setCancelingIds((prev) => {
-        if (!prev.has(key)) return prev;
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
+      setCancelingIds((prev) => withSetMember(prev, key, false));
       lists.refresh();
     }
   };
@@ -699,7 +802,7 @@ export function useTradingData() {
     listsError,
     manualRefreshing,
     refreshManual,
-    refresh: lists.refresh,
+    refresh: refreshAll,
     cancel,
     cancelingIds,
     askClose,

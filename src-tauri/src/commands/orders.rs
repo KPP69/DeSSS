@@ -9,27 +9,26 @@ use tauri::State;
 // ---------------------------------------------------------------------------
 
 fn exec_deps(state: &State<'_, Arc<AppState>>) -> crate::execution::ExecDeps {
-    crate::execution::ExecDeps {
-        orders: state.orders.clone(),
-        sync: state.sync.clone(),
-        streams: state.streams.clone(),
-        catalog: state.catalog.clone(),
-        bus: state.bus.clone(),
+    super::exec_deps(state)
+}
+
+fn validate_account_id(account_id: &str) -> Result<String, String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("账户 ID 不能为空".to_string());
     }
+    Ok(account_id.to_string())
 }
 
 /// Validate and trim `account_id` and `symbol` consistently across order commands.
 /// Preserves symbol casing so the execution layer can match catalog rows verbatim.
 fn validate_account_and_symbol(account_id: &str, symbol: &str) -> Result<(String, String), String> {
-    let account_id = account_id.trim();
-    if account_id.is_empty() {
-        return Err("账户 ID 不能为空".to_string());
-    }
+    let account_id = validate_account_id(account_id)?;
     let symbol = symbol.trim();
     if symbol.is_empty() {
         return Err("交易标的不能为空".to_string());
     }
-    Ok((account_id.to_string(), symbol.to_string()))
+    Ok((account_id, symbol.to_string()))
 }
 
 fn intent_from_input(
@@ -119,6 +118,7 @@ pub async fn list_open_orders(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<Vec<crate::core::types::OrderInfo>, String> {
+    let account_id = validate_account_id(&account_id)?;
     let deps = exec_deps(&state);
     crate::execution::list_open_orders(&deps, &account_id).await
 }
@@ -138,7 +138,7 @@ pub fn list_order_fills(state: State<'_, Arc<AppState>>) -> Vec<crate::core::typ
 
 #[cfg(test)]
 mod tests {
-    use super::validate_account_and_symbol;
+    use super::{validate_account_and_symbol, validate_account_id};
 
     #[test]
     fn validate_account_and_symbol_trims_and_preserves_case() {
@@ -158,5 +158,12 @@ mod tests {
     fn validate_account_and_symbol_rejects_empty_symbol() {
         let err = validate_account_and_symbol("acc-1", " \n\t ").unwrap_err();
         assert!(err.contains("标的"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_account_id_trims_and_rejects_empty() {
+        assert_eq!(validate_account_id("  acc-42 \t").unwrap(), "acc-42");
+        let err = validate_account_id(" \n\t ").unwrap_err();
+        assert_eq!(err, "账户 ID 不能为空");
     }
 }

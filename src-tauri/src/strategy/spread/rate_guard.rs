@@ -26,7 +26,8 @@ pub struct SpreadGuard {
     sends: HashMap<String, VecDeque<i64>>,
     /// Exchange-wide 429 pause expiry (`exchange_id -> until_ms`).
     rate_limit_until: HashMap<String, i64>,
-    /// Account-scoped margin-rejection pause expiry (`account_id -> until_ms`).
+    /// Margin-rejection pause expiry (`effective_margin_key -> until_ms`,
+    /// using `wallet_key` when shared across venues, falling back to `account_id`).
     /// Blocks opening/adding only; never blocks `reduce_only` closes.
     margin_pause_until: HashMap<String, i64>,
     /// Consecutive zero-fill / single-leg-rescue strikes per `(inst_id, symbol)`.
@@ -241,6 +242,40 @@ mod tests {
         assert_eq!(classify_order_error("账户可用保证金不足"), OrderErrorKind::InsufficientMargin);
         assert_ne!(classify_order_error("invalid signature"), OrderErrorKind::RateLimited);
         assert_ne!(classify_order_error("invalid margin mode: cross not supported"), OrderErrorKind::InsufficientMargin);
+    }
+
+    #[test]
+    fn margin_pause_shared_wallet_key_pauses_both_accounts() {
+        let mut g = SpreadGuard::default();
+        let t0 = 50_000;
+        let make_live = |account_id: &str, wallet_key: Option<&str>| crate::core::types::AccountLive {
+            account_id: account_id.to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: wallet_key.map(|s| s.to_string()),
+            status: "connected".to_string(),
+            latency_ms: None,
+            equity_usd: 1_000.0,
+            available_usd: Some(500.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: Vec::new(),
+            error: None,
+            source: "ws".to_string(),
+            degraded: false,
+            ts: t0,
+        };
+        let hl_live = make_live("hl-1", Some("0xshared"));
+        let entropy_live = make_live("entropy-1", Some("0xshared"));
+        let other_live = make_live("lighter-1", Some("0xother"));
+
+        let hl_key = crate::strategy::pool::effective_margin_key(&hl_live);
+        let entropy_key = crate::strategy::pool::effective_margin_key(&entropy_live);
+        let other_key = crate::strategy::pool::effective_margin_key(&other_live);
+        g.pause_margin(&hl_key, t0);
+
+        assert_eq!(g.margin_pause_remaining_ms(&entropy_key, t0 + 2_000), Some(8_000));
+        assert_eq!(g.margin_pause_remaining_ms(&other_key, t0 + 2_000), None);
+        assert_eq!(g.margin_pause_remaining_ms(&entropy_key, t0 + 10_000), None);
     }
 }
 

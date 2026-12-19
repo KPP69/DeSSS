@@ -44,7 +44,12 @@ pub async fn run_tick(
         return;
     };
     let effective = resolved.inst;
-    let _auto_lease = if acquire_lease && effective.mode == "auto" && base.active_symbol.is_none() {
+    let _auto_lease = if resolved.lease.is_some() {
+        resolved.lease
+    } else if acquire_lease
+        && effective.mode == "auto"
+        && (base.active_symbol.is_none() || base.active_symbol != effective.active_symbol)
+    {
         match runtime::try_acquire_auto_lease(deps, &effective) {
             Some(g) => Some(g),
             None => return,

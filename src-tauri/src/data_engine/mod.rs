@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -123,7 +123,32 @@ fn execute_order_write_batch_once(
                    exchange_id = excluded.exchange_id,
                    symbol = excluded.symbol,
                    updated_at = excluded.updated_at,
-                   payload_json = excluded.payload_json",
+                   payload_json = excluded.payload_json
+                 WHERE NOT (
+                       json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                       AND COALESCE(json_extract(excluded.payload_json, '$.status'), '') NOT IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                     )
+                   AND NOT (
+                       json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                       AND excluded.updated_at >= order_history.updated_at
+                       AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
+                           < COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                     )
+                   AND (
+                       excluded.updated_at > order_history.updated_at
+                       OR (
+                         excluded.updated_at = order_history.updated_at
+                         AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
+                             >= COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                       )
+                     )
+                   AND NOT (
+                       excluded.updated_at >= order_history.updated_at
+                       AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
+                           = COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                       AND json_extract(excluded.payload_json, '$.averageFillPrice') IS NULL
+                       AND json_extract(order_history.payload_json, '$.averageFillPrice') IS NOT NULL
+                     )",
             )
             .map_err(|e| {
                 (
@@ -138,6 +163,16 @@ fn execute_order_write_batch_once(
             .map_err(|e| {
                 (
                     format!("预编译 trade_fills 删除失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
+        let mut has_real_fill = tx
+            .prepare_cached(
+                "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND trade_id NOT LIKE 'local:%' LIMIT 1",
+            )
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 查重失败：{e}"),
                     is_sqlite_busy_or_locked(&e),
                 )
             })?;
@@ -158,10 +193,37 @@ fn execute_order_write_batch_once(
                 )
             })?;
 
+        fn canonical_fill_trade_id(f: &crate::core::types::TradeInfo, cloid: &str) -> String {
+            let raw = f.trade_id.trim();
+            if raw.starts_with("local:") {
+                return raw.to_string();
+            }
+            if raw.is_empty() {
+                return format!(
+                    "{}:synth:{}:{}:{}:{}:{:.8}:{:.8}",
+                    f.exchange_id,
+                    f.account_id,
+                    f.order_id,
+                    cloid,
+                    f.timestamp,
+                    f.price,
+                    f.quantity
+                );
+            }
+            if !f.exchange_id.is_empty() {
+                let prefix = format!("{}:", f.exchange_id);
+                if !raw.starts_with(&prefix) {
+                    return format!("{prefix}{raw}");
+                }
+            }
+            raw.to_string()
+        }
+
         fn apply_cmd(
             cmd: &OrderWriteCmd,
             save_stmt: &mut rusqlite::CachedStatement<'_>,
             del_local: &mut rusqlite::CachedStatement<'_>,
+            has_real_fill: &mut rusqlite::CachedStatement<'_>,
             ins_fill: &mut rusqlite::CachedStatement<'_>,
         ) -> Result<(), (String, bool)> {
             match cmd {
@@ -189,7 +251,7 @@ fn execute_order_write_batch_once(
                     replace_local,
                     fills,
                 } => {
-                    if *replace_local {
+                    if *replace_local && !cloid.is_empty() {
                         del_local.execute(params![cloid]).map_err(|e| {
                             (
                                 format!("清理本地成交({cloid})失败：{e}"),
@@ -197,12 +259,38 @@ fn execute_order_write_batch_once(
                             )
                         })?;
                     }
+                    let has_any_local = fills
+                        .iter()
+                        .any(|f| canonical_fill_trade_id(f, cloid).starts_with("local:"));
+                    let db_has_real = if has_any_local && !cloid.is_empty() {
+                        has_real_fill
+                            .query_row(params![cloid], |_| Ok(()))
+                            .optional()
+                            .map_err(|e| {
+                                (
+                                    format!("查询真实成交({cloid})失败：{e}"),
+                                    is_sqlite_busy_or_locked(&e),
+                                )
+                            })?
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    let mut real_exists = db_has_real
+                        || fills
+                            .iter()
+                            .any(|f| !canonical_fill_trade_id(f, cloid).starts_with("local:"));
                     for f in fills {
+                        let canonical_id = canonical_fill_trade_id(f, cloid);
+                        let is_local = canonical_id.starts_with("local:");
+                        if is_local && real_exists {
+                            continue;
+                        }
                         let payload = serde_json::to_string(f)
-                            .map_err(|e| (format!("序列化成交 {} 失败：{e}", f.trade_id), false))?;
+                            .map_err(|e| (format!("序列化成交 {canonical_id} 失败：{e}"), false))?;
                         ins_fill
                             .execute(params![
-                                f.trade_id,
+                                canonical_id,
                                 cloid,
                                 f.exchange_id,
                                 f.timestamp,
@@ -210,15 +298,18 @@ fn execute_order_write_batch_once(
                             ])
                             .map_err(|e| {
                                 (
-                                    format!("写入 trade_fills({}) 失败：{e}", f.trade_id),
+                                    format!("写入 trade_fills({canonical_id}) 失败：{e}"),
                                     is_sqlite_busy_or_locked(&e),
                                 )
                             })?;
+                        if !is_local {
+                            real_exists = true;
+                        }
                     }
                 }
                 OrderWriteCmd::Batch(cmds) => {
                     for inner in cmds {
-                        apply_cmd(inner, save_stmt, del_local, ins_fill)?;
+                        apply_cmd(inner, save_stmt, del_local, has_real_fill, ins_fill)?;
                     }
                 }
                 OrderWriteCmd::Flush(_) => {}
@@ -227,7 +318,7 @@ fn execute_order_write_batch_once(
         }
 
         for cmd in batch {
-            apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut ins_fill)?;
+            apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut has_real_fill, &mut ins_fill)?;
         }
     }
     tx.commit()
@@ -659,7 +750,7 @@ impl DataEngine {
         replace_local: bool,
         fills: &[crate::core::types::TradeInfo],
     ) {
-        if fills.is_empty() {
+        if fills.is_empty() && !(replace_local && !cloid.is_empty()) {
             return;
         }
         let tx = self.order_writer_tx();
@@ -777,10 +868,12 @@ impl DataEngine {
     pub fn prune_order_history(&self, keep_days: i64) {
         let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
         let conn = self.lock();
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             "DELETE FROM trade_fills WHERE timestamp < ?1",
             params![cutoff],
-        );
+        ) {
+            tracing::warn!("[trade_fills] prune failed: {e}");
+        }
         if let Err(e) = conn.execute(
             "DELETE FROM order_history WHERE updated_at < ?1",
             params![cutoff],
@@ -1221,7 +1314,7 @@ mod writer_tx_tests {
             .lock()
             .query_row(
                 "SELECT COUNT(*) FROM trade_fills WHERE trade_id = ?1",
-                params![fill.trade_id],
+                params![format!("{}:{}", fill.exchange_id, fill.trade_id)],
                 |r| r.get(0),
             )
             .expect("count trade_fills");
@@ -1331,4 +1424,405 @@ mod writer_tx_tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn order_history_upsert_ignores_older_timestamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "perp_order_stale_guard_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = crate::PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("data").join("deun.db"),
+            vault_key_path: dir.join("data").join("vault.key"),
+            vault_enc_path: dir.join("data").join("vault.enc"),
+        };
+        if let Ok(db) = DataEngine::open(paths) {
+            let make = |status: crate::core::types::OrderStatus, updated_at: i64| {
+                crate::core::types::OrderInfo {
+                    order_id: "oid-1".into(),
+                    client_order_id: "cloid-stale-guard".into(),
+                    exchange_id: "hyperliquid".into(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    order_type: "limit".into(),
+                    status,
+                    price: Some(90000.0),
+                    quantity: 0.1,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 0.1,
+                    average_fill_price: None,
+                    error: None,
+                    trigger_px: None,
+                    tpsl: None,
+                    reduce_only: false,
+                    is_position_tpsl: false,
+                    origin: "manual".into(),
+                    created_at: 1_000,
+                    updated_at,
+                }
+            };
+            db.save_order_history(&make(crate::core::types::OrderStatus::Filled, 2_000));
+            assert!(db.flush_order_history().is_ok());
+
+            db.save_order_history(&make(crate::core::types::OrderStatus::Open, 1_000));
+            assert!(db.flush_order_history().is_ok());
+
+            let rows = db.load_order_history(10);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, crate::core::types::OrderStatus::Filled);
+            assert_eq!(rows[0].updated_at, 2_000);
+        } else {
+            panic!("failed to open temp DataEngine");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trade_fills_namespace_per_exchange_and_skip_stale_local_after_real() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_fills_ns_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let make_fill = |tid: &str, ex: &str, cloid: &str, ts: i64| crate::core::types::TradeInfo {
+            trade_id: tid.to_string(),
+            order_id: "oid-1".to_string(),
+            client_order_id: cloid.to_string(),
+            account_id: "acc-1".to_string(),
+            exchange_id: ex.to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 100.0,
+            quantity: 1.0,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        };
+
+        // Same numeric trade_id on two different venues must both persist.
+        db.save_trade_fills("c-1", false, &[make_fill("12345", "lighter", "c-1", 1000)]);
+        db.save_trade_fills("c-2", false, &[make_fill("12345", "arcus", "c-2", 1001)]);
+        // Empty trade_id on two distinct fills must both persist without colliding.
+        db.save_trade_fills("c-3", false, &[make_fill("", "hyperliquid", "c-3", 1002)]);
+        db.save_trade_fills("c-4", false, &[make_fill("", "hyperliquid", "c-4", 1003)]);
+        // Late-arriving local: fill for c-1 after real fill exists must be skipped.
+        db.save_trade_fills("c-1", false, &[make_fill("local:c-1", "lighter", "c-1", 999)]);
+        db.flush_order_history().expect("flush");
+
+        let rows = db.load_trade_fills(20);
+        assert_eq!(rows.len(), 4, "expected 4 distinct fills without overwrite or stale local duplicate");
+        assert!(rows.iter().all(|r| !r.trade_id.starts_with("local:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trade_fills_replace_local_and_same_batch_skip_local_after_real() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_fills_replace_guard_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let make_fill = |tid: &str, ex: &str, cloid: &str, ts: i64| crate::core::types::TradeInfo {
+            trade_id: tid.to_string(),
+            order_id: "oid-1".to_string(),
+            client_order_id: cloid.to_string(),
+            account_id: "acc-1".to_string(),
+            exchange_id: ex.to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 100.0,
+            quantity: 1.0,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        };
+
+        // Case 1: replace_local=true must NOT insert a local: fill when a real fill already exists in SQLite.
+        db.save_trade_fills("c-existing", false, &[make_fill("real-1", "lighter", "c-existing", 1000)]);
+        db.flush_order_history().expect("flush real");
+        db.save_trade_fills(
+            "c-existing",
+            true,
+            &[make_fill("local:c-existing", "lighter", "c-existing", 1001)],
+        );
+        db.flush_order_history().expect("flush local with replace_local");
+
+        // Case 2: [real_fill, local_fill] in the same batch must skip the trailing local: fill.
+        db.save_trade_fills(
+            "c-batch",
+            true,
+            &[
+                make_fill("real-2", "arcus", "c-batch", 2000),
+                make_fill("local:c-batch", "arcus", "c-batch", 2001),
+            ],
+        );
+        db.flush_order_history().expect("flush mixed batch");
+
+        // Case 3: [local_fill, real_fill] (local BEFORE real) in the same batch must skip the
+        // leading local: fill under both replace_local=false and replace_local=true.
+        db.save_trade_fills(
+            "c-batch-local-first-keep",
+            false,
+            &[
+                make_fill("local:c-batch-local-first-keep", "arcus", "c-batch-local-first-keep", 3000),
+                make_fill("real-3", "arcus", "c-batch-local-first-keep", 3001),
+            ],
+        );
+        db.save_trade_fills(
+            "c-batch-local-first-replace",
+            true,
+            &[
+                make_fill("local:c-batch-local-first-replace", "arcus", "c-batch-local-first-replace", 4000),
+                make_fill("real-4", "arcus", "c-batch-local-first-replace", 4001),
+            ],
+        );
+        db.flush_order_history().expect("flush local-first batches");
+
+        let rows = db.load_trade_fills(20);
+        assert_eq!(rows.len(), 4, "expected only the 4 real fills to persist");
+        assert!(rows.iter().all(|r| !r.trade_id.starts_with("local:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trade_fills_empty_cloid_replace_local_preserves_other_placeholders() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_fills_empty_cloid_guard_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let make_fill = |tid: &str, oid: &str, ts: i64| crate::core::types::TradeInfo {
+            trade_id: tid.to_string(),
+            order_id: oid.to_string(),
+            client_order_id: String::new(),
+            account_id: "acc-1".to_string(),
+            exchange_id: "lighter".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 100.0,
+            quantity: 1.0,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        };
+
+        db.save_trade_fills("", false, &[make_fill("local:order-a", "oid-a", 1000)]);
+        db.flush_order_history().expect("flush placeholder");
+
+        db.save_trade_fills("", true, &[make_fill("real-b", "oid-b", 2000)]);
+        db.flush_order_history().expect("flush empty cloid real fill");
+
+        let rows = db.load_trade_fills(20);
+        assert_eq!(rows.len(), 2, "empty-cloid replace_local must not delete unrelated local placeholders");
+        assert!(rows.iter().any(|r| r.trade_id == "local:order-a"));
+        assert!(rows.iter().any(|r| r.trade_id.ends_with("real-b") && !r.trade_id.starts_with("local:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_history_same_ts_guards_terminal_and_filled_qty() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_order_same_ts_guard_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let make_order = |cloid: &str,
+                          status: crate::core::types::OrderStatus,
+                          filled_qty: f64,
+                          updated_at: i64| crate::core::types::OrderInfo {
+            order_id: "oid-1".into(),
+            client_order_id: cloid.into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status,
+            price: Some(60000.0),
+            quantity: 1.0,
+            filled_quantity: filled_qty,
+            remaining_quantity: 1.0 - filled_qty,
+            average_fill_price: if filled_qty > 0.0 { Some(60000.0) } else { None },
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1000,
+            updated_at,
+            reduce_only: false,
+            is_position_tpsl: false,
+        };
+
+        // 1. Terminal Filled row must NOT be overwritten by non-terminal Open row at equal updated_at.
+        db.save_order_history(&make_order("c-term", crate::core::types::OrderStatus::Filled, 1.0, 2000));
+        db.flush_order_history().expect("flush filled");
+        db.save_order_history(&make_order("c-term", crate::core::types::OrderStatus::Open, 1.0, 2000));
+        db.flush_order_history().expect("flush stale open");
+
+        // 2. Higher filled_quantity must NOT be regressed by lower filled_quantity at equal updated_at.
+        db.save_order_history(&make_order(
+            "c-fill",
+            crate::core::types::OrderStatus::PartiallyFilled,
+            0.8,
+            2000,
+        ));
+        db.flush_order_history().expect("flush higher fill");
+        db.save_order_history(&make_order(
+            "c-fill",
+            crate::core::types::OrderStatus::PartiallyFilled,
+            0.2,
+            2000,
+        ));
+        db.flush_order_history().expect("flush lower fill");
+
+        // 3. Non-terminal row CAN still advance to terminal Filled at equal updated_at.
+        db.save_order_history(&make_order("c-adv", crate::core::types::OrderStatus::Open, 0.0, 2000));
+        db.flush_order_history().expect("flush open");
+        db.save_order_history(&make_order("c-adv", crate::core::types::OrderStatus::Filled, 1.0, 2000));
+        db.flush_order_history().expect("flush advanced filled");
+
+        // 4. Terminal Filled row must NOT be overwritten by non-terminal Open row even at newer updated_at.
+        db.save_order_history(&make_order("c-term-newer", crate::core::types::OrderStatus::Filled, 1.0, 2000));
+        db.flush_order_history().expect("flush filled newer");
+        db.save_order_history(&make_order("c-term-newer", crate::core::types::OrderStatus::Open, 0.5, 3000));
+        db.flush_order_history().expect("flush newer non-terminal");
+
+        // 5. Terminal Canceled row must NOT regress filledQuantity even at newer updated_at.
+        db.save_order_history(&make_order("c-term-reg", crate::core::types::OrderStatus::Canceled, 0.7, 2000));
+        db.flush_order_history().expect("flush canceled 0.7");
+        db.save_order_history(&make_order("c-term-reg", crate::core::types::OrderStatus::Canceled, 0.2, 3000));
+        db.flush_order_history().expect("flush canceled regressed 0.2");
+
+        let rows = db.load_order_history(20);
+        let term = rows.iter().find(|r| r.client_order_id == "c-term").expect("c-term");
+        assert_eq!(term.status, crate::core::types::OrderStatus::Filled);
+        assert!((term.filled_quantity - 1.0).abs() < 1e-12);
+
+        let fill = rows.iter().find(|r| r.client_order_id == "c-fill").expect("c-fill");
+        assert_eq!(fill.status, crate::core::types::OrderStatus::PartiallyFilled);
+        assert!((fill.filled_quantity - 0.8).abs() < 1e-12);
+
+        let adv = rows.iter().find(|r| r.client_order_id == "c-adv").expect("c-adv");
+        assert_eq!(adv.status, crate::core::types::OrderStatus::Filled);
+        assert!((adv.filled_quantity - 1.0).abs() < 1e-12);
+
+        let term_newer = rows.iter().find(|r| r.client_order_id == "c-term-newer").expect("c-term-newer");
+        assert_eq!(term_newer.status, crate::core::types::OrderStatus::Filled);
+        assert!((term_newer.filled_quantity - 1.0).abs() < 1e-12);
+
+        let term_reg = rows.iter().find(|r| r.client_order_id == "c-term-reg").expect("c-term-reg");
+        assert_eq!(term_reg.status, crate::core::types::OrderStatus::Canceled);
+        assert!((term_reg.filled_quantity - 0.7).abs() < 1e-12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_history_same_ts_same_qty_preserves_average_fill_price() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_order_vwap_guard_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let base = |avg_px: Option<f64>| crate::core::types::OrderInfo {
+            order_id: "oid-vwap".into(),
+            client_order_id: "c-vwap".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: crate::core::types::OrderStatus::Filled,
+            price: Some(60000.0),
+            quantity: 1.0,
+            filled_quantity: 1.0,
+            remaining_quantity: 0.0,
+            average_fill_price: avg_px,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1000,
+            updated_at: 2000,
+            reduce_only: false,
+            is_position_tpsl: false,
+        };
+
+        db.save_order_history(&base(Some(60123.5)));
+        db.flush_order_history().expect("flush with vwap");
+        db.save_order_history(&base(None));
+        db.flush_order_history().expect("flush with null vwap");
+        let mut newer_null = base(None);
+        newer_null.updated_at = 3000;
+        db.save_order_history(&newer_null);
+        db.flush_order_history().expect("flush newer with null vwap");
+
+        let rows = db.load_order_history(10);
+        let saved = rows
+            .iter()
+            .find(|r| r.client_order_id == "c-vwap")
+            .expect("c-vwap row");
+        assert_eq!(saved.average_fill_price, Some(60123.5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -1,3 +1,4 @@
+use crate::strategy::round_tracker::record_round_close;
 use super::*;
 
 use crate::core::types::{LivePosition, OrderBook, OrderStatus};

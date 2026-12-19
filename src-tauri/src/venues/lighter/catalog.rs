@@ -89,8 +89,14 @@ fn parse_lighter(
             settlement_currency: settlement_currency.to_string(),
             max_leverage,
             maintenance_margin_fraction,
-            tick_size: Some(10f64.powi(-price_decimals as i32)),
-            step_size: Some(10f64.powi(-size_decimals as i32)),
+            tick_size: (0..=28)
+                .contains(&price_decimals)
+                .then(|| 10f64.powi(-price_decimals as i32))
+                .filter(|v| v.is_finite() && *v > 0.0),
+            step_size: (0..=28)
+                .contains(&size_decimals)
+                .then(|| 10f64.powi(-size_decimals as i32))
+                .filter(|v| v.is_finite() && *v > 0.0),
             min_notional: num_field(r, "min_quote_amount"),
             bid_px: None,
             ask_px: None,

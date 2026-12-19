@@ -147,7 +147,7 @@ fn to_exec_intent(
 
 /// Exact multiplicative net spread edge in bps (matches `signal.rs`).
 /// - `side_a == "sell"`: `((px_a * (1 - fee_a)) / (px_b * (1 + fee_b)) - 1) * 10_000 - midline_bps`
-/// - `side_a == "buy"`:  `((px_b * (1 - fee_b)) / (px_a * (1 + fee_a)) - 1) * 10_000 + midline_bps`
+/// - `side_a == "buy"`:  `((px_b * (1 - fee_b)) / (px_a * (1 + fee_a)) - 1) * 10_000 - reciprocal_midline_bps(midline_bps)`
 fn net_edge_bps(
     side_a: &str,
     px_a: f64,
@@ -193,7 +193,7 @@ fn has_blocking_exposure_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f6
 fn blend_px(
     r: &Result<crate::core::types::OrderInfo, String>,
     reconcile_px: Option<f64>,
-    triggered_rescue: bool,
+    _triggered_rescue: bool,
     opening_heavy_reduce: bool,
     fb: f64,
     fill: f64,
@@ -211,7 +211,7 @@ fn blend_px(
         .ok()
         .and_then(|i| i.price)
         .filter(|p| p.is_finite() && *p > 0.0);
-    let base = if triggered_rescue && !opening_heavy_reduce {
+    let base = if !opening_heavy_reduce {
         valid_reconcile_px
             .or(avg_fill_px)
             .or(limit_px)
@@ -280,22 +280,55 @@ pub(crate) async fn execute(
     let net = net_qty(&live_a, &inst.leg_a.symbol);
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
     if signal::is_flat_pos(net, spec_a.step_size) && signal::is_flat_pos(net_b, spec_b.step_size) {
+        let origin = format!("strategy:{}", inst.id);
         if inst.mode != "auto"
             && !has_inflight_order(&deps.exec, &inst.id)
             && fresh_unresolved(&deps.exec, &inst.id, now).is_none()
-            && deps
+            && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
+        {
+            let open_entry_px = deps
                 .open_rounds
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&inst.id)
-        {
-            crate::strategy::round_tracker::mutate_and_persist_open_rounds(
-                &deps.db,
-                &deps.open_rounds,
-                |rounds| {
-                    rounds.remove(&inst.id);
-                },
-            );
+                .get(&inst.id)
+                .map(|r| (r.entry_px_a, r.entry_px_b));
+            if let Some((entry_a, entry_b)) = open_entry_px {
+                let mut px_a = rescue::fallback_px_for(
+                    &deps.exec,
+                    Some(&live_a),
+                    &inst.leg_a.exchange_id,
+                    &inst.leg_a.symbol,
+                );
+                let mut px_b = rescue::fallback_px_for(
+                    &deps.exec,
+                    Some(&live_b),
+                    &inst.leg_b.exchange_id,
+                    &inst.leg_b.symbol,
+                );
+                if px_a <= 0.0 || px_b <= 0.0 {
+                    tracing::warn!(
+                        strategy_id = %inst.id,
+                        "[spread] manual-mode flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
+                    );
+                    if px_a <= 0.0 {
+                        px_a = entry_a;
+                    }
+                    if px_b <= 0.0 {
+                        px_b = entry_b;
+                    }
+                }
+                record_round_close(
+                    deps,
+                    inst,
+                    None,
+                    px_a,
+                    px_b,
+                    "external_flat",
+                    now,
+                    Some(&live_a),
+                    Some(&live_b),
+                );
+            }
         }
         if let Some(rem_ms) = deps
             .spread_guard
@@ -405,18 +438,22 @@ pub(crate) async fn execute(
                 (&snap_a.asks, &snap_b.bids)
             };
             if let Some(lim_a) = signal::marginal_px_for_qty(levels_a, adj_a) {
-                ia.price = if ia.side == "sell" {
-                    lim_a * (1.0 - prot)
-                } else {
-                    lim_a * (1.0 + prot)
-                };
+                if lim_a.is_finite() && lim_a > 0.0 {
+                    ia.price = if ia.side == "sell" {
+                        lim_a * (1.0 - prot)
+                    } else {
+                        lim_a * (1.0 + prot)
+                    };
+                }
             }
             if let Some(lim_b) = signal::marginal_px_for_qty(levels_b, adj_b) {
-                ib.price = if ib.side == "sell" {
-                    lim_b * (1.0 - prot)
-                } else {
-                    lim_b * (1.0 + prot)
-                };
+                if lim_b.is_finite() && lim_b > 0.0 {
+                    ib.price = if ib.side == "sell" {
+                        lim_b * (1.0 - prot)
+                    } else {
+                        lim_b * (1.0 + prot)
+                    };
+                }
             }
             ia.quantity = adj_a;
             ib.quantity = adj_b;
@@ -429,12 +466,13 @@ pub(crate) async fn execute(
         if let Some(rem_ms) = guard.symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now) {
             return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD, ceil_s(rem_ms)));
         }
-        for leg in [&inst.leg_a, &inst.leg_b] {
+        for (leg, live) in [(&inst.leg_a, &live_a), (&inst.leg_b, &live_b)] {
             let ex_label = crate::core::util::exchange_label(&leg.exchange_id);
+            let margin_key = crate::strategy::pool::effective_margin_key(live);
             if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
                 return skip(deps, inst, &format!("{ex_label} 触发 429 限流，暂停中（剩余 {} 秒）", ceil_s(rem_ms)));
             }
-            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&leg.account_id, now) {
+            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
                 return skip(deps, inst, &format!("{ex_label} 保证金不足暂停开仓（剩余 {} 秒）", ceil_s(rem_ms)));
             }
             let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
@@ -455,11 +493,13 @@ pub(crate) async fn execute(
         let Some(avail_b) = live_b.available_usd else {
             return skip(deps, inst, "无法获取 B 腿可用保证金，请确认账户已连接");
         };
+        let margin_key_a = crate::strategy::pool::effective_margin_key(&live_a);
+        let margin_key_b = crate::strategy::pool::effective_margin_key(&live_b);
         match deps.margin_res.try_reserve_pair(
-            &inst.leg_a.account_id,
+            &margin_key_a,
             margin_a,
             avail_a,
-            &inst.leg_b.account_id,
+            &margin_key_b,
             margin_b,
             avail_b,
         ) {
@@ -544,7 +584,7 @@ pub(crate) async fn execute(
     }
     let mut had_transient_pause = false;
     let mut had_hard_err = false;
-    for (leg, r) in [(&inst.leg_a, &ra), (&inst.leg_b, &rb)] {
+    for (leg, live, r) in [(&inst.leg_a, &live_a, &ra), (&inst.leg_b, &live_b, &rb)] {
         match r {
             Ok(_) => {}
             Err(e) => match classify_order_error(e) {
@@ -562,10 +602,11 @@ pub(crate) async fn execute(
                 }
                 OrderErrorKind::InsufficientMargin => {
                     had_transient_pause = true;
+                    let margin_key = crate::strategy::pool::effective_margin_key(live);
                     deps.spread_guard
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
-                        .pause_margin(&leg.account_id, now);
+                        .pause_margin(&margin_key, now);
                     log(
                         deps,
                         "warn",
@@ -645,21 +686,21 @@ pub(crate) async fn execute(
     };
     let (id_a, id_b) = (fmt_oid(&ra), fmt_oid(&rb));
     let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
-    let net_edge_l1 = if ia.side == "sell" {
-        prem - inst.params.midline_bps - fees_bps
+    let eff_midline_bps = if ia.side == "sell" {
+        inst.params.midline_bps
     } else {
-        prem + inst.params.midline_bps - fees_bps
+        signal::reciprocal_midline_bps(inst.params.midline_bps)
     };
+    let net_edge_l1 = prem - eff_midline_bps - fees_bps;
     log(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中线 {:.1} | A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中线 {eff_midline_bps:.1} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
             fmt_num(ib.price),
-            inst.params.midline_bps,
         ),
     );
     let policy = rescue_policy(inst);
@@ -752,6 +793,10 @@ pub(crate) async fn execute(
             rescue_fill_a = outcome.fill_a;
             rescue_fill_b = outcome.fill_b;
             if outcome.failed {
+                let err_msg = single_leg_err
+                    .as_deref()
+                    .unwrap_or("终态不平衡补平失败");
+                record_strategy_outcome(deps, inst, false, err_msg);
                 if !had_transient_pause && !is_closing {
                     record_miss_strike(deps, inst, &symbol_key, now);
                 }
@@ -965,8 +1010,10 @@ mod tests {
         // 4) Opening-round Step 1 heavy-leg reduce: must NOT let rescue close price shadow surviving entry average_fill_price.
         assert_eq!(blend_px(&rescued, Some(90_200.0), true, true, 90_000.0, 0.5, None), 90_800.0);
 
-        // 5) Normal fill without rescue: prefers average_fill_price when filled_quantity > 0.0.
-        assert_eq!(blend_px(&rescued, Some(90_200.0), false, false, 90_000.0, 0.5, None), 90_800.0);
+        // 5) Non-opening-heavy-reduce with refreshed reconcile_px: prefers authoritative post-cancel
+        //    reconcile_px over stale pre-cancel average_fill_price; falls back to avg_fill_px if absent.
+        assert_eq!(blend_px(&rescued, Some(90_200.0), false, false, 90_000.0, 0.5, None), 90_200.0);
+        assert_eq!(blend_px(&rescued, None, false, false, 90_000.0, 0.5, None), 90_800.0);
 
         // 6) Fallback to OrderInfo.price then fb only when both average_fill_price and reconcile_px are absent.
         assert_eq!(blend_px(&no_avg, None, false, false, 90_000.0, 0.5, None), 91_000.0);
@@ -1068,5 +1115,61 @@ mod tests {
             triggered.is_some(),
             "snapshot failure must not reset prior miss strikes"
         );
+    }
+
+    #[tokio::test]
+    async fn manual_mode_flat_cleanup_records_round_close_and_clears_open_rounds() {
+        let now = crate::core::util::now_ms();
+        let inp = crate::strategy::testkit::input();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.mode = "manual".to_string();
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+            &deps.db,
+            &deps.open_rounds,
+            |rounds| {
+                rounds.insert(
+                    inst.id.clone(),
+                    crate::strategy::round_tracker::OpenRound {
+                        opened_at: now - 60_000,
+                        symbol: "BTC".to_string(),
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        entry_px_a: 90_000.0,
+                        entry_px_b: 90_010.0,
+                        qty: 0.05,
+                        side_a: "sell".to_string(),
+                        notional_usd: 4_500.25,
+                        entry_fee_usd: 1.0,
+                    },
+                );
+            },
+        );
+
+        // Pass empty precomputed_intents so execute() runs flat cleanup without placing orders.
+        execute(&deps, &inst, now, None).await;
+
+        assert!(
+            !deps
+                .open_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&inst.id),
+            "manual-mode flat cleanup must remove entry from open_rounds"
+        );
+        let recs = env.db.list_strategy_records(10).expect("list records");
+        assert_eq!(
+            recs.len(),
+            1,
+            "manual-mode flat cleanup must record a close row in strategy_records"
+        );
+        assert_eq!(recs[0].strategy_id, inst.id);
+        assert_eq!(recs[0].close_reason, "external_flat");
     }
 }

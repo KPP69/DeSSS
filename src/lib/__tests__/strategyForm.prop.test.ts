@@ -389,4 +389,104 @@ describe("validateRotationForm property invariants", () => {
       if (!res.ok) expect(res.errors.minAprPct).toBeTruthy();
     }
   });
+
+  it("validateRotationForm enforces makerTimeoutSec === 0 or in [1, 600]", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+    for (const [val, expectedOk] of [
+      [-1, false],
+      [0, true],
+      [0.5, false],
+      [1, true],
+      [600, true],
+      [601, false],
+    ] as const) {
+      const res = validateRotationForm({
+        id: null,
+        legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+        legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+        params: { ...base, makerTimeoutSec: String(val) },
+        makerLegMode: "AutoLowFee",
+        protectOrders: true,
+        enabled: true,
+        recordOnly: false,
+      });
+      expect(res.ok).toBe(expectedOk);
+      if (!res.ok) expect(res.errors.makerTimeoutSec).toBeTruthy();
+    }
+  });
+
+  it("validateRotationForm rejects closeCorridorPct > 80", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+    const res = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: { ...base, minCorridorPct: "85", closeCorridorPct: "81" },
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.errors.closeCorridorPct).toBeTruthy();
+  });
+
+  it("Slice 9: skips cross-field errors on holdMinutesMax and closeCorridorPct when referenced lower/upper bound is invalid", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+
+    const holdRes = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: { ...base, holdMinutes: "abc", holdMinutesMax: "30" },
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(holdRes.ok).toBe(false);
+    if (!holdRes.ok) {
+      expect(holdRes.errors.holdMinutes).toBeTruthy();
+      expect(holdRes.errors.holdMinutesMax).toBeUndefined();
+    }
+
+    const corrRes = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: { ...base, minCorridorPct: "abc", closeCorridorPct: "3.5" },
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(corrRes.ok).toBe(false);
+    if (!corrRes.ok) {
+      expect(corrRes.errors.minCorridorPct).toBeTruthy();
+      expect(corrRes.errors.closeCorridorPct).toBeUndefined();
+    }
+
+    // Standalone closeCorridorPct range check still fires even when minCorridorPct is invalid.
+    const corrRangeRes = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: { ...base, minCorridorPct: "abc", closeCorridorPct: "85" },
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(corrRangeRes.ok).toBe(false);
+    if (!corrRangeRes.ok) {
+      expect(corrRangeRes.errors.minCorridorPct).toBeTruthy();
+      expect(corrRangeRes.errors.closeCorridorPct).toBeTruthy();
+    }
+  });
 });

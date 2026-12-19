@@ -133,25 +133,37 @@ fn walk_depth(
     loop {
         if rem_a <= 0.0 {
             let Some(l) = levels_a.get(i) else { break };
+            if !l.1.is_finite() || l.1 <= 0.0 {
+                break;
+            }
             rem_a = l.1;
             i += 1;
         }
         if rem_b <= 0.0 {
             let Some(l) = levels_b.get(j) else { break };
+            if !l.1.is_finite() || l.1 <= 0.0 {
+                break;
+            }
             rem_b = l.1;
             j += 1;
         }
+        if !rem_a.is_finite() || rem_a <= 0.0 || !rem_b.is_finite() || rem_b <= 0.0 {
+            break;
+        }
         let (px_a, px_b) = (levels_a[i - 1].0, levels_b[j - 1].0);
+        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+            break;
+        }
         let (net_a, gross_b) = if sell_a {
             (px_a * (1.0 - fee_a), px_b * (1.0 + fee_b) * (1.0 + theta))
         } else {
             (px_b * (1.0 - fee_b), px_a * (1.0 + fee_a) * (1.0 + theta))
         };
-        if net_a < gross_b {
+        if !(net_a.is_finite() && gross_b.is_finite()) || net_a < gross_b {
             break;
         }
         let take = rem_a.min(rem_b);
-        if take > 0.0 {
+        if take > 0.0 && take.is_finite() {
             accum += take;
             worst = Some((px_a, px_b));
         }
@@ -179,15 +191,23 @@ pub(crate) fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
         if rem <= 0.0 {
             break;
         }
-        let take = rem.min(sz.max(0.0));
-        if take > 0.0 {
+        if !(px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0) {
+            break;
+        }
+        let take = rem.min(sz);
+        if take > 0.0 && take.is_finite() {
             notional += take * px;
             filled += take;
             rem -= take;
         }
     }
-    if filled > 0.0 {
-        Some(notional / filled)
+    if filled > 0.0 && filled.is_finite() && notional.is_finite() {
+        let vwap = notional / filled;
+        if vwap.is_finite() && vwap > 0.0 {
+            Some(vwap)
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -204,13 +224,16 @@ pub(crate) fn marginal_px_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64
         if rem <= 1e-12 {
             break;
         }
-        let take = rem.min(sz.max(0.0));
-        if take > 0.0 {
+        if !(px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0) {
+            break;
+        }
+        let take = rem.min(sz);
+        if take > 0.0 && take.is_finite() {
             last_px = Some(px);
             rem -= take;
         }
     }
-    last_px
+    last_px.filter(|&p| p.is_finite() && p > 0.0)
 }
 
 /// Evaluate one spread instance. Returns the two leg intents
@@ -392,6 +415,9 @@ pub fn evaluate_detailed(
     // I-6: Price notional caps off the conservative upper bound of walked prices
     // (`max(worst_px, best_bid)` on bid-sweeping legs, `worst_px` on ask-sweeping
     // legs) so multi-level sweeps can never exceed `margin * leverage`.
+    if !p.take_fraction.is_finite() || p.take_fraction <= 0.0 {
+        return None;
+    }
     let is_closing = !flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let raw_qty = if is_closing {
@@ -510,12 +536,16 @@ pub fn evaluate_detailed(
         };
         let qty_dec = to_decimal(qty);
         if let Some(min) = spec_a.min_notional {
-            if aligned_lim(raw_lim_a, spec_a.tick_size, buy_a) * qty_dec < to_decimal(min) {
+            let eff_px_a = aligned_lim(raw_lim_a, spec_a.tick_size, buy_a)
+                .min(to_decimal(lim_base_a));
+            if eff_px_a * qty_dec < to_decimal(min) {
                 return None;
             }
         }
         if let Some(min) = spec_b.min_notional {
-            if aligned_lim(raw_lim_b, spec_b.tick_size, buy_b) * qty_dec < to_decimal(min) {
+            let eff_px_b = aligned_lim(raw_lim_b, spec_b.tick_size, buy_b)
+                .min(to_decimal(lim_base_b));
+            if eff_px_b * qty_dec < to_decimal(min) {
                 return None;
             }
         }
@@ -1351,6 +1381,95 @@ mod tests {
         assert_eq!(min_rem_qty_decimal(Decimal::ZERO, tiny_px, lcm), Decimal::ZERO);
     }
 
+    #[test]
+    fn walk_depth_stops_on_invalid_deeper_levels() {
+        // level 0 is valid (sell_a: bid_a=101, ask_b=100, qty=2.0 on both sides)
+        // level 1 contains invalid price (0.0 / NaN / Inf) or invalid qty (0.0 / -1.0 / NaN / Inf)
+        type Levels<'a> = &'a [(f64, f64)];
+        let cases: &[(Levels<'_>, Levels<'_>, bool)] = &[
+            // sell_a = true: levels_a = bids, levels_b = asks
+            (&[(101.0, 2.0), (0.0, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (0.0, 5.0)], true),
+            (&[(101.0, 2.0), (f64::NAN, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (f64::NAN, 5.0)], true),
+            (&[(101.0, 2.0), (f64::INFINITY, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, f64::NAN)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, f64::INFINITY)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 0.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, -1.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (99.0, f64::NAN)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (99.0, f64::INFINITY)], true),
+            // sell_a = false: levels_a = asks, levels_b = bids
+            (&[(100.0, 2.0), (0.0, 5.0)], &[(101.0, 2.0), (102.0, 5.0)], false),
+            (&[(100.0, 2.0), (f64::NAN, 5.0)], &[(101.0, 2.0), (102.0, 5.0)], false),
+            (&[(100.0, 2.0), (100.5, f64::NAN)], &[(101.0, 2.0), (102.0, 5.0)], false),
+        ];
+        for (la, lb, sell_a) in cases {
+            let (a, b) = if *sell_a {
+                (book(la, &[(102.0, 1.0)], 1000), book(&[(99.0, 1.0)], lb, 1000))
+            } else {
+                (book(&[(99.0, 1.0)], la, 1000), book(lb, &[(102.0, 1.0)], 1000))
+            };
+            let (qty, worst) = walk_depth(&a, &b, 0.0, 0.0, 0.0, *sell_a);
+            assert!((qty - 2.0).abs() < 1e-12, "sell_a={sell_a} expected qty 2.0, got {qty}");
+            let expected_worst = if *sell_a { (101.0, 100.0) } else { (100.0, 101.0) };
+            assert_eq!(worst, Some(expected_worst), "sell_a={sell_a} worst polluted: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn marginal_px_and_vwap_for_qty_stop_on_invalid_deeper_levels() {
+        // Valid level 0 followed by invalid level 1 (0.0 / NaN / Inf price, or invalid qty)
+        let deeper_invalid: &[&[(f64, f64)]] = &[
+            &[(101.0, 2.0), (0.0, 5.0)],
+            &[(101.0, 2.0), (-10.0, 5.0)],
+            &[(101.0, 2.0), (f64::NAN, 5.0)],
+            &[(101.0, 2.0), (f64::INFINITY, 5.0)],
+            &[(101.0, 2.0), (f64::NEG_INFINITY, 5.0)],
+            &[(101.0, 2.0), (99.0, 0.0)],
+            &[(101.0, 2.0), (99.0, -1.0)],
+            &[(101.0, 2.0), (99.0, f64::NAN)],
+            &[(101.0, 2.0), (99.0, f64::INFINITY)],
+            &[(101.0, 2.0), (99.0, f64::NEG_INFINITY)],
+        ];
+        for levels in deeper_invalid {
+            assert_eq!(
+                vwap_for_qty(levels, 5.0),
+                Some(101.0),
+                "vwap_for_qty should stop before invalid level 1: {levels:?}"
+            );
+            assert_eq!(
+                marginal_px_for_qty(levels, 5.0),
+                Some(101.0),
+                "marginal_px_for_qty should stop before invalid level 1: {levels:?}"
+            );
+        }
+
+        // Invalid level 0 should immediately stop and return None
+        let first_invalid: &[&[(f64, f64)]] = &[
+            &[(0.0, 2.0), (100.0, 5.0)],
+            &[(-5.0, 2.0), (100.0, 5.0)],
+            &[(f64::NAN, 2.0), (100.0, 5.0)],
+            &[(f64::INFINITY, 2.0), (100.0, 5.0)],
+            &[(100.0, 0.0), (99.0, 5.0)],
+            &[(100.0, -1.0), (99.0, 5.0)],
+            &[(100.0, f64::NAN), (99.0, 5.0)],
+            &[(100.0, f64::INFINITY), (99.0, 5.0)],
+        ];
+        for levels in first_invalid {
+            assert_eq!(
+                vwap_for_qty(levels, 2.0),
+                None,
+                "vwap_for_qty should return None on invalid level 0: {levels:?}"
+            );
+            assert_eq!(
+                marginal_px_for_qty(levels, 2.0),
+                None,
+                "marginal_px_for_qty should return None on invalid level 0: {levels:?}"
+            );
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
 
@@ -1544,5 +1663,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn evaluate_detailed_rejects_non_finite_take_fraction() {
+        let mut p = params();
+        p.take_fraction = f64::NAN;
+        let a = book(&[(100.5, 5.0)], &[(100.6, 5.0)], 1000);
+        let b = book(&[(99.9, 5.0)], &[(100.0, 5.0)], 1000);
+        let sp = spec(0.01, Some(10.0));
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).is_none());
+        p.take_fraction = f64::INFINITY;
+        assert!(evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).is_none());
     }
 }

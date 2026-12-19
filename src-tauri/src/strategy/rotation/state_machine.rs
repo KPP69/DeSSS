@@ -88,6 +88,14 @@ pub struct RotationState {
     pub accrued_funding_usd: f64,
     #[serde(default)]
     pub last_funding_bucket: Option<i64>,
+    #[serde(default)]
+    pub last_funding_ts_ms: Option<i64>,
+    #[serde(default)]
+    pub closed_tranche_notional_usd: f64,
+    #[serde(default)]
+    pub closed_tranche_fee_usd: f64,
+    #[serde(default)]
+    pub closed_tranche_pnl_usd: f64,
 }
 
 /// Live position summary observed from both legs.
@@ -226,6 +234,8 @@ pub fn step(
         }
 
         RotationEvent::ReconcileCompleted { now_ms, reason } => {
+            let had_active =
+                next.phase == RotationPhase::Reconciling && next.active_symbol.is_some();
             next.phase = RotationPhase::Cooldown;
             next.active_symbol = None;
             next.leg_a_symbol = None;
@@ -237,6 +247,13 @@ pub fn step(
             next.opened_at_ms = None;
             next.accrued_funding_usd = 0.0;
             next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
+            if had_active {
+                next.cycle_count = next.cycle_count.saturating_add(1);
+            }
             next.resume_at_ms = Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
             next.last_reason = Some(reason.clone());
             cmds.push(RotationCommand::Log(format!("单腿修复完成，进入冷却: {reason}")));
@@ -244,10 +261,12 @@ pub fn step(
 
         RotationEvent::TimerTick { now_ms } => {
             if matches!(next.phase, RotationPhase::Paused | RotationPhase::Cooldown) {
-                let expired = next
-                    .resume_at_ms
-                    .map(|resume_at| now_ms >= resume_at)
-                    .unwrap_or(true);
+                let expired = match next.resume_at_ms {
+                    Some(resume_at) => now_ms >= resume_at,
+                    // `Paused` with `resume_at_ms == None` is an indefinite fail-closed pause
+                    // requiring manual intervention; never auto-resume on TimerTick.
+                    None => next.phase == RotationPhase::Cooldown,
+                };
                 if expired {
                     let prev = next.phase;
                     next.resume_at_ms = None;
@@ -286,6 +305,10 @@ pub fn step(
                 next.wait_started_ms = Some(now_ms);
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
                 next.last_reason = Some(format!("锁定最优标的 {symbol} ({})", direction.label_cn()));
                 cmds.push(RotationCommand::StartOpen {
                     symbol,
@@ -309,6 +332,10 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
                 next.last_reason = Some("双腿建仓完成，进入持仓监控".into());
                 if params.protect_orders {
                     cmds.push(RotationCommand::SyncProtect);
@@ -329,6 +356,10 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(10.0) * 1000.0) as i64);
                 next.last_reason = Some(reason.clone());
@@ -363,6 +394,10 @@ pub fn step(
                 next.opened_at_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -529,6 +564,10 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
+            next.last_funding_ts_ms = None;
+            next.closed_tranche_notional_usd = 0.0;
+            next.closed_tranche_fee_usd = 0.0;
+            next.closed_tranche_pnl_usd = 0.0;
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -574,6 +613,10 @@ mod tests {
             cycle_count: 3,
             accrued_funding_usd: 1.25,
             last_funding_bucket: Some(472_222),
+            last_funding_ts_ms: Some(1_700_000_000_000),
+            closed_tranche_notional_usd: 0.0,
+            closed_tranche_fee_usd: 0.0,
+            closed_tranche_pnl_usd: 0.0,
         }
     }
 
@@ -1028,11 +1071,17 @@ mod tests {
             assert_eq!(s_after.resume_at_ms, None);
             assert!(c_after.is_empty());
 
-            // resume_at_ms == None: transitions immediately to Idle.
+            // resume_at_ms == None: Cooldown transitions immediately to Idle, whereas
+            // Paused without a deadline is an indefinite fail-closed manual pause.
             let mut st_none = st.clone();
             st_none.resume_at_ms = None;
             let (s_none, c_none) = step(&st_none, RotationEvent::TimerTick { now_ms: 0 }, &params);
-            assert_eq!(s_none.phase, RotationPhase::Idle);
+            let expected_none = if phase == RotationPhase::Paused {
+                RotationPhase::Paused
+            } else {
+                RotationPhase::Idle
+            };
+            assert_eq!(s_none.phase, expected_none);
             assert!(c_none.is_empty());
         }
     }
@@ -1162,7 +1211,7 @@ mod tests {
             assert!(cd.anchor_px.is_none());
             assert!(cd.target_qty.is_none());
             assert!(cd.opened_at_ms.is_none());
-            assert_eq!(cd.cycle_count, st.cycle_count); // Reconcile does NOT increment cycle_count.
+            assert_eq!(cd.cycle_count, st.cycle_count + 1); // Reconcile increments cycle_count.
             assert_eq!(cd.resume_at_ms, Some(510_000 + 45_000));
             assert!(matches!(cd_cmds[0], RotationCommand::Log(_)));
         }
@@ -2170,10 +2219,11 @@ mod tests {
                     ),
                 };
 
+                let is_reconcile_completed = matches!(ev, RotationEvent::ReconcileCompleted { .. });
                 let (next, cmds) = step(&prev, ev, &params);
-
                 let expected_inc = (prev.phase == RotationPhase::Closing && is_close_completed)
-                    || (prev.phase == RotationPhase::Holding && is_flat_holding_tick);
+                    || (prev.phase == RotationPhase::Holding && is_flat_holding_tick)
+                    || (prev.phase == RotationPhase::Reconciling && prev.active_symbol.is_some() && is_reconcile_completed);
                 prop_assert_eq!(
                     next.cycle_count,
                     prev.cycle_count + u64::from(expected_inc)

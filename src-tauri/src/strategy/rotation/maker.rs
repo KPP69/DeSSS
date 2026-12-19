@@ -169,71 +169,8 @@ pub fn passive_maker_price(
 ///   `HEDGE_SLIPPAGE_BPS` (with `ORPHAN_SLIPPAGE_STEPS` rollback on hedge failure).
 /// - Otherwise executes simultaneous dual-Taker IOC at `order_slippage_bps` with
 ///   automatic orphan rollback.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_two_leg(
-    exec: &ExecDeps,
-    leg_a: &LegExecSpec,
-    leg_b: &LegExecSpec,
-    quantity: f64,
-    maker_mode: MakerLegMode,
-    maker_timeout_sec: f64,
-    order_slippage_bps: f64,
-    origin: &str,
-) -> TwoLegOutcome {
-    if !quantity.is_finite() || quantity <= 0.0 {
-        return TwoLegOutcome::NoFill {
-            reason: "下单数量无效".into(),
-        };
-    }
-
-    let role = resolve_maker_role(
-        maker_mode.into(),
-        &FundingLegInput {
-            rate_raw: None,
-            next_rate_raw: None,
-            interval_hours: None,
-            taker_fee: leg_a.taker_fee,
-            maker_fee: leg_a.maker_fee,
-        },
-        &FundingLegInput {
-            rate_raw: None,
-            next_rate_raw: None,
-            interval_hours: None,
-            taker_fee: leg_b.taker_fee,
-            maker_fee: leg_b.maker_fee,
-        },
-    );
-
-    let maker_pair = match role {
-        MakerFeeRole::LegA => Some((leg_a, leg_b)),
-        MakerFeeRole::LegB => Some((leg_b, leg_a)),
-        MakerFeeRole::None | MakerFeeRole::AutoLowFee => None,
-    };
-
-    if let Some((maker_leg, taker_leg)) = maker_pair {
-        let supports_post_only = crate::venues::by_id(&maker_leg.exchange_id)
-            .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(false);
-        if supports_post_only && maker_timeout_sec > 0.0 {
-            return execute_maker_then_taker(
-                exec,
-                maker_leg,
-                taker_leg,
-                quantity,
-                maker_timeout_sec,
-                origin,
-                None,
-            )
-            .await;
-        }
-    }
-
-    execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
-}
-
-/// Like [`execute_two_leg`], but accepts an optional cooperative cancellation flag
-/// checked during resting Maker polls so disable/delete/save commands interrupt
-/// promptly without waiting for `maker_timeout_sec`.
+/// - Accepts an optional cooperative cancellation flag checked during resting Maker polls
+///   so disable/delete/save commands interrupt promptly without waiting for `maker_timeout_sec`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_two_leg_with_cancel(
     exec: &ExecDeps,
@@ -473,7 +410,13 @@ async fn execute_maker_then_taker(
         };
     }
 
-    // 4. On CLOSE paths (`reduce_only`), never roll back the already-reduced/flat
+    // 4. If Taker overfilled beyond the 2% tolerance, fail closed to Imbalanced immediately
+    //    instead of clamping `(filled_maker - filled_taker).max(0.0)` to 0.0 and calling rollback(0.0).
+    if let Some(imbalanced) = check_taker_overfill(filled_maker, filled_taker) {
+        return imbalanced;
+    }
+
+    // 5. On CLOSE paths (`reduce_only`), never roll back the already-reduced/flat
     //    Maker leg; transition directly to `Reconciling` so the remaining open leg closes.
     //    On OPEN paths, roll back unhedged Maker excess via `ORPHAN_SLIPPAGE_STEPS`.
     let excess = (filled_maker - filled_taker).max(0.0);
@@ -496,6 +439,22 @@ async fn execute_maker_then_taker(
         format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
         "Maker 孤儿腿回滚失败",
         |qty| async move {
+            let rollback_side = if maker_leg.side == "buy" {
+                "sell"
+            } else {
+                "buy"
+            };
+            let rollback_spec = LegExecSpec {
+                account_id: maker_leg.account_id.clone(),
+                exchange_id: maker_leg.exchange_id.clone(),
+                symbol: maker_leg.symbol.clone(),
+                side: rollback_side.to_string(),
+                mark_px: maker_leg.mark_px,
+                reduce_only: true,
+                taker_fee: maker_leg.taker_fee,
+                maker_fee: maker_leg.maker_fee,
+            };
+            let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
             execution::flatten_leg_with_steps(
                 exec,
                 &maker_leg.account_id,
@@ -503,7 +462,7 @@ async fn execute_maker_then_taker(
                 &maker_leg.symbol,
                 &maker_leg.side,
                 qty,
-                maker_leg.mark_px,
+                fresh_ref_px,
                 &format!("{origin}:orphan"),
                 ORPHAN_SLIPPAGE_STEPS,
             )
@@ -512,6 +471,17 @@ async fn execute_maker_then_taker(
         },
     )
     .await
+}
+
+fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome> {
+    if !filled_a.is_finite() || !filled_b.is_finite() || filled_a < 0.0 || filled_b < 0.0 {
+        return Some(TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "双腿 IOC 返回非法成交量 (A={filled_a}, B={filled_b})，进入单腿修复"
+            ),
+        });
+    }
+    None
 }
 
 async fn execute_dual_ioc(
@@ -593,6 +563,10 @@ async fn execute_dual_ioc(
     let filled_a = res_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
     let filled_b = res_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
 
+    if let Some(imbalanced) = validate_dual_ioc_fills(filled_a, filled_b) {
+        return imbalanced;
+    }
+
     if filled_a <= 0.0 && filled_b <= 0.0 {
         for err in [res_a.err(), res_b.err()].into_iter().flatten() {
             if is_trading_bound_error(&err) {
@@ -652,6 +626,22 @@ async fn execute_dual_ioc(
         format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
         "孤儿腿回滚失败",
         |qty| async move {
+            let rollback_side = if excess_leg.side == "buy" {
+                "sell"
+            } else {
+                "buy"
+            };
+            let rollback_spec = LegExecSpec {
+                account_id: excess_leg.account_id.clone(),
+                exchange_id: excess_leg.exchange_id.clone(),
+                symbol: excess_leg.symbol.clone(),
+                side: rollback_side.to_string(),
+                mark_px: excess_leg.mark_px,
+                reduce_only: true,
+                taker_fee: excess_leg.taker_fee,
+                maker_fee: excess_leg.maker_fee,
+            };
+            let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
             execution::flatten_leg_with_steps(
                 exec,
                 &excess_leg.account_id,
@@ -659,7 +649,7 @@ async fn execute_dual_ioc(
                 &excess_leg.symbol,
                 &excess_leg.side,
                 qty,
-                excess_leg.mark_px,
+                fresh_ref_px,
                 &format!("{origin}:orphan"),
                 ORPHAN_SLIPPAGE_STEPS,
             )
@@ -668,6 +658,28 @@ async fn execute_dual_ioc(
         },
     )
     .await
+}
+
+/// Return `Some(TwoLegOutcome::Imbalanced)` when the taker leg overfilled beyond the
+/// 2% hedge tolerance relative to `filled_maker`, preventing `(filled_maker - filled_taker).max(0.0)`
+/// from clamping the excess to `0.0` and calling `rollback_fn(0.0)`.
+fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOutcome> {
+    if !filled_maker.is_finite() || !filled_taker.is_finite() {
+        Some(TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "成交数量非有限值 (Maker={filled_maker}, Taker={filled_taker})，交由单腿修复核实"
+            ),
+        })
+    } else if filled_taker > filled_maker * 1.02 {
+        Some(TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "Taker 对冲单超额成交 (Maker={:.6}, Taker={:.6})，交由单腿修复核实",
+                filled_maker, filled_taker
+            ),
+        })
+    } else {
+        None
+    }
 }
 
 /// Resolve an asymmetric two-leg fill.
@@ -889,16 +901,73 @@ mod tests {
         assert!((crossed_sell - (100.0 + default_tick)).abs() < 1e-9);
 
         // 3. Fresh, uncrossed book: must use top-of-book bid/ask.
+        let fresh_ts = now_ms();
+        exec.streams
+            .seed_primed_for_test(&("hyperliquid".to_string(), "BTC".to_string()), fresh_ts);
         bus.publish(AppEvent::Book(OrderBook {
             adapter_id: "hyperliquid".into(),
             symbol: "BTC".into(),
             bids: vec![PriceLevel(99.5, 1.0)],
             asks: vec![PriceLevel(100.5, 1.0)],
-            ts: now_ms(),
+            ts: fresh_ts,
         }));
         let fresh_buy = passive_maker_price(&exec, &buy_leg, 0);
         let fresh_sell = passive_maker_price(&exec, &sell_leg, 0);
         assert!((fresh_buy - 99.5).abs() < 1e-9);
         assert!((fresh_sell - 100.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn check_taker_overfill_returns_imbalanced_beyond_two_percent_tolerance() {
+        assert!(check_taker_overfill(1.0, 0.5).is_none());
+        assert!(check_taker_overfill(1.0, 1.0).is_none());
+        assert!(check_taker_overfill(1.0, 1.02).is_none());
+        match check_taker_overfill(1.0, 1.05) {
+            Some(TwoLegOutcome::Imbalanced { reason }) => {
+                assert!(reason.contains("超额成交"));
+            }
+            other => panic!("expected Imbalanced for taker overfill, got {other:?}"),
+        }
+        assert!(matches!(
+            check_taker_overfill(f64::NAN, 1.0),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+        assert!(matches!(
+            check_taker_overfill(1.0, f64::NAN),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+        assert!(matches!(
+            check_taker_overfill(f64::INFINITY, 1.0),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+        assert!(matches!(
+            check_taker_overfill(1.0, f64::INFINITY),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_dual_ioc_fills_rejects_non_finite_and_negative_without_rollback() {
+        for (fa, fb) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::NEG_INFINITY),
+            (-0.1, 1.0),
+            (1.0, -0.01),
+        ] {
+            match validate_dual_ioc_fills(fa, fb) {
+                Some(TwoLegOutcome::Imbalanced { reason }) => {
+                    assert!(
+                        reason.contains("非法成交量"),
+                        "expected invalid fill guard reason for ({fa}, {fb}), got {reason}"
+                    );
+                }
+                other => panic!("expected Imbalanced for ({fa}, {fb}), got {other:?}"),
+            }
+        }
+        assert!(validate_dual_ioc_fills(0.0, 0.0).is_none());
+        assert!(validate_dual_ioc_fills(1.0, 1.0).is_none());
+        assert!(validate_dual_ioc_fills(0.5, 0.0).is_none());
     }
 }

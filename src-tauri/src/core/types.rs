@@ -321,7 +321,9 @@ impl OrderInfo {
         }
         let qty = crate::core::precision::to_decimal(fill_qty);
         let price = crate::core::precision::to_decimal(fill_price);
-        let filled = crate::core::precision::to_decimal(self.filled_quantity) + qty;
+        let filled = crate::core::precision::to_decimal(self.filled_quantity)
+            .checked_add(qty)
+            .ok_or_else(|| "成交量累加溢出".to_string())?;
         let total = crate::core::precision::to_decimal(self.quantity);
         if filled > total {
             return Err(format!(
@@ -332,7 +334,16 @@ impl OrderInfo {
         let new_avg = match self.average_fill_price {
             Some(prev) => {
                 let prev_filled = crate::core::precision::to_decimal(self.filled_quantity);
-                (crate::core::precision::to_decimal(prev) * prev_filled + price * qty) / filled
+                let prev_notional = crate::core::precision::to_decimal(prev)
+                    .checked_mul(prev_filled)
+                    .ok_or_else(|| "成交均价计算溢出".to_string())?;
+                let fill_notional = price
+                    .checked_mul(qty)
+                    .ok_or_else(|| "成交金额计算溢出".to_string())?;
+                prev_notional
+                    .checked_add(fill_notional)
+                    .and_then(|n| n.checked_div(filled))
+                    .ok_or_else(|| "成交均价计算溢出".to_string())?
             }
             None => price,
         };
@@ -815,5 +826,30 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         drop(guard);
         waiter.await.expect("wait_drained completes on drop");
+    }
+
+    #[test]
+    fn apply_fill_overflow_returns_err_instead_of_panicking() {
+        let mut o = info();
+        o.quantity = 1e20;
+        o.remaining_quantity = 1e20;
+        o.filled_quantity = 1e18;
+        o.average_fill_price = Some(1e18);
+        o.status = OrderStatus::PartiallyFilled;
+        let res = o.apply_fill(1e18, 1e18, 10);
+        assert!(res.is_err(), "extreme Decimal notional must return Err");
+
+        // Decimal::MAX is ~7.9e28; adding two 5e28 values overflows checked_add.
+        let mut o2 = info();
+        o2.quantity = 1e29;
+        o2.remaining_quantity = 5e28;
+        o2.filled_quantity = 5e28;
+        o2.average_fill_price = None;
+        o2.status = OrderStatus::PartiallyFilled;
+        let res2 = o2.apply_fill(5e28, 1.0, 10);
+        assert!(
+            res2.is_err(),
+            "filled_quantity checked_add overflow must return Err"
+        );
     }
 }

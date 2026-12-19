@@ -45,7 +45,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
         let next_funding = m
             .get("nextFundingAt")
             .and_then(|n| n.as_i64())
-            .map(|s| s * 1000);
+            .and_then(|s| s.checked_mul(1000));
         let mark_px = num_field(m, "markPrice");
         // Open interest is quoted in base units; convert with the mark price.
         let open_interest_usd = match (num_field(m, "openInterest"), mark_px) {
@@ -63,8 +63,8 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             max_leverage,
             maintenance_margin_fraction,
             // Arcus ticks are tiered (`tickTiers`); only the base tier is used here.
-            tick_size: num_field(m, "tickSize"),
-            step_size: num_field(m, "stepSize"),
+            tick_size: num_field(m, "tickSize").filter(|v| v.is_finite() && *v > 0.0),
+            step_size: num_field(m, "stepSize").filter(|v| v.is_finite() && *v > 0.0),
             min_notional: num_field(m, "minOrderNotional"),
             bid_px: None,
             ask_px: None,

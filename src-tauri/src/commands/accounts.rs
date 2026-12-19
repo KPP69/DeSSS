@@ -131,12 +131,16 @@ async fn connect_account_inner(
     // The account may have been deleted while the connect was in flight:
     // re-check the row before spawning the run loop, or a deleted account
     // would keep syncing with no DB row behind it.
-    if state.db.get_account(&id)?.is_none() {
-        if let Some(adapter) = state.sync.remove(&id) {
-            let _ = adapter.disconnect().await;
+    match state.db.get_account(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err("该账户已被移除".to_string());
         }
-        state.sync.remove_live(&id);
-        return Err("该账户已被移除".to_string());
+        Err(e) => {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err(e);
+        }
     }
     let a = adapter.clone();
     let handle = tauri::async_runtime::spawn(async move {
@@ -148,9 +152,16 @@ async fn connect_account_inner(
     // instead of leaving an orphaned poll loop (and its credentials)
     // behind. A delete landing after this check aborts the task via the
     // registered handle in stop_account_sync instead.
-    if state.db.get_account(&id)?.is_none() {
-        stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-        return Err("该账户已被移除".to_string());
+    match state.db.get_account(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err("该账户已被移除".to_string());
+        }
+        Err(e) => {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err(e);
+        }
     }
     state
         .bus
@@ -180,13 +191,13 @@ async fn connect_account_inner(
 }
 
 /// Stop whatever is running for an account and drop its cached live
-/// state: abort the run task first (so no task keeps the adapter — and
-/// the credentials it holds — alive past this call), then disconnect the
-/// adapter and remove the live snapshot. Used by both disconnect and
-/// delete — delete must stop the sync before the DB row and vault
-/// credential disappear, or the adapter would keep syncing a deleted
-/// account. A disconnect failure is a warning, never a reason to block
-/// the delete.
+/// state: remove and disconnect the adapter first (3s timeout), then
+/// await the run task handle (2s timeout, aborting if it does not exit
+/// in time), and finally remove the live snapshot. Used by both
+/// disconnect and delete — delete must stop the sync before the DB row
+/// and vault credential disappear, or the adapter would keep syncing a
+/// deleted account. A disconnect failure is a warning, never a reason
+/// to block the delete.
 async fn stop_account_sync_parts_locked(
     sync: &crate::market::sync::SyncManager,
     bus: &crate::bus::EventBus,
@@ -364,7 +375,7 @@ pub async fn update_account(
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     let lc_lock = account_lifecycle_lock(&id);
     let lc_guard = lc_lock.lock().await;
-    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id) {
+    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id)? {
         return Err(format!(
             "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
         ));
@@ -378,22 +389,36 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     // (zeroizing any in-memory signer keys) before the DB row and vault
     // credential disappear.
     stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+    let abort_after_disconnect = |reason: String| -> String {
+        let msg = format!("{reason}（该账户连接已断开，如需继续使用请重新连接）");
+        tracing::warn!("[账户已断开] {tag} 删除失败：{reason}");
+        state
+            .bus
+            .log("warn", "账户", format!("[账户已断开] {tag} · 删除未完成：{msg}"));
+        msg
+    };
     // Re-check strategy references after awaiting disconnect so a concurrent
     // save_strategy cannot bind an account that is mid-deletion.
-    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id) {
-        return Err(format!(
-            "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
-        ));
+    match crate::strategy::strategy_referencing_account(&state.db, &id) {
+        Ok(Some(used_by)) => {
+            return Err(abort_after_disconnect(format!(
+                "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
+            )));
+        }
+        Ok(None) => {}
+        Err(e) => return Err(abort_after_disconnect(e)),
     }
     // P1 #5: Re-check active orders after `stop_account_sync_parts_locked`
     // (after `sync.remove(&id)` has stopped new adapter lookups) so a
     // concurrent `place_order` that slipped in before disconnect cannot leave
     // an orphaned live exchange order with a deleted DB row / vault entry.
     if state.orders.has_active_for_account(&id) {
-        return Err("该账户仍有在途/未平挂单，请先撤单后再删除".to_string());
+        return Err(abort_after_disconnect(
+            "该账户仍有在途/未平挂单，请先撤单后再删除".to_string(),
+        ));
     }
-    let vault = state.vault.store()?;
-    crate::accounts::delete_account(&state.db, vault, &id)?;
+    let vault = state.vault.store().map_err(&abort_after_disconnect)?;
+    crate::accounts::delete_account(&state.db, vault, &id).map_err(&abort_after_disconnect)?;
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);
     drop(lc_guard);

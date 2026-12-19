@@ -151,6 +151,7 @@ impl BasisMidlineRing {
     ///   (`edge_bps = smoothed - midline`).
     /// - `long_a_short_b == false`: selling A, buying B → favorable when `basis_bps` is LOW
     ///   (`edge_bps = midline - smoothed`).
+    /// - `timing_timeout_min <= 0.0`: triggers immediate `TimeoutExecute` when edge is not met.
     pub fn evaluate_entry(
         &self,
         now_ms: i64,
@@ -199,7 +200,7 @@ impl BasisMidlineRing {
                 edge_bps,
                 reason: "开仓基差达到优势门槛",
             }
-        } else if timeout_sec > 0.0 && waited_sec >= timeout_sec {
+        } else if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
             TimingDecision::TimeoutExecute {
                 waited_sec,
                 edge_bps: Some(edge_bps),
@@ -213,6 +214,7 @@ impl BasisMidlineRing {
     }
 
     /// Evaluate exit timing (opposite sign of entry edge).
+    /// `timing_timeout_min <= 0.0` triggers immediate `TimeoutExecute` when edge is not met.
     pub fn evaluate_exit(
         &self,
         now_ms: i64,
@@ -250,7 +252,7 @@ impl BasisMidlineRing {
                 edge_bps,
                 reason: "平仓基差达到优势门槛",
             }
-        } else if timeout_sec > 0.0 && waited_sec >= timeout_sec {
+        } else if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
             TimingDecision::TimeoutExecute {
                 waited_sec,
                 edge_bps: Some(edge_bps),
@@ -643,14 +645,14 @@ mod tests {
             other => panic!("expected TimeoutExecute at exact timeout, got {other:?}"),
         }
 
-        // Timeout disabled (0.0 or negative) never times out.
+        // Timeout of 0.0 or negative triggers immediate TimeoutExecute.
         assert!(matches!(
-            ring.evaluate_entry(now, now - 10_000_000, 30.0, true, 50.0, 0.0),
-            TimingDecision::Wait { .. }
+            ring.evaluate_entry(now, now, 30.0, true, 50.0, 0.0),
+            TimingDecision::TimeoutExecute { .. }
         ));
         assert!(matches!(
-            ring.evaluate_entry(now, now - 10_000_000, 30.0, true, 50.0, -5.0),
-            TimingDecision::Wait { .. }
+            ring.evaluate_entry(now, now, 30.0, true, 50.0, -5.0),
+            TimingDecision::TimeoutExecute { .. }
         ));
 
         // Clock skew (wait_started_ms > now_ms) clamps waited_sec to 0.0 -> Wait.
@@ -745,10 +747,10 @@ mod tests {
             other => panic!("expected TimeoutExecute at exact exit timeout, got {other:?}"),
         }
 
-        // Zero timeout disables exit timeout.
+        // Zero timeout triggers immediate TimeoutExecute.
         assert!(matches!(
-            ring.evaluate_exit(now, now - 10_000_000, true, 50.0, 0.0),
-            TimingDecision::Wait { .. }
+            ring.evaluate_exit(now, now, true, 50.0, 0.0),
+            TimingDecision::TimeoutExecute { .. }
         ));
 
         // Edge takes precedence over timeout.
@@ -852,19 +854,19 @@ mod tests {
             let (ring, now) = warm_ring_with_tail(tail_bps);
             // High threshold guarantees Wait (not Execute) so we can read exact edge_bps.
             let huge_edge = 10_000.0;
-            let e_long = match ring.evaluate_entry(now, now, 0.0, true, huge_edge, 0.0) {
+            let e_long = match ring.evaluate_entry(now, now, 0.0, true, huge_edge, 30.0) {
                 TimingDecision::Wait { edge_bps, .. } => edge_bps,
                 other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
             };
-            let e_short = match ring.evaluate_entry(now, now, 0.0, false, huge_edge, 0.0) {
+            let e_short = match ring.evaluate_entry(now, now, 0.0, false, huge_edge, 30.0) {
                 TimingDecision::Wait { edge_bps, .. } => edge_bps,
                 other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
             };
-            let x_long = match ring.evaluate_exit(now, now, true, huge_edge, 0.0) {
+            let x_long = match ring.evaluate_exit(now, now, true, huge_edge, 30.0) {
                 TimingDecision::Wait { edge_bps, .. } => edge_bps,
                 other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
             };
-            let x_short = match ring.evaluate_exit(now, now, false, huge_edge, 0.0) {
+            let x_short = match ring.evaluate_exit(now, now, false, huge_edge, 30.0) {
                 TimingDecision::Wait { edge_bps, .. } => edge_bps,
                 other => return Err(TestCaseError::fail(format!("expected Wait, got {other:?}"))),
             };

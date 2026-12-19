@@ -8,18 +8,71 @@ use super::{HyperliquidAdapter, HL_EXCHANGE_URL};
 use crate::core::error::VenueError;
 use crate::core::signing::{self, Mp};
 
-/// True when a Hyperliquid WS RPC error payload indicates rate limiting.
-pub(crate) fn is_rate_limit_msg(msg: &str) -> bool {
+/// Boundary-aware numeric token match (matching `crate::core::error::contains_code_token`),
+/// so `"418"` / `"429"` do not falsely match longer numeric literals.
+fn contains_code_token(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || code_bytes.len() > bytes.len() {
+        return false;
+    }
+    let starts_with_digit = code_bytes[0].is_ascii_digit();
+    let mut i = 0usize;
+    while let Some(rel) = haystack[i..].find(code) {
+        let start = i + rel;
+        let end = start + code_bytes.len();
+        let left_ok = if start == 0 {
+            true
+        } else {
+            let prev = bytes[start - 1];
+            if starts_with_digit {
+                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-'
+            } else {
+                !prev.is_ascii_alphanumeric()
+            }
+        };
+        let right_ok = if end >= bytes.len() {
+            true
+        } else {
+            let next = bytes[end];
+            !next.is_ascii_alphanumeric()
+                && !(next == b'.' && bytes.get(end + 1).is_some_and(|b| b.is_ascii_digit()))
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
+
+/// Returns `Some(418)` or `Some(429)` when a Hyperliquid WS RPC error payload indicates rate limiting.
+pub(crate) fn rate_limit_code(msg: &str) -> Option<i64> {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("429") || lower.contains("rate limit") || lower.contains("too many")
+    if contains_code_token(&lower, "418") {
+        Some(418)
+    } else if contains_code_token(&lower, "429")
+        || lower.contains("rate limit")
+        || lower.contains("too many")
+    {
+        Some(429)
+    } else {
+        None
+    }
+}
+
+/// True when a Hyperliquid WS RPC error payload indicates rate limiting.
+#[cfg(test)]
+pub(crate) fn is_rate_limit_msg(msg: &str) -> bool {
+    rate_limit_code(msg).is_some()
 }
 
 impl HyperliquidAdapter {
     /// The agent key, or a clear error when the account never saved
     /// one (read-only account).
-    pub(crate) fn signing_key(&self) -> Result<([u8; 32], String), VenueError> {
+    pub(crate) fn signing_key(&self) -> Result<(zeroize::Zeroizing<[u8; 32]>, String), VenueError> {
         match (&self.agent_secret, &self.agent_address) {
-            (Some(secret), Some(addr)) => Ok((*secret, addr.clone())),
+            (Some(secret), Some(addr)) => Ok((zeroize::Zeroizing::new(*secret), addr.clone())),
             _ => Err(VenueError::rejected(
                 "该账户未保存 Agent 钱包私钥，无法下单".to_string(),
             )),
@@ -74,10 +127,10 @@ impl HyperliquidAdapter {
                             .as_str()
                             .unwrap_or("Hyperliquid WS 请求被拒")
                             .to_string();
-                        if is_rate_limit_msg(&msg) {
-                            self.cool_down.note(Some(429), 30);
+                        if let Some(code) = rate_limit_code(&msg) {
+                            self.cool_down.note(Some(code), 30);
                             return Err(VenueError::RateLimited {
-                                code: Some(429),
+                                code: Some(code),
                                 msg,
                             });
                         }
@@ -339,8 +392,14 @@ mod tests {
     #[test]
     fn detects_ws_rate_limit_messages_case_insensitively() {
         assert!(is_rate_limit_msg("HTTP 429 error"));
+        assert_eq!(rate_limit_code("HTTP 429 error"), Some(429));
+        assert!(is_rate_limit_msg("HTTP 418 I'm a teapot"));
+        assert_eq!(rate_limit_code("HTTP 418 I'm a teapot"), Some(418));
         assert!(is_rate_limit_msg("Rate Limit Exceeded"));
         assert!(is_rate_limit_msg("Too Many Requests"));
         assert!(!is_rate_limit_msg("Order must have a valid price"));
+        assert!(!is_rate_limit_msg("Price 418.50 is invalid"));
+        assert!(!is_rate_limit_msg("Order id 184290123 rejected"));
+        assert_eq!(rate_limit_code("Price 418.50 is invalid"), None);
     }
 }

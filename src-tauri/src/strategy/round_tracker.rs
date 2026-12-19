@@ -96,7 +96,13 @@ pub(crate) fn record_round_open(
     px_b: f64,
     now: i64,
 ) {
-    if qty <= 0.0 || px_a <= 0.0 || px_b <= 0.0 {
+    if !qty.is_finite()
+        || qty <= 0.0
+        || !px_a.is_finite()
+        || px_a <= 0.0
+        || !px_b.is_finite()
+        || px_b <= 0.0
+    {
         return;
     }
     let fee_a = inst.params.effective_fee_a() / 10_000.0;
@@ -137,6 +143,14 @@ pub(crate) fn record_round_open(
     });
 }
 
+/// Which leg(s) actually closed on a round-close event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedLeg {
+    Both,
+    LegA,
+    LegB,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_round_close(
     deps: &RunnerDeps,
@@ -160,6 +174,35 @@ pub(crate) fn record_round_close(
         pre_live_a,
         pre_live_b,
         false,
+        ClosedLeg::Both,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_round_close_leg(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    closed_qty: Option<f64>,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+    pre_live_a: Option<&AccountLive>,
+    pre_live_b: Option<&AccountLive>,
+    closed_leg: ClosedLeg,
+) {
+    record_round_close_inner(
+        deps,
+        inst,
+        closed_qty,
+        exit_px_a,
+        exit_px_b,
+        close_reason,
+        now,
+        pre_live_a,
+        pre_live_b,
+        false,
+        closed_leg,
     );
 }
 
@@ -186,6 +229,7 @@ pub(crate) fn record_round_close_same_direction(
         pre_live_a,
         pre_live_b,
         true,
+        ClosedLeg::Both,
     );
 }
 
@@ -201,10 +245,31 @@ fn record_round_close_inner(
     pre_live_a: Option<&AccountLive>,
     pre_live_b: Option<&AccountLive>,
     same_direction: bool,
+    closed_leg: ClosedLeg,
 ) {
     let fee_a = inst.params.effective_fee_a() / 10_000.0;
     let fee_b = inst.params.effective_fee_b() / 10_000.0;
-    let closed_slice: Option<OpenRound> =
+    let leg_weight_for = |entry_px_a: f64, entry_px_b: f64| -> f64 {
+        match closed_leg {
+            ClosedLeg::Both => 1.0,
+            ClosedLeg::LegA | ClosedLeg::LegB => {
+                let fa = (entry_px_a * fee_a).max(0.0);
+                let fb = (entry_px_b * fee_b).max(0.0);
+                let total = fa + fb;
+                let w_a = if total.is_finite() && total > 1e-18 {
+                    (fa / total).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                if matches!(closed_leg, ClosedLeg::LegA) {
+                    w_a
+                } else {
+                    1.0 - w_a
+                }
+            }
+        }
+    };
+    let closed_slice: Option<(OpenRound, f64)> =
         mutate_and_persist_open_rounds(&deps.db, &deps.open_rounds, |rounds| {
             if let Some(open) = rounds.get_mut(&inst.id) {
                 let close_q = match closed_qty {
@@ -216,6 +281,7 @@ fn record_round_close_inner(
                 } else {
                     1.0
                 };
+                let leg_w = leg_weight_for(open.entry_px_a, open.entry_px_b);
                 let slice = OpenRound {
                     opened_at: open.opened_at,
                     symbol: open.symbol.clone(),
@@ -229,20 +295,31 @@ fn record_round_close_inner(
                     entry_fee_usd: open.entry_fee_usd * ratio,
                 };
                 let rem = open.qty - close_q;
-                if rem > 1e-9 {
+                let entry_fee_booked = if rem > 1e-9 {
+                    let fee_deduct = slice.entry_fee_usd * leg_w;
                     open.qty = rem;
                     open.notional_usd = (open.notional_usd - slice.notional_usd).max(0.0);
-                    open.entry_fee_usd = (open.entry_fee_usd - slice.entry_fee_usd).max(0.0);
+                    open.entry_fee_usd = (open.entry_fee_usd - fee_deduct).max(0.0);
+                    fee_deduct
                 } else {
+                    let expected_both = open.qty * (open.entry_px_a * fee_a + open.entry_px_b * fee_b);
+                    let booked = if expected_both.is_finite() && expected_both > 1e-18 {
+                        let base_fee = expected_both.min(open.entry_fee_usd);
+                        let carry = (open.entry_fee_usd - base_fee).max(0.0);
+                        (base_fee * leg_w + carry).min(open.entry_fee_usd)
+                    } else {
+                        open.entry_fee_usd * leg_w
+                    };
                     rounds.remove(&inst.id);
-                }
-                Some(slice)
+                    booked
+                };
+                Some((slice, entry_fee_booked))
             } else {
                 None
             }
         });
-    let open = match closed_slice {
-        Some(s) => s,
+    let (open, explicit_entry_fee_share) = match closed_slice {
+        Some((s, fee_share)) => (s, Some(fee_share)),
         None => {
             let live_a_owned;
             let live_b_owned;
@@ -294,18 +371,21 @@ fn record_round_close_inner(
                 .active_symbol
                 .clone()
                 .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
-            OpenRound {
-                opened_at: now,
-                symbol,
-                exchange_a: inst.leg_a.exchange_id.clone(),
-                exchange_b: inst.leg_b.exchange_id.clone(),
-                entry_px_a,
-                entry_px_b,
-                qty,
-                side_a: side_a.to_string(),
-                notional_usd: qty * (entry_px_a + entry_px_b) * 0.5,
-                entry_fee_usd: qty * entry_px_a * fee_a + qty * entry_px_b * fee_b,
-            }
+            (
+                OpenRound {
+                    opened_at: now,
+                    symbol,
+                    exchange_a: inst.leg_a.exchange_id.clone(),
+                    exchange_b: inst.leg_b.exchange_id.clone(),
+                    entry_px_a,
+                    entry_px_b,
+                    qty,
+                    side_a: side_a.to_string(),
+                    notional_usd: qty * (entry_px_a + entry_px_b) * 0.5,
+                    entry_fee_usd: qty * entry_px_a * fee_a + qty * entry_px_b * fee_b,
+                },
+                None,
+            )
         }
     };
     let px_a = if exit_px_a > 0.0 {
@@ -318,23 +398,43 @@ fn record_round_close_inner(
     } else {
         open.entry_px_b
     };
-    let pnl_a = if open.side_a == "buy" {
-        (px_a - open.entry_px_a) * open.qty
+    let close_a = matches!(closed_leg, ClosedLeg::Both | ClosedLeg::LegA);
+    let close_b = matches!(closed_leg, ClosedLeg::Both | ClosedLeg::LegB);
+    let pnl_a = if close_a {
+        if open.side_a == "buy" {
+            (px_a - open.entry_px_a) * open.qty
+        } else {
+            (open.entry_px_a - px_a) * open.qty
+        }
     } else {
-        (open.entry_px_a - px_a) * open.qty
+        0.0
     };
     let leg_b_long = if same_direction {
         open.side_a == "buy"
     } else {
         open.side_a != "buy"
     };
-    let pnl_b = if leg_b_long {
-        (px_b - open.entry_px_b) * open.qty
+    let pnl_b = if close_b {
+        if leg_b_long {
+            (px_b - open.entry_px_b) * open.qty
+        } else {
+            (open.entry_px_b - px_b) * open.qty
+        }
     } else {
-        (open.entry_px_b - px_b) * open.qty
+        0.0
     };
-    let exit_fee_usd = open.qty * px_a * fee_a + open.qty * px_b * fee_b;
-    let fee_usd = open.entry_fee_usd + exit_fee_usd;
+    let exit_fee_usd = (if close_a { open.qty * px_a * fee_a } else { 0.0 })
+        + (if close_b { open.qty * px_b * fee_b } else { 0.0 });
+    let entry_fee_share = explicit_entry_fee_share.unwrap_or_else(|| {
+        if close_a && close_b {
+            open.entry_fee_usd
+        } else if close_a || close_b {
+            open.entry_fee_usd * leg_weight_for(open.entry_px_a, open.entry_px_b)
+        } else {
+            0.0
+        }
+    });
+    let fee_usd = entry_fee_share + exit_fee_usd;
     let net_pnl_usd = pnl_a + pnl_b - fee_usd;
     let return_pct = if open.notional_usd > 0.0 {
         net_pnl_usd / open.notional_usd * 100.0
@@ -489,5 +589,182 @@ mod prop_tests {
                 prop_assert!((got.entry_fee_usd - orig.entry_fee_usd).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn closed_leg_single_leg_skips_opposite_pnl_and_exit_fee() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut inst = env.instance.clone();
+        inst.params.fee_bps_a = 10.0; // 0.1%
+        inst.params.fee_bps_b = 10.0; // 0.1%
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            Default::default(),
+        );
+        let mut rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+        rounds.insert(
+            inst.id.clone(),
+            OpenRound {
+                opened_at: 1000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 100.0,
+                entry_px_b: 100.0,
+                qty: 1.0,
+                side_a: "buy".to_string(),
+                notional_usd: 100.0,
+                entry_fee_usd: 0.2,
+            },
+        );
+        drop(rounds);
+        super::record_round_close_leg(
+            &deps,
+            &inst,
+            None,
+            110.0, // +10 PnL on leg A
+            0.0,
+            "orphan_flatten",
+            2000,
+            None,
+            None,
+            super::ClosedLeg::LegA,
+        );
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 1);
+        let r = &recs[0];
+        // single-leg entry fee share: 0.2 * 0.5 = 0.10; exit fee on leg A only: 1.0 * 110.0 * 0.001 = 0.11; total = 0.21
+        assert!((r.fee_usd - 0.21).abs() < 1e-9, "got fee {}", r.fee_usd);
+        // net pnl: +10.0 (leg A) + 0.0 (leg B flat) - 0.21 = 9.79
+        assert!((r.net_pnl_usd - 9.79).abs() < 1e-9, "got pnl {}", r.net_pnl_usd);
+    }
+
+    #[test]
+    fn record_round_close_leg_partial_deducts_half_entry_fee_from_remaining_open_round() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut inst = env.instance.clone();
+        inst.params.fee_bps_a = 10.0;
+        inst.params.fee_bps_b = 10.0;
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            Default::default(),
+        );
+        deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            inst.id.clone(),
+            OpenRound {
+                opened_at: 1000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 100.0,
+                entry_px_b: 100.0,
+                qty: 2.0,
+                side_a: "buy".to_string(),
+                notional_usd: 200.0,
+                entry_fee_usd: 0.4,
+            },
+        );
+        // Close half qty (1.0 of 2.0) on LegA only: slice.entry_fee_usd = 0.2,
+        // single-leg close books 0.1, so remaining open_rounds.entry_fee_usd must be 0.4 - 0.1 = 0.3.
+        super::record_round_close_leg(
+            &deps,
+            &inst,
+            Some(1.0),
+            110.0,
+            0.0,
+            "orphan_flatten",
+            2000,
+            None,
+            None,
+            super::ClosedLeg::LegA,
+        );
+        let rounds = deps.open_rounds.lock().unwrap();
+        let rem = rounds.get(&inst.id).expect("remaining open round");
+        assert!((rem.qty - 1.0).abs() < 1e-9);
+        assert!(
+            (rem.entry_fee_usd - 0.3).abs() < 1e-9,
+            "expected remaining entry_fee_usd 0.3, got {}",
+            rem.entry_fee_usd
+        );
+    }
+
+    #[test]
+    fn record_round_open_rejects_nan_inputs() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            Default::default(),
+        );
+        super::record_round_open(&deps, &env.instance, "buy", f64::NAN, 100.0, 100.0, 1000);
+        super::record_round_open(&deps, &env.instance, "buy", 1.0, f64::NAN, 100.0, 1000);
+        super::record_round_open(&deps, &env.instance, "buy", 1.0, 100.0, f64::INFINITY, 1000);
+        assert!(deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn record_round_close_leg_asymmetric_fees_and_sequential_carry() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut inst = env.instance.clone();
+        // Asymmetric: Leg A = 0 bps (e.g. Lighter), Leg B = 10 bps (0.1%).
+        inst.params.fee_bps_a = 0.0;
+        inst.params.fee_bps_b = 10.0;
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            Default::default(),
+        );
+        deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            inst.id.clone(),
+            OpenRound {
+                opened_at: 1000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 100.0,
+                entry_px_b: 100.0,
+                qty: 2.0,
+                side_a: "buy".to_string(),
+                notional_usd: 200.0,
+                entry_fee_usd: 0.2, // 0.0 on Leg A + 0.2 on Leg B
+            },
+        );
+        // Partial close Leg A (0 bps): must book 0.0 entry fee & leave full 0.20 in open_rounds.
+        super::record_round_close_leg(
+            &deps,
+            &inst,
+            Some(1.0),
+            100.0,
+            0.0,
+            "orphan_flatten",
+            2000,
+            None,
+            None,
+            super::ClosedLeg::LegA,
+        );
+        {
+            let rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
+            let rem = rounds.get(&inst.id).expect("remaining open round");
+            assert!((rem.entry_fee_usd - 0.2).abs() < 1e-9);
+        }
+        // Final close Leg B (10 bps) removing OpenRound: books full remaining 0.20 entry fee (base 0.10 + carry 0.10) + 0.10 exit fee = 0.30.
+        super::record_round_close_leg(
+            &deps,
+            &inst,
+            Some(1.0),
+            0.0,
+            100.0,
+            "orphan_flatten",
+            3000,
+            None,
+            None,
+            super::ClosedLeg::LegB,
+        );
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 2);
+        let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
+        assert!((total_fee - 0.3).abs() < 1e-9, "expected total fee 0.30, got {total_fee}");
     }
 }

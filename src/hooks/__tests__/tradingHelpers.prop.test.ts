@@ -4,9 +4,11 @@ import {
   closePrice,
   deriveVisiblePositions,
   fetchOpenOrdersSafe,
+  isActiveOrderStatus,
   originLabel,
   mergeRestOpenOrders,
   orderMapKey,
+  shouldApplyRestFills,
   validateProtect,
   type PositionRow,
 } from "../useTradingData";
@@ -396,6 +398,7 @@ describe("useTradingData pure helper property tests", () => {
     expect(visible).toHaveLength(1);
     expect(visible[0].accountId).toBe("acc-known");
     expect(visible[0].symbol).toBe("BTC");
+    expect(deriveVisiblePositions(live, [])).toEqual([]);
   });
 
   it("originLabel maps protect:* and rescue:* prefixes to Chinese labels", () => {
@@ -451,5 +454,51 @@ describe("useTradingData pure helper property tests", () => {
     expect(shouldAcceptOrderUpdate(wsTerminal, olderTerminalToTerminal)).toBe(false);
     expect(shouldAcceptOrderUpdate(wsTerminal, newerTerminal)).toBe(true);
     expect(shouldAcceptOrderUpdate(olderNonTerminal, wsTerminal)).toBe(true);
+  });
+
+  it("isActiveOrderStatus includes unresolved alongside open active statuses", () => {
+    expect(isActiveOrderStatus("unresolved")).toBe(true);
+    expect(isActiveOrderStatus("pending")).toBe(true);
+    expect(isActiveOrderStatus("submitted")).toBe(true);
+    expect(isActiveOrderStatus("open")).toBe(true);
+    expect(isActiveOrderStatus("partially_filled")).toBe(true);
+    expect(isActiveOrderStatus("filled")).toBe(false);
+    expect(isActiveOrderStatus("canceled")).toBe(false);
+    expect(isActiveOrderStatus("failed")).toBe(false);
+    expect(isActiveOrderStatus("rejected")).toBe(false);
+    expect(isActiveOrderStatus("expired")).toBe(false);
+  });
+
+  it("mergeRestOpenOrders keeps WS open order using local wsSeenAt even when exchange updatedAt lags pollStartedAt", () => {
+    const pollStartedAt = 100_000;
+    const skewedExchangeUpdatedAt = 95_000;
+    const wsOrder = makeOrder({
+      clientOrderId: "cid-skew",
+      orderId: "oid-skew",
+      status: "open",
+      updatedAt: skewedExchangeUpdatedAt,
+    });
+    const key = orderMapKey("acc-1", "cid-skew");
+    const merged = mergeRestOpenOrders(
+      [wsOrder],
+      [],
+      new Map(),
+      new Map([[key, wsOrder]]),
+      pollStartedAt,
+      undefined,
+      new Map([[key, pollStartedAt + 50]]),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].clientOrderId).toBe("cid-skew");
+  });
+
+  it("shouldApplyRestFills rejects a slower REST poll started before a WS fill trigger", () => {
+    const pollStartedAt = 100_000;
+    const wsFillTriggeredAt = 100_250;
+
+    expect(shouldApplyRestFills(pollStartedAt, 0)).toBe(true);
+    expect(shouldApplyRestFills(pollStartedAt, wsFillTriggeredAt)).toBe(false);
+    expect(shouldApplyRestFills(wsFillTriggeredAt, wsFillTriggeredAt)).toBe(true);
+    expect(shouldApplyRestFills(wsFillTriggeredAt + 1, wsFillTriggeredAt)).toBe(true);
   });
 });

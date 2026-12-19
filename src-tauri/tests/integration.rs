@@ -18,6 +18,23 @@ use deun_lib::core::types::{
 use deun_lib::data_engine::{DataEngine, StrategyRecord};
 use deun_lib::market::catalog::CommonSymbolRank;
 use deun_lib::market::sync::SyncManager;
+
+fn mk_trade() -> TradeInfo {
+    TradeInfo {
+        trade_id: String::new(),
+        exchange_id: "hyperliquid".into(),
+        order_id: String::new(),
+        client_order_id: String::new(),
+        account_id: "acc-1".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        price: 90_000.0,
+        quantity: 0.1,
+        fee: Some(0.0),
+        fee_currency: Some("USDC".into()),
+        timestamp: 0,
+    }
+}
 use deun_lib::portable::PortablePaths;
 use deun_lib::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 use deun_lib::store::orders::OrderStore;
@@ -167,17 +184,10 @@ proptest! {
                 &cloid,
                 vec![TradeInfo {
                     trade_id: format!("tr-{i}"),
-                    exchange_id: "hyperliquid".into(),
                     order_id: oid.clone(),
                     client_order_id: cloid.clone(),
-                    account_id: "acc-1".into(),
-                    symbol: "BTC".into(),
-                    side: "buy".into(),
-                    price: 90_000.0,
-                    quantity: 0.1,
-                    fee: Some(0.0),
-                    fee_currency: Some("USDC".into()),
                     timestamp: 1000 + i as i64,
+                    ..mk_trade()
                 }],
             );
             store.insert(sample_order("acc-1", &cloid, &oid, OrderStatus::Filled, 1000 + i as i64));
@@ -416,12 +426,31 @@ proptest! {
             status_phase: "monitoring".into(),
             status_note: Some("ok".into()),
             orders_placed: 4,
+            rotation_live: Some(deun_lib::strategy::RotationLiveSummary {
+                phase: "holding".into(),
+                accrued_funding_usd: 1.25,
+                opened_at_ms: Some(ts),
+                net_apr_pct: Some(42.5),
+                next_funding_time_ms: Some(ts + 3_600_000),
+                rate_a_1h_bps: Some(-0.12),
+                rate_b_1h_bps: Some(0.37),
+                corridor_lower_px: Some(137.5),
+                corridor_upper_px: Some(146.5),
+            }),
         };
         let vv = serde_json::to_value(&view).unwrap();
         assert_no_snake_case_keys(&vv)?;
         prop_assert!(vv.get("activeSymbol").is_some());
         prop_assert!(vv.get("ordersPlaced").is_some());
         prop_assert!(vv.get("statusPhase").is_some());
+        let rl = vv.get("rotationLive").and_then(|v| v.as_object());
+        prop_assert!(rl.is_some());
+        let rl = rl.unwrap();
+        prop_assert!(rl.contains_key("accruedFundingUsd"));
+        prop_assert!(rl.contains_key("rateA1hBps"));
+        prop_assert!(rl.contains_key("rateB1hBps"));
+        prop_assert!(rl.contains_key("corridorLowerPx"));
+        prop_assert!(rl.contains_key("corridorUpperPx"));
 
         // 3) StrategyRecord (Serialize + Deserialize roundtrip)
         let rec = StrategyRecord {
@@ -588,17 +617,14 @@ proptest! {
         // 10) TradeInfo (Serialize + Deserialize roundtrip)
         let trade = TradeInfo {
             trade_id: "tr-p19b".into(),
-            exchange_id: "hyperliquid".into(),
             order_id: "oid-p19b".into(),
             client_order_id: "cloid-p19b".into(),
             account_id: "acc-a".into(),
-            symbol: "BTC".into(),
-            side: "buy".into(),
             price,
             quantity: qty,
             fee: Some(0.05),
-            fee_currency: Some("USDC".into()),
             timestamp: ts,
+            ..mk_trade()
         };
         let tv = serde_json::to_value(&trade).unwrap();
         assert_no_snake_case_keys(&tv)?;
@@ -760,12 +786,11 @@ proptest! {
                 client_order_id: cloid.to_string(),
                 account_id: "acc-arcus".to_string(),
                 symbol: "BTC-USD".to_string(),
-                side: "buy".to_string(),
                 price: bogus_limit_px,
                 quantity: 10.0,
-                fee: Some(0.0),
                 fee_currency: None,
                 timestamp: 1000,
+                ..mk_trade()
             }],
         );
         let trades: Vec<TradeInfo> = real_fills
@@ -778,12 +803,11 @@ proptest! {
                 client_order_id: cloid.to_string(),
                 account_id: "acc-arcus".to_string(),
                 symbol: "BTC-USD".to_string(),
-                side: "buy".to_string(),
                 price: px,
                 quantity: q,
-                fee: Some(0.0),
                 fee_currency: None,
                 timestamp: 1001 + i as i64,
+                ..mk_trade()
             })
             .collect();
         store.append_fills(cloid, trades);
@@ -859,31 +883,26 @@ fn p_i5_trade_fills_persistence_and_local_replacement() {
     let cloid = "cloid-i5-test";
     let synth = TradeInfo {
         trade_id: format!("local:{cloid}"),
-        exchange_id: "hyperliquid".to_string(),
         order_id: "oid-1".to_string(),
         client_order_id: cloid.to_string(),
         account_id: "acc-a".to_string(),
         symbol: "ETH".to_string(),
-        side: "buy".to_string(),
         price: 3000.0,
         quantity: 1.5,
-        fee: Some(0.0),
-        fee_currency: Some("USDC".to_string()),
         timestamp: 1000,
+        ..mk_trade()
     };
     let real = TradeInfo {
         trade_id: "ws-fill-999".to_string(),
-        exchange_id: "hyperliquid".to_string(),
         order_id: "oid-1".to_string(),
         client_order_id: cloid.to_string(),
         account_id: "acc-a".to_string(),
         symbol: "ETH".to_string(),
-        side: "buy".to_string(),
         price: 3001.25,
         quantity: 1.5,
         fee: Some(0.45),
-        fee_currency: Some("USDC".to_string()),
         timestamp: 1005,
+        ..mk_trade()
     };
 
     {

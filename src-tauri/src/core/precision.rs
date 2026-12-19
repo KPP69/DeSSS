@@ -92,7 +92,7 @@ pub fn align_price_for_order_type(
     is_buy: bool,
     order_type: &str,
 ) -> Decimal {
-    match order_type {
+    match order_type.to_ascii_lowercase().as_str() {
         "ioc" | "market" => align_price_for_taker(price, tick, is_buy),
         _ => align_price_for_side(price, tick, is_buy),
     }
@@ -290,13 +290,13 @@ mod tests {
         assert_eq!(align_price_for_taker(dec!(100.3), tick, false), dec!(100.0));
 
         // Exhaustive matrix of taker vs maker order types for both sides.
-        for taker_ty in ["ioc", "market"] {
+        for taker_ty in ["ioc", "market", "IOC", "Market"] {
             assert_eq!(align_price_for_order_type(dec!(100.3), tick, true, taker_ty), dec!(100.5));
             assert_eq!(align_price_for_order_type(dec!(100.3), tick, false, taker_ty), dec!(100.0));
             assert_eq!(align_price_for_order_type(dec!(100.5), tick, true, taker_ty), dec!(100.5));
             assert_eq!(align_price_for_order_type(dec!(100.5), tick, false, taker_ty), dec!(100.5));
         }
-        for maker_ty in ["limit", "post_only", "alo", "", "IOC"] {
+        for maker_ty in ["limit", "post_only", "alo", "", "LIMIT"] {
             assert_eq!(align_price_for_order_type(dec!(100.3), tick, true, maker_ty), dec!(100.0));
             assert_eq!(align_price_for_order_type(dec!(100.3), tick, false, maker_ty), dec!(100.5));
             assert_eq!(align_price_for_order_type(dec!(100.5), tick, true, maker_ty), dec!(100.5));
@@ -618,5 +618,13 @@ mod prop_tests {
                 prop_assert!(is_aligned(qd, to_decimal(step_b)), "qty {} not aligned to step_b {}", qty, step_b);
             }
         }
+    }
+
+    #[test]
+    fn align_price_for_order_type_is_case_insensitive() {
+        let tick = Decimal::new(5, 1);
+        assert_eq!(align_price_for_order_type(Decimal::new(1003, 1), tick, true, "IOC"), Decimal::new(1005, 1));
+        assert_eq!(align_price_for_order_type(Decimal::new(1003, 1), tick, false, "Market"), Decimal::new(1000, 1));
+        assert_eq!(align_price_for_order_type(Decimal::new(1003, 1), tick, true, "LIMIT"), Decimal::new(1000, 1));
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import type { AccountView, CredentialMap, VenueSchemaField } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
@@ -146,6 +146,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const def = useMemo(
     () =>
@@ -174,6 +175,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   }
 
   async function submit() {
+    if (submittingRef.current) return;
     setFieldErrors({});
     setFormError(null);
     if (!def) {
@@ -194,24 +196,30 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
-    const ok = isEdit
-      ? await update(
-          editing.id,
-          built.label,
-          exchangeId,
-          built.credentials,
-          built.makerFeePct,
-          built.takerFeePct,
-        )
-      : await create(
-          built.label,
-          def.id,
-          built.credentials ?? {},
-          built.makerFeePct,
-          built.takerFeePct,
-        );
-    setSubmitting(false);
+    let ok = false;
+    try {
+      ok = isEdit
+        ? await update(
+            editing.id,
+            built.label,
+            exchangeId,
+            built.credentials,
+            built.makerFeePct,
+            built.takerFeePct,
+          )
+        : await create(
+            built.label,
+            def.id,
+            built.credentials ?? {},
+            built.makerFeePct,
+            built.takerFeePct,
+          );
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
     if (ok) {
       close();
     } else {

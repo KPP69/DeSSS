@@ -155,6 +155,50 @@ describe("ProtectionModal & useTradingData pure helper property tests", () => {
     );
   });
 
+  it("protectionFor keeps unresolved and pending trigger orders in orders without counting them as active protection", () => {
+    const pos = mkPosition({ side: "long", markPrice: 100 });
+    const unresolvedTp = mkOrder({
+      orderId: "ord-u-tp",
+      clientOrderId: "cid-u-tp",
+      accountId: "acc-1",
+      symbol: "BTC",
+      triggerPx: 120,
+      tpsl: "tp",
+      status: "unresolved",
+    });
+    const pendingSl = mkOrder({
+      orderId: "ord-p-sl",
+      clientOrderId: "cid-p-sl",
+      accountId: "acc-1",
+      symbol: "BTC",
+      triggerPx: 80,
+      tpsl: "sl",
+      status: "pending",
+    });
+    const protOnlyUnconfirmed = protectionFor("acc-1", "BTC", [unresolvedTp, pendingSl], pos);
+    expect(protOnlyUnconfirmed.orders).toHaveLength(2);
+    expect(protOnlyUnconfirmed.tp).toBeNull();
+    expect(protOnlyUnconfirmed.sl).toBeNull();
+    expect(protOnlyUnconfirmed.tpCount).toBe(0);
+    expect(protOnlyUnconfirmed.slCount).toBe(0);
+
+    const activeSl = mkOrder({
+      orderId: "ord-a-sl",
+      clientOrderId: "cid-a-sl",
+      accountId: "acc-1",
+      symbol: "BTC",
+      triggerPx: 85,
+      tpsl: "sl",
+      status: "open",
+    });
+    const protMixed = protectionFor("acc-1", "BTC", [unresolvedTp, pendingSl, activeSl], pos);
+    expect(protMixed.orders).toHaveLength(3);
+    expect(protMixed.tp).toBeNull();
+    expect(protMixed.tpCount).toBe(0);
+    expect(protMixed.sl).toBe(85);
+    expect(protMixed.slCount).toBe(1);
+  });
+
   it("bookFresh returns true iff book is defined and age <= 10_000 ms", () => {
     expect(bookFresh(undefined, 1_000_000)).toBe(false);
     fc.assert(
@@ -340,13 +384,14 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
 
   it("selectReplaceableProtectionOrders selects manual/external triggers and skips protect:* into skippedProtected", () => {
     const orders: OrderInfo[] = [
-      mkOrder({ orderId: "m1", origin: "manual", triggerPx: 110 }),
-      mkOrder({ orderId: "e1", origin: "external", triggerPx: 90 }),
-      mkOrder({ orderId: "p1", origin: "protect:strat123", triggerPx: 85 }),
-      mkOrder({ orderId: "s1", origin: "strategy:strat123", triggerPx: 120 }),
-      mkOrder({ orderId: "no-trig", origin: "manual", triggerPx: null }),
-      mkOrder({ orderId: "other-sym", origin: "manual", symbol: "ETH", triggerPx: 3000 }),
-      mkOrder({ orderId: "other-acc", origin: "external", accountId: "acc-2", triggerPx: 110 }),
+      mkOrder({ orderId: "m1", origin: "manual", triggerPx: 110, reduceOnly: true }),
+      mkOrder({ orderId: "e1", origin: "external", symbol: "btc", triggerPx: 90, tpsl: "sl" }),
+      mkOrder({ orderId: "p1", origin: "protect:strat123", triggerPx: 85, reduceOnly: true }),
+      mkOrder({ orderId: "s1", origin: "strategy:strat123", triggerPx: 120, isPositionTpsl: true }),
+      mkOrder({ orderId: "entry-stop", origin: "manual", triggerPx: 115, reduceOnly: false, tpsl: null }),
+      mkOrder({ orderId: "no-trig", origin: "manual", triggerPx: null, reduceOnly: true }),
+      mkOrder({ orderId: "other-sym", origin: "manual", symbol: "ETH", triggerPx: 3000, reduceOnly: true }),
+      mkOrder({ orderId: "other-acc", origin: "external", accountId: "acc-2", triggerPx: 110, reduceOnly: true }),
     ];
     const { replaceable, skippedProtected } = selectReplaceableProtectionOrders("acc-1", "BTC", orders);
     expect(replaceable.map((o) => o.orderId)).toEqual(["m1", "e1"]);

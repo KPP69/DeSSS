@@ -232,27 +232,32 @@ export const useLiveStore = create<S>((set, get) => {
     },
     pushOrderUpdate: (o) =>
       set((s) => {
-        const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
-        if (idx >= 0 && !shouldAcceptOrderUpdate(s.orderUpdateQueue[idx], o)) {
+        const existingMatches = s.orderUpdateQueue.filter((x) => sameOrder(x, o));
+        if (existingMatches.some((prev) => !shouldAcceptOrderUpdate(prev, o))) {
           return s;
         }
-        const isFill =
-          o.status === "filled" ||
-          o.status === "partially_filled" ||
-          ((o.status === "canceled" || o.status === "expired") && o.filledQuantity > 0);
-        let next: OrderInfo[];
-        if (idx >= 0) {
-          next = [...s.orderUpdateQueue];
-          next[idx] = o;
-        } else {
-          next = [...s.orderUpdateQueue, o];
-          if (next.length > MAX_ORDER_QUEUE) {
-            next = next.slice(next.length - MAX_ORDER_QUEUE);
+        const isFillOrder = (x: OrderInfo) =>
+          x.status === "filled" ||
+          x.status === "partially_filled" ||
+          x.filledQuantity > 0;
+        const replacedFill = existingMatches.some(isFillOrder) && !isFillOrder(o);
+        const next = [
+          ...(existingMatches.length > 0
+            ? s.orderUpdateQueue.filter((x) => !sameOrder(x, o))
+            : s.orderUpdateQueue),
+          o,
+        ];
+        let evictedFill = false;
+        while (next.length > MAX_ORDER_QUEUE) {
+          const dropIdx = next.findIndex((x) => isTerminalOrderStatus(x.status));
+          const [evicted] = dropIdx >= 0 ? next.splice(dropIdx, 1) : [next.shift()];
+          if (evicted && isFillOrder(evicted)) {
+            evictedFill = true;
           }
         }
         return {
           orderUpdateQueue: next,
-          orderUpdateSawFill: s.orderUpdateSawFill || isFill,
+          orderUpdateSawFill: s.orderUpdateSawFill || evictedFill || replacedFill,
           orderUpdateSeq: s.orderUpdateSeq + 1,
         };
       }),

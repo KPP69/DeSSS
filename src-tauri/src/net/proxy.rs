@@ -12,9 +12,22 @@
 //! `ws::connect_ws`). Only plain `http://` proxies are supported — that is
 //! what Clash Verge exposes locally.
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyFileState {
+    Absent,
+    Valid(String),
+    Invalid,
+}
+
 /// Effective proxy URL, if any.
+/// When `proxy.json` exists but is invalid/unsupported, fail closed (return `None`
+/// for direct connection with `.no_proxy()`) rather than falling back to env/registry.
 pub fn resolve_proxy() -> Option<String> {
-    read_proxy_file().or_else(env_proxy).or_else(registry_proxy)
+    match read_proxy_file_state() {
+        ProxyFileState::Valid(u) => Some(u),
+        ProxyFileState::Invalid => None,
+        ProxyFileState::Absent => env_proxy().or_else(registry_proxy),
+    }
 }
 
 /// Redact any userinfo credentials (`user:pass@`) before logging a proxy URL.
@@ -59,20 +72,60 @@ fn env_proxy() -> Option<String> {
     None
 }
 
-fn read_proxy_file() -> Option<String> {
-    let text = std::fs::read_to_string(crate::portable::data_dir().join("proxy.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let raw = v
+fn read_proxy_file_state() -> ProxyFileState {
+    let path = crate::portable::data_dir().join("proxy.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProxyFileState::Absent,
+        Err(e) => {
+            tracing::warn!("[proxy] failed to read proxy.json: {e}");
+            return ProxyFileState::Invalid;
+        }
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        tracing::warn!("[proxy] invalid JSON in proxy.json");
+        return ProxyFileState::Invalid;
+    };
+    let Some(raw) = v
         .get("url")
         .and_then(|u| u.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    validate_proxy_source("proxy.json", raw)
+        .filter(|s| !s.is_empty())
+    else {
+        tracing::warn!("[proxy] proxy.json missing valid url field");
+        return ProxyFileState::Invalid;
+    };
+    match validate_proxy_source("proxy.json", raw) {
+        Some(u) => ProxyFileState::Valid(u),
+        None => ProxyFileState::Invalid,
+    }
 }
 
 /// The user-configured proxy from `./data/proxy.json`, if set.
 pub fn read_proxy_file_pub() -> Option<String> {
-    read_proxy_file()
+    match read_proxy_file_state() {
+        ProxyFileState::Valid(u) => Some(u),
+        _ => None,
+    }
+}
+
+/// Create the temp file for an atomic write. On Unix the file is created
+/// with mode 0600 in the same open() call, so proxy credentials never exist
+/// on disk with looser permissions — no create-then-chmod window.
+#[cfg(unix)]
+fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(tmp)
+}
+
+#[cfg(not(unix))]
+fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(tmp)
 }
 
 /// Persist (or clear with `None`) the user-configured proxy atomically
@@ -97,7 +150,7 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
                 .map_err(|e| format!("序列化 proxy.json 失败：{e}"))?;
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = parent.join(format!("proxy.json.tmp.{}.{seq}", std::process::id()));
-            let mut file = std::fs::File::create(&tmp_path)
+            let mut file = create_tmp_file(&tmp_path)
                 .map_err(|e| format!("创建 proxy.json 临时文件失败：{e}"))?;
             if let Err(e) = file
                 .write_all(payload.as_bytes())
@@ -249,7 +302,7 @@ fn parse_proxy_server(server: &str) -> Option<String> {
                 .iter()
                 .find(|e| e.to_ascii_lowercase().starts_with("https="))
         })
-        .unwrap_or(&entries[0]);
+        .or_else(|| entries.first().filter(|e| !e.contains('=')))?;
     let addr = match chosen.split_once('=') {
         Some((_, v)) => v.trim(),
         None => *chosen,
@@ -430,6 +483,9 @@ mod tests {
         assert_eq!(parse_proxy_server("socks5://127.0.0.1:1080"), None);
         assert_eq!(parse_proxy_server("http=https://127.0.0.1:7897"), None);
         assert_eq!(parse_proxy_server("socks=socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_server("socks=127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_server("ftp=127.0.0.1:2121"), None);
+        assert_eq!(parse_proxy_server("ftp=127.0.0.1:2121;socks=127.0.0.1:1080"), None);
 
         // env_proxy must ignore https:// and socks5:// values.
         let saved: Vec<(String, Option<String>)> =
@@ -463,10 +519,10 @@ mod tests {
         }
         std::fs::write(&path, r#"{"url":"https://user:secret@127.0.0.1:7897"}"#)
             .expect("write https proxy.json");
-        assert_eq!(read_proxy_file(), None);
+        assert_eq!(read_proxy_file_pub(), None);
         std::fs::write(&path, r#"{"url":"socks5://127.0.0.1:1080"}"#)
             .expect("write socks5 proxy.json");
-        assert_eq!(read_proxy_file(), None);
+        assert_eq!(read_proxy_file_pub(), None);
         match prev {
             Some(old) => {
                 let _ = std::fs::write(&path, old);
@@ -482,6 +538,76 @@ mod tests {
             "https://127.0.0.1:7897"
         );
         assert_eq!(redact_proxy_url("not-a-url"), "<invalid-proxy>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_tmp_file_sets_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("deun-proxy-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = dir.join("proxy.json.tmp.test");
+        let file = create_tmp_file(&tmp).expect("create tmp file");
+        drop(file);
+        let mode = std::fs::metadata(&tmp)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "proxy temp file must be created with mode 0600");
+    }
+
+    #[test]
+    fn invalid_proxy_file_does_not_fallback_to_env_proxy() {
+        let saved: Vec<(String, Option<String>)> =
+            ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+                .iter()
+                .map(|k| (k.to_string(), std::env::var(k).ok()))
+                .collect();
+        for k in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:8888");
+
+        let path = crate::portable::data_dir().join("proxy.json");
+        let prev = std::fs::read_to_string(&path).ok();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        // Absent file: falls back to HTTP_PROXY.
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_proxy_file_state(), ProxyFileState::Absent);
+        assert_eq!(resolve_proxy(), Some("http://127.0.0.1:8888".to_string()));
+
+        // Invalid socks5 proxy.json: fails closed (None), does NOT fall back to HTTP_PROXY.
+        std::fs::write(&path, r#"{"url":"socks5://127.0.0.1:1080"}"#)
+            .expect("write socks5 proxy.json");
+        assert_eq!(read_proxy_file_state(), ProxyFileState::Invalid);
+        assert_eq!(read_proxy_file_pub(), None);
+        assert_eq!(resolve_proxy(), None);
+
+        // Corrupt JSON proxy.json: fails closed (None), does NOT fall back to HTTP_PROXY.
+        std::fs::write(&path, "{not valid json").expect("write corrupt proxy.json");
+        assert_eq!(read_proxy_file_state(), ProxyFileState::Invalid);
+        assert_eq!(read_proxy_file_pub(), None);
+        assert_eq!(resolve_proxy(), None);
+
+        match prev {
+            Some(old) => {
+                let _ = std::fs::write(&path, old);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
     }
 }
 

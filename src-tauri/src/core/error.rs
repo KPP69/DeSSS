@@ -96,11 +96,49 @@ pub enum OrderErrorKind {
     Hard,
 }
 
+/// True when `code` appears in `haystack` without being embedded inside a
+/// longer numeric literal (e.g., `"429"` must not match `"429.50"` or `"184290123"`).
+fn contains_code_token(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || code_bytes.len() > bytes.len() {
+        return false;
+    }
+    let starts_with_digit = code_bytes[0].is_ascii_digit();
+    let mut i = 0usize;
+    while let Some(rel) = haystack[i..].find(code) {
+        let start = i + rel;
+        let end = start + code_bytes.len();
+        let left_ok = if start == 0 {
+            true
+        } else {
+            let prev = bytes[start - 1];
+            if starts_with_digit {
+                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-'
+            } else {
+                !prev.is_ascii_alphanumeric()
+            }
+        };
+        let right_ok = if end >= bytes.len() {
+            true
+        } else {
+            let next = bytes[end];
+            !next.is_ascii_alphanumeric()
+                && !(next == b'.' && bytes.get(end + 1).is_some_and(|b| b.is_ascii_digit()))
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
+
 /// Classify an order error string from any supported venue (Hyperliquid,
 /// Entropy, Lighter, RH Lighter, Arcus, Ondo Perps) or local execution checks.
 pub fn classify_order_error(err: &str) -> OrderErrorKind {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("429")
+    if contains_code_token(&lower, "429")
         || lower.contains("http 418")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
@@ -112,7 +150,7 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
     {
         return OrderErrorKind::RateLimited;
     }
-    if lower.contains("-2019")
+    if contains_code_token(&lower, "-2019")
         || lower.contains("insufficient margin")
         || lower.contains("insufficient balance")
         || lower.contains("insufficient available")
@@ -130,7 +168,7 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("min notional")
         || lower.contains("min_notional")
         || lower.contains("notional too small")
-        || lower.contains("-4164")
+        || contains_code_token(&lower, "-4164")
         || lower.contains("notional must be no smaller than")
         || lower.contains("min_quote_amount")
         || lower.contains("min quote amount")
@@ -160,8 +198,8 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("open interest")
         || lower.contains("exceed margin tier limit")
         || lower.contains("no liquidity available for market order")
-        || lower.contains("21753")
-        || lower.contains("21638")
+        || contains_code_token(&lower, "21753")
+        || contains_code_token(&lower, "21638")
         || lower.contains("too far from the index price")
         || lower.contains("min_base_amount")
         || lower.contains("fill_will_exceed_trading_bound")
@@ -170,16 +208,6 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         return OrderErrorKind::SymbolRestricted;
     }
     OrderErrorKind::Hard
-}
-
-/// True when a reduce-only rejection proves the position is already flat on the exchange.
-pub fn is_reduce_only_gone(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("reduce_only_would_increase")
-        || lower.contains("reduce only order would increase position")
-        || lower.contains("reduce-only order would increase")
-        || lower.contains("no position to reduce")
-        || lower.contains("position is zero")
 }
 
 /// True when an error indicates an exchange after-hours / trading-bound price cap.
@@ -307,4 +335,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn classify_order_error_numeric_codes_require_boundaries() {
+        assert_eq!(
+            classify_order_error("price 429.50 out of range"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("oid 184290123 not found"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("qty 0.0429 invalid step"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("status=429"),
+            OrderErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_order_error("code: 429"),
+            OrderErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_order_error("order id 21753001 rejected"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("code 21753: restricted"),
+            OrderErrorKind::SymbolRestricted
+        );
+        assert_eq!(
+            classify_order_error("HTTP 429."),
+            OrderErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_order_error("status 429. Please retry"),
+            OrderErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_order_error("code: -2019."),
+            OrderErrorKind::InsufficientMargin
+        );
+        assert_eq!(
+            classify_order_error("429.50"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("order-2019 rejected"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("cloid-4164 invalid"),
+            OrderErrorKind::Hard
+        );
+        assert_eq!(
+            classify_order_error("0x429a"),
+            OrderErrorKind::Hard
+        );
+    }
+
 }

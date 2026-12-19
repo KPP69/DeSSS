@@ -16,6 +16,17 @@ pub struct AutoPoolCacheEntry {
     pub top5: Vec<crate::market::catalog::CommonSymbolRank>,
 }
 
+/// Effective margin reservation key for an account: uses `wallet_key` when
+/// non-empty so venues sharing one wallet (e.g. Hyperliquid + Entropy) cannot
+/// double-reserve the same collateral pool.
+pub fn effective_margin_key(live: &crate::core::types::AccountLive) -> String {
+    live.wallet_key
+        .as_deref()
+        .filter(|k| !k.is_empty())
+        .unwrap_or(&live.account_id)
+        .to_string()
+}
+
 /// Atomic per-account margin reservation pool (I4).
 #[derive(Default)]
 pub struct MarginReservations {
@@ -43,6 +54,16 @@ impl Drop for MarginReservationGuard {
 }
 
 impl MarginReservations {
+    /// Currently reserved margin USD for `key` (wallet key or account id).
+    pub fn reserved_for(&self, key: &str) -> f64 {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
     pub fn try_reserve_pair(
         self: &Arc<Self>,
         acc_a: &str,
@@ -245,6 +266,48 @@ mod tests {
             reserved_snapshot(&pool).is_empty(),
             "dropping all guards must clear reserved map"
         );
+    }
+
+    #[test]
+    fn reserved_for_tracks_active_and_released_margin() {
+        let pool = Arc::new(MarginReservations::default());
+        assert_eq!(pool.reserved_for("0xshared"), 0.0);
+        let g = pool
+            .try_reserve_pair("0xshared", 12.0, 100.0, "acc-b", 8.0, 50.0)
+            .expect("reservation fits");
+        assert!((pool.reserved_for("0xshared") - 12.0).abs() < 1e-12);
+        assert!((pool.reserved_for("acc-b") - 8.0).abs() < 1e-12);
+        assert_eq!(pool.reserved_for("unrelated"), 0.0);
+        drop(g);
+        assert_eq!(pool.reserved_for("0xshared"), 0.0);
+        assert_eq!(pool.reserved_for("acc-b"), 0.0);
+    }
+
+    #[test]
+    fn effective_margin_key_prefers_non_empty_wallet_key() {
+        let mut live = crate::core::types::AccountLive {
+            account_id: "hl-acc-1".to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: Some("0xshared".to_string()),
+            status: "connected".to_string(),
+            latency_ms: None,
+            equity_usd: 1000.0,
+            available_usd: Some(500.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: Vec::new(),
+            error: None,
+            source: "ws".to_string(),
+            degraded: false,
+            ts: 1_000,
+        };
+        assert_eq!(effective_margin_key(&live), "0xshared");
+
+        live.wallet_key = Some(String::new());
+        assert_eq!(effective_margin_key(&live), "hl-acc-1");
+
+        live.wallet_key = None;
+        assert_eq!(effective_margin_key(&live), "hl-acc-1");
     }
 
     #[test]

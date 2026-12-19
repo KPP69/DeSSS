@@ -75,11 +75,13 @@ export function useStrategies() {
   const resetSymbols = useCallback(() => setRankedSymbols(null), []);
 
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const save = async (
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
+    if (savingRef.current) return null;
     const existing = form.id
       ? instances.find((i) => i.id === form.id) ?? null
       : null;
@@ -89,6 +91,7 @@ export function useStrategies() {
     }
     const { input } = validated;
 
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await api.saveStrategy(input);
@@ -98,16 +101,19 @@ export function useStrategies() {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
 
   const saveRotation = async (form: RotationFormValues): Promise<SaveOutcome> => {
+    if (savingRef.current) return null;
     const validated = validateRotationForm(form);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await api.saveRotationStrategy(validated.input);
@@ -117,13 +123,16 @@ export function useStrategies() {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const togglingRef = useRef<string | null>(null);
   const toggle = async (v: StrategyView, next: boolean) => {
-    if (togglingId) return;
+    if (togglingRef.current) return;
+    togglingRef.current = v.id;
     setTogglingId(v.id);
     try {
       await api.setStrategyEnabled(v.id, next);
@@ -131,13 +140,16 @@ export function useStrategies() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      togglingRef.current = null;
       setTogglingId(null);
     }
   };
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const deletingRef = useRef<string | null>(null);
   const remove = async (v: StrategyView) => {
-    if (deletingId) return;
+    if (deletingRef.current) return;
+    deletingRef.current = v.id;
     setDeletingId(v.id);
     try {
       await api.deleteStrategy(v.id);
@@ -145,13 +157,16 @@ export function useStrategies() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      deletingRef.current = null;
       setDeletingId(null);
     }
   };
 
   const [disablingAll, setDisablingAll] = useState(false);
+  const disablingAllRef = useRef(false);
   const disableAll = async () => {
-    if (disablingAll) return;
+    if (disablingAllRef.current) return;
+    disablingAllRef.current = true;
     setDisablingAll(true);
     try {
       await api.disableAllStrategies();
@@ -159,11 +174,13 @@ export function useStrategies() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      disablingAllRef.current = false;
       setDisablingAll(false);
     }
   };
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const analyzingRef = useRef<string | null>(null);
   const analyze = async (
     v: StrategyView,
   ): Promise<
@@ -172,7 +189,8 @@ export function useStrategies() {
     | { mode: "rotation"; report: RotationSignalReport }
     | null
   > => {
-    if (analyzingId) return null;
+    if (analyzingRef.current) return null;
+    analyzingRef.current = v.id;
     setAnalyzingId(v.id);
     try {
       if (v.kind === "rotation") {
@@ -191,6 +209,7 @@ export function useStrategies() {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
+      analyzingRef.current = null;
       setAnalyzingId(null);
     }
   };
@@ -214,6 +233,7 @@ export function useStrategies() {
     toggle,
     togglingId,
     remove,
+    deletingId,
     disableAll,
     disablingAll,
     analyze,

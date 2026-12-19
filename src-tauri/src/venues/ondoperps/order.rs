@@ -504,6 +504,9 @@ impl OndoPerpsAdapter {
                     .filter(|p| *p > 0.0 && p.is_finite())
                     .ok_or_else(|| VenueError::rejected("IOC 订单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, true);
+                if aligned_px <= Decimal::ZERO {
+                    return Err(VenueError::rejected("归整后价格不大于 0，无法下单"));
+                }
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("IOC".into()));
                 obj.insert("price".into(), Value::String(format_decimal(aligned_px)));
@@ -514,6 +517,9 @@ impl OndoPerpsAdapter {
                     .filter(|p| *p > 0.0 && p.is_finite())
                     .ok_or_else(|| VenueError::rejected("PostOnly 订单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, false);
+                if aligned_px <= Decimal::ZERO {
+                    return Err(VenueError::rejected("归整后价格不大于 0，无法下单"));
+                }
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("GTC".into()));
                 obj.insert("postOnly".into(), Value::Bool(true));
@@ -525,6 +531,9 @@ impl OndoPerpsAdapter {
                     .filter(|p| *p > 0.0 && p.is_finite())
                     .ok_or_else(|| VenueError::rejected("限价单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, false);
+                if aligned_px <= Decimal::ZERO {
+                    return Err(VenueError::rejected("归整后价格不大于 0，无法下单"));
+                }
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("GTC".into()));
                 obj.insert("price".into(), Value::String(format_decimal(aligned_px)));
@@ -1059,5 +1068,10 @@ mod tests {
             proptest::prop_assert!(aligned > rust_decimal::Decimal::ZERO);
             proptest::prop_assert_eq!(aligned % tick_d, rust_decimal::Decimal::ZERO);
         }
+    }
+
+    #[test]
+    fn align_price_below_tick_floors_to_zero_for_passive_buy() {
+        assert_eq!(align_price(0.0001, 0.01, true, false), Decimal::ZERO);
     }
 }

@@ -16,13 +16,21 @@ use tauri::State;
 /// `strategy:*` orders (leaving existing positions untouched).
 #[tauri::command]
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
-    // 1. Persist disabled flags, signal cooperative cancel flags, & immediately wake Supervisor.
-    let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
+    // 1. Atomically persist disabled flags, bump epochs, signal cooperative cancel flags,
+    //    and invalidate cache under `strategy_control_lock()` (never held across `.await`).
+    let (ids, epochs) = {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
+        crate::strategy::runtime::bump_all_strategy_control_epochs();
+        let mut epochs = std::collections::HashMap::with_capacity(ids.len());
+        for id in &ids {
+            let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
+            epochs.insert(id.clone(), epoch);
+        }
+        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+        (ids, epochs)
+    };
     let count = ids.len();
-    for id in &ids {
-        crate::strategy::runtime::signal_strategy_cancel(id);
-    }
-    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     // 2. Acquire per-strategy round guards in deterministic sorted order under a
     //    shared 3s deadline (prevents AB-BA livelock across concurrent disable_all calls)
     //    and HOLD them across order cancellation and stream release.
@@ -44,22 +52,28 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         guards.push((id.clone(), guard));
     }
     // 3. Concurrently cancel open non-TPSL `strategy:*` orders ONLY for strategies whose
-    //    round guard was acquired (preserve `protect:*` and any in-flight timed-out round).
+    //    round guard was acquired and that were not concurrently re-enabled/mutated.
     let mut canceled = 0usize;
     for (id, guard) in &guards {
         if guard.is_some() {
-            canceled +=
-                cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+            let expected_epoch = epochs.get(id).copied().unwrap_or(0);
+            if is_strategy_still_disabled(&state.db, id, expected_epoch) {
+                canceled +=
+                    cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+            }
         }
     }
     // 4. Release pinned market streams only for strategies whose round guard was acquired
-    //    (skip immediate stream teardown on 3s timeout so an in-flight round is not starved;
-    //    its actor releases streams on exit).
+    //    and that are still disabled at the expected epoch (skip immediate stream teardown
+    //    on 3s timeout so an in-flight round is not starved; its actor releases streams on exit).
     for (id, guard) in &guards {
         if guard.is_some() {
-            state
-                .streams
-                .release_all_for(&format!("strategy:{id}"), "全部停止策略");
+            let expected_epoch = epochs.get(id).copied().unwrap_or(0);
+            if is_strategy_still_disabled(&state.db, id, expected_epoch) {
+                state
+                    .streams
+                    .release_all_for(&format!("strategy:{id}"), "全部停止策略");
+            }
         }
     }
     drop(guards);
@@ -78,26 +92,102 @@ pub fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyVi
     crate::strategy::list_strategy_views(&state.db, &state.orders, &state.strategy_stats)
 }
 
-/// Create or replace one instance. Returns the stored instance plus
-/// the midline warning when it applies (a warning, not an error —
-/// the save succeeds).
-#[tauri::command]
-pub async fn save_strategy(
-    state: State<'_, Arc<AppState>>,
-    input: SaveStrategyInput,
-) -> Result<SaveStrategyResult, String> {
-    let edit_id = input
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let _round_guard = if let Some(ref id) = edit_id {
+struct RestoreCancelOnDrop<'a> {
+    db: &'a crate::data_engine::DataEngine,
+    id: String,
+    #[allow(dead_code)]
+    epoch: u64,
+    waiter_held: bool,
+}
+
+impl RestoreCancelOnDrop<'_> {
+    /// Release the held cancel-waiter reference while the caller already holds
+    /// `strategy_control_lock()`, without clearing `cancel_flag`. The caller is
+    /// responsible for updating `(epoch, cancel_flag)` via `bump_epoch_and_*`.
+    fn release_waiter_locked(&mut self) {
+        if self.waiter_held {
+            self.waiter_held = false;
+            crate::strategy::runtime::release_strategy_cancel_waiter(&self.id, false);
+        }
+    }
+}
+
+impl Drop for RestoreCancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.waiter_held {
+            self.waiter_held = false;
+            let _ctl = crate::strategy::runtime::strategy_control_lock();
+            let allow_clear = is_strategy_enabled_in_db(self.db, &self.id);
+            crate::strategy::runtime::release_strategy_cancel_waiter(&self.id, allow_clear);
+        }
+    }
+}
+
+fn is_strategy_enabled_in_db(db: &crate::data_engine::DataEngine, id: &str) -> bool {
+    crate::strategy::load_strategies(db)
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.id == id))
+        .map(|s| s.enabled)
+        .unwrap_or(false)
+}
+
+fn is_strategy_absent_in_db(db: &crate::data_engine::DataEngine, id: &str) -> bool {
+    match crate::strategy::load_strategies(db) {
+        Ok(list) => !list.iter().any(|s| s.id == id),
+        Err(e) => {
+            tracing::warn!(
+                "[delete_strategy] failed to verify strategy {id} absence in DB: {e}; skipping control/cancel cleanup"
+            );
+            false
+        }
+    }
+}
+
+pub(crate) fn is_strategy_still_disabled(
+    db: &crate::data_engine::DataEngine,
+    id: &str,
+    expected_epoch: u64,
+) -> bool {
+    crate::strategy::runtime::strategy_control_epoch(id) == expected_epoch
+        && crate::strategy::load_strategies(db)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == id))
+            .map(|s| !s.enabled)
+            .unwrap_or(false)
+}
+
+async fn save_strategy_with_round_lock<F>(
+    db: &crate::data_engine::DataEngine,
+    exec: &crate::execution::ExecDeps,
+    edit_id: Option<&str>,
+    action_label: &str,
+    lock_timeout: std::time::Duration,
+    save_fn: F,
+) -> Result<
+    (
+        SaveStrategyResult,
+        Option<crate::strategy::StrategyInstance>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ),
+    String,
+>
+where
+    F: FnOnce() -> Result<SaveStrategyResult, String>,
+{
+    let mut cancel_restore: Option<RestoreCancelOnDrop<'_>> = None;
+    let round_guard = if let Some(id) = edit_id {
+        let epoch = crate::strategy::runtime::signal_strategy_cancel_with_epoch(id);
+        cancel_restore = Some(RestoreCancelOnDrop {
+            db,
+            id: id.to_string(),
+            epoch,
+            waiter_held: true,
+        });
         let guard = crate::strategy::runtime::acquire_strategy_round_lock(
             id,
-            &state.bus,
-            "更新策略",
-            std::time::Duration::from_secs(3),
+            &exec.bus,
+            action_label,
+            lock_timeout,
         )
         .await
         .ok_or_else(|| "策略正在执行当前轮次，请稍后重试保存".to_string())?;
@@ -105,35 +195,101 @@ pub async fn save_strategy(
     } else {
         None
     };
-    let prev = edit_id.as_deref().and_then(|id| {
-        crate::strategy::load_strategies(&state.db)
+    let prev = edit_id.and_then(|id| {
+        crate::strategy::load_strategies(db)
             .ok()
             .and_then(|list| list.into_iter().find(|s| s.id == id))
     });
+    let res = {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        let res = save_fn()?;
+        if let Some(ref mut g) = cancel_restore {
+            g.release_waiter_locked();
+        }
+        if res.instance.enabled {
+            crate::strategy::runtime::bump_epoch_and_clear_cancel(&res.instance.id);
+        } else {
+            crate::strategy::runtime::bump_epoch_and_signal_cancel(&res.instance.id);
+        }
+        crate::strategy::runtime::invalidate_strategy_cache(db);
+        res
+    };
+    Ok((res, prev, round_guard))
+}
+
+async fn cancel_and_release_if_needed(
+    exec: &crate::execution::ExecDeps,
+    inst_id: &str,
+    changed: bool,
+    disabling: bool,
+) {
+    if changed || disabling {
+        let origin = format!("strategy:{inst_id}");
+        let _ = cancel_open_orders_for_origin(exec, Some(&origin)).await;
+        exec.streams.release_all_for(
+            &origin,
+            if changed {
+                "策略配置变更"
+            } else {
+                "策略已停用"
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_strategy_inner(
+    db: &crate::data_engine::DataEngine,
+    exec: &crate::execution::ExecDeps,
+    open_rounds: &std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runtime::OpenRound>>,
+    >,
+    dust_exempt: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
+    dust_bump_tried: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    dust_bump_tried_qty: &std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>,
+    >,
+    auto_pools: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    input: SaveStrategyInput,
+    lock_timeout: std::time::Duration,
+) -> Result<SaveStrategyResult, String> {
+
+    let edit_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (res, prev, _round_guard) = save_strategy_with_round_lock(
+        db,
+        exec,
+        edit_id.as_deref(),
+        "更新策略",
+        lock_timeout,
+        || crate::strategy::save_strategy(db, &exec.sync, input),
+    )
+    .await?;
     let is_update = prev.is_some();
-    let res = crate::strategy::save_strategy(&state.db, &state.sync, input)?;
     if let Some(old) = prev {
         let changed = old.mode != res.instance.mode
             || old.leg_a.account_id != res.instance.leg_a.account_id
             || old.leg_b.account_id != res.instance.leg_b.account_id
             || old.leg_a.symbol != res.instance.leg_a.symbol
             || old.leg_b.symbol != res.instance.leg_b.symbol;
+        let disabling = old.enabled && !res.instance.enabled;
+        cancel_and_release_if_needed(exec, &res.instance.id, changed, disabling).await;
         if changed {
-            state
-                .streams
-                .release_all_for(&format!("strategy:{}", res.instance.id), "策略配置变更");
-            crate::core::util::lock_recover(&state.dust_exempt).remove(&res.instance.id);
-            crate::core::util::lock_recover(&state.dust_bump_tried).remove(&res.instance.id);
-            crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(&res.instance.id);
+            crate::core::util::lock_recover(dust_exempt).remove(&res.instance.id);
+            crate::core::util::lock_recover(dust_bump_tried).remove(&res.instance.id);
+            crate::core::util::lock_recover(dust_bump_tried_qty).remove(&res.instance.id);
             crate::strategy::round_tracker::mutate_and_persist_open_rounds(
-                &state.db,
-                &state.open_rounds,
+                db,
+                open_rounds,
                 |rounds| rounds.remove(&res.instance.id),
             );
         }
     }
-    crate::core::util::lock_recover(&state.auto_pools).remove(&res.instance.id);
-    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    crate::core::util::lock_recover(auto_pools).remove(&res.instance.id);
     drop(_round_guard);
     let msg = if is_update {
         format!("[策略更新] {}", res.instance.display_tag())
@@ -145,8 +301,59 @@ pub async fn save_strategy(
             if res.instance.enabled { "已启用" } else { "未启用" }
         )
     };
-    state.bus.log("info", "策略", msg);
+    exec.bus.log("info", "策略", msg);
     Ok(res)
+}
+
+/// Create or replace one instance. Returns the stored instance plus
+/// the midline warning when it applies (a warning, not an error —
+/// the save succeeds).
+#[tauri::command]
+pub async fn save_strategy(
+    state: State<'_, Arc<AppState>>,
+    input: SaveStrategyInput,
+) -> Result<SaveStrategyResult, String> {
+    let exec = super::exec_deps(&state);
+    save_strategy_inner(
+        &state.db,
+        &exec,
+        &state.open_rounds,
+        &state.dust_exempt,
+        &state.dust_bump_tried,
+        &state.dust_bump_tried_qty,
+        &state.auto_pools,
+        input,
+        std::time::Duration::from_secs(3),
+    )
+    .await
+}
+
+fn set_strategy_enabled_atomic(
+    db: &crate::data_engine::DataEngine,
+    id: &str,
+    enabled: bool,
+) -> Result<(StrategyInstance, u64), String> {
+    let _ctl = crate::strategy::runtime::strategy_control_lock();
+    if !enabled {
+        let _pre_epoch = crate::strategy::runtime::signal_strategy_cancel_with_epoch(id);
+        let inst = match crate::strategy::set_strategy_enabled(db, id, false) {
+            Ok(inst) => inst,
+            Err(e) => {
+                let allow_clear = is_strategy_enabled_in_db(db, id);
+                crate::strategy::runtime::release_strategy_cancel_waiter(id, allow_clear);
+                return Err(e);
+            }
+        };
+        crate::strategy::runtime::release_strategy_cancel_waiter(id, false);
+        let control_epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
+        crate::strategy::runtime::invalidate_strategy_cache(db);
+        Ok((inst, control_epoch))
+    } else {
+        let inst = crate::strategy::set_strategy_enabled(db, id, true)?;
+        let control_epoch = crate::strategy::runtime::bump_epoch_and_clear_cancel(id);
+        crate::strategy::runtime::invalidate_strategy_cache(db);
+        Ok((inst, control_epoch))
+    }
 }
 
 /// Flip one instance's enabled flag. The runtime supervisor picks up
@@ -158,30 +365,7 @@ pub async fn set_strategy_enabled(
     id: String,
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
-    struct CancelFlagRollback<'a> {
-        id: &'a str,
-        armed: bool,
-    }
-    impl Drop for CancelFlagRollback<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                crate::strategy::runtime::clear_strategy_cancel(self.id);
-            }
-        }
-    }
-    let mut rollback = CancelFlagRollback {
-        id: &id,
-        armed: false,
-    };
-    if !enabled {
-        crate::strategy::runtime::signal_strategy_cancel(&id);
-        rollback.armed = true;
-    } else {
-        crate::strategy::runtime::clear_strategy_cancel(&id);
-    }
-    let inst = crate::strategy::set_strategy_enabled(&state.db, &id, enabled)?;
-    rollback.armed = false;
-    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    let (inst, control_epoch) = set_strategy_enabled_atomic(&state.db, &id, enabled)?;
     if !enabled {
         let guard = crate::strategy::runtime::acquire_strategy_round_lock(
             &id,
@@ -190,6 +374,10 @@ pub async fn set_strategy_enabled(
             std::time::Duration::from_secs(3),
         )
         .await;
+        if !is_strategy_still_disabled(&state.db, &id, control_epoch) {
+            drop(guard);
+            return Ok(inst);
+        }
         let canceled = if guard.is_some() {
             cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
         } else {
@@ -203,15 +391,34 @@ pub async fn set_strategy_enabled(
         ) {
             state.bus.log("warn", "策略", w);
         }
+        let timed_out = guard.is_none();
         if guard.is_some() {
+            if !is_strategy_still_disabled(&state.db, &id, control_epoch) {
+                drop(guard);
+                return Ok(inst);
+            }
             state.streams.release_all_for(&format!("strategy:{id}"), "策略已停用");
         }
         drop(guard);
-        state.bus.log(
-            "info",
-            "策略",
-            format!("[策略停用] {}（撤销在途委托 {canceled} 笔）", inst.display_tag()),
-        );
+        if timed_out {
+            tracing::warn!(
+                "[set_strategy_enabled] round lock timed out for {id}; cancel signaled, open-order cancel and stream release deferred"
+            );
+            state.bus.log(
+                "warn",
+                "策略",
+                format!(
+                    "[策略停用] {} 已停用并发送取消信号；当前轮次 3 秒内未结束，未立即撤单或释放行情流，请稍后确认在途委托",
+                    inst.display_tag()
+                ),
+            );
+        } else {
+            state.bus.log(
+                "info",
+                "策略",
+                format!("[策略停用] {}（撤销在途委托 {canceled} 笔）", inst.display_tag()),
+            );
+        }
     } else {
         state.bus.log("info", "策略", format!("[策略启用] {}", inst.display_tag()));
     }
@@ -224,45 +431,64 @@ async fn acquire_delete_round_guard(
     id: &str,
     timeout: std::time::Duration,
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
-    let existing = crate::strategy::load_strategies(db)
-        .ok()
-        .and_then(|list| list.into_iter().find(|s| s.id == id));
-    let Some(existing) = existing else {
-        return Ok(None);
-    };
-    let was_enabled = existing.enabled;
     struct DeleteGuardRollback<'a> {
         db: &'a crate::data_engine::DataEngine,
         id: &'a str,
         was_enabled: bool,
+        expected_epoch: u64,
         armed: bool,
     }
     impl Drop for DeleteGuardRollback<'_> {
         fn drop(&mut self) {
-            if self.armed {
-                if self.was_enabled {
-                    let _ = crate::strategy::set_strategy_enabled(self.db, self.id, true);
-                    crate::strategy::runtime::invalidate_strategy_cache(self.db);
+            if self.armed && self.was_enabled {
+                let _ctl = crate::strategy::runtime::strategy_control_lock();
+                if crate::strategy::runtime::strategy_control_epoch(self.id) == self.expected_epoch
+                {
+                    match crate::strategy::set_strategy_enabled(self.db, self.id, true) {
+                        Ok(_) => {
+                            crate::strategy::runtime::bump_epoch_and_clear_cancel(self.id);
+                            crate::strategy::runtime::invalidate_strategy_cache(self.db);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[DeleteGuardRollback] failed to restore enabled=true for {}: {e}; keeping cancel=true",
+                                self.id
+                            );
+                        }
+                    }
                 }
-                crate::strategy::runtime::clear_strategy_cancel(self.id);
             }
         }
     }
-    // Disable in SQLite, invalidate cache, and signal cooperative cancellation
-    // BEFORE waiting for the round lock so no new round starts and any resting
-    // Maker poll exits promptly; if lock acquisition times out or is canceled,
-    // `rollback` restores the prior enabled state and clears `cancel_flag`.
-    let mut rollback = DeleteGuardRollback {
-        db,
-        id,
-        was_enabled,
-        armed: true,
+    // Atomically read `was_enabled`, disable in SQLite if enabled, bump/signal
+    // cancel, and invalidate cache under `strategy_control_lock()` (never held
+    // across `.await`). Arm `DeleteGuardRollback` ONLY when `was_enabled == true`
+    // and the DB write succeeded so disabled strategies never have their cancel
+    // flag cleared on lock timeout and DB write failures trigger no rollback.
+    let mut rollback = {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        let list = crate::strategy::load_strategies(db)?;
+        let Some(existing) = list.into_iter().find(|s| s.id == id) else {
+            return Ok(None);
+        };
+        let was_enabled = existing.enabled;
+        let expected_epoch = if was_enabled {
+            crate::strategy::set_strategy_enabled(db, id, false)?;
+            let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
+            crate::strategy::runtime::invalidate_strategy_cache(db);
+            epoch
+        } else {
+            crate::strategy::runtime::signal_strategy_cancel(id);
+            crate::strategy::runtime::strategy_control_epoch(id)
+        };
+        DeleteGuardRollback {
+            db,
+            id,
+            was_enabled,
+            expected_epoch,
+            armed: was_enabled,
+        }
     };
-    if was_enabled {
-        let _ = crate::strategy::set_strategy_enabled(db, id, false);
-        crate::strategy::runtime::invalidate_strategy_cache(db);
-    }
-    crate::strategy::runtime::signal_strategy_cancel(id);
     let guard = crate::strategy::runtime::acquire_strategy_round_lock(
         id,
         bus,
@@ -297,16 +523,11 @@ pub async fn delete_strategy(
         0
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
-    drop(_guard);
-    crate::strategy::runtime::clear_strategy_cancel(&id);
-    if !crate::strategy::runtime::remove_strategy_round_lock(&id) {
-        let cleanup_id = id.clone();
-        tokio::spawn(async move {
-            let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
-            let _g = lock.lock_owned().await;
-            drop(_g);
-            let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
-        });
+    {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        if is_strategy_absent_in_db(&state.db, &id) {
+            crate::strategy::runtime::clear_strategy_cancel(&id);
+        }
     }
     if let Err(e) = crate::strategy::rotation::store::delete_rotation_state(&state.db, &id) {
         tracing::warn!("[delete_strategy] delete_rotation_state failed for {id}: {e}");
@@ -326,6 +547,34 @@ pub async fn delete_strategy(
     crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(&id);
     crate::core::util::lock_recover(&state.auto_pools).remove(&id);
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    drop(_guard);
+    let round_lock_removed = {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        if is_strategy_absent_in_db(&state.db, &id) {
+            let removed = crate::strategy::runtime::remove_strategy_round_lock_only(&id);
+            if removed {
+                crate::strategy::runtime::clear_strategy_control_and_cancel(&id);
+            } else {
+                crate::strategy::runtime::clear_strategy_control_epoch(&id);
+            }
+            removed
+        } else {
+            true
+        }
+    };
+    if !round_lock_removed {
+        let cleanup_id = id.clone();
+        let cleanup_db = state.db.clone();
+        tokio::spawn(async move {
+            let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
+            let _g = lock.lock_owned().await;
+            drop(_g);
+            let _ctl = crate::strategy::runtime::strategy_control_lock();
+            if is_strategy_absent_in_db(&cleanup_db, &cleanup_id) {
+                let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
+            }
+        });
+    }
     Ok(res)
 }
 
@@ -346,27 +595,30 @@ pub async fn close_strategy_positions(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
 ) -> Result<String, String> {
-    let deps = crate::execution::ExecDeps {
-        orders: state.orders.clone(),
-        sync: state.sync.clone(),
-        streams: state.streams.clone(),
-        catalog: state.catalog.clone(),
-        bus: state.bus.clone(),
-    };
-    let res = crate::strategy::runtime::close_strategy_positions_with_context(
+    let deps = super::exec_deps(&state);
+    let state_for_cleanup = Arc::clone(state.inner());
+    let strategy_id_for_cleanup = strategy_id.clone();
+    crate::strategy::runtime::close_strategy_positions_with_context(
         &deps,
         &state.db,
         &strategy_id,
         Some(&state.open_rounds),
         Some(&state.rotation_cache),
+        Some(Box::new(move || {
+            crate::core::util::lock_recover(&state_for_cleanup.dust_exempt)
+                .remove(&strategy_id_for_cleanup);
+            crate::core::util::lock_recover(&state_for_cleanup.dust_bump_tried)
+                .remove(&strategy_id_for_cleanup);
+            crate::core::util::lock_recover(&state_for_cleanup.dust_bump_tried_qty)
+                .remove(&strategy_id_for_cleanup);
+            if let Some(st) = crate::core::util::lock_recover(&state_for_cleanup.strategy_stats)
+                .get_mut(&strategy_id_for_cleanup)
+            {
+                st.rotation_live = None;
+            }
+        })),
     )
-    .await;
-    if res.is_ok() {
-        crate::core::util::lock_recover(&state.dust_exempt).remove(&strategy_id);
-        crate::core::util::lock_recover(&state.dust_bump_tried).remove(&strategy_id);
-        crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(&strategy_id);
-    }
-    res
+    .await
 }
 
 /// Mean-reversion calibration: analyze one pair's recorded premium
@@ -513,28 +765,35 @@ pub(crate) async fn cancel_open_orders_for_origin(
                 } else {
                     o.order_id.as_str()
                 };
-                let _ =
-                    crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
-                        .await;
+                match crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            order_id = %cancel_ref,
+                            symbol = %o.symbol,
+                            error = %e,
+                            "[cancel_open_orders_for_origin] cancel order failed"
+                        );
+                        false
+                    }
+                }
             }
         })
         .collect();
-    let n = cancel_futs.len();
-    futures_util::future::join_all(cancel_futs).await;
-    n
+    futures_util::future::join_all(cancel_futs)
+        .await
+        .into_iter()
+        .filter(|ok| *ok)
+        .count()
 }
 
 pub(crate) async fn cancel_strategy_open_orders(
     state: &Arc<AppState>,
     exact_origin: Option<&str>,
 ) -> usize {
-    let deps = crate::execution::ExecDeps {
-        orders: state.orders.clone(),
-        sync: state.sync.clone(),
-        streams: state.streams.clone(),
-        catalog: state.catalog.clone(),
-        bus: state.bus.clone(),
-    };
+    let deps = super::exec_deps(state);
     cancel_open_orders_for_origin(&deps, exact_origin).await
 }
 
@@ -554,78 +813,27 @@ async fn save_rotation_strategy_inner(
     // Hold the per-strategy round lock across config save, order cancellation,
     // stream release, rotation state deletion, and cache eviction so no
     // in-flight tick can resurrect pre-edit RotationState or starve on torn-down streams.
-    struct RestoreCancelOnDrop {
-        id: String,
-        disarmed: bool,
-    }
-    impl Drop for RestoreCancelOnDrop {
-        fn drop(&mut self) {
-            if !self.disarmed {
-                crate::strategy::runtime::clear_strategy_cancel(&self.id);
-            }
-        }
-    }
-    let mut cancel_restore: Option<RestoreCancelOnDrop> = None;
-    let _round_guard = if let Some(ref id) = edit_id {
-        let was_enabled = crate::strategy::load_strategies(db)
-            .ok()
-            .and_then(|list| list.into_iter().find(|s| s.id == *id))
-            .map(|s| s.enabled)
-            .unwrap_or(false);
-        crate::strategy::runtime::signal_strategy_cancel(id);
-        if was_enabled {
-            cancel_restore = Some(RestoreCancelOnDrop {
-                id: id.clone(),
-                disarmed: false,
-            });
-        }
-        let guard = crate::strategy::runtime::acquire_strategy_round_lock(
-            id,
-            &exec.bus,
-            "更新轮换策略",
-            lock_timeout,
-        )
-        .await
-        .ok_or_else(|| "策略正在执行当前轮次，请稍后重试保存".to_string())?;
-        Some(guard)
-    } else {
-        None
-    };
-
-    let prev = edit_id.as_deref().and_then(|id| {
-        crate::strategy::load_strategies(db)
-            .ok()
-            .and_then(|list| list.into_iter().find(|s| s.id == id))
-    });
+    let (saved, prev, _round_guard) = save_strategy_with_round_lock(
+        db,
+        exec,
+        edit_id.as_deref(),
+        "更新轮换策略",
+        lock_timeout,
+        || crate::strategy::save_rotation_strategy(db, &exec.sync, input),
+    )
+    .await?;
     let was_existing = prev.is_some();
-    let saved = crate::strategy::save_rotation_strategy(db, &exec.sync, input)?;
     let inst = &saved.instance;
-    if inst.enabled {
-        crate::strategy::runtime::clear_strategy_cancel(&inst.id);
-    }
-    if let Some(ref mut g) = cancel_restore {
-        g.disarmed = true;
-    }
     if let Some(old) = prev {
         let accounts_or_exchanges_changed = old.leg_a.account_id != inst.leg_a.account_id
             || old.leg_b.account_id != inst.leg_b.account_id
             || old.leg_a.exchange_id != inst.leg_a.exchange_id
             || old.leg_b.exchange_id != inst.leg_b.exchange_id;
         let disabling = old.enabled && !inst.enabled;
-        if accounts_or_exchanges_changed || disabling {
-            // Cancel ONLY this strategy's non-TPSL `strategy:{id}` orders so exchange-side
-            // `protect:*` TP/SL orders stay intact while positions remain open.
-            let _ =
-                cancel_open_orders_for_origin(exec, Some(&format!("strategy:{}", inst.id))).await;
-            exec.streams.release_all_for(
-                &format!("strategy:{}", inst.id),
-                if accounts_or_exchanges_changed {
-                    "策略配置变更"
-                } else {
-                    "策略已停用"
-                },
-            );
-        }
+        // Cancel ONLY this strategy's non-TPSL `strategy:{id}` orders so exchange-side
+        // `protect:*` TP/SL orders stay intact while positions remain open.
+        cancel_and_release_if_needed(exec, &inst.id, accounts_or_exchanges_changed, disabling)
+            .await;
         if accounts_or_exchanges_changed {
             if let Err(e) =
                 crate::strategy::rotation::store::delete_rotation_state(db, &inst.id)
@@ -640,7 +848,6 @@ async fn save_rotation_strategy_inner(
         }
         rotation_cache.evict(&inst.id);
     }
-    crate::strategy::runtime::invalidate_strategy_cache(db);
     drop(_round_guard);
     let action = if was_existing { "更新" } else { "创建" };
     exec.bus.log(
@@ -662,13 +869,7 @@ pub async fn save_rotation_strategy(
     state: State<'_, Arc<AppState>>,
     input: crate::strategy::rotation::SaveRotationStrategyInput,
 ) -> Result<crate::strategy::SaveStrategyResult, String> {
-    let exec = crate::execution::ExecDeps {
-        orders: state.orders.clone(),
-        sync: state.sync.clone(),
-        streams: state.streams.clone(),
-        catalog: state.catalog.clone(),
-        bus: state.bus.clone(),
-    };
+    let exec = super::exec_deps(&state);
     save_rotation_strategy_inner(
         &state.db,
         &exec,
@@ -716,6 +917,26 @@ pub async fn analyze_rotation_signals(
 
 #[cfg(test)]
 mod lock_concurrency_tests {
+    struct CancelFlagRollback<'a> {
+        db: &'a crate::data_engine::DataEngine,
+        id: &'a str,
+        epoch: u64,
+        armed: bool,
+    }
+
+    impl Drop for CancelFlagRollback<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ctl = crate::strategy::runtime::strategy_control_lock();
+                if crate::strategy::runtime::strategy_control_epoch(self.id) == self.epoch
+                    && super::is_strategy_enabled_in_db(self.db, self.id)
+                {
+                    crate::strategy::runtime::clear_strategy_cancel_if_epoch(self.id, self.epoch);
+                }
+            }
+        }
+    }
+
     use crate::bus::EventBus;
     use crate::strategy::runtime::{
         acquire_strategy_round_lock, remove_strategy_round_lock, strategy_round_lock,
@@ -1053,7 +1274,7 @@ mod lock_concurrency_tests {
             bus,
         };
         let canceled = super::cancel_open_orders_for_origin(&deps, Some("strategy:s1")).await;
-        assert_eq!(canceled, 1, "only non-TPSL strategy:s1 order must match");
+        assert_eq!(canceled, 0, "without a registered adapter, failed cancel RPC must not be counted as canceled");
     }
 
     #[tokio::test]
@@ -1086,5 +1307,389 @@ mod lock_concurrency_tests {
             !flag.load(std::sync::atomic::Ordering::Acquire),
             "cancel_flag must be cleared on save timeout so enabled strategy is not bricked"
         );
+    }
+
+    #[tokio::test]
+    async fn save_strategy_timeout_does_not_leave_cancel_flag_stuck_true() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let lock = strategy_round_lock(&id);
+        let _inflight = lock.lock_owned().await;
+        let mut input = crate::strategy::testkit::input();
+        input.id = Some(id.clone());
+        let open_rounds = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let dust_exempt = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let dust_bump_tried =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let dust_bump_tried_qty =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let auto_pools = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let err = super::save_strategy_inner(
+            &env.db,
+            &env.exec,
+            &open_rounds,
+            &dust_exempt,
+            &dust_bump_tried,
+            &dust_bump_tried_qty,
+            &auto_pools,
+            input,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("save_strategy must time out while round lock is held");
+        assert!(err.contains("请稍后重试保存"));
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "cancel_flag must be cleared on save_strategy timeout so enabled strategy is not bricked"
+        );
+    }
+
+    #[test]
+    fn is_strategy_still_disabled_detects_concurrent_reenable_and_epoch_bump() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+
+        // Simulate disable path: DB enabled = false and control epoch bumped.
+        crate::strategy::set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+        let epoch = crate::strategy::runtime::bump_strategy_control_epoch(&id);
+        assert!(super::is_strategy_still_disabled(&env.db, &id, epoch));
+
+        // Epoch bumped while DB still false (e.g., concurrent save/disable/reenable started).
+        let newer_epoch = crate::strategy::runtime::bump_strategy_control_epoch(&id);
+        assert!(!super::is_strategy_still_disabled(&env.db, &id, epoch));
+        assert!(super::is_strategy_still_disabled(&env.db, &id, newer_epoch));
+
+        // DB concurrently re-enabled even without epoch bump: must return false.
+        crate::strategy::set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
+        assert!(!super::is_strategy_still_disabled(&env.db, &id, newer_epoch));
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn cancel_flag_rollback_respects_epoch_and_db_enabled_state() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+
+        // Case 1: epoch unchanged and DB still enabled => Drop clears cancel flag.
+        let epoch1 = crate::strategy::runtime::strategy_control_epoch(&id);
+        crate::strategy::runtime::signal_strategy_cancel(&id);
+        {
+            let _rb = CancelFlagRollback {
+                db: &env.db,
+                id: &id,
+                epoch: epoch1,
+                armed: true,
+            };
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "rollback must clear cancel flag when epoch unchanged and DB enabled"
+        );
+
+        // Case 2: epoch bumped concurrently => Drop must NOT clear cancel flag.
+        let epoch2 = crate::strategy::runtime::strategy_control_epoch(&id);
+        crate::strategy::runtime::signal_strategy_cancel(&id);
+        {
+            let _rb = CancelFlagRollback {
+                db: &env.db,
+                id: &id,
+                epoch: epoch2,
+                armed: true,
+            };
+            crate::strategy::runtime::bump_strategy_control_epoch(&id);
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "rollback must NOT clear cancel flag when control epoch was concurrently bumped"
+        );
+
+        // Case 3: DB concurrently disabled (epoch matches) => Drop must NOT clear cancel flag.
+        let epoch3 = crate::strategy::runtime::strategy_control_epoch(&id);
+        crate::strategy::runtime::signal_strategy_cancel(&id);
+        crate::strategy::set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+        {
+            let _rb = CancelFlagRollback {
+                db: &env.db,
+                id: &id,
+                epoch: epoch3,
+                armed: true,
+            };
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "rollback must NOT clear cancel flag when SQLite reports enabled == false"
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn clear_strategy_control_epoch_removes_tracked_entry() {
+        let id = format!("test-epoch-clear-{}", uuid::Uuid::new_v4());
+        assert_eq!(crate::strategy::runtime::strategy_control_epoch(&id), 0);
+        let bumped = crate::strategy::runtime::bump_strategy_control_epoch(&id);
+        assert!(bumped > 0);
+        assert_eq!(crate::strategy::runtime::strategy_control_epoch(&id), bumped);
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        assert_eq!(crate::strategy::runtime::strategy_control_epoch(&id), 0);
+    }
+
+    #[test]
+    fn restore_cancel_on_drop_respects_control_epoch_and_db_state() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+
+        // Case 1: DB enabled and last waiter exits => Drop clears cancel flag.
+        let epoch1 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::RestoreCancelOnDrop {
+                db: &env.db,
+                id: id.clone(),
+                epoch: epoch1,
+                waiter_held: true,
+            };
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "RestoreCancelOnDrop must clear cancel flag when DB enabled and last waiter drops"
+        );
+
+        // Case 2: concurrent disable -> enable while waiter is held => enable keeps
+        // cancel=true while waiter > 0; waiter exit clears cancel=false (no stuck canceled).
+        let epoch2 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::RestoreCancelOnDrop {
+                db: &env.db,
+                id: id.clone(),
+                epoch: epoch2,
+                waiter_held: true,
+            };
+            let _ = super::set_strategy_enabled_atomic(&env.db, &id, false)
+                .expect("disable strategy");
+            let _ = super::set_strategy_enabled_atomic(&env.db, &id, true)
+                .expect("re-enable strategy");
+            assert!(
+                flag.load(Ordering::Acquire),
+                "re-enable must NOT clear cancel flag while RestoreCancelOnDrop holds a waiter"
+            );
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "RestoreCancelOnDrop must clear cancel flag after disable->enable when DB enabled"
+        );
+
+        // Case 3: DB concurrently disabled => Drop must NOT clear cancel flag.
+        let epoch3 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        crate::strategy::set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+        {
+            let _guard = super::RestoreCancelOnDrop {
+                db: &env.db,
+                id: id.clone(),
+                epoch: epoch3,
+                waiter_held: true,
+            };
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "RestoreCancelOnDrop must NOT clear cancel flag when SQLite reports enabled == false"
+        );
+
+        // Case 4: already released (waiter_held == false) => Drop must NOT clear cancel flag.
+        crate::strategy::set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
+        let epoch4 = crate::strategy::runtime::strategy_control_epoch(&id);
+        crate::strategy::runtime::signal_strategy_cancel(&id);
+        {
+            let _guard = super::RestoreCancelOnDrop {
+                db: &env.db,
+                id: id.clone(),
+                epoch: epoch4,
+                waiter_held: false,
+            };
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "RestoreCancelOnDrop must NOT clear cancel flag when waiter_held == false"
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn restore_cancel_concurrent_waiters_only_clear_on_last_exit() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+
+        // Simulate concurrent close + save holding cancel waiters at the same epoch.
+        let e1 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let g1 = super::RestoreCancelOnDrop {
+            db: &env.db,
+            id: id.clone(),
+            epoch: e1,
+            waiter_held: true,
+        };
+        let e2 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let g2 = super::RestoreCancelOnDrop {
+            db: &env.db,
+            id: id.clone(),
+            epoch: e2,
+            waiter_held: true,
+        };
+        assert_eq!(e1, e2);
+        assert!(flag.load(Ordering::Acquire));
+
+        // First exiting waiter must keep cancel=true while the second waiter is still active.
+        drop(g1);
+        assert!(
+            flag.load(Ordering::Acquire),
+            "first concurrent waiter exit must NOT clear cancel flag"
+        );
+
+        // Last exiting waiter sees DB enabled == true and clears cancel=false.
+        drop(g2);
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "last concurrent waiter exit must clear cancel flag when DB enabled"
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn restore_cancel_disable_then_enable_does_not_stick_canceled() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+
+        let e = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let guard = super::RestoreCancelOnDrop {
+            db: &env.db,
+            id: id.clone(),
+            epoch: e,
+            waiter_held: true,
+        };
+
+        // Concurrent disable -> enable while waiter is held.
+        let _ = super::set_strategy_enabled_atomic(&env.db, &id, false).expect("disable");
+        assert!(flag.load(Ordering::Acquire));
+        let _ = super::set_strategy_enabled_atomic(&env.db, &id, true).expect("enable");
+        assert!(
+            flag.load(Ordering::Acquire),
+            "enable must defer clearing cancel flag while a waiter is still held"
+        );
+
+        // Waiter exit sees DB enabled == true under strategy_control_lock and clears cancel.
+        drop(guard);
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "cancel flag must return to false after waiter exits following disable->enable"
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[tokio::test]
+    async fn acquire_delete_round_guard_timeout_when_disabled_keeps_cancel_flag() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        // Strategy is disabled and canceled before delete attempt.
+        let _ = super::set_strategy_enabled_atomic(&env.db, &id, false).expect("disable strategy");
+        let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
+        assert!(flag.load(Ordering::Acquire));
+
+        let lock = strategy_round_lock(&id);
+        let _inflight = lock.lock_owned().await;
+
+        let err = super::acquire_delete_round_guard(
+            &env.db,
+            &env.exec.bus,
+            &id,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("delete must fail while round lock is held");
+        assert_eq!(err, "策略正在执行当前轮次，请稍后重试删除");
+
+        // Rollback MUST NOT re-enable or clear cancel_flag for a strategy that was already disabled.
+        let kept = crate::strategy::load_strategies(&env.db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == id)
+            .expect("strategy must still exist");
+        assert!(!kept.enabled, "disabled strategy must remain disabled on delete timeout");
+        assert!(
+            flag.load(Ordering::Acquire),
+            "cancel_flag must stay true when was_enabled == false and delete lock times out"
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        drop(_inflight);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn concurrent_enable_disable_maintains_db_and_cancel_invariant() {
+        let env = crate::strategy::testkit::pair_env(1000, crate::strategy::testkit::input());
+        let id = env.instance.id.clone();
+        let db = Arc::clone(&env.db);
+
+        let db_en = Arc::clone(&db);
+        let id_en = id.clone();
+        let t_enable = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let _ = super::set_strategy_enabled_atomic(&db_en, &id_en, true);
+            }
+        });
+
+        let db_dis = Arc::clone(&db);
+        let id_dis = id.clone();
+        let t_disable = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let _ = super::set_strategy_enabled_atomic(&db_dis, &id_dis, false);
+            }
+        });
+
+        let db_all = Arc::clone(&db);
+        let t_disable_all = std::thread::spawn(move || {
+            for _ in 0..25 {
+                let _ctl = crate::strategy::runtime::strategy_control_lock();
+                if let Ok(ids) = crate::strategy::disable_all_strategies_db_only(&db_all) {
+                    crate::strategy::runtime::bump_all_strategy_control_epochs();
+                    for sid in &ids {
+                        let _ = crate::strategy::runtime::bump_epoch_and_signal_cancel(sid);
+                    }
+                    crate::strategy::runtime::invalidate_strategy_cache(&db_all);
+                }
+            }
+        });
+
+        t_enable.join().expect("enable thread");
+        t_disable.join().expect("disable thread");
+        t_disable_all.join().expect("disable_all thread");
+
+        let inst = crate::strategy::load_strategies(&db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == id)
+            .expect("strategy must exist");
+        let canceled = crate::strategy::runtime::get_or_create_cancel_flag(&id)
+            .load(Ordering::Acquire);
+        assert_eq!(
+            inst.enabled, !canceled,
+            "DB enabled ({}) must strictly match !cancel_flag ({}) after concurrent enable/disable/disable_all",
+            inst.enabled, canceled
+        );
+
+        crate::strategy::runtime::clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
     }
 }

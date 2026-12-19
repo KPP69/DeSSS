@@ -115,6 +115,37 @@ pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
         .ok_or_else(|| format!("tick 数超出范围：{p} / {tick_size}"))
 }
 
+/// Convert a price already aligned to `tier_tick` into signed Arcus wire ticks
+/// (`p = price / market_tick_size`). Never falls back to dividing by `tier_tick`,
+/// which would corrupt the signed wire `p` on non-multiple higher tick tiers.
+pub fn to_ticks_for_tier(p: Decimal, _tier_tick: f64, market_tick_size: f64) -> Result<i64, String> {
+    to_ticks_decimal(p, market_tick_size)
+}
+
+/// Returns `true` iff `cloid` is a valid Arcus wire `clientId` (`0x`/`0X` prefix
+/// followed by 1..=64 ASCII hex chars), matching what canonical signing includes in `"c"`.
+fn is_valid_arcus_cloid(cloid: &str) -> bool {
+    let Some(hex) = cloid.strip_prefix("0x").or_else(|| cloid.strip_prefix("0X")) else {
+        return false;
+    };
+    !hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate an optional Arcus `client_order_id`: empty omits `clientId`,
+/// `0x`/`0X` + 1..=64 ASCII hex chars are lowercased and sent, anything else
+/// (including UUIDs that canonical signing omits) is rejected pre-send.
+pub fn validate_arcus_cloid(cloid: &str) -> Result<Option<String>, String> {
+    if cloid.is_empty() {
+        return Ok(None);
+    }
+    if is_valid_arcus_cloid(cloid) {
+        return Ok(Some(cloid.to_ascii_lowercase()));
+    }
+    Err(format!(
+        "不支持的 Arcus client_order_id 格式：{cloid}（仅支持 0x + 1..=64 位十六进制）"
+    ))
+}
+
 /// Exact conversion size → integer quantums (`q` = size ÷
 /// stepSize with no remainder).
 pub fn to_quantums(size: f64, step_size: f64) -> Result<i64, String> {
@@ -389,7 +420,7 @@ fn build_position_tpsl_order_entry(
         "goodTilTime": good_til_us.to_string(),
         "reduceOnly": true,
     });
-    if cloid.starts_with("0x") || cloid.starts_with("0X") {
+    if is_valid_arcus_cloid(cloid) {
         order_obj["clientId"] = json!(cloid.to_ascii_lowercase());
     }
     order_obj
@@ -664,36 +695,30 @@ impl ArcusAdapter {
         Ok(self.market_row_with_freshness(symbol).await?.0)
     }
 
+    async fn fetch_market_row(http: &reqwest::Client, sym: &str) -> VenueResult<MarketRow> {
+        let v = crate::core::market::get_json(
+            http,
+            &format!("{ARCUS_REST_URL}/v1/markets?market={sym}"),
+        )
+        .await
+        .map_err(VenueError::transport)?;
+        parse_market_row(&v, sym).ok_or_else(|| {
+            VenueError::rejected(format!("无法下单：标的 {sym} 未在 Arcus 上线"))
+        })
+    }
+
     async fn market_row_with_freshness(&self, symbol: &str) -> VenueResult<(Arc<MarketRow>, bool)> {
         let http = self.http();
         market_row_swr_with_freshness(&self.markets, &self.markets_refreshing, symbol, move |sym| {
             let http = http.clone();
-            async move {
-                let v = crate::core::market::get_json(
-                    &http,
-                    &format!("{ARCUS_REST_URL}/v1/markets?market={sym}"),
-                )
-                .await
-                .map_err(VenueError::transport)?;
-                parse_market_row(&v, &sym).ok_or_else(|| {
-                    VenueError::rejected(format!("无法下单：标的 {sym} 未在 Arcus 上线"))
-                })
-            }
+            async move { Self::fetch_market_row(&http, &sym).await }
         })
         .await
     }
 
     async fn refresh_market_row_sync(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
         let http = self.http();
-        let v = crate::core::market::get_json(
-            &http,
-            &format!("{ARCUS_REST_URL}/v1/markets?market={symbol}"),
-        )
-        .await
-        .map_err(VenueError::transport)?;
-        let row = Arc::new(parse_market_row(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
-        })?);
+        let row = Arc::new(Self::fetch_market_row(&http, symbol).await?);
         self.markets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -731,7 +756,7 @@ impl ArcusAdapter {
             ("t", json!(tif)),
             ("v", json!(1)),
         ];
-        if cloid.starts_with("0x") || cloid.starts_with("0X") {
+        if is_valid_arcus_cloid(cloid) {
             pairs.push(("c", json!(cloid.to_ascii_lowercase())));
         }
         sign::canonical_json(&pairs)
@@ -764,7 +789,7 @@ impl ArcusAdapter {
             ("t", json!(tif)),
             ("v", json!(1)),
         ];
-        if cloid.starts_with("0x") || cloid.starts_with("0X") {
+        if is_valid_arcus_cloid(cloid) {
             pairs.push(("c", json!(cloid.to_ascii_lowercase())));
         }
         sign::canonical_json(&pairs)
@@ -817,7 +842,7 @@ impl ArcusAdapter {
             let exec_px = if is_market {
                 trigger_px * if side == 0 { 1.05 } else { 0.95 }
             } else {
-                req.price.filter(|p| *p > 0.0).unwrap_or(trigger_px)
+                req.price.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px)
             };
             let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
                 .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位"))?;
@@ -833,14 +858,19 @@ impl ArcusAdapter {
             if rounded_dec <= Decimal::ZERO {
                 return Err(VenueError::rejected("归整后价格不大于 0，无法下单"));
             }
-            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let _ = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let p = to_ticks_for_tier(rounded_dec, exec_tick, market.tick_size)
+                .map_err(VenueError::rejected)?;
+            let _ = to_ticks_for_tier(trigger_dec, trig_tick, market.tick_size)
+                .map_err(VenueError::rejected)?;
             let (tif, order_type, time_in_force) = if is_market {
                 (2i64, "MARKET", "IOC")
             } else {
                 (0i64, "LIMIT", "GTT")
             };
-            let cloid = req.client_order_id.clone().unwrap_or_default();
+            let raw_cloid = req.client_order_id.clone().unwrap_or_default();
+            let cloid = validate_arcus_cloid(&raw_cloid)
+                .map_err(VenueError::rejected)?
+                .unwrap_or_default();
             Ok((side, side_str, tif, order_type, time_in_force, rounded_dec, trigger_dec, p, tpsl, cloid))
         };
 
@@ -948,7 +978,7 @@ impl ArcusAdapter {
                 )))
             }
         };
-        if req.quantity <= 0.0 {
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         if let Some(trigger_px) = req.trigger_px {
@@ -964,7 +994,7 @@ impl ArcusAdapter {
             let exec_px = if is_market {
                 trigger_px * if side == 0 { 1.05 } else { 0.95 }
             } else {
-                req.price.filter(|p| *p > 0.0).unwrap_or(trigger_px)
+                req.price.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px)
             };
             let market = self.market_row(&req.symbol).await?;
             let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
@@ -982,14 +1012,19 @@ impl ArcusAdapter {
             if rounded <= 0.0 {
                 return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
             }
-            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let _ = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
+            let p = to_ticks_for_tier(rounded_dec, exec_tick, market.tick_size)
+                .map_err(VenueError::rejected)?;
+            let _ = to_ticks_for_tier(trigger_dec, trig_tick, market.tick_size)
+                .map_err(VenueError::rejected)?;
             let (tif, order_type, time_in_force) = if is_market {
                 (2i64, "MARKET", "IOC")
             } else {
                 (0i64, "LIMIT", "GTT")
             };
-            let cloid = req.client_order_id.clone().unwrap_or_default();
+            let raw_cloid = req.client_order_id.clone().unwrap_or_default();
+            let cloid = validate_arcus_cloid(&raw_cloid)
+                .map_err(VenueError::rejected)?
+                .unwrap_or_default();
             let (ts, v) = {
                 let _write_guard = self.write_lock.lock().await;
                 let ts = sign::now_ns();
@@ -1053,7 +1088,7 @@ impl ArcusAdapter {
         };
         let price = req
             .price
-            .filter(|p| *p > 0.0)
+            .filter(|p| p.is_finite() && *p > 0.0)
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
         let (mut market, mut mark_fresh) = self.market_row_with_freshness(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
@@ -1083,9 +1118,12 @@ impl ArcusAdapter {
                 ));
             }
         }
-        let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
+        let p = to_ticks_for_tier(rounded_dec, tick, market.tick_size)
+            .map_err(VenueError::rejected)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
-        let cloid = req.client_order_id.clone().unwrap_or_default();
+        let raw_cloid = req.client_order_id.clone().unwrap_or_default();
+        let validated_cloid = validate_arcus_cloid(&raw_cloid).map_err(VenueError::rejected)?;
+        let cloid = validated_cloid.clone().unwrap_or_default();
         let (ts, v) = {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
@@ -1115,8 +1153,8 @@ impl ArcusAdapter {
                 "timestamp": ts,
                 "reduceOnly": req.reduce_only,
             });
-            if cloid.starts_with("0x") || cloid.starts_with("0X") {
-                body["clientId"] = json!(cloid.to_ascii_lowercase());
+            if let Some(ref cid) = validated_cloid {
+                body["clientId"] = json!(cid);
             }
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
@@ -1736,6 +1774,44 @@ mod tests {
         assert!(to_ticks_decimal(to_decimal(60000.25), 0.1).is_err());
         assert_eq!(to_quantums(0.001, 0.00000001), Ok(100000));
         assert!(to_quantums(0.0010000001, 0.00000001).is_err());
+    }
+
+    #[test]
+    fn to_ticks_for_tier_enforces_market_tick_size_wire_invariant() {
+        // Multiple tier tick (0.2 over base 0.1) preserves p * market_tick_size == price.
+        let aligned_mult = align_price_decimal(500_000.15, 0.2, true, true);
+        let p = to_ticks_for_tier(aligned_mult, 0.2, 0.1).expect("exact multiple");
+        assert_eq!(p, 5_000_002);
+        assert_eq!(Decimal::from(p) * to_decimal(0.1), aligned_mult);
+        // Non-multiple tier tick (0.25 over base 0.1) must be rejected pre-send
+        // instead of dividing by tier_tick and corrupting signed wire `p`.
+        let aligned_non_mult = align_price_decimal(60_000.2, 0.25, true, true);
+        assert_eq!(aligned_non_mult, to_decimal(60_000.25));
+        assert!(to_ticks_decimal(aligned_non_mult, 0.1).is_err());
+        assert!(to_ticks_for_tier(aligned_non_mult, 0.25, 0.1).is_err());
+    }
+
+    #[test]
+    fn validate_arcus_cloid_accepts_hex_and_rejects_uuid_and_other() {
+        assert_eq!(validate_arcus_cloid(""), Ok(None));
+        assert_eq!(
+            validate_arcus_cloid("0xAbCd1234"),
+            Ok(Some("0xabcd1234".to_string()))
+        );
+        let uuid = "732E6442-ABAF-458B-B48E-3E7FCFCAB00B";
+        assert!(validate_arcus_cloid(uuid).is_err());
+        assert!(validate_arcus_cloid("0x").is_err());
+        assert!(validate_arcus_cloid(&format!("0x{}", "a".repeat(65))).is_err());
+        assert!(validate_arcus_cloid("legacy-non-hex-id").is_err());
+
+        let msg_hex = ArcusAdapter::place_canonical(
+            "0xabc", 1, 0, 0, 100, 10, false, "0xAbCd1234", 1, 2,
+        );
+        assert!(msg_hex.contains("\"c\":\"0xabcd1234\""));
+        let msg_uuid = ArcusAdapter::place_canonical(
+            "0xabc", 1, 0, 0, 100, 10, false, uuid, 1, 2,
+        );
+        assert!(!msg_uuid.contains("\"c\""));
     }
 
     #[test]

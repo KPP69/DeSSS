@@ -53,7 +53,7 @@ pub struct CorridorPlan {
     pub corridor_fraction: f64,
     /// `corridor_fraction * 100.0` (%).
     pub corridor_pct: f64,
-    /// Effective close-trigger fraction (`max(close_corridor_pct/100, corridor_fraction * monitor_close_fraction)`).
+    /// Effective close-trigger fraction (`min(close_corridor_pct/100, corridor_fraction * monitor_close_fraction)`).
     pub close_trigger_fraction: f64,
     /// Upper liquidation boundary (`anchor_px * (1 + corridor_fraction)`).
     pub upper_liq_px: f64,

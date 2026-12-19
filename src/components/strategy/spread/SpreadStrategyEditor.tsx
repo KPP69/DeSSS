@@ -1,20 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, ConfirmDialog, SegmentedControl, SelectDropdown, Switch } from "../../ui";
-import { pushEscape } from "../../../lib/escapeStack";
-import { fmtBps, fmtUsd } from "../../../lib/format";
+import { useEffect, useMemo, useState } from "react";
+import { Button, SegmentedControl, SelectDropdown } from "../../ui";
+import { fmtBps } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import type { SpreadParams } from "../../../lib/types";
 import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
 import {
-  EDITOR_LABEL_CLS,
+  EditorActionBar,
   EditorField,
+  LegPairCard,
+  PARAM_ROW_CLS,
   ReadonlyBadgeField,
+  SECTION_CARD_CLS,
+  useStrategyEditorGuards,
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
-
-const SECTION_CARD_CLS = "rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5";
-const PARAM_ROW_CLS = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4";
 
 /**
  * Independent editor for the mean-reversion spread (`spread`) strategy:
@@ -47,7 +47,6 @@ export default function SpreadStrategyEditor({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formWarning, setFormWarning] = useState<string | null>(null);
   const [pendingDiscard, setPendingDiscard] = useState<"cancel" | "analyze" | null>(null);
-  const formBodyRef = useRef<HTMLDivElement>(null);
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== initialDraftSnap,
     [draft, initialDraftSnap],
@@ -78,31 +77,10 @@ export default function SpreadStrategyEditor({
     [rankedSymbols],
   );
 
-  const usedAccountIds = useMemo(() => {
-    const used = new Set<string>();
-    for (const s of instances) {
-      if (s.id === editingId) continue;
-      if (s.legA.accountId) used.add(s.legA.accountId);
-      if (s.legB.accountId) used.add(s.legB.accountId);
-    }
-    return used;
-  }, [instances, editingId]);
-
-  const allAccountsA = accounts.filter((a) => a.exchangeId === draft.exA);
-  const allAccountsB = accounts.filter((a) => a.exchangeId === draft.exB);
-  const accountsA = allAccountsA.filter(
-    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accB) || a.id === draft.accA,
+  const exchangeOptions = useMemo(
+    () => tradable.map((s) => ({ value: s.id, label: s.name })),
+    [tradable],
   );
-  const accountsB = allAccountsB.filter(
-    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accA) || a.id === draft.accB,
-  );
-  const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
-  const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
-  const availA = draft.accA ? live[draft.accA]?.availableUsd : undefined;
-  const availB = draft.accB ? live[draft.accB]?.availableUsd : undefined;
-  const marginUsd = Number(draft.params.marginPerLegUsd) || null;
-  const lowA = availA != null && marginUsd != null && marginUsd > 0 && availA < marginUsd;
-  const lowB = availB != null && marginUsd != null && marginUsd > 0 && availB < marginUsd;
 
   const handleSave = async () => {
     if (saving) return;
@@ -143,50 +121,39 @@ export default function SpreadStrategyEditor({
         mapped.leverage = mapped.leverageA ?? mapped.leverageB;
       }
       setFieldErrors(mapped);
-      requestAnimationFrame(() => {
-        formBodyRef.current
-          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
-          ?.scrollIntoView({ block: "center", behavior: "smooth" });
-      });
+      scrollToFirstInvalid();
       return;
     }
-    if (out.warning) {
-      setFormWarning(out.warning);
-    } else {
-      onSaved();
-    }
+    if (out.warning) setFormWarning(out.warning);
+    else onSaved();
   };
 
-  const handleSaveRef = useRef(handleSave);
-  handleSaveRef.current = handleSave;
+  const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } =
+    useStrategyEditorGuards({
+      instances,
+      editingId,
+      saving,
+      isDirty,
+      onCancel,
+      onDiscardPrompt: () => setPendingDiscard("cancel"),
+      onSave: handleSave,
+      registerBack,
+    });
 
-  const requestCancel = useCallback(() => {
-    if (saving) return;
-    if (isDirty) setPendingDiscard("cancel");
-    else onCancel();
-  }, [saving, isDirty, onCancel]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        void handleSaveRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const requestCancelRef = useRef(requestCancel);
-  requestCancelRef.current = requestCancel;
-
-  useEffect(() => pushEscape(() => requestCancelRef.current()), []);
-
-  useEffect(() => {
-    if (!registerBack) return;
-    registerBack(() => requestCancelRef.current());
-    return () => registerBack(null);
-  }, [registerBack]);
+  const allAccountsA = accounts.filter((a) => a.exchangeId === draft.exA);
+  const allAccountsB = accounts.filter((a) => a.exchangeId === draft.exB);
+  const accountsA = allAccountsA.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accB) || a.id === draft.accA,
+  );
+  const accountsB = allAccountsB.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accA) || a.id === draft.accB,
+  );
+  const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
+  const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
+  const availA = draft.accA ? live[draft.accA]?.availableUsd : undefined;
+  const availB = draft.accB ? live[draft.accB]?.availableUsd : undefined;
+  const parsedMargin = Number(draft.params.marginPerLegUsd);
+  const marginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : null;
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
@@ -229,121 +196,38 @@ export default function SpreadStrategyEditor({
       </div>
 
       <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
-        {/* Top row: 3 equal-height cards */}
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          {/* Card 1: Leg A */}
-          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
-            <div className="text-[13px] font-semibold text-ds-text-1">A 腿</div>
-            <div className="space-y-2.5 flex-1">
-              <div>
-                <label className={EDITOR_LABEL_CLS}>交易所</label>
-                <SelectDropdown
-                  options={tradable.map((s) => ({ value: s.id, label: s.name }))}
-                  value={draft.exA}
-                  onChange={(v) => patchDraft({ exA: v, accA: "", symbol: "" })}
-                />
-              </div>
-              <div>
-                <label className={EDITOR_LABEL_CLS}>账户</label>
-                <SelectDropdown
-                  options={accountsA.map((a) => ({ value: a.id, label: a.label }))}
-                  value={draft.accA}
-                  onChange={(v) => patchDraft({ accA: v })}
-                  placeholder={
-                    allAccountsA.length === 0
-                      ? "暂无账户"
-                      : accountsA.length === 0
-                        ? "无可用账户"
-                        : "请选择账户"
-                  }
-                  error={fieldErrors.legA}
-                />
-              </div>
-            </div>
-            <div className="mt-auto border-t border-ds-line/70 pt-2.5 grid grid-cols-3 gap-2 text-xs">
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3">可用资金</div>
-                <div
-                  className={`num mt-0.5 truncate ${lowA ? "text-ds-warn font-medium" : "text-ds-text-1"}`}
-                  title={lowA ? "可用资金低于每腿保证金" : undefined}
-                >
-                  {availA != null ? fmtUsd(availA) : "—"}
-                </div>
-              </div>
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3" title="Taker 手续费自动取自账户设置">
-                  手续费
-                </div>
-                <div className="num mt-0.5 truncate text-ds-text-2">
-                  {accountAObj?.takerFeePct ?? 0}%
-                </div>
-              </div>
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3">最大杠杆</div>
-                <div className="num mt-0.5 truncate text-ds-text-1">
-                  {selectedRank?.maxLeverageA != null ? `${selectedRank.maxLeverageA}x` : "—"}
-                </div>
-              </div>
-            </div>
-          </div>
+          <LegPairCard
+            title="A 腿"
+            exchangeOptions={exchangeOptions}
+            exchangeValue={draft.exA}
+            onExchangeChange={(v) => patchDraft({ exA: v, accA: "", symbol: "" })}
+            availableAccounts={accountsA}
+            allAccountsCount={allAccountsA.length}
+            accountValue={draft.accA}
+            onAccountChange={(v) => patchDraft({ accA: v })}
+            accountError={fieldErrors.legA}
+            availableUsd={availA}
+            lowMargin={availA != null && marginUsd != null && availA < marginUsd}
+            takerFeePct={accountAObj?.takerFeePct ?? 0}
+            maxLeverage={selectedRank?.maxLeverageA}
+          />
+          <LegPairCard
+            title="B 腿"
+            exchangeOptions={exchangeOptions}
+            exchangeValue={draft.exB}
+            onExchangeChange={(v) => patchDraft({ exB: v, accB: "", symbol: "" })}
+            availableAccounts={accountsB}
+            allAccountsCount={allAccountsB.length}
+            accountValue={draft.accB}
+            onAccountChange={(v) => patchDraft({ accB: v })}
+            accountError={fieldErrors.legB}
+            availableUsd={availB}
+            lowMargin={availB != null && marginUsd != null && availB < marginUsd}
+            takerFeePct={accountBObj?.takerFeePct ?? 0}
+            maxLeverage={selectedRank?.maxLeverageB}
+          />
 
-          {/* Card 2: Leg B */}
-          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
-            <div className="text-[13px] font-semibold text-ds-text-1">B 腿</div>
-            <div className="space-y-2.5 flex-1">
-              <div>
-                <label className={EDITOR_LABEL_CLS}>交易所</label>
-                <SelectDropdown
-                  options={tradable.map((s) => ({ value: s.id, label: s.name }))}
-                  value={draft.exB}
-                  onChange={(v) => patchDraft({ exB: v, accB: "", symbol: "" })}
-                />
-              </div>
-              <div>
-                <label className={EDITOR_LABEL_CLS}>账户</label>
-                <SelectDropdown
-                  options={accountsB.map((a) => ({ value: a.id, label: a.label }))}
-                  value={draft.accB}
-                  onChange={(v) => patchDraft({ accB: v })}
-                  placeholder={
-                    allAccountsB.length === 0
-                      ? "暂无账户"
-                      : accountsB.length === 0
-                        ? "无可用账户"
-                        : "请选择账户"
-                  }
-                  error={fieldErrors.legB}
-                />
-              </div>
-            </div>
-            <div className="mt-auto border-t border-ds-line/70 pt-2.5 grid grid-cols-3 gap-2 text-xs">
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3">可用资金</div>
-                <div
-                  className={`num mt-0.5 truncate ${lowB ? "text-ds-warn font-medium" : "text-ds-text-1"}`}
-                  title={lowB ? "可用资金低于每腿保证金" : undefined}
-                >
-                  {availB != null ? fmtUsd(availB) : "—"}
-                </div>
-              </div>
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3" title="Taker 手续费自动取自账户设置">
-                  手续费
-                </div>
-                <div className="num mt-0.5 truncate text-ds-text-2">
-                  {accountBObj?.takerFeePct ?? 0}%
-                </div>
-              </div>
-              <div className="text-left min-w-0">
-                <div className="text-ds-text-3">最大杠杆</div>
-                <div className="num mt-0.5 truncate text-ds-text-1">
-                  {selectedRank?.maxLeverageB != null ? `${selectedRank.maxLeverageB}x` : "—"}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Card 3: Position Params */}
           <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
             <div className="space-y-2.5">
               <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
@@ -412,11 +296,9 @@ export default function SpreadStrategyEditor({
           </div>
         </div>
 
-        {/* Bottom card: Strategy Params (5 rows, 4-column grid) */}
         <div className={`${SECTION_CARD_CLS} space-y-3`}>
           <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
 
-          {/* Row 1 */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="最大价差保护"
@@ -449,7 +331,6 @@ export default function SpreadStrategyEditor({
             )}
           </div>
 
-          {/* Row 2 */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="上轨门槛"
@@ -486,7 +367,6 @@ export default function SpreadStrategyEditor({
             />
           </div>
 
-          {/* Row 3 */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="滑点保护"
@@ -508,7 +388,6 @@ export default function SpreadStrategyEditor({
             />
           </div>
 
-          {/* Row 4 */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="吃深度比例"
@@ -545,7 +424,6 @@ export default function SpreadStrategyEditor({
             />
           </div>
 
-          {/* Row 5 */}
           <div className={PARAM_ROW_CLS}>
             <EditorField
               label="冷却时间"
@@ -580,46 +458,25 @@ export default function SpreadStrategyEditor({
         </div>
       </div>
 
-      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <Switch
-              checked={draft.recordOnly}
-              onChange={(v) => patchDraft({ recordOnly: v })}
-              label="演练（只录不下单）"
-            />
-            <span className="text-xs text-ds-text-2">演练（只录不下单）</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Switch
-              checked={draft.enabled}
-              onChange={(v) => patchDraft({ enabled: v })}
-              label="保存后启用"
-            />
-            <span className="text-xs text-ds-text-2">保存后启用</span>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" onClick={requestCancel} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={() => void handleSave()} loading={saving}>
-            保存
-          </Button>
-        </div>
-      </div>
-      <ConfirmDialog
-        open={pendingDiscard !== null}
-        title="放弃未保存的修改"
-        confirmText="确认放弃"
-        tone="primary"
-        message={
-          pendingDiscard === "analyze"
-            ? "当前策略参数有未保存的改动，进入信号数据将丢失这些修改。"
-            : "当前策略参数有未保存的改动，返回列表将丢失这些修改。"
-        }
-        onCancel={() => setPendingDiscard(null)}
-        onConfirm={() => {
+      <EditorActionBar
+        switches={[
+          {
+            checked: draft.recordOnly,
+            onChange: (v) => patchDraft({ recordOnly: v }),
+            label: "演练（只录不下单）",
+          },
+          {
+            checked: draft.enabled,
+            onChange: (v) => patchDraft({ enabled: v }),
+            label: "保存后启用",
+          },
+        ]}
+        saving={saving}
+        onCancel={requestCancel}
+        onSave={() => void handleSave()}
+        discardAction={pendingDiscard}
+        onDismissDiscard={() => setPendingDiscard(null)}
+        onConfirmDiscard={() => {
           const action = pendingDiscard;
           setPendingDiscard(null);
           if (action === "analyze" && instance && onAnalyze) onAnalyze(instance);

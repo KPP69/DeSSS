@@ -63,6 +63,13 @@ export default function DataTable({
   const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
 
   useEffect(() => {
+    if (!virtualized) {
+      setScrollTop(0);
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }
+  }, [virtualized]);
+
+  useEffect(() => {
     if (isRowsPath) return;
     for (const k of [...heightsRef.current.keys()]) {
       if (k >= count) heightsRef.current.delete(k);

@@ -356,9 +356,9 @@ impl MarketCatalog {
             for row in rows {
                 data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
             }
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if !added.is_empty() || !removed.is_empty() {
             tracing::info!(
                 "catalog venue={exchange_id} added=[{}] removed=[{}]",
@@ -408,6 +408,16 @@ impl MarketCatalog {
     fn apply(&self, exchange_id: &str, result: Result<Vec<MarketInfo>, String>) -> bool {
         match result {
             Ok(rows) => {
+                if rows.is_empty() {
+                    let (existing_rows, _) = self.venue_status(exchange_id);
+                    if existing_rows > 0 {
+                        tracing::warn!(
+                            "[REST] {} 全量行情刷新返回空列表，保留现有 {existing_rows} 个交易对",
+                            crate::core::util::exchange_label(exchange_id)
+                        );
+                        return false;
+                    }
+                }
                 self.log_refresh_ok(exchange_id);
                 self.error_at
                     .lock()
@@ -1042,12 +1052,13 @@ impl MarketCatalog {
         max_price_diff_bps: f64,
     ) -> Vec<CommonSymbolRank> {
         // P3: version-keyed O(1) cache (invalidated on every catalog/quote write).
-        let ver = self.catalog_version();
         let cache_key = (
             exchange_a.to_string(),
             exchange_b.to_string(),
             max_price_diff_bps.to_bits(),
         );
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let ver = self.catalog_version();
         {
             let c = crate::core::util::lock_recover(&self.rank_cache);
             if let Some((cached_ver, rows)) = c.get(&cache_key) {
@@ -1056,11 +1067,14 @@ impl MarketCatalog {
                 }
             }
         }
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
         let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
         for row in data.values() {
-            let base = crate::core::symbol::normalize_base_symbol(&row.symbol);
+            let base = if row.base_symbol.is_empty() {
+                crate::core::symbol::normalize_base_symbol(&row.symbol)
+            } else {
+                row.base_symbol.clone()
+            };
             if base.is_empty() {
                 continue;
             }
@@ -1116,10 +1130,20 @@ impl MarketCatalog {
                     if mid > 0.0 {
                         ((pa - pb) / mid) * 10_000.0
                     } else {
-                        0.0
+                        continue;
                     }
                 }
-                _ => 0.0,
+                (Some(_), None) | (None, Some(_)) => {
+                    if max_price_diff_bps > 0.0 {
+                        continue;
+                    }
+                    0.0
+                }
+                // Cold-start instruments loaded from SQLite before quotes arrive have
+                // (None, None): keep them discoverable so auto-mode recovery and WS book
+                // subscriptions can bind; once quotes/BBO land, catalog_version bumps and
+                // max_price_diff_bps filters any mismatched pair.
+                (None, None) => 0.0,
             };
             let max_leverage_a = lev_u32(row_a.max_leverage);
             let max_leverage_b = lev_u32(row_b.max_leverage);
@@ -1903,5 +1927,158 @@ mod tests {
         let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
         assert_eq!(btc[0].next_funding_rate, None);
         assert_eq!(btc[0].quote_at, Some(1_700_000_080_000));
+    }
+
+    #[test]
+    fn rank_skips_pairs_missing_price() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let make = |ex: &str, sym: &str, mid: Option<f64>| MarketInfo {
+            exchange_id: ex.into(),
+            symbol: sym.into(),
+            base_symbol: sym.into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: mid,
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 0,
+        };
+        catalog.store(
+            "hyperliquid",
+            vec![
+                make("hyperliquid", "BTC", Some(100.0)),
+                make("hyperliquid", "NO_PX", None),
+                make("hyperliquid", "BOTH_NONE", None),
+            ],
+        );
+        catalog.store(
+            "lighter",
+            vec![
+                make("lighter", "BTC", Some(101.0)),
+                make("lighter", "NO_PX", Some(50.0)),
+                make("lighter", "BOTH_NONE", None),
+            ],
+        );
+        let ranked = catalog.rank_common_symbols_with_max_diff("hyperliquid", "lighter", "perp", 500.0);
+        // One-sided missing price (NO_PX) is skipped; cold-start (None, None) (BOTH_NONE) stays discoverable.
+        let syms: Vec<&str> = ranked.iter().map(|r| r.base_symbol.as_str()).collect();
+        assert!(syms.contains(&"BTC"), "priced pair must be included");
+        assert!(syms.contains(&"BOTH_NONE"), "cold-start (None, None) pair must remain discoverable");
+        assert!(!syms.contains(&"NO_PX"), "one-sided missing price pair must be skipped");
+    }
+
+    #[test]
+    fn empty_refresh_on_populated_venue_preserves_instruments() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let row = MarketInfo {
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            base_symbol: "BTC".into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(40.0),
+            tick_size: Some(1.0),
+            step_size: Some(0.00001),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(60_000.0),
+            mark_px: Some(60_000.0),
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 1_700_000_000_000,
+        };
+        assert!(catalog.apply("hyperliquid", Ok(vec![row])));
+        assert_eq!(catalog.venue_status("hyperliquid").0, 1);
+
+        // Empty refresh on an already-populated venue must NOT wipe rows or return true.
+        assert!(!catalog.apply("hyperliquid", Ok(vec![])));
+        let (rows, updated_at) = catalog.venue_status("hyperliquid");
+        assert_eq!(rows, 1);
+        assert_eq!(updated_at, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn rank_prefers_non_empty_base_symbol() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let make = |ex: &str, sym: &str, base: &str, mid: f64| MarketInfo {
+            exchange_id: ex.into(),
+            symbol: sym.into(),
+            base_symbol: base.into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(mid),
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 0,
+        };
+        catalog.store(
+            "hyperliquid",
+            vec![
+                make("hyperliquid", "xyz:FOO", "CUSTOMBASE", 100.0),
+                make("hyperliquid", "BAR-USD", "", 50.0),
+            ],
+        );
+        catalog.store(
+            "lighter",
+            vec![
+                make("lighter", "CUSTOMBASE", "CUSTOMBASE", 101.0),
+                make("lighter", "BAR", "BAR", 50.5),
+            ],
+        );
+        let ranked = catalog.rank_common_symbols_with_max_diff("hyperliquid", "lighter", "perp", 500.0);
+        let syms: Vec<&str> = ranked.iter().map(|r| r.base_symbol.as_str()).collect();
+        assert!(
+            syms.contains(&"CUSTOMBASE"),
+            "non-empty base_symbol must be used for matching"
+        );
+        assert!(
+            syms.contains(&"BAR"),
+            "empty base_symbol must fall back to normalize_base_symbol"
+        );
     }
 }

@@ -53,6 +53,10 @@ pub struct AppState {
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Shared in-memory runtime cache for rotation strategies (`states` / `rings` / `last_persisted`).
     pub rotation_cache: Arc<crate::strategy::rotation::exec::RotationRuntimeCache>,
+    /// Background task handles (bus forwarder, boot auto-connect and its child
+    /// connect tasks, catalog refresh loop) aborted on `RunEvent::Exit` before
+    /// draining `sync` and running final `checkpoint_wal()`.
+    pub background_tasks: Arc<std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -98,6 +102,7 @@ pub fn run() {
     let dust_bump_tried_qty = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let rotation_cache = crate::strategy::rotation::RotationRuntimeCache::new();
+    let background_tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -115,6 +120,7 @@ pub fn run() {
         dust_bump_tried_qty,
         auto_pools,
         rotation_cache,
+        background_tasks,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -154,7 +160,8 @@ pub fn run() {
             .data_directory(portable::data_dir().join("webview"))
             .build()?;
             let handle = app.handle().clone();
-            commands::spawn_bus_forwarder(handle, s2.clone());
+            let bus_handle = commands::spawn_bus_forwarder(handle, s2.clone());
+            crate::core::util::lock_recover(&s2.background_tasks).push(bus_handle);
             // P0 #1: Enforce startup account exclusivity and auto-connect all
             // stored credentialed accounts in the background on cold boot,
             // regardless of which UI page mounts first.
@@ -163,7 +170,7 @@ pub fn run() {
             }
             {
                 let boot_state = s2.clone();
-                tauri::async_runtime::spawn(async move {
+                let boot_handle = tauri::async_runtime::spawn(async move {
                     if boot_state.vault.store().is_err() {
                         return;
                     }
@@ -180,15 +187,18 @@ pub fn run() {
                         }
                         let st = boot_state.clone();
                         let id = acc.id;
-                        tauri::async_runtime::spawn(async move {
+                        let child_handle = tauri::async_runtime::spawn(async move {
                             if let Err(e) =
                                 commands::accounts::connect_account_internal(&st, &id).await
                             {
                                 tracing::warn!("[boot] auto-connect account {id} failed: {e}");
                             }
                         });
+                        crate::core::util::lock_recover(&boot_state.background_tasks)
+                            .push(child_handle);
                     }
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(boot_handle);
             }
             // Market catalog & metadata refresh: one async REST pull at
             // startup (10s timeout + 1 automatic retry for any failed venue),
@@ -197,7 +207,7 @@ pub fn run() {
             // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
                 let state = catalog_state.clone();
-                tauri::async_runtime::spawn(async move {
+                let catalog_handle = tauri::async_runtime::spawn(async move {
                     let ids: Vec<String> = crate::venues::all()
                         .iter()
                         .map(|v| v.id().to_string())
@@ -235,12 +245,14 @@ pub fn run() {
                         }
                     }
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(catalog_handle);
             }
             // Strategy runtime supervisor: spawns one event-driven Actor
             // per enabled strategy instance with isolated spread execution.
             {
                 let state = strategy_state.clone();
-                tauri::async_runtime::spawn(async move {
+                let s2 = strategy_state.clone();
+                let strategy_handle = tauri::async_runtime::spawn(async move {
                     let mut deps = crate::strategy::runtime::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
@@ -261,6 +273,7 @@ pub fn run() {
                     deps.rotation_cache = state.rotation_cache.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(strategy_handle);
             }
             Ok(())
         })
@@ -323,6 +336,22 @@ pub fn run() {
                         tracing::error!(
                             "[shutdown] pre-disconnect flush_order_history failed: {e}"
                         );
+                    }
+                    // Abort background tasks (bus forwarder, boot auto-connect and
+                    // its child connect tasks, catalog refresh loop) before shutting
+                    // down streams, draining sync, and checkpointing WAL.
+                    let bg_handles: Vec<tauri::async_runtime::JoinHandle<()>> =
+                        crate::core::util::lock_recover(&state.background_tasks)
+                            .drain(..)
+                            .collect();
+                    for handle in &bg_handles {
+                        handle.abort();
+                    }
+                    if !bg_handles.is_empty() {
+                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                            Duration::from_millis(500),
+                            futures_util::future::join_all(bg_handles),
+                        ));
                     }
                     state.streams.shutdown();
                     let account_ids: Vec<String> = state

@@ -18,6 +18,7 @@ const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 pub(crate) struct ResolvedSpreadAuto {
     pub inst: StrategyInstance,
     pub precomputed: Option<Vec<signal::PlaceIntent>>,
+    pub lease: Option<runtime::AutoLeaseGuard>,
 }
 
 pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
@@ -372,21 +373,25 @@ pub(crate) fn resolve_auto(
                 min_upper_bps,
                 min_lower_bps,
             );
-            let holding = match (
+            let live_pair = match (
                 live_of(&deps.exec, &inst.leg_a.account_id),
                 live_of(&deps.exec, &inst.leg_b.account_id),
             ) {
-                (Some(la), Some(lb)) => {
+                (Some(la), Some(lb)) => Some((la, lb)),
+                _ => None,
+            };
+            let holding = match &live_pair {
+                Some((la, lb)) => {
                     let step_a = spec_for(&deps.exec, &inst.leg_a)
                         .map(|s| s.step_size)
                         .unwrap_or(0.0);
                     let step_b = spec_for(&deps.exec, &inst.leg_b)
                         .map(|s| s.step_size)
                         .unwrap_or(0.0);
-                    !super::signal::is_flat_pos(net_qty(&la, &inst.leg_a.symbol), step_a)
-                        || !super::signal::is_flat_pos(net_qty(&lb, &inst.leg_b.symbol), step_b)
+                    !super::signal::is_flat_pos(net_qty(la, &inst.leg_a.symbol), step_a)
+                        || !super::signal::is_flat_pos(net_qty(lb, &inst.leg_b.symbol), step_b)
                 }
-                _ => false,
+                None => false,
             };
             if holding {
                 let mut out = inst.clone();
@@ -394,7 +399,7 @@ pub(crate) fn resolve_auto(
                     out.params.midline_bps = prof.midline_bps;
                     out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                    out.params.close_only = prof.drifting || !prof.qualified;
+                    out.params.close_only |= prof.drifting || !prof.qualified;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
@@ -415,7 +420,67 @@ pub(crate) fn resolve_auto(
                 return Some(ResolvedSpreadAuto {
                     inst: out,
                     precomputed: None,
+                    lease: None,
                 });
+            }
+            if prof_opt.as_ref().is_none_or(|p| !p.qualified) {
+                if let Some((live_a, live_b)) = &live_pair {
+                    let origin = format!("strategy:{}", inst.id);
+                    if live_a.status == "connected"
+                        && live_b.status == "connected"
+                        && !live_a.degraded
+                        && !live_b.degraded
+                        && live_a.ts > 0
+                        && live_b.ts > 0
+                        && !guard::has_inflight_order(&deps.exec, &inst.id)
+                        && guard::fresh_unresolved(&deps.exec, &inst.id, now).is_none()
+                        && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
+                    {
+                        let open_entry_px = deps
+                            .open_rounds
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&inst.id)
+                            .map(|r| (r.entry_px_a, r.entry_px_b));
+                        if let Some((entry_a, entry_b)) = open_entry_px {
+                            let mut px_a = crate::strategy::rescue::fallback_px_for(
+                                &deps.exec,
+                                Some(live_a),
+                                &inst.leg_a.exchange_id,
+                                &inst.leg_a.symbol,
+                            );
+                            let mut px_b = crate::strategy::rescue::fallback_px_for(
+                                &deps.exec,
+                                Some(live_b),
+                                &inst.leg_b.exchange_id,
+                                &inst.leg_b.symbol,
+                            );
+                            if px_a <= 0.0 || px_b <= 0.0 {
+                                tracing::warn!(
+                                    strategy_id = %inst.id,
+                                    "[auto_pool] manual auto-calibrated flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
+                                );
+                                if px_a <= 0.0 {
+                                    px_a = entry_a;
+                                }
+                                if px_b <= 0.0 {
+                                    px_b = entry_b;
+                                }
+                            }
+                            crate::strategy::round_tracker::record_round_close(
+                                deps,
+                                inst,
+                                None,
+                                px_a,
+                                px_b,
+                                "external_flat",
+                                now,
+                                Some(live_a),
+                                Some(live_b),
+                            );
+                        }
+                    }
+                }
             }
             let Some(prof) = prof_opt else {
                 let mins = premium::recent_minute_count(&deps.db, &pk, 24);
@@ -473,11 +538,13 @@ pub(crate) fn resolve_auto(
             return Some(ResolvedSpreadAuto {
                 inst: out,
                 precomputed: None,
+                lease: None,
             });
         }
         return Some(ResolvedSpreadAuto {
             inst: inst.clone(),
             precomputed: None,
+            lease: None,
         });
     }
     let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
@@ -540,7 +607,7 @@ pub(crate) fn resolve_auto(
                 locked.params.midline_bps = prof.midline_bps;
                 locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                locked.params.close_only = prof.drifting || !prof.qualified;
+                locked.params.close_only |= prof.drifting || !prof.qualified;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
@@ -590,33 +657,67 @@ pub(crate) fn resolve_auto(
             return Some(ResolvedSpreadAuto {
                 inst: locked,
                 precomputed: None,
+                lease: None,
             });
         }
         // Do NOT clear dust state, open_rounds, or active_symbol while an order is
-        // still in-flight or freshly unresolved — keep the current symbol locked.
+        // still in-flight or unresolved (age-unbounded) — keep the current symbol locked.
+        let origin = format!("strategy:{}", inst.id);
         if guard::has_inflight_order(&deps.exec, &inst.id)
             || guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+            || deps.exec.orders.has_any_unresolved_for_origin(&origin)
         {
             return Some(ResolvedSpreadAuto {
                 inst: inst.clone(),
                 precomputed: None,
+                lease: None,
             });
         }
         // Confirmed flat on both healthy legs with no inflight/unresolved orders:
-        // release lock, clear stale dust flags, and remove any stale open_rounds entry.
+        // release lock, clear stale dust flags, and close any remaining open_rounds entry
+        // via record_round_close instead of silently dropping it.
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        if deps
+        let open_entry_px = deps
             .open_rounds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&inst.id)
-        {
-            crate::strategy::round_tracker::mutate_and_persist_open_rounds(
-                &deps.db,
-                &deps.open_rounds,
-                |rounds| {
-                    rounds.remove(&inst.id);
-                },
+            .get(&inst.id)
+            .map(|r| (r.entry_px_a, r.entry_px_b));
+        if let Some((entry_a, entry_b)) = open_entry_px {
+            let mut px_a = crate::strategy::rescue::fallback_px_for(
+                &deps.exec,
+                Some(&live_a),
+                &inst.leg_a.exchange_id,
+                &inst.leg_a.symbol,
+            );
+            let mut px_b = crate::strategy::rescue::fallback_px_for(
+                &deps.exec,
+                Some(&live_b),
+                &inst.leg_b.exchange_id,
+                &inst.leg_b.symbol,
+            );
+            if px_a <= 0.0 || px_b <= 0.0 {
+                tracing::warn!(
+                    strategy_id = %inst.id,
+                    "[auto_pool] flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
+                );
+                if px_a <= 0.0 {
+                    px_a = entry_a;
+                }
+                if px_b <= 0.0 {
+                    px_b = entry_b;
+                }
+            }
+            crate::strategy::round_tracker::record_round_close(
+                deps,
+                inst,
+                None,
+                px_a,
+                px_b,
+                "auto_flat_reconcile",
+                now,
+                Some(&live_a),
+                Some(&live_b),
             );
         }
         let _ = update_active_symbol(
@@ -627,6 +728,7 @@ pub(crate) fn resolve_auto(
             Some(String::new()),
         );
         invalidate_strategy_cache(&deps.db);
+        return None;
     }
 
     let apply_candidate = |base: &StrategyInstance,
@@ -710,7 +812,8 @@ pub(crate) fn resolve_auto(
                 );
                 let close_only = prof.as_ref().is_none_or(|p| p.drifting || !p.qualified);
                 let mut locked = apply_candidate(inst, existing, prof);
-                locked.params.close_only = close_only;
+                locked.params.close_only |= close_only;
+                let lease = runtime::try_acquire_auto_lease(deps, &locked)?;
                 let _ = update_active_symbol(
                     &deps.db,
                     &inst.id,
@@ -728,6 +831,7 @@ pub(crate) fn resolve_auto(
                 return Some(ResolvedSpreadAuto {
                     inst: locked,
                     precomputed: None,
+                    lease: Some(lease),
                 });
             }
             ranked_for_pool = Some(ranked);
@@ -752,7 +856,7 @@ pub(crate) fn resolve_auto(
     // arming timers or waste CPU scanning the pool.
     {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        for leg in [&inst.leg_a, &inst.leg_b] {
+        for (leg, live_opt) in [(&inst.leg_a, &live_a_opt), (&inst.leg_b, &live_b_opt)] {
             if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
                 let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
                 skip(
@@ -762,7 +866,11 @@ pub(crate) fn resolve_auto(
                 );
                 return None;
             }
-            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&leg.account_id, now) {
+            let margin_key = live_opt
+                .as_ref()
+                .map(crate::strategy::pool::effective_margin_key)
+                .unwrap_or_else(|| leg.account_id.clone());
+            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
                 let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
                 skip(
                     deps,
@@ -951,9 +1059,7 @@ pub(crate) fn resolve_auto(
             let ib = &detail.intents[1];
             let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
             let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
-            let insuff_a = live_a.available_usd.is_some_and(|avail_a| margin_a > avail_a);
-            let insuff_b = live_b.available_usd.is_some_and(|avail_b| margin_b > avail_b);
-            if insuff_a || insuff_b {
+            if insufficient_margin_with_reservations(&deps.margin_res, live_a, margin_a, live_b, margin_b) {
                 st_probe.clear();
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(skey, st_probe);
@@ -982,6 +1088,7 @@ pub(crate) fn resolve_auto(
         return Some(ResolvedSpreadAuto {
             inst: candidate_inst,
             precomputed: Some(detail.intents),
+            lease: None,
         });
     }
 
@@ -990,6 +1097,7 @@ pub(crate) fn resolve_auto(
         return Some(ResolvedSpreadAuto {
             inst: sel,
             precomputed: None,
+            lease: None,
         });
     }
 
@@ -1042,7 +1150,7 @@ pub(crate) fn resolve_auto(
             mins_a.cmp(mins_b).then_with(|| idx_b.cmp(idx_a))
         })
         .map(|(_, sym, mins)| (sym, mins))
-        .unwrap_or((pool[0].base_symbol.as_str(), 0));
+        .unwrap_or_else(|| (pool.first().map(|c| c.base_symbol.as_str()).unwrap_or(""), 0));
     let _ = best_sym;
     let note = format!("预热 {best_mins}/30m");
     {
@@ -1053,6 +1161,50 @@ pub(crate) fn resolve_auto(
     }
     skip(deps, inst, &note);
     None
+}
+
+/// Check whether a candidate pair's required margin exceeds available USD after
+/// subtracting active `MarginReservations` keyed by `effective_margin_key`.
+/// When both legs share a wallet key, combines `margin_a + margin_b` against
+/// `min(avail_a, avail_b) - reserved`.
+fn insufficient_margin_with_reservations(
+    margin_res: &crate::strategy::pool::MarginReservations,
+    live_a: &crate::core::types::AccountLive,
+    margin_a: f64,
+    live_b: &crate::core::types::AccountLive,
+    margin_b: f64,
+) -> bool {
+    if !margin_a.is_finite() || !margin_b.is_finite() || margin_a < 0.0 || margin_b < 0.0 {
+        return true;
+    }
+    if live_a.available_usd.is_some_and(|v| !v.is_finite())
+        || live_b.available_usd.is_some_and(|v| !v.is_finite())
+    {
+        return true;
+    }
+    let key_a = crate::strategy::pool::effective_margin_key(live_a);
+    let key_b = crate::strategy::pool::effective_margin_key(live_b);
+    if key_a == key_b {
+        let reserved = margin_res.reserved_for(&key_a);
+        match (live_a.available_usd, live_b.available_usd) {
+            (Some(avail_a), Some(avail_b)) => {
+                margin_a + margin_b > (avail_a.min(avail_b) - reserved).max(0.0) + 1e-9
+            }
+            (Some(avail_a), None) => margin_a + margin_b > (avail_a - reserved).max(0.0) + 1e-9,
+            (None, Some(avail_b)) => margin_a + margin_b > (avail_b - reserved).max(0.0) + 1e-9,
+            (None, None) => false,
+        }
+    } else {
+        let res_a = margin_res.reserved_for(&key_a);
+        let res_b = margin_res.reserved_for(&key_b);
+        let insuff_a = live_a
+            .available_usd
+            .is_some_and(|avail_a| margin_a > (avail_a - res_a).max(0.0) + 1e-9);
+        let insuff_b = live_b
+            .available_usd
+            .is_some_and(|avail_b| margin_b > (avail_b - res_b).max(0.0) + 1e-9);
+        insuff_a || insuff_b
+    }
 }
 
 #[cfg(test)]
@@ -1438,5 +1590,150 @@ mod tests {
         assert!(res_none.is_empty());
         assert!(!env.exec.streams.is_wanted_by(&owner, &key_a));
         assert!(!env.exec.streams.is_wanted_by(&owner, &key_b));
+    }
+
+    #[test]
+    fn recovery_acquires_lease_before_persisting_active_symbol() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.active_symbol = None;
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .expect("ensure unlocked in DB");
+
+        let open_pos = |sym: &str, side: &str| crate::core::types::LivePosition {
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            qty: 0.05,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "acc-a".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![open_pos("BTC", "long")],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![open_pos("io:BTC", "short")],
+                    now,
+                ),
+            );
+        }
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+
+        // 1) With a competing lease already held on the same (account, symbol) pair,
+        //    resolve_auto must NOT persist active_symbol in SQLite and must return None.
+        let mut rival = inst.clone();
+        rival.id = "rival-inst".to_string();
+        rival.leg_a.symbol = "BTC".to_string();
+        rival.leg_b.symbol = "io:BTC".to_string();
+        let rival_lease = runtime::try_acquire_auto_lease(&deps, &rival)
+            .expect("rival should acquire initial lease");
+        assert!(resolve_auto(&deps, &inst, now).is_none());
+        let saved_while_contested = crate::strategy::load_strategies(&env.db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("strategy exists");
+        assert_eq!(
+            saved_while_contested.active_symbol, None,
+            "lease loser must never persist active_symbol to DB"
+        );
+
+        // 2) Once the competing lease is released, resolve_auto acquires the lease
+        //    before persisting active_symbol, hands it back in ResolvedSpreadAuto::lease,
+        //    and blocks rival from re-acquiring while the guard is alive.
+        drop(rival_lease);
+        let resolved = resolve_auto(&deps, &inst, now).expect("recovery must succeed once free");
+        assert_eq!(resolved.inst.active_symbol.as_deref(), Some("BTC"));
+        assert!(
+            resolved.lease.is_some(),
+            "recovery must return the acquired AutoLeaseGuard for the tick"
+        );
+        assert!(
+            runtime::try_acquire_auto_lease(&deps, &rival).is_none(),
+            "held recovery lease must exclude rival instances on the same pair"
+        );
+        let saved_after_win = crate::strategy::load_strategies(&env.db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("strategy exists");
+        assert_eq!(saved_after_win.active_symbol.as_deref(), Some("BTC"));
+        drop(resolved);
+    }
+
+    #[test]
+    fn insufficient_margin_with_reservations_combines_shared_wallet_and_subtracts_reserved() {
+        let pool = std::sync::Arc::new(crate::strategy::pool::MarginReservations::default());
+        let make_live = |account_id: &str, wallet_key: Option<&str>, avail: f64| {
+            crate::core::types::AccountLive {
+                account_id: account_id.to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: wallet_key.map(|s| s.to_string()),
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 1_000.0,
+                available_usd: Some(avail),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: Vec::new(),
+                error: None,
+                source: "ws".to_string(),
+                degraded: false,
+                ts: 1_000,
+            }
+        };
+
+        // Shared wallet: avail_min = 100, reserved = 60 -> eff = 40.
+        // 25 + 20 = 45 > 40 => insufficient; 20 + 20 = 40 <= 40 => sufficient.
+        let hl = make_live("hl-1", Some("0xshared"), 100.0);
+        let entropy = make_live("entropy-1", Some("0xshared"), 120.0);
+        let g = pool
+            .try_reserve_pair("0xshared", 60.0, 100.0, "other", 0.0, 100.0)
+            .expect("reserve 60 on shared wallet");
+        assert!(insufficient_margin_with_reservations(&pool, &hl, 25.0, &entropy, 20.0));
+        assert!(!insufficient_margin_with_reservations(&pool, &hl, 20.0, &entropy, 20.0));
+
+        // Distinct accounts: leg A has 100 - 60 = 40, leg B has 50 - 0 = 50.
+        let lighter = make_live("lighter-1", Some("0xlighter"), 50.0);
+        assert!(insufficient_margin_with_reservations(&pool, &hl, 41.0, &lighter, 10.0));
+        assert!(!insufficient_margin_with_reservations(&pool, &hl, 40.0, &lighter, 50.0));
+        // Non-finite or negative margins / non-finite availability must fail closed (insufficient).
+        assert!(insufficient_margin_with_reservations(&pool, &hl, f64::NAN, &lighter, 10.0));
+        assert!(insufficient_margin_with_reservations(&pool, &hl, -1.0, &lighter, 10.0));
+        assert!(insufficient_margin_with_reservations(&pool, &hl, f64::INFINITY, &lighter, 10.0));
+        let nan_live = make_live("nan-1", Some("0xnan"), f64::NAN);
+        assert!(insufficient_margin_with_reservations(&pool, &nan_live, 10.0, &lighter, 10.0));
+        drop(g);
     }
 }

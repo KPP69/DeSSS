@@ -43,33 +43,199 @@ static STRATEGY_CACHE: OnceLock<RwLock<StrategyCacheMap>> = OnceLock::new();
 static STRATEGY_CFG_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
 static STRATEGY_ROUND_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
-static STRATEGY_CANCELS: OnceLock<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
-    OnceLock::new();
+struct StrategyControlEntry {
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    epoch: u64,
+    cancel_waiters: usize,
+}
 
-fn strategy_cancels() -> &'static Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>> {
-    STRATEGY_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+static STRATEGY_CONTROL_STATE: OnceLock<Mutex<HashMap<String, StrategyControlEntry>>> =
+    OnceLock::new();
+static STRATEGY_CONTROL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static GLOBAL_CONTROL_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn strategy_control_state() -> &'static Mutex<HashMap<String, StrategyControlEntry>> {
+    STRATEGY_CONTROL_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-level sync mutex serializing strategy enable/disable/delete/save
+/// DB writes together with their atomic `(control_epoch, cancel_flag)` updates.
+/// MUST NOT be held across `.await`.
+pub fn strategy_control_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::core::util::lock_recover(STRATEGY_CONTROL_LOCK.get_or_init(|| Mutex::new(())))
+}
+
+fn with_control_entry<R>(
+    strategy_id: &str,
+    f: impl FnOnce(&mut StrategyControlEntry) -> R,
+) -> R {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    let entry = map.entry(strategy_id.to_string()).or_insert(StrategyControlEntry {
+        cancel: None,
+        epoch: 0,
+        cancel_waiters: 0,
+    });
+    f(entry)
+}
+
+#[inline]
+fn next_control_epoch() -> u64 {
+    GLOBAL_CONTROL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Advance the per-strategy control mutation epoch (called on enable/disable/save/fault-stop).
+pub fn bump_strategy_control_epoch(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        next
+    })
+}
+
+/// Atomically advance the per-strategy control epoch AND set `cancel_flag = true`.
+pub fn bump_epoch_and_signal_cancel(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        next
+    })
+}
+
+/// Atomically advance the per-strategy control epoch AND clear `cancel_flag = false`
+/// when no active cancel waiter holds a reference.
+pub fn bump_epoch_and_clear_cancel(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        if entry.cancel_waiters == 0 {
+            if let Some(flag) = &entry.cancel {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        next
+    })
+}
+
+/// Advance the control mutation epoch for every tracked strategy (called on `disable_all_strategies`).
+pub fn bump_all_strategy_control_epochs() {
+    let next = next_control_epoch();
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    for v in map.values_mut() {
+        v.epoch = next;
+    }
+}
+
+/// Current control mutation epoch for `strategy_id` (0 if never bumped).
+pub fn strategy_control_epoch(strategy_id: &str) -> u64 {
+    crate::core::util::lock_recover(strategy_control_state())
+        .get(strategy_id)
+        .map(|e| e.epoch)
+        .unwrap_or(0)
+}
+
+/// Clean up the control mutation epoch entry after a strategy is deleted.
+pub fn clear_strategy_control_epoch(strategy_id: &str) {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    if let Some(entry) = map.get_mut(strategy_id) {
+        entry.epoch = 0;
+        if entry.cancel.is_none() && entry.cancel_waiters == 0 {
+            map.remove(strategy_id);
+        }
+    }
 }
 
 /// Get or create the cooperative cancellation flag for a strategy instance.
 pub fn get_or_create_cancel_flag(strategy_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
-    let mut map = crate::core::util::lock_recover(strategy_cancels());
-    map.entry(strategy_id.to_string())
-        .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
-        .clone()
+    with_control_entry(strategy_id, |entry| {
+        entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .clone()
+    })
 }
 
 /// Signal a strategy's cooperative cancellation flag so in-flight Maker polls abort promptly.
+/// Does NOT increment `cancel_waiters`; callers holding a temporary cancel guard must pair
+/// `signal_strategy_cancel_with_epoch` with `release_strategy_cancel_waiter`.
 pub fn signal_strategy_cancel(strategy_id: &str) {
-    let flag = get_or_create_cancel_flag(strategy_id);
-    flag.store(true, std::sync::atomic::Ordering::Release);
+    with_control_entry(strategy_id, |entry| {
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Atomically increment `cancel_waiters`, signal `cancel_flag = true`, AND return
+/// the current control epoch under the same lock. Must be paired with
+/// `release_strategy_cancel_waiter`.
+pub fn signal_strategy_cancel_with_epoch(strategy_id: &str) -> u64 {
+    with_control_entry(strategy_id, |entry| {
+        entry.cancel_waiters = entry.cancel_waiters.saturating_add(1);
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        entry.epoch
+    })
+}
+
+/// Release one reference-counted cancel waiter acquired via `signal_strategy_cancel_with_epoch`.
+///
+/// Always decrements `cancel_waiters` (saturating at 0). Clears `cancel_flag = false`
+/// ONLY when `allow_clear` (caller verified DB `enabled == true` under
+/// `strategy_control_lock()`) AND `cancel_waiters == 0`. Returns `true` when the
+/// cancel flag was cleared.
+///
+/// Intentionally does not reject when `entry.epoch` advanced concurrently: if a
+/// `disable -> enable` occurred while this waiter was active, `enable` deferred
+/// clearing `cancel_flag` while `cancel_waiters > 0`, so the last waiter seeing
+/// DB `enabled == true` under `strategy_control_lock()` must clear it to avoid
+/// leaving the strategy permanently canceled.
+pub fn release_strategy_cancel_waiter(strategy_id: &str, allow_clear: bool) -> bool {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    let Some(entry) = map.get_mut(strategy_id) else {
+        return false;
+    };
+    entry.cancel_waiters = entry.cancel_waiters.saturating_sub(1);
+    let mut cleared = false;
+    if allow_clear && entry.cancel_waiters == 0 {
+        if let Some(flag) = &entry.cancel {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+        cleared = true;
+    }
+    if entry.epoch == 0 && entry.cancel.is_none() && entry.cancel_waiters == 0 {
+        map.remove(strategy_id);
+    }
+    cleared
 }
 
 /// Clear a strategy's cooperative cancellation flag (called on enable or delete cleanup).
 pub fn clear_strategy_cancel(strategy_id: &str) {
-    let map = crate::core::util::lock_recover(strategy_cancels());
-    if let Some(flag) = map.get(strategy_id) {
+    let map = crate::core::util::lock_recover(strategy_control_state());
+    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
         flag.store(false, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Atomically clear `cancel_flag = false` ONLY if the current control epoch matches
+/// `expected_epoch`. Returns `true` when the epoch matched (whether or not a flag existed).
+pub fn clear_strategy_cancel_if_epoch(strategy_id: &str, expected_epoch: u64) -> bool {
+    let map = crate::core::util::lock_recover(strategy_control_state());
+    let cur_epoch = map.get(strategy_id).map(|e| e.epoch).unwrap_or(0);
+    if cur_epoch != expected_epoch {
+        return false;
+    }
+    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+    true
 }
 
 fn strategy_cache() -> &'static RwLock<StrategyCacheMap> {
@@ -124,9 +290,38 @@ pub async fn acquire_strategy_round_lock(
     }
 }
 
+fn remove_cancel_entry(strategy_id: &str) {
+    if let Some(state) = STRATEGY_CONTROL_STATE.get() {
+        let mut map = crate::core::util::lock_recover(state);
+        if let Some(entry) = map.get_mut(strategy_id) {
+            entry.cancel = None;
+            if entry.epoch == 0 && entry.cancel_waiters == 0 {
+                map.remove(strategy_id);
+            }
+        }
+    }
+}
+
+/// Remove the cancel flag and reset the control epoch for `strategy_id`.
+/// Callers must hold `strategy_control_lock()` and verify the strategy is
+/// still absent from the DB before calling.
+pub fn clear_strategy_control_and_cancel(strategy_id: &str) {
+    if let Some(state) = STRATEGY_CONTROL_STATE.get() {
+        let mut map = crate::core::util::lock_recover(state);
+        if let Some(entry) = map.get_mut(strategy_id) {
+            entry.epoch = 0;
+            entry.cancel = None;
+            if entry.cancel_waiters == 0 {
+                map.remove(strategy_id);
+            }
+        }
+    }
+}
+
 /// Remove the per-strategy round lock entry only when no other task holds a
 /// strong reference (`Arc::strong_count == 1`), preventing orphan-lock forks.
-pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
+/// Does not touch `STRATEGY_CONTROL_STATE`.
+pub fn remove_strategy_round_lock_only(strategy_id: &str) -> bool {
     if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
         let mut map = locks.lock().unwrap_or_else(|e| {
             tracing::warn!("[strategy_round_locks] mutex poisoned; recovering");
@@ -141,6 +336,16 @@ pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
         }
     }
     true
+}
+
+/// Remove the per-strategy round lock entry only when no other task holds a
+/// strong reference (`Arc::strong_count == 1`), preventing orphan-lock forks.
+pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
+    let removed = remove_strategy_round_lock_only(strategy_id);
+    if removed {
+        remove_cancel_entry(strategy_id);
+    }
+    removed
 }
 
 /// Invalidate the cached strategy list for `db` after any mutation
@@ -178,7 +383,6 @@ pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>
 pub use super::pool::{AutoPoolCacheEntry, MarginReservationGuard, MarginReservations};
 pub(crate) use super::pool::isolated_margin_top_up_usd;
 pub use super::round_tracker::OpenRound;
-pub(crate) use super::round_tracker::record_round_close;
 
 type AutoLeasePair = [(String, String); 2];
 type AutoLeaseMap = HashMap<String, AutoLeasePair>;
@@ -662,14 +866,20 @@ pub async fn run(deps: RunnerDeps) {
     }
 }
 
-pub(crate) fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
+#[inline]
+fn with_stats<R>(deps: &RunnerDeps, inst_id: &str, f: impl FnOnce(&mut crate::strategy::StrategyStats) -> R) -> R {
     let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    stats.entry(inst_id.to_string()).or_default().status_note = note;
+    f(stats.entry(inst_id.to_string()).or_default())
+}
+
+pub(crate) fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
+    with_stats(deps, inst_id, |entry| entry.status_note = note);
 }
 
 pub(crate) fn set_status_phase(deps: &RunnerDeps, inst_id: &str, phase: &str) {
-    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    stats.entry(inst_id.to_string()).or_default().status_phase = Some(phase.to_string());
+    with_stats(deps, inst_id, |entry| {
+        entry.status_phase = Some(phase.to_string());
+    });
 }
 
 pub(crate) fn log_auto_pool_ready(
@@ -681,9 +891,7 @@ pub(crate) fn log_auto_pool_ready(
 ) {
     let new_sym = sel.active_symbol.as_deref();
     let new_note = new_sym.map(|sym| format!("自动优选：{sym}"));
-    let should_log = {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = stats.entry(sel.id.clone()).or_default();
+    let should_log = with_stats(deps, &sel.id, |entry| {
         entry.status_phase = Some("monitoring".to_string());
         entry.status_note = new_note;
         if new_sym.is_some()
@@ -696,7 +904,7 @@ pub(crate) fn log_auto_pool_ready(
         } else {
             false
         }
-    };
+    });
     if should_log {
         log(
             deps,
@@ -716,9 +924,7 @@ pub(crate) fn record_strategy_outcome(
     success: bool,
     reason: &str,
 ) {
-    let tripped = {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = stats.entry(inst.id.clone()).or_default();
+    let tripped = with_stats(deps, &inst.id, |entry| {
         if success {
             entry.consecutive_failures = 0;
             false
@@ -727,7 +933,7 @@ pub(crate) fn record_strategy_outcome(
             let limit = inst.params.max_consecutive_failures;
             limit > 0 && entry.consecutive_failures >= limit
         }
-    };
+    });
     if tripped {
         disable_instance(
             deps,
@@ -877,19 +1083,47 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     {
         log(deps, "warn", w);
     }
-    if let Err(e) = set_strategy_enabled(&deps.db, &inst.id, false) {
-        log(
-            deps,
-            "error",
-            format!("[策略停用失败] 策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
-        );
-        return;
+    let disable_epoch = {
+        let _ctl = strategy_control_lock();
+        if let Err(e) = set_strategy_enabled(&deps.db, &inst.id, false) {
+            drop(_ctl);
+            log(
+                deps,
+                "error",
+                format!("[策略停用失败] 策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
+            );
+            return;
+        }
+        let epoch = bump_epoch_and_signal_cancel(&inst.id);
+        invalidate_strategy_cache(&deps.db);
+        epoch
+    };
+    if crate::commands::strategy::is_strategy_still_disabled(&deps.db, &inst.id, disable_epoch) {
+        clear_dust_state(deps, &inst.id);
+        deps.exec
+            .streams
+            .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
     }
-    clear_dust_state(deps, &inst.id);
-    invalidate_strategy_cache(&deps.db);
-    deps.exec
-        .streams
-        .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
+    let exec_cancel = deps.exec.clone();
+    let db_cancel = deps.db.clone();
+    let id_cancel = inst.id.clone();
+    let origin_cancel = format!("strategy:{}", inst.id);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if !crate::commands::strategy::is_strategy_still_disabled(
+                &db_cancel,
+                &id_cancel,
+                disable_epoch,
+            ) {
+                return;
+            }
+            let _ = crate::commands::strategy::cancel_open_orders_for_origin(
+                &exec_cancel,
+                Some(&origin_cancel),
+            )
+            .await;
+        });
+    }
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(inst.id.clone()).or_default();
@@ -907,7 +1141,26 @@ pub async fn close_strategy_positions_with_rounds(
     strategy_id: &str,
     open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
 ) -> Result<String, String> {
-    close_strategy_positions_with_context(exec, db, strategy_id, open_rounds, None).await
+    close_strategy_positions_with_context(exec, db, strategy_id, open_rounds, None, None).await
+}
+
+struct ClearCancelIfEnabledOnDrop<'a> {
+    db: &'a DataEngine,
+    strategy_id: &'a str,
+    #[allow(dead_code)]
+    epoch: u64,
+}
+
+impl Drop for ClearCancelIfEnabledOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ctl = strategy_control_lock();
+        let still_enabled = load_strategies(self.db)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == self.strategy_id))
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        release_strategy_cancel_waiter(self.strategy_id, still_enabled);
+    }
 }
 
 pub async fn close_strategy_positions_with_context(
@@ -916,9 +1169,24 @@ pub async fn close_strategy_positions_with_context(
     strategy_id: &str,
     open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
     rotation_cache: Option<&super::rotation::exec::RotationRuntimeCache>,
+    post_close_cleanup: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<String, String> {
-    let round_lock = strategy_round_lock(strategy_id);
-    let _round_guard = round_lock.lock().await;
+    let epoch = signal_strategy_cancel_with_epoch(strategy_id);
+    let _cancel_guard = ClearCancelIfEnabledOnDrop {
+        db,
+        strategy_id,
+        epoch,
+    };
+    let Some(_round_guard) = acquire_strategy_round_lock(
+        strategy_id,
+        &exec.bus,
+        "手动平仓",
+        Duration::from_secs(5),
+    )
+    .await
+    else {
+        return Err("策略正在执行当前轮次，请稍后重试手动平仓".to_string());
+    };
 
     let list = load_strategies(db)?;
     let inst = list
@@ -1040,6 +1308,24 @@ pub async fn close_strategy_positions_with_context(
     let open_a = !crate::core::precision::is_order_flat(net_a, step_a);
     let open_b = !crate::core::precision::is_order_flat(net_b, step_b);
     if !open_a && !open_b {
+        if !leg_a.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_a.account_id,
+                &leg_a.symbol,
+                true,
+            )
+            .await;
+        }
+        if !leg_b.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_b.account_id,
+                &leg_b.symbol,
+                true,
+            )
+            .await;
+        }
         if is_rotation {
             let idle = super::rotation::state_machine::RotationState {
                 phase: super::rotation::state_machine::RotationPhase::Idle,
@@ -1086,11 +1372,22 @@ pub async fn close_strategy_positions_with_context(
             invalidate_strategy_cache(db);
         }
         if let Some(map) = open_rounds {
-            let _ = crate::strategy::round_tracker::mutate_and_persist_open_rounds(
-                db,
-                map,
-                |rounds| rounds.remove(strategy_id),
-            );
+            if let Some(removed) =
+                crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+                    db,
+                    map,
+                    |rounds| rounds.remove(strategy_id),
+                )
+            {
+                tracing::warn!(
+                    strategy_id = %strategy_id,
+                    symbol = %removed.symbol,
+                    "[manual_close] cleared stale open_rounds entry while positions were already flat"
+                );
+            }
+        }
+        if let Some(cleanup) = post_close_cleanup {
+            cleanup();
         }
         return Ok("当前无持仓需要平仓".to_string());
     }
@@ -1201,6 +1498,24 @@ pub async fn close_strategy_positions_with_context(
     }
 
     if errors.is_empty() {
+        if !leg_a.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_a.account_id,
+                &leg_a.symbol,
+                true,
+            )
+            .await;
+        }
+        if !leg_b.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_b.account_id,
+                &leg_b.symbol,
+                true,
+            )
+            .await;
+        }
         if is_rotation {
             let idle = super::rotation::state_machine::RotationState {
                 phase: super::rotation::state_machine::RotationPhase::Idle,
@@ -1419,6 +1734,9 @@ pub async fn close_strategy_positions_with_context(
         "策略",
         format!("[手动平仓] 策略 {} 完成：{summary}", inst.display_tag()),
     );
+    if let Some(cleanup) = post_close_cleanup {
+        cleanup();
+    }
     Ok(summary)
 }
 
@@ -1625,6 +1943,7 @@ mod cache_tests {
             &strategy_id,
             None,
             Some(&cache),
+            None,
         )
         .await
         .expect("manual close should flatten BTC-USD position");
@@ -1643,6 +1962,302 @@ mod cache_tests {
             crate::strategy::rotation::state_machine::RotationPhase::Idle
         );
         assert!(remove_strategy_round_lock(&strategy_id));
+    }
+
+    #[tokio::test]
+    async fn close_strategy_positions_cancels_protective_tpsl_orders_when_flat_and_after_flatten() {
+        let now = now_ms();
+        let (db, _dir) = testkit::temp_db();
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let fake_a = Arc::new(testkit::FakeStrategyAdapter::new("hyperliquid"));
+        let fake_b = Arc::new(testkit::FakeStrategyAdapter::new("entropy"));
+        db.insert_account(&testkit::account_row("acc-a", "hyperliquid"))
+            .expect("insert acc-a");
+        db.insert_account(&testkit::account_row("acc-b", "entropy"))
+            .expect("insert acc-b");
+        sync.insert("acc-a".to_string(), fake_a.clone());
+        sync.insert("acc-b".to_string(), fake_b.clone());
+
+        let saved = crate::strategy::save_rotation_strategy(
+            &db,
+            &sync,
+            crate::strategy::rotation::SaveRotationStrategyInput {
+                id: None,
+                leg_a: crate::strategy::LegRef {
+                    account_id: "acc-a".to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    symbol: String::new(),
+                },
+                leg_b: crate::strategy::LegRef {
+                    account_id: "acc-b".to_string(),
+                    exchange_id: "entropy".to_string(),
+                    symbol: String::new(),
+                },
+                params: crate::strategy::rotation::RotationParams::default(),
+                enabled: true,
+                record_only: false,
+            },
+        )
+        .expect("save rotation strategy");
+        let strategy_id = saved.instance.id.clone();
+        let rot_state = crate::strategy::rotation::state_machine::RotationState {
+            phase: crate::strategy::rotation::state_machine::RotationPhase::Holding,
+            active_symbol: Some("BTC".to_string()),
+            leg_a_symbol: Some("BTC-USD".to_string()),
+            leg_b_symbol: Some("io:BTC".to_string()),
+            ..Default::default()
+        };
+        crate::strategy::rotation::store::save_rotation_state(
+            &db,
+            &strategy_id,
+            &rot_state,
+            false,
+            now,
+        )
+        .expect("save rotation state");
+
+        *fake_a.rest_positions.lock().expect("rest_positions a") = Some(Ok(vec![]));
+        *fake_b.rest_positions.lock().expect("rest_positions b") = Some(Ok(vec![]));
+        {
+            let map = sync.live_map();
+            let mut m = map.write().expect("live_map write");
+            m.insert(
+                "acc-a".to_string(),
+                testkit::live_account("acc-a", "hyperliquid", vec![], now),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                testkit::live_account("acc-b", "entropy", vec![], now),
+            );
+        }
+
+        let orders = Arc::new(crate::store::orders::OrderStore::new());
+        let mk_protect = |cid: &str, acc: &str, ex: &str, sym: &str, tpsl: &str| {
+            crate::core::types::OrderInfo {
+                order_id: format!("oid-{cid}"),
+                client_order_id: cid.to_string(),
+                account_id: acc.to_string(),
+                exchange_id: ex.to_string(),
+                symbol: sym.to_string(),
+                side: "sell".to_string(),
+                order_type: "limit".to_string(),
+                quantity: 0.05,
+                price: Some(85_000.0),
+                filled_quantity: 0.0,
+                remaining_quantity: 0.05,
+                average_fill_price: None,
+                status: crate::core::types::OrderStatus::Open,
+                reduce_only: true,
+                trigger_px: Some(85_000.0),
+                tpsl: Some(tpsl.to_string()),
+                is_position_tpsl: true,
+                error: None,
+                created_at: now,
+                updated_at: now,
+                origin: format!("protect:{strategy_id}:{tpsl}"),
+            }
+        };
+        orders.insert(mk_protect("p-a", "acc-a", "hyperliquid", "BTC-USD", "sl"));
+        orders.insert(mk_protect("p-b", "acc-b", "entropy", "io:BTC", "tp"));
+
+        let bus = crate::bus::EventBus::new(16);
+        let catalog = Arc::new(crate::market::catalog::MarketCatalog::with_db(
+            bus.clone(),
+            db.clone(),
+        ));
+        let streams = Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+            bus.clone(),
+            catalog.clone(),
+            None,
+        ));
+        let exec = ExecDeps {
+            orders: orders.clone(),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let cache = crate::strategy::rotation::exec::RotationRuntimeCache::new();
+        let summary = close_strategy_positions_with_context(
+            &exec,
+            &db,
+            &strategy_id,
+            None,
+            Some(&cache),
+            None,
+        )
+        .await
+        .expect("manual close on flat rotation strategy should succeed");
+        assert!(summary.contains("无持仓"), "got: {summary}");
+        let cancels_a = fake_a.cancels.lock().expect("cancels a").clone();
+        let cancels_b = fake_b.cancels.lock().expect("cancels b").clone();
+        assert!(
+            cancels_a.iter().any(|(id, sym)| id == "p-a" && sym == "BTC-USD"),
+            "protective SL order on leg A must be canceled; got {cancels_a:?}"
+        );
+        assert!(
+            cancels_b.iter().any(|(id, sym)| id == "p-b" && sym == "io:BTC"),
+            "protective TP order on leg B must be canceled; got {cancels_b:?}"
+        );
+        assert!(remove_strategy_round_lock(&strategy_id));
+    }
+
+    #[test]
+    fn clear_cancel_if_enabled_on_drop_respects_control_epoch_and_db_state() {
+        let env = testkit::pair_env(1000, testkit::input());
+        let id = env.instance.id.clone();
+        let flag = get_or_create_cancel_flag(&id);
+
+        // Case 1: DB enabled and last waiter exits => Drop clears cancel flag.
+        let epoch1 = signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch1,
+            };
+        }
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "guard must clear cancel flag when DB enabled and last waiter drops"
+        );
+
+        // Case 2: concurrent disable -> enable while waiter is held => enable keeps
+        // cancel=true while waiter > 0; dropping the waiter clears cancel=false (no stuck canceled).
+        let epoch2 = signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch2,
+            };
+            {
+                let _ctl = strategy_control_lock();
+                set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+                bump_epoch_and_signal_cancel(&id);
+            }
+            {
+                let _ctl = strategy_control_lock();
+                set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
+                bump_epoch_and_clear_cancel(&id);
+            }
+            assert!(
+                flag.load(std::sync::atomic::Ordering::Acquire),
+                "re-enable must NOT clear cancel flag while a cancel waiter is still held"
+            );
+        }
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "dropping last waiter after disable->enable must clear cancel flag (no stuck canceled)"
+        );
+
+        // Case 3: DB concurrently disabled => Drop must NOT clear cancel flag.
+        let epoch3 = signal_strategy_cancel_with_epoch(&id);
+        set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch3,
+            };
+        }
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "guard must NOT clear cancel flag when SQLite reports enabled == false"
+        );
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn concurrent_cancel_waiters_only_clear_on_last_exit() {
+        let env = testkit::pair_env(1000, testkit::input());
+        let id = env.instance.id.clone();
+        let flag = get_or_create_cancel_flag(&id);
+
+        let e1 = signal_strategy_cancel_with_epoch(&id);
+        let g1 = super::ClearCancelIfEnabledOnDrop {
+            db: &env.db,
+            strategy_id: &id,
+            epoch: e1,
+        };
+        let e2 = signal_strategy_cancel_with_epoch(&id);
+        let g2 = super::ClearCancelIfEnabledOnDrop {
+            db: &env.db,
+            strategy_id: &id,
+            epoch: e2,
+        };
+        assert_eq!(e1, e2);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // First waiter exits: cancel MUST remain true because g2 is still active.
+        drop(g1);
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "first waiter exit must NOT clear cancel flag while second waiter is held"
+        );
+
+        // Second (last) waiter exits with DB enabled: cancel MUST now clear.
+        drop(g2);
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "last waiter exit must clear cancel flag when DB enabled"
+        );
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn signal_and_clear_cancel_with_epoch_are_atomic() {
+        let id = format!("test-atomic-ctrl-{}", uuid::Uuid::new_v4());
+        let flag = get_or_create_cancel_flag(&id);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        let e0 = signal_strategy_cancel_with_epoch(&id);
+        assert_eq!(e0, 0);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Wrong epoch must not clear cancel flag.
+        assert!(!clear_strategy_cancel_if_epoch(&id, e0.wrapping_add(1)));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Releasing waiter with allow_clear=true clears cancel flag when last waiter exits.
+        assert!(release_strategy_cancel_waiter(&id, true));
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // bump_epoch_and_signal_cancel advances epoch strictly and sets cancel=true.
+        let e1 = bump_epoch_and_signal_cancel(&id);
+        assert!(e1 > e0);
+        assert_eq!(strategy_control_epoch(&id), e1);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Stale epoch e0 must not clear after bump.
+        assert!(!clear_strategy_cancel_if_epoch(&id, e0));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // bump_epoch_and_clear_cancel advances epoch strictly and sets cancel=false when waiters==0.
+        let e2 = bump_epoch_and_clear_cancel(&id);
+        assert!(e2 > e1);
+        assert_eq!(strategy_control_epoch(&id), e2);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Re-signal returns e2 atomically and keeps cancel=true while waiter is held.
+        let e2_sig = signal_strategy_cancel_with_epoch(&id);
+        assert_eq!(e2_sig, e2);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        let e3 = bump_epoch_and_clear_cancel(&id);
+        assert!(e3 > e2);
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "bump_epoch_and_clear_cancel must keep cancel=true while waiter is held"
+        );
+        assert!(release_strategy_cancel_waiter(&id, true));
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
     }
 }
 

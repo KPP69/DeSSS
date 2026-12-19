@@ -16,7 +16,7 @@ use futures_util::{Sink, SinkExt};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::{client_async, MaybeTlsStream, WebSocketStream};
@@ -159,10 +159,8 @@ impl WsBackoff {
 }
 
 /// Dial a WebSocket URL through the configured proxy when one exists.
-/// If the proxied attempt fails, try direct once as a fallback and log
-/// the proxy fallback with the caller's `source` and `tag`. Direct dial
-/// failures are returned to the caller so they are logged once with full
-/// venue/account context (no duplicate or mislabeled `[公共 WS]` lines).
+/// If the proxied attempt fails, fail closed and return `Err(...)` instead of
+/// silently falling back to a direct connection.
 pub async fn connect_ws_tagged(
     url: &str,
     timeout: Duration,
@@ -179,15 +177,9 @@ pub async fn connect_ws_tagged(
                 bus.log(
                     "warn",
                     source,
-                    format!("[{tag}] 代理 {safe_proxy} 连接失败：{e}，改用直连"),
+                    format!("[{tag}] 代理 {safe_proxy} 连接失败：{e}"),
                 );
-                match connect_ws_with_proxy(url, None, timeout).await {
-                    Ok(v) => {
-                        bus.log("warn", source, format!("[{tag}] 代理失败后已改用直连：{e}"));
-                        Ok(v)
-                    }
-                    Err(e2) => Err(format!("WS 连接失败：代理（{e}）与直连（{e2}）均失败")),
-                }
+                Err(format!("WS 代理连接失败（{safe_proxy}）：{e}"))
             } else {
                 Err(e)
             }
@@ -287,6 +279,28 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
     Ok((host, port, tls))
 }
 
+const MAX_CONNECT_STATUS_BYTES: usize = 4 * 1024;
+const MAX_CONNECT_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONNECT_HEADER_LINES: usize = 128;
+
+async fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    err_msg: &str,
+) -> Result<String, String> {
+    let mut line = String::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = (&mut *reader)
+        .take(limit)
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+    if n > max_bytes {
+        return Err(err_msg.to_string());
+    }
+    Ok(line)
+}
+
 /// Open a TCP connection to `host:port` through an HTTP proxy's CONNECT.
 /// Returns the buffered reader — it may already hold bytes past the `200`
 /// headers, so the caller must keep using THIS reader for TLS, never the
@@ -324,11 +338,12 @@ async fn connect_via_proxy(
         .await
         .map_err(|e| format!("代理 CONNECT 发送失败：{e}"))?;
     // Status line first, then the remaining headers until the blank line.
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .await
-        .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+    let status = read_line_bounded(
+        &mut reader,
+        MAX_CONNECT_STATUS_BYTES,
+        "代理 CONNECT 状态行过大",
+    )
+    .await?;
     if status.is_empty() {
         return Err("代理关闭了 CONNECT 连接".to_string());
     }
@@ -336,12 +351,16 @@ async fn connect_via_proxy(
     if status_code != Some("200") {
         return Err(format!("代理拒绝 CONNECT：{}", status.trim()));
     }
+    let mut header_bytes: usize = 0;
+    let mut header_lines: usize = 0;
     loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+        header_lines += 1;
+        if header_lines > MAX_CONNECT_HEADER_LINES {
+            return Err("代理 CONNECT 响应头行数过多".to_string());
+        }
+        let remaining = MAX_CONNECT_HEADER_BYTES.saturating_sub(header_bytes);
+        let line = read_line_bounded(&mut reader, remaining, "代理 CONNECT 响应头过大").await?;
+        header_bytes = header_bytes.saturating_add(line.len());
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
         }
@@ -501,6 +520,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("403"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_excessive_header_lines() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 Connection established\r\n");
+            for i in 0..130 {
+                resp.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("行数过多"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_oversized_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 Connection established\r\nX-Big: ");
+            resp.push_str(&"a".repeat(33 * 1024));
+            resp.push_str("\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("响应头过大"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_oversized_status_line() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 ");
+            resp.push_str(&"A".repeat(5 * 1024));
+            resp.push_str("\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("状态行过大"), "unexpected error: {err}");
     }
 
     /// Full chain: local TLS WebSocket server behind a mock HTTP CONNECT

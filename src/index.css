@@ -103,3 +103,26 @@ input[type="number"] {
     --ds-control-line: 114 118 112;
   }
 }
+
+/* Shared 6-track vertical grid for Trading -> Positions cards so parent & child rows align pixel-for-pixel. */
+.pos-grid {
+  display: grid;
+  grid-template-columns:
+    minmax(155px, 1.35fr)
+    72px
+    128px
+    minmax(420px, 2.5fr)
+    142px
+    88px;
+  align-items: center;
+  gap: 12px;
+  min-width: 970px;
+}
+
+.leg-detail-grid {
+  display: grid;
+  grid-template-columns: 150px 124px 1fr;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}

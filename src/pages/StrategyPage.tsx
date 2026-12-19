@@ -186,6 +186,7 @@ export default function StrategyPage() {
           error={s.listError}
           onRetry={s.refreshList}
           togglingId={s.togglingId}
+          deletingId={s.deletingId}
           onToggle={(v, next) => s.toggle(v, next)}
           onDelete={(v) => s.remove(v)}
           onEdit={(v) => {

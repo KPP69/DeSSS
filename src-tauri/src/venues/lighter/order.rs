@@ -71,7 +71,11 @@ pub(crate) fn resolve_lighter_trigger(
     let is_tp = match (tpsl, req_order_type) {
         (Some("tp"), _) | (_, "tp") => true,
         (Some("sl"), _) | (_, "sl") => false,
-        _ => false,
+        _ => {
+            return Err(VenueError::rejected(
+                "触发单必须指定 tpsl 为 tp 或 sl".to_string(),
+            ))
+        }
     };
     let (otype, tif, raw_px) = if trigger_is_market {
         let prot = trigger_px * if is_ask { 0.95 } else { 1.05 };
@@ -92,10 +96,18 @@ pub(crate) fn resolve_lighter_trigger(
                 ORDER_TYPE_STOP_LOSS_LIMIT
             },
             TIF_GTT,
-            limit_px.filter(|p| *p > 0.0).unwrap_or(trigger_px),
+            limit_px.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px),
         )
     };
-    let d = crate::core::precision::to_decimal(raw_px).round_dp(price_decimals);
+    let tick = rust_decimal::Decimal::try_new(1, price_decimals)
+        .map_err(|_| VenueError::rejected(format!("价格精度位数 {price_decimals} 超出范围")))?;
+    let align_order_type = if trigger_is_market { "market" } else { "limit" };
+    let d = crate::core::precision::align_price_for_order_type(
+        crate::core::precision::to_decimal(raw_px),
+        tick,
+        !is_ask,
+        align_order_type,
+    );
     let exec_px = d.to_f64().unwrap_or(raw_px);
     Ok((otype, tif, ORDER_EXPIRY_GTT, exec_px))
 }
@@ -189,15 +201,18 @@ pub(crate) fn parse_all_precisions(v: &Value) -> Vec<(String, MarketPrecision)> 
         let Some(market_id) = r.get("market_id").and_then(|n| n.as_u64()) else {
             continue;
         };
+        let Some(size_decimals) = r.get("size_decimals").and_then(|n| n.as_u64()).filter(|&d| d <= 28) else {
+            continue;
+        };
+        let Some(price_decimals) = r.get("price_decimals").and_then(|n| n.as_u64()).filter(|&d| d <= 28) else {
+            continue;
+        };
         out.push((
             sym.to_string(),
             MarketPrecision {
                 market_id,
-                size_decimals: r.get("size_decimals").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                price_decimals: r
-                    .get("price_decimals")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0) as u32,
+                size_decimals: size_decimals as u32,
+                price_decimals: price_decimals as u32,
                 min_base_amount: f64_from(&r["min_base_amount"]),
             },
         ));
@@ -465,29 +480,36 @@ impl LighterAdapter {
                 None
             }
         };
+        let order_id = v
+            .get("order_index")
+            .and_then(|n| n.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| id_str(&v["order_id"]));
+        let client_order_id = if cloid.is_empty() {
+            let cidx = v.get("client_order_index").and_then(|n| {
+                n.as_i64()
+                    .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
+            });
+            cidx.and_then(|idx| self.cloid_for_client_index(idx))
+                .or_else(|| {
+                    (!order_id.is_empty())
+                        .then(|| self.orders.get_by_account_oid(&self.account_id, &order_id))
+                        .flatten()
+                        .map(|t| t.client_order_id)
+                })
+                .unwrap_or_else(|| {
+                    if !order_id.is_empty() {
+                        format!("{}:oid:{}", self.account_id, order_id)
+                    } else {
+                        String::new()
+                    }
+                })
+        } else {
+            cloid.to_string()
+        };
         OrderInfo {
-            order_id: v
-                .get("order_index")
-                .and_then(|n| n.as_u64())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| id_str(&v["order_id"])),
-            client_order_id: if cloid.is_empty() {
-                let cidx = v.get("client_order_index").and_then(|n| {
-                    n.as_i64()
-                        .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
-                });
-                cidx.and_then(|idx| self.cloid_for_client_index(idx))
-                    .or_else(|| {
-                        v["client_order_id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                    })
-                    .or_else(|| cidx.map(|n| n.to_string()))
-                    .unwrap_or_default()
-            } else {
-                cloid.to_string()
-            },
+            order_id,
+            client_order_id,
             exchange_id: self.id.clone(),
             account_id: self.account_id.clone(),
             symbol,
@@ -610,15 +632,26 @@ impl LighterAdapter {
                     trigger_is_market,
                     precision.price_decimals,
                 )?;
-                let tick_step = rust_decimal::Decimal::new(1, precision.price_decimals as u32);
+                let tick_step = rust_decimal::Decimal::try_new(1, precision.price_decimals)
+                    .map_err(|_| {
+                        VenueError::rejected(format!(
+                            "价格精度位数 {} 超出范围",
+                            precision.price_decimals
+                        ))
+                    })?;
                 let aligned_tp_dec = crate::core::precision::align_trigger_price(
                     crate::core::precision::to_decimal(tp),
                     tick_step,
                     !is_ask,
                     req.tpsl.as_deref().unwrap_or("sl"),
                 );
+                if aligned_tp_dec <= rust_decimal::Decimal::ZERO {
+                    return Err(VenueError::rejected(
+                        "归整后触发价不大于 0，无法下单".to_string(),
+                    ));
+                }
                 let aligned_tp = rust_decimal::prelude::ToPrimitive::to_f64(&aligned_tp_dec)
-                    .unwrap_or(tp);
+                    .ok_or_else(|| VenueError::rejected("归整后触发价超出范围".to_string()))?;
                 let tp_int = sign::to_price_int(aligned_tp, precision.price_decimals)
                     .map_err(VenueError::rejected)?;
                 (ot, tif, exp, exec_px, tp_int, true)
@@ -634,7 +667,7 @@ impl LighterAdapter {
                 };
                 let p = req
                     .price
-                    .filter(|p| *p > 0.0)
+                    .filter(|p| p.is_finite() && *p > 0.0)
                     .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
                 (ot, tif, exp, p, 0, req.reduce_only)
             };
@@ -1620,6 +1653,27 @@ mod tests {
         assert_eq!(tif, TIF_GTT);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 55_100.5).abs() < 1e-9);
+        // Missing or invalid tpsl must be rejected explicitly (no silent default to SL).
+        assert!(resolve_lighter_trigger(None, "trigger", 60_000.0, None, true, true, 1).is_err());
+        assert!(
+            resolve_lighter_trigger(Some("bad"), "trigger", 60_000.0, None, true, true, 1).is_err()
+        );
+        // Directional alignment: buy limit floors (100.09 -> 100.0), sell market floors (99.99 -> 99.9).
+        let (_, _, _, buy_lim_px) = resolve_lighter_trigger(
+            Some("tp"),
+            "trigger",
+            100.0,
+            Some(100.09),
+            false,
+            false,
+            1,
+        )
+        .unwrap();
+        assert!((buy_lim_px - 100.0).abs() < 1e-9);
+        let (_, _, _, buy_mkt_px) =
+            resolve_lighter_trigger(Some("sl"), "trigger", 100.01, None, false, true, 1).unwrap();
+        // 100.01 * 1.05 = 105.0105 -> buy market ceils to 105.1
+        assert!((buy_mkt_px - 105.1).abs() < 1e-9);
     }
 
     mod nonce_prop_tests {
@@ -1785,13 +1839,33 @@ mod tests {
                     {"symbol": "BTC", "market_id": 1, "market_type": "perp", "status": "active", "size_decimals": 4, "price_decimals": 1, "min_base_amount": "0.001"},
                     {"symbol": "ETH", "market_id": 0, "market_type": "perp", "status": "active", "size_decimals": 3, "price_decimals": 2, "min_base_amount": "0.01"},
                     {"symbol": "BTC/USDC", "market_id": 2049, "market_type": "spot", "status": "active", "size_decimals": 4, "price_decimals": 1, "min_base_amount": "0.001"},
-                    {"symbol": "OLD", "market_id": 9, "market_type": "perp", "status": "inactive", "size_decimals": 2, "price_decimals": 2, "min_base_amount": "1"}
+                    {"symbol": "OLD", "market_id": 9, "market_type": "perp", "status": "inactive", "size_decimals": 2, "price_decimals": 2, "min_base_amount": "1"},
+                    {"symbol": "BAD_DEC", "market_id": 10, "market_type": "perp", "status": "active", "size_decimals": 29, "price_decimals": 2, "min_base_amount": "1"},
+                    {"symbol": "BAD_PDEC", "market_id": 11, "market_type": "perp", "status": "active", "size_decimals": 2, "price_decimals": 29, "min_base_amount": "1"}
                 ]
             });
             let rows = parse_all_precisions(&v);
             assert_eq!(rows.len(), 2);
             assert!(rows.iter().any(|(s, p)| s == "BTC" && p.market_id == 1 && p.size_decimals == 4));
             assert!(rows.iter().any(|(s, p)| s == "ETH" && p.market_id == 0 && p.price_decimals == 2));
+            assert!(resolve_lighter_trigger(Some("sl"), "trigger", 100.0, None, true, true, 29).is_err());
+        }
+
+        #[test]
+        fn resolve_lighter_trigger_falls_back_on_non_finite_limit_px() {
+            for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                let (_, _, _, exec_px) = resolve_lighter_trigger(
+                    Some("sl"),
+                    "trigger",
+                    100.0,
+                    Some(bad),
+                    false,
+                    false,
+                    2,
+                )
+                .expect("should fall back to trigger_px");
+                assert!((exec_px - 100.0).abs() < 1e-9);
+            }
         }
     }
 }

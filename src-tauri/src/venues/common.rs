@@ -44,6 +44,41 @@ pub(crate) fn to_ms(ts: i64) -> i64 {
     }
 }
 
+/// First `max_chars` characters of a response body (UTF-8 char-boundary safe, zero allocation).
+pub(crate) fn body_snippet(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    }
+}
+
+/// Flash-0 position stickiness: require 2 consecutive empty snapshots before
+/// clearing a previously non-zero position list — unless `live_is_empty` or `force`.
+/// Returns `true` when `prev` was held sticky for this poll.
+pub(crate) fn apply_flash0_stickiness<T: Clone>(
+    prev: &[T],
+    next: &mut Vec<T>,
+    empty_streak: &mut u8,
+    live_is_empty: bool,
+    force: bool,
+) -> bool {
+    if force || !next.is_empty() || live_is_empty {
+        *empty_streak = 0;
+        false
+    } else if !prev.is_empty() {
+        *empty_streak = empty_streak.saturating_add(1);
+        if *empty_streak < 2 {
+            next.extend_from_slice(prev);
+            true
+        } else {
+            false
+        }
+    } else {
+        *empty_streak = 0;
+        false
+    }
+}
+
 /// Shared 418/429/5xx cool-down gate across REST-polled venues.
 #[derive(Default)]
 pub(crate) struct CoolDown {
@@ -531,6 +566,9 @@ mod tests {
 pub(crate) trait AccountWsLifecycle {
     fn ws_state_lock(&self) -> &Mutex<AccountWsState>;
     fn live_map_ref(&self) -> &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>;
+    fn last_error_lock(&self) -> &Mutex<Option<String>>;
+    fn ws_running_flag(&self) -> &AtomicBool;
+    fn ws_bus_ref(&self) -> &crate::bus::EventBus;
     fn ws_account_id(&self) -> &str;
     fn ws_account_tag(&self) -> String;
     fn ws_log(&self, level: &str, msg: String);
@@ -542,6 +580,52 @@ pub(crate) trait AccountWsLifecycle {
 
     fn ws_patch_live_status(&self, source: &'static str) {
         self.ws_publish_live(source);
+    }
+
+    /// A heartbeat/pong frame arrived: refresh monotonic last-frame time
+    /// without clearing `degraded`, `last_error`, or flipping `source` to `"ws"`.
+    fn note_ws_heartbeat(&self) {
+        let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        st.on_frame(Instant::now());
+    }
+
+    /// One account data frame arrived: mark the socket live, clear degradation
+    /// and `last_error` (single lock), and log recovery once.
+    fn note_ws_frame(&self) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let was_degraded = st.degraded;
+        st.on_frame(Instant::now());
+        if was_degraded {
+            st.degraded = false;
+            drop(st);
+            *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let status = crate::core::util::live_status(true, false).to_string();
+            let updated = {
+                let mut map = crate::core::util::write_recover(self.live_map_ref());
+                if !self.ws_running_flag().load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(entry) = map.get_mut(self.ws_account_id()) {
+                    entry.degraded = false;
+                    entry.status = status;
+                    entry.source = "ws".to_string();
+                    entry.error = None;
+                    entry.ts = crate::core::util::now_ms();
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(live) = updated {
+                self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
+            } else {
+                self.ws_publish_live("ws");
+            }
+            self.ws_log("info", format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()));
+        }
     }
 
     fn mark_ws_disconnected(&self) {
@@ -587,6 +671,24 @@ pub(crate) trait AccountWsLifecycle {
         if let Some(entry) = map.get_mut(self.ws_account_id()) {
             entry.ts = crate::core::util::now_ms();
         }
+    }
+}
+
+/// Shared post-poll open-order reconciliation for private WS reconnects (`attempt > 0`).
+pub(crate) async fn sync_orders_on_reconnect(
+    adapter: &dyn crate::venues::ExchangeAdapter,
+    orders: &crate::store::orders::OrderStore,
+    sync: Option<&crate::market::sync::SyncManager>,
+    bus: &crate::bus::EventBus,
+    account_id: &str,
+    attempt: u32,
+    can_sync_orders: bool,
+) {
+    if attempt > 0 && can_sync_orders {
+        let _ = crate::reconcile::sync_open_orders_for_adapter(
+            adapter, orders, sync, bus, account_id,
+        )
+        .await;
     }
 }
 
@@ -764,6 +866,7 @@ pub(crate) trait PrivateWsHandler: AccountWsLifecycle + Sync {
 pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
     let mut backoff = crate::net::ws::WsBackoff::new();
     let mut attempt = 0u32;
+    let mut consecutive_fast = 0u32;
     let venue = h.ws_venue_label();
     while h.running_flag().load(Ordering::SeqCst) {
         let started = Instant::now();
@@ -774,14 +877,24 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
         if !h.running_flag().load(Ordering::SeqCst) {
             break;
         }
-        backoff.maybe_reset(started.elapsed());
+        let elapsed = started.elapsed();
+        backoff.maybe_reset(elapsed);
+        if elapsed >= Duration::from_secs(30) {
+            consecutive_fast = 0;
+        }
         let (reason, fast_reconnect) = match outcome {
             Ok(()) => ("连接结束".to_string(), false),
             Err((e, fast)) => (e, fast),
         };
         let wait = if fast_reconnect {
-            Duration::from_millis(500)
+            consecutive_fast = consecutive_fast.saturating_add(1);
+            if consecutive_fast > 3 {
+                backoff.next_delay()
+            } else {
+                Duration::from_millis(500)
+            }
         } else {
+            consecutive_fast = 0;
             backoff.next_delay()
         };
         h.ws_log(
@@ -837,11 +950,22 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
         let mut st = h.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.on_connect(Instant::now());
     }
-    h.baseline_sync(attempt).await;
     for sub in h.build_subscriptions().await {
         crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
             .await
             .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
+    }
+    let synced_ok = tokio::time::timeout(Duration::from_secs(5), h.baseline_sync(attempt))
+        .await
+        .is_ok();
+    if !synced_ok {
+        h.ws_log(
+            "warn",
+            format!(
+                "[私有 WS] {} 基线 REST 同步超过 5s，继续进入 WS 读取循环",
+                h.ws_account_tag()
+            ),
+        );
     }
     let mut rpc_rx = if let Some(rpc) = h.ws_rpc_hub() {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
@@ -853,10 +977,15 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
     if attempt == 0 {
         h.ws_log("info", format!("[私有 WS] {} 已连接", h.ws_account_tag()));
     } else {
+        let sync_note = if synced_ok {
+            "已同步持仓与挂单"
+        } else {
+            "基线 REST 同步超时，先进入 WS 接收"
+        };
         h.ws_log(
             "info",
             format!(
-                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），已同步持仓与挂单",
+                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），{sync_note}",
                 h.ws_account_tag()
             ),
         );
@@ -1019,3 +1148,245 @@ pub(crate) async fn fetch_http_date_ms(http: &reqwest::Client, url: &str) -> Res
         .map_err(|e| format!("解析 HTTP Date 失败：{e}"))?;
     Ok(dt.timestamp_millis())
 }
+
+const REST_POLL_LOG_THROTTLE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct RestPollErrorState {
+    consecutive_failures: u32,
+    last_error: Option<String>,
+    last_logged_at: Option<Instant>,
+    next_allowed_at: Option<Instant>,
+    suppressed_since_log: u32,
+}
+
+static REST_POLL_BACKOFF: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, RestPollErrorState>>,
+> = std::sync::OnceLock::new();
+
+fn rest_poll_backoff_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, RestPollErrorState>> {
+    REST_POLL_BACKOFF.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn rest_poll_backoff_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(3);
+    Duration::from_secs(1u64 << shift)
+}
+
+/// Returns `true` when the adapter's REST fallback poll backoff window has elapsed.
+pub(crate) fn rest_poll_backoff_allows(key: &str) -> bool {
+    let map = rest_poll_backoff_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.get(key).and_then(|s| s.next_allowed_at) {
+        Some(until) => Instant::now() >= until,
+        None => true,
+    }
+}
+
+/// Reset consecutive REST poll failure backoff and log throttle on success.
+pub(crate) fn rest_poll_record_ok(key: &str) {
+    let mut map = rest_poll_backoff_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(key);
+}
+
+/// Remove any cached REST poll backoff state for a disconnected/deleted account.
+pub fn rest_poll_clear(key: &str) {
+    let mut map = rest_poll_backoff_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(key);
+}
+
+/// Record a REST poll failure: advances exponential backoff (`1s -> 2s -> 4s -> 8s`)
+/// and returns `Some(suffix)` only when the error should be logged (first failure,
+/// error message change, or after 30s throttle interval).
+pub(crate) fn rest_poll_record_err(key: &str, err: &str) -> Option<String> {
+    rest_poll_record_err_at(key, err, Instant::now())
+}
+
+fn rest_poll_record_err_at(key: &str, err: &str, now: Instant) -> Option<String> {
+    let mut map = rest_poll_backoff_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let st = map.entry(key.to_string()).or_default();
+    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+    let delay = rest_poll_backoff_delay(st.consecutive_failures);
+    st.next_allowed_at = Some(now + delay);
+
+    let msg_changed = st.last_error.as_deref() != Some(err);
+    let throttle_elapsed = st
+        .last_logged_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= REST_POLL_LOG_THROTTLE);
+    if st.consecutive_failures == 1 || msg_changed || throttle_elapsed {
+        let suppressed = st.suppressed_since_log;
+        st.suppressed_since_log = 0;
+        st.last_error = Some(err.to_string());
+        st.last_logged_at = Some(now);
+        let suffix = if suppressed > 0 {
+            format!("（已抑制 {suppressed} 次重复错误，退避 {}s）", delay.as_secs())
+        } else if st.consecutive_failures > 1 {
+            format!("（连续失败 {} 次，退避 {}s）", st.consecutive_failures, delay.as_secs())
+        } else {
+            String::new()
+        };
+        Some(suffix)
+    } else {
+        st.suppressed_since_log = st.suppressed_since_log.saturating_add(1);
+        None
+    }
+}
+
+#[cfg(test)]
+mod rest_poll_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_1_2_4_8_dedups_and_resets_on_ok() {
+        let key = "test_adapter:acc_backoff_1";
+        let t0 = Instant::now();
+        assert_eq!(rest_poll_backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(rest_poll_backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(rest_poll_backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(rest_poll_backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(rest_poll_backoff_delay(9), Duration::from_secs(8));
+
+        // First error logs immediately.
+        assert_eq!(rest_poll_record_err_at(key, "HTTP 502", t0), Some(String::new()));
+        // Duplicate error inside throttle window is suppressed.
+        assert_eq!(
+            rest_poll_record_err_at(key, "HTTP 502", t0 + Duration::from_secs(1)),
+            None
+        );
+        // Error message change logs immediately with suppressed count.
+        let changed = rest_poll_record_err_at(key, "HTTP 503", t0 + Duration::from_secs(3));
+        assert!(changed.as_deref().is_some_and(|s| s.contains("已抑制 1 次")));
+        // Same error after 30s throttle logs again.
+        let periodic = rest_poll_record_err_at(key, "HTTP 503", t0 + Duration::from_secs(35));
+        assert!(periodic.is_some());
+        // Recovery resets state.
+        rest_poll_record_ok(key);
+        assert!(rest_poll_backoff_allows(key));
+        assert_eq!(
+            rest_poll_record_err_at(key, "HTTP 503", t0 + Duration::from_secs(36)),
+            Some(String::new())
+        );
+        rest_poll_record_ok(key);
+    }
+
+    #[test]
+    fn rest_poll_clear_removes_backoff_state() {
+        let key = "test_adapter:acc_clear_1";
+        let t0 = Instant::now();
+        let _ = rest_poll_record_err_at(key, "HTTP 500", t0);
+        assert!(!rest_poll_backoff_allows(key));
+        rest_poll_clear(key);
+        assert!(rest_poll_backoff_allows(key));
+        assert_eq!(
+            rest_poll_record_err_at(key, "HTTP 500", t0 + Duration::from_millis(10)),
+            Some(String::new())
+        );
+        rest_poll_clear(key);
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use crate::bus::EventBus;
+    use crate::core::types::{AccountLive, LivePosition, OrderInfo, OrderStatus};
+    use crate::store::orders::OrderStore;
+
+    pub(crate) fn test_bus() -> EventBus {
+        EventBus::new(64)
+    }
+
+    pub(crate) fn test_orders() -> Arc<OrderStore> {
+        Arc::new(OrderStore::new())
+    }
+
+    pub(crate) fn test_pos(symbol: &str, side: &str, qty: f64, entry: f64, mark: f64) -> LivePosition {
+        let upnl = if side == "long" {
+            (mark - entry) * qty
+        } else {
+            (entry - mark) * qty
+        };
+        LivePosition {
+            symbol: symbol.to_string(),
+            side: side.to_string(),
+            qty,
+            entry_price: entry,
+            mark_price: mark,
+            unrealized_pnl: upnl,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+        }
+    }
+
+    pub(crate) fn test_live(
+        account_id: &str,
+        adapter_id: &str,
+        currency: &str,
+        equity_usd: f64,
+        positions: Vec<LivePosition>,
+    ) -> AccountLive {
+        AccountLive {
+            account_id: account_id.to_string(),
+            adapter_id: adapter_id.to_string(),
+            wallet_key: None,
+            status: "connected".to_string(),
+            latency_ms: None,
+            equity_usd,
+            available_usd: Some(equity_usd),
+            pnl_usd: Some(0.0),
+            currency: currency.to_string(),
+            positions,
+            source: "rest".to_string(),
+            degraded: false,
+            error: None,
+            ts: 0,
+        }
+    }
+
+    pub(crate) fn test_order(
+        exchange_id: &str,
+        account_id: &str,
+        cloid: &str,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        status: OrderStatus,
+    ) -> OrderInfo {
+        OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.to_string(),
+            exchange_id: exchange_id.to_string(),
+            account_id: account_id.to_string(),
+            symbol: symbol.to_string(),
+            side: side.to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: None,
+            quantity: qty,
+            filled_quantity: 0.0,
+            remaining_quantity: qty,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+}
+

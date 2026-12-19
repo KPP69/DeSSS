@@ -19,22 +19,25 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Parse an Ondo Perps balance object (shared by `GET /v1/perps/balance` and WS `balancePerps`).
 /// Returns `(equity_usd, available_usd, pnl_usd)`.
 pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
-    if v.get("marginBalance").is_none() && v.get("walletBalance").is_none() {
+    let parse_opt_finite = |field: &str| -> Result<Option<f64>, String> {
+        match v.get(field) {
+            Some(val) if !val.is_null() => parse_finite_f64(val)
+                .map(Some)
+                .ok_or_else(|| format!("Ondo Perps 账户余额字段格式异常：{field}={val}")),
+            _ => Ok(None),
+        }
+    };
+    let margin_balance = parse_opt_finite("marginBalance")?;
+    let wallet_balance = parse_opt_finite("walletBalance")?;
+    if margin_balance.is_none() && wallet_balance.is_none() {
         return Err("账户余额格式异常（缺少 marginBalance / walletBalance）".to_string());
     }
-    let wallet = f64_from(&v["walletBalance"]);
-    let unrealized = f64_from(&v["unrealizedPnl"]);
-    let equity = if v.get("marginBalance").is_some() && !v["marginBalance"].is_null() {
-        f64_from(&v["marginBalance"])
-    } else {
-        wallet + unrealized
-    };
-    let used_margin = f64_from(&v["usedMargin"]);
-    let available = if v.get("availableMargin").is_some() && !v["availableMargin"].is_null() {
-        f64_from(&v["availableMargin"])
-    } else {
-        (equity - used_margin).max(0.0)
-    };
+    let wallet = wallet_balance.unwrap_or(0.0);
+    let unrealized = parse_opt_finite("unrealizedPnl")?.unwrap_or(0.0);
+    let equity = margin_balance.unwrap_or(wallet + unrealized);
+    let used_margin = parse_opt_finite("usedMargin")?.unwrap_or(0.0);
+    let available =
+        parse_opt_finite("availableMargin")?.unwrap_or_else(|| (equity - used_margin).max(0.0));
     // AccountPage aggregates unrealized PnL across venues (never historical realizedPnl).
     Ok((equity, available, unrealized))
 }
@@ -384,18 +387,27 @@ impl OndoPerpsAdapter {
         if self.check_cool().is_err() {
             return;
         }
+        let backoff_key = format!("{}:{}", self.id, self.account_id);
+        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
+            return;
+        }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
+                crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_polled_snapshot(snap, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log(
-                    "error",
-                    format!("[REST] {} 账户轮询失败：{e}", self.account_tag()),
-                );
+                if let Some(suffix) =
+                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
+                {
+                    self.log(
+                        "error",
+                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
+                    );
+                }
                 self.set_rest(false, None);
             }
         }
@@ -446,6 +458,7 @@ impl ExchangeAdapter for OndoPerpsAdapter {
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
         self.stop.notify_waiters();
@@ -554,6 +567,55 @@ mod tests {
     }
 
     #[test]
+    fn parse_balance_rejects_non_finite_and_malformed_fields() {
+        let fields = [
+            "marginBalance",
+            "walletBalance",
+            "availableMargin",
+            "unrealizedPnl",
+            "usedMargin",
+        ];
+        for field in fields {
+            for bad in [
+                serde_json::json!("NaN"),
+                serde_json::json!("Infinity"),
+                serde_json::json!("-Infinity"),
+                serde_json::json!("inf"),
+                serde_json::json!("not-a-number"),
+                serde_json::json!("1,000"),
+            ] {
+                let mut obj = serde_json::json!({
+                    "walletBalance": "5000.00",
+                    "unrealizedPnl": "-50.00",
+                    "marginBalance": "4950.00",
+                    "usedMargin": "1125.00",
+                    "availableMargin": "3825.00",
+                });
+                obj[field] = bad.clone();
+                assert!(
+                    parse_balance(&obj).is_err(),
+                    "expected Err for {field}={bad}"
+                );
+            }
+        }
+        // Valid fallback when optional fields are missing or null.
+        let fallback = serde_json::json!({
+            "walletBalance": "5000.00",
+            "marginBalance": null,
+            "availableMargin": null,
+            "unrealizedPnl": null,
+            "usedMargin": null,
+        });
+        assert_eq!(parse_balance(&fallback).unwrap(), (5000.0, 5000.0, 0.0));
+        // Both marginBalance and walletBalance missing/null -> Err.
+        let both_missing = serde_json::json!({
+            "marginBalance": null,
+            "walletBalance": null,
+        });
+        assert!(parse_balance(&both_missing).is_err());
+    }
+
+    #[test]
     fn parses_positions_and_filters_zero() {
         let arr = vec![
             serde_json::json!({
@@ -626,31 +688,23 @@ mod tests {
         live.write().unwrap().insert(
             "acc-ondo-stale".to_string(),
             crate::core::types::AccountLive {
-                account_id: "acc-ondo-stale".to_string(),
-                adapter_id: "ondoperps".to_string(),
-                wallet_key: None,
-                status: "connected".to_string(),
-                latency_ms: None,
-                equity_usd: 5000.0,
                 available_usd: Some(4000.0),
                 pnl_usd: Some(50.0),
-                currency: "USD".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "AAPL-USD.P".into(),
-                    side: "long".into(),
-                    qty: 4.0,
-                    entry_price: 225.0,
-                    mark_price: 227.5,
-                    unrealized_pnl: 10.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(5.0),
-                }],
                 source: "ws".to_string(),
-                degraded: false,
-                error: None,
                 ts: crate::core::util::now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-ondo-stale",
+                    "ondoperps",
+                    "USD",
+                    5000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(5.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "AAPL-USD.P", "long", 4.0, 225.0, 227.5,
+                        )
+                    }],
+                )
             },
         );
         let older = Instant::now();
@@ -687,9 +741,9 @@ mod tests {
             "ondoperps",
             "acc-ondo-patch".into(),
             signer,
-            crate::bus::EventBus::new(16),
+            crate::venues::common::test_support::test_bus(),
             live.clone(),
-            Arc::new(crate::store::orders::OrderStore::new()),
+            crate::venues::common::test_support::test_orders(),
             Arc::new(crate::reconcile::ReconcileState::new()),
         );
         adapter.running.store(true, Ordering::SeqCst);
@@ -701,31 +755,24 @@ mod tests {
         live.write().unwrap().insert(
             "acc-ondo-patch".to_string(),
             crate::core::types::AccountLive {
-                account_id: "acc-ondo-patch".to_string(),
-                adapter_id: "ondoperps".to_string(),
-                wallet_key: None,
-                status: "connected".to_string(),
                 latency_ms: Some(15),
-                equity_usd: 5000.0,
                 available_usd: Some(4000.0),
                 pnl_usd: Some(50.0),
-                currency: "USD".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "AAPL-USD.P".into(),
-                    side: "long".into(),
-                    qty: 4.0,
-                    entry_price: 225.0,
-                    mark_price: 227.5,
-                    unrealized_pnl: 10.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(5.0),
-                }],
                 source: "ws".to_string(),
-                degraded: false,
-                error: None,
                 ts: crate::core::util::now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-ondo-patch",
+                    "ondoperps",
+                    "USD",
+                    5000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(5.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "AAPL-USD.P", "long", 4.0, 225.0, 227.5,
+                        )
+                    }],
+                )
             },
         );
         *adapter.last_error.lock().unwrap() = Some("timeout".to_string());

@@ -74,7 +74,7 @@ pub struct RotationParams {
     pub entry_edge_bps: f64,
     /// Minimum favorable basis edge (bps) required to close before timeout.
     pub exit_edge_bps: f64,
-    /// Timing gate wait timeout (minutes) before executing anyway.
+    /// Timing gate wait timeout (minutes) before executing anyway (0 = immediate `TimeoutExecute`).
     pub timing_timeout_min: f64,
 
     // Row 5
@@ -187,7 +187,7 @@ impl RotationParams {
         check_fin(self.order_slippage_bps, "吃单滑点上限")?;
         check_fin(self.tp_buffer_bps, "浮盈止盈缓冲")?;
         check_fin(self.take_profit_min_usd, "止盈最低净赚")?;
-        if self.maker_timeout_sec < 0.0
+        if !(self.maker_timeout_sec == 0.0 || (1.0..=600.0).contains(&self.maker_timeout_sec))
             || !(0.0..=300.0).contains(&self.order_slippage_bps)
             || self.tp_buffer_bps < 0.0
             || self.take_profit_min_usd < 0.0
@@ -254,5 +254,23 @@ mod tests {
             ..Default::default()
         };
         assert!(p2.validate().is_err());
+    }
+
+    #[test]
+    fn validates_maker_timeout_sec_bounds() {
+        for valid in [0.0, 1.0, 120.0, 600.0] {
+            let p = RotationParams {
+                maker_timeout_sec: valid,
+                ..Default::default()
+            };
+            assert!(p.validate().is_ok(), "expected valid maker_timeout_sec={valid}");
+        }
+        for invalid in [-1.0, 0.5, 0.99, 600.01, 1000.0] {
+            let p = RotationParams {
+                maker_timeout_sec: invalid,
+                ..Default::default()
+            };
+            assert!(p.validate().is_err(), "expected invalid maker_timeout_sec={invalid}");
+        }
     }
 }

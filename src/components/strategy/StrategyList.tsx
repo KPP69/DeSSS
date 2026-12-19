@@ -42,6 +42,7 @@ type StrategyListProps = {
   error: string | null;
   onRetry: () => void;
   togglingId: string | null;
+  deletingId?: string | null;
   onToggle: (v: StrategyView, next: boolean) => void;
   onDelete: (v: StrategyView) => void;
   onEdit: (v: StrategyView) => void;
@@ -73,7 +74,14 @@ export function phaseMeta(
       sub: v.statusNote || null,
     };
   }
-  if (v.statusPhase === "paused" || Boolean(v.lastError)) {
+  if (v.statusPhase === "paused") {
+    return {
+      label: "暂停保护",
+      tone: "warn",
+      sub: v.lastError || v.statusNote || null,
+    };
+  }
+  if (Boolean(v.lastError)) {
     return {
       label: "异常",
       tone: "down",
@@ -102,6 +110,7 @@ export default function StrategyList({
   error,
   onRetry,
   togglingId,
+  deletingId = null,
   onToggle,
   onDelete,
   onEdit,
@@ -165,6 +174,7 @@ export default function StrategyList({
               : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${marginUsd} · ${levText} · ${ruleText}`;
 
+          const isDeleting = deletingId === v.id;
           const dim = !v.enabled;
           const canAnalyze = isAuto
             ? Boolean(v.legA.exchangeId && v.legB.exchangeId)
@@ -174,7 +184,7 @@ export default function StrategyList({
             <Switch
               key="sw"
               checked={v.enabled}
-              disabled={togglingId === v.id}
+              disabled={togglingId === v.id || isDeleting}
               label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
               onChange={(next) => {
                 if (next) void onToggle(v, true);
@@ -263,19 +273,20 @@ export default function StrategyList({
                 size="sm"
                 variant="ghost"
                 onClick={() => void onAnalyze(v)}
-                disabled={analyzingId === v.id || !canAnalyze}
+                disabled={analyzingId === v.id || !canAnalyze || isDeleting}
               >
                 信号数据
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => onEdit(v)}>
+              <Button size="sm" variant="ghost" onClick={() => onEdit(v)} disabled={isDeleting}>
                 编辑
               </Button>
               <Button
                 size="sm"
                 variant="ghost-danger"
+                disabled={isDeleting}
                 onClick={() => setPendingDelete(v)}
               >
-                删除
+                {isDeleting ? "删除中..." : "删除"}
               </Button>
             </span>,
           ];

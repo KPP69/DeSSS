@@ -23,7 +23,7 @@ use crate::execution::{self, ExecDeps};
 use super::guard::{
     fresh_unresolved, has_inflight_order, live_of, net_qty, spec_for,
 };
-use super::runtime::{clear_dust_state, record_round_close, RunnerDeps};
+use super::runtime::{clear_dust_state, RunnerDeps};
 use super::{LegRef, StrategyInstance};
 
 /// Two-step confirmation wait (ms) after waking the zero-side adapter.
@@ -466,18 +466,28 @@ pub async fn reconcile_pair_immediately(
         signed_net_from_slice(&pos_b, &leg_b.symbol),
         px_from_slice(&pos_b, &leg_b.exchange_id, &leg_b.symbol),
     );
-    let snap_px_a = ra
-        .as_ref()
-        .ok()
-        .and_then(|i| i.average_fill_price.or(i.price))
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .or_else(|| (mark_a.is_finite() && mark_a > 0.0).then_some(mark_a));
-    let snap_px_b = rb
-        .as_ref()
-        .ok()
-        .and_then(|i| i.average_fill_price.or(i.price))
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .or_else(|| (mark_b.is_finite() && mark_b > 0.0).then_some(mark_b));
+    let snap_px_for = |r: &Result<OrderInfo, String>, mark: f64| -> Option<f64> {
+        let info = r.as_ref().ok();
+        let refreshed = info.and_then(|i| deps.exec.orders.get(&i.client_order_id));
+        refreshed
+            .as_ref()
+            .and_then(|i| i.average_fill_price)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .or_else(|| {
+                info.and_then(|i| i.average_fill_price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+            })
+            .or_else(|| (mark.is_finite() && mark > 0.0).then_some(mark))
+            .or_else(|| {
+                refreshed
+                    .as_ref()
+                    .and_then(|i| i.price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| info.and_then(|i| i.price).filter(|p| p.is_finite() && *p > 0.0))
+            })
+    };
+    let snap_px_a = snap_px_for(ra, mark_a);
+    let snap_px_b = snap_px_for(rb, mark_b);
 
     let Some(anomaly) = detect_anomaly(net_a, step_a, net_b, step_b) else {
         if is_order_flat(net_a, step_a) && is_order_flat(net_b, step_b) {
@@ -742,17 +752,31 @@ async fn execute_anomaly_rescue(
             let orig_side = if naked_qty > 0.0 { "buy" } else { "sell" };
             let record_naked = |info: &crate::core::types::OrderInfo| {
                 if let Some(ts) = record_close_now {
-                    let exit_a = if anomaly == ExposureAnomaly::BZeroAOpen {
-                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
+                    let (exit_a, exit_b, closed_leg) = if anomaly == ExposureAnomaly::BZeroAOpen {
+                        (
+                            info.average_fill_price.or(info.price).unwrap_or(fallback_px),
+                            0.0,
+                            crate::strategy::round_tracker::ClosedLeg::LegA,
+                        )
                     } else {
-                        mark_a
+                        (
+                            0.0,
+                            info.average_fill_price.or(info.price).unwrap_or(fallback_px),
+                            crate::strategy::round_tracker::ClosedLeg::LegB,
+                        )
                     };
-                    let exit_b = if anomaly == ExposureAnomaly::AZeroBOpen {
-                        info.average_fill_price.or(info.price).unwrap_or(fallback_px)
-                    } else {
-                        mark_b
-                    };
-                    record_round_close(deps, inst, None, exit_a, exit_b, "orphan_flatten", ts, None, None);
+                    crate::strategy::round_tracker::record_round_close_leg(
+                        deps,
+                        inst,
+                        None,
+                        exit_a,
+                        exit_b,
+                        "orphan_flatten",
+                        ts,
+                        None,
+                        None,
+                        closed_leg,
+                    );
                 }
             };
             let naked_step = spec_for(&deps.exec, naked_leg)

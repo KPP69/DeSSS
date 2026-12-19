@@ -324,13 +324,6 @@ pub fn strict_vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
     None
 }
 
-/// Returns `(buy_vwap, sell_vwap)` for `qty` using asks for buy and bids for sell.
-pub fn executable_prices(asks: &[(f64, f64)], bids: &[(f64, f64)], qty: f64) -> Option<(f64, f64)> {
-    let buy_px = strict_vwap_for_qty(asks, qty)?;
-    let sell_px = strict_vwap_for_qty(bids, qty)?;
-    Some((buy_px, sell_px))
-}
-
 /// Signed basis in bps between `short_px` (sell leg) and `long_px` (buy leg):
 /// positive means selling higher than buying.
 pub fn basis_bps(long_px: f64, short_px: f64) -> Option<f64> {
@@ -364,49 +357,6 @@ pub fn round_trip_cost_bps(
     }
     let cost = (((long_buy - long_sell) + (short_buy - short_sell)) / mid4) * 10_000.0;
     cost.is_finite().then_some(cost)
-}
-
-/// Binary search over integer `step` units to find the maximum executable `qty` in `[0, max_qty]`
-/// whose `round_trip_cost_bps` is `<= max_cost_bps`.
-pub fn max_quantity_within_cost(
-    long_asks: &[(f64, f64)],
-    long_bids: &[(f64, f64)],
-    short_asks: &[(f64, f64)],
-    short_bids: &[(f64, f64)],
-    step: f64,
-    max_qty: f64,
-    max_cost_bps: f64,
-) -> f64 {
-    if !step.is_finite()
-        || step <= 0.0
-        || !max_qty.is_finite()
-        || max_qty < step
-        || !max_cost_bps.is_finite()
-        || max_cost_bps < 0.0
-    {
-        return 0.0;
-    }
-    let mut lo: u64 = 1;
-    let mut hi: u64 = ((max_qty / step) + 1e-9).floor() as u64;
-    let mut best: u64 = 0;
-
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let qty = (mid as f64) * step;
-        match round_trip_cost_bps(long_asks, long_bids, short_asks, short_bids, qty) {
-            Some(cost) if cost <= max_cost_bps => {
-                best = mid;
-                lo = mid + 1;
-            }
-            _ => {
-                if mid <= 1 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
-    }
-    (best as f64) * step
 }
 
 #[cfg(test)]

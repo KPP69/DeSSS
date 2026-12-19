@@ -78,9 +78,21 @@ export default function TradingPage() {
         roundCount++;
       }
     }
-    const unrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
-    return { volume, fees, fillCount, realized, roundCount, unrealized };
-  }, [data.fills, data.strategyRecords, data.positions]);
+    const priceUnrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
+    const seenRotationIds = new Set<string>();
+    let rotationFunding = 0;
+    for (const p of data.positions) {
+      const strat = data.strategyFor(p.accountId, p.symbol);
+      if (strat && strat.kind === "rotation" && !seenRotationIds.has(strat.id)) {
+        seenRotationIds.add(strat.id);
+        const rawFund = strat.rotationLive?.accruedFundingUsd ?? 0;
+        if (Number.isFinite(rawFund)) rotationFunding += rawFund;
+      }
+    }
+    const unrealized = priceUnrealized + rotationFunding;
+    const hasRotation = seenRotationIds.size > 0;
+    return { volume, fees, fillCount, realized, roundCount, unrealized, rotationFunding, hasRotation };
+  }, [data.fills, data.strategyRecords, data.positions, data.strategyFor]);
 
   const askClose = (p: PositionRow) => setCloseTarget(data.askClose(p));
 
@@ -96,7 +108,11 @@ export default function TradingPage() {
         <StatCard
           title="今日已实现盈亏"
           value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
-          sub={`今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`}
+          sub={
+            stats.hasRotation
+              ? `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}（含费率 ${fmtUsd(stats.rotationFunding, true)}）`
+              : `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`
+          }
           tone={stats.realized > 0 ? "profit" : stats.realized < 0 ? "loss" : "default"}
           compact
         />
@@ -112,6 +128,7 @@ export default function TradingPage() {
         <PositionsSection
           positions={data.positions}
           openOrders={data.openOrders}
+          listsLoading={data.listsLoading}
           tradable={data.tradable}
           venueName={data.venueName}
           strategyFor={data.strategyFor}

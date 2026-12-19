@@ -82,8 +82,11 @@ fn parse_hyperliquid(
             maintenance_margin_fraction: num_field(u, "maxLeverage")
                 .filter(|l| *l > 0.0)
                 .map(|l| 1.0 / (2.0 * l)),
-            tick_size: tick,
-            step_size: Some(10f64.powi(-sz_decimals as i32)),
+            tick_size: tick.filter(|v| v.is_finite() && *v > 0.0),
+            step_size: (0..=28)
+                .contains(&sz_decimals)
+                .then(|| 10f64.powi(-sz_decimals as i32))
+                .filter(|v| v.is_finite() && *v > 0.0),
             min_notional: Some(10.0),
             bid_px: None,
             ask_px: None,
@@ -140,12 +143,24 @@ fn parse_l2book(v: &serde_json::Value) -> (Option<f64>, Option<f64>) {
 /// <= (6 - szDecimals) decimals, so the effective tick is the larger of the
 /// two constraints. Verified live: BTC ~$58k -> $1.00, ETH ~$1641 -> $0.10.
 pub(crate) fn hyperliquid_tick_size(mark_px: f64, sz_decimals: i64) -> f64 {
-    let decimals_tick = 10f64.powi(-(6 - sz_decimals) as i32);
-    if mark_px <= 0.0 {
+    let dec = 6 - sz_decimals;
+    let decimals_tick = if (0..=28).contains(&dec) {
+        10f64.powi(-dec as i32)
+    } else if (0..=28).contains(&sz_decimals) {
+        10f64.powi(-(dec.clamp(-28, 28)) as i32)
+    } else {
+        0.0
+    };
+    if mark_px <= 0.0 || !mark_px.is_finite() {
         return decimals_tick;
     }
     let sig_tick = 10f64.powi(mark_px.log10().floor() as i32 - 4);
-    sig_tick.max(decimals_tick)
+    let out = sig_tick.max(decimals_tick);
+    if out.is_finite() && out > 0.0 {
+        out
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]

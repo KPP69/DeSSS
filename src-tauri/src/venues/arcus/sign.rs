@@ -115,16 +115,34 @@ fn raw_now_ns() -> i64 {
 }
 
 /// Apply a newly computed server clock offset (`server_ns - local_ns`) when it
-/// differs from the current offset by `> deadband_ns`, and reset `LAST_NS` to
-/// the newly calibrated server-aligned wall time so backward clock recovery is
-/// immediate instead of staying latched in the future.
-fn apply_clock_offset_ns(local_ns: i64, new_offset: i64, deadband_ns: i64) {
+/// differs from the current offset by `> deadband_ns`. When
+/// `allow_rewind_last_ns` is `true` (authoritative millisecond sync), `LAST_NS`
+/// is reset to `calibrated` so backward clock recovery is immediate. When
+/// `false` (coarse HTTP `Date` header), `LAST_NS` only advances via
+/// `fetch_max` so a lagging/unsynchronized header never rewinds signing
+/// timestamps.
+fn apply_clock_offset_ns(
+    local_ns: i64,
+    new_offset: i64,
+    deadband_ns: i64,
+    allow_rewind_last_ns: bool,
+) {
     let cur = CLOCK_OFFSET_NS.load(Ordering::SeqCst);
     let calibrated = local_ns.saturating_add(new_offset);
-    if (new_offset - cur).abs() > deadband_ns {
-        CLOCK_OFFSET_NS.store(new_offset, Ordering::SeqCst);
-        LAST_NS.store(calibrated, Ordering::SeqCst);
-    } else if LAST_NS.load(Ordering::SeqCst) > calibrated.saturating_add(deadband_ns) {
+    if new_offset.saturating_sub(cur).unsigned_abs() > (deadband_ns.max(0) as u64) {
+        if allow_rewind_last_ns {
+            CLOCK_OFFSET_NS.store(new_offset, Ordering::SeqCst);
+            LAST_NS.store(calibrated, Ordering::SeqCst);
+        } else {
+            let last_ns = LAST_NS.load(Ordering::SeqCst);
+            if calibrated >= last_ns {
+                CLOCK_OFFSET_NS.store(new_offset, Ordering::SeqCst);
+                LAST_NS.fetch_max(calibrated, Ordering::SeqCst);
+            }
+        }
+    } else if allow_rewind_last_ns
+        && LAST_NS.load(Ordering::SeqCst) > calibrated.saturating_add(deadband_ns)
+    {
         LAST_NS.store(calibrated, Ordering::SeqCst);
     }
 }
@@ -139,18 +157,19 @@ pub fn sync_clock_from_server_ms(server_ms: i64) {
     let local_ns = raw_now_ns();
     let server_ns = server_ms.saturating_mul(1_000_000);
     let new_offset = server_ns.saturating_sub(local_ns);
-    apply_clock_offset_ns(local_ns, new_offset, SERVER_MS_DEADBAND_NS);
+    apply_clock_offset_ns(local_ns, new_offset, SERVER_MS_DEADBAND_NS, true);
 }
 
 /// Calibrate `CLOCK_OFFSET_NS` from an Arcus HTTP `Date` response header.
 /// Updates only when the new offset differs by >1.5s to avoid 1-second HTTP
-/// header truncation jitter regressing `now_ns()` on an already-synced clock.
+/// header truncation jitter regressing `now_ns()` on an already-synced clock,
+/// and never rewinds `CLOCK_OFFSET_NS` or `LAST_NS` backward.
 pub fn sync_clock_from_http_date(date_hdr: &str) {
     let local_ns = raw_now_ns();
     let Some(new_offset) = compute_http_date_offset_ns(date_hdr, local_ns) else {
         return;
     };
-    apply_clock_offset_ns(local_ns, new_offset, HTTP_DATE_DEADBAND_NS);
+    apply_clock_offset_ns(local_ns, new_offset, HTTP_DATE_DEADBAND_NS, false);
 }
 
 fn adjusted_wall_ns() -> i64 {
@@ -173,9 +192,10 @@ pub fn now_ns() -> i64 {
 }
 
 /// goodTilTime, microseconds: server-adjusted now + 40 days (≥ 1 month, the
-/// guide's value). The signed `g` is this × 1000 (nanoseconds).
+/// guide's value). Uses `adjusted_wall_ns().max(LAST_NS)` so it never falls
+/// behind `now_ns()`. The signed `g` is this × 1000 (nanoseconds).
 pub fn good_til_us() -> i64 {
-    let now_us = adjusted_wall_ns() / 1_000;
+    let now_us = adjusted_wall_ns().max(LAST_NS.load(Ordering::SeqCst)) / 1_000;
     now_us + 40 * 24 * 3600 * 1_000_000
 }
 
@@ -375,6 +395,82 @@ mod tests {
                 "HTTP Date truncation jitter (delta={delta_sec}s) regressed now_ns(): before={before}, after={after}"
             );
         }
+    }
+
+    #[test]
+    fn lagging_http_date_never_rewinds_now_ns() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ClockResetGuard;
+
+        // Authoritative sync 10s ahead of local wall clock.
+        let base_ms = raw_now_ns() / 1_000_000;
+        sync_clock_from_server_ms(base_ms + 10_000);
+        let ts1 = now_ns();
+
+        // Feed lagging HTTP Date headers far outside the 1.5s deadband.
+        let sec = (base_ms + 10_000) / 1_000;
+        let lag5 = chrono::DateTime::from_timestamp(sec - 5, 0).expect("valid ts");
+        sync_clock_from_http_date(&lag5.to_rfc2822());
+        let ts2 = now_ns();
+        assert!(
+            ts2 > ts1,
+            "lagging HTTP Date (-5s) rewound now_ns(): ts1={ts1}, ts2={ts2}"
+        );
+
+        let lag60 = chrono::DateTime::from_timestamp(sec - 60, 0).expect("valid ts");
+        sync_clock_from_http_date(&lag60.to_rfc2822());
+        let ts3 = now_ns();
+        assert!(
+            ts3 > ts2,
+            "lagging HTTP Date (-60s) rewound now_ns(): ts2={ts2}, ts3={ts3}"
+        );
+    }
+
+    #[test]
+    fn lagging_http_date_keeps_good_til_ahead_of_now_and_server_ms_recalibrates() {
+        let _guard = CLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ClockResetGuard;
+
+        // Authoritative sync 60s ahead of local wall clock.
+        let base_ms = raw_now_ns() / 1_000_000;
+        sync_clock_from_server_ms(base_ms + 60_000);
+        let offset_before = CLOCK_OFFSET_NS.load(Ordering::SeqCst);
+        let ts_before = now_ns();
+        let good_til_before = good_til_us();
+
+        // Feed a lagging HTTP Date header 120s behind local wall clock (180s behind server).
+        let lag_sec = (base_ms - 120_000) / 1_000;
+        let lag_dt = chrono::DateTime::from_timestamp(lag_sec, 0).expect("valid ts");
+        sync_clock_from_http_date(&lag_dt.to_rfc2822());
+
+        let offset_after_http = CLOCK_OFFSET_NS.load(Ordering::SeqCst);
+        let ts_after_http = now_ns();
+        let good_til_after_http = good_til_us();
+
+        assert_eq!(
+            offset_after_http, offset_before,
+            "coarse HTTP Date must not rewind CLOCK_OFFSET_NS behind LAST_NS"
+        );
+        assert!(ts_after_http > ts_before);
+        assert!(
+            good_til_after_http >= good_til_before,
+            "good_til_us regressed after lagging HTTP Date: before={good_til_before}, after={good_til_after_http}"
+        );
+        assert!(
+            good_til_after_http > ts_after_http / 1_000 + 39 * 24 * 3600 * 1_000_000,
+            "good_til_us fell behind now_ns()"
+        );
+
+        // Authoritative server-ms sync cleanly recalibrates both CLOCK_OFFSET_NS and LAST_NS.
+        let target_ms = raw_now_ns() / 1_000_000 - 30_000;
+        sync_clock_from_server_ms(target_ms);
+        let ts_recalibrated = now_ns();
+        let target_ns = target_ms * 1_000_000;
+        assert!(
+            (ts_recalibrated - target_ns).abs() < 2_000_000_000,
+            "authoritative sync did not recalibrate: ts={ts_recalibrated}, target={target_ns}"
+        );
+        assert!(good_til_us() > ts_recalibrated / 1_000 + 39 * 24 * 3600 * 1_000_000);
     }
 }
 

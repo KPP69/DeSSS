@@ -1,10 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Input, Modal, SegmentedControl } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
-import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
+import {
+  isTriggerOrder,
+  protectionFor,
+  validateProtect,
+  type PositionRow,
+} from "../../hooks/useTradingData";
 import { toast } from "../../store/useToastStore";
 import { useLiveStore } from "../../store/useLiveStore";
 import { useVenueStore } from "../../store/useVenueStore";
@@ -24,10 +29,11 @@ export function selectReplaceableProtectionOrders(
   symbol: string,
   openOrders: readonly OrderInfo[],
 ): { replaceable: OrderInfo[]; skippedProtected: OrderInfo[] } {
+  const symUpper = symbol.toUpperCase();
   const replaceable: OrderInfo[] = [];
   const skippedProtected: OrderInfo[] = [];
   for (const o of openOrders) {
-    if (o.accountId !== accountId || o.symbol !== symbol || o.triggerPx == null) continue;
+    if (o.accountId !== accountId || o.symbol.toUpperCase() !== symUpper || !isTriggerOrder(o)) continue;
     if (o.origin === "manual" || o.origin === "external") {
       replaceable.push(o);
     } else {
@@ -68,6 +74,7 @@ export default function ProtectionModal({
   const [slQtyError, setSlQtyError] = useState<string | undefined>(undefined);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const venueSchemas = useVenueStore((s) => s.schemas);
   const venueCaps =
     target == null
@@ -76,7 +83,9 @@ export default function ProtectionModal({
   const supportsLimitTrigger = venueCaps?.triggerLimitOrders ?? true;
   const atomicTpslPair = venueCaps?.atomicTpslPair ?? false;
   const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
-  const livePosition = liveAccount?.positions.find((p) => p.symbol === target?.symbol);
+  const livePosition = liveAccount?.positions.find(
+    (p) => p.symbol.toUpperCase() === target?.symbol.toUpperCase(),
+  );
   const liveQty = !target
     ? 0
     : livePosition
@@ -104,9 +113,11 @@ export default function ProtectionModal({
   }, [target]);
 
   const save = async () => {
-    if (!target || busy) return;
+    if (!target || busy || busyRef.current) return;
     const acctLive = useLiveStore.getState().live[target.accountId];
-    const currentPos = acctLive?.positions.find((p) => p.symbol === target.symbol);
+    const currentPos = acctLive?.positions.find(
+      (p) => p.symbol.toUpperCase() === target.symbol.toUpperCase(),
+    );
     const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : Math.abs(target.qty);
     if (maxQty <= 0) {
       toast.error("该持仓已平仓，无需设置止盈止损");
@@ -129,6 +140,7 @@ export default function ProtectionModal({
     const tpNum = tpInput.trim() === "" ? null : Number(tpInput);
     const slNum = slInput.trim() === "" ? null : Number(slInput);
     setNote(null);
+    busyRef.current = true;
     setBusy(true);
 
     const { accountId, symbol, side } = target;
@@ -190,7 +202,9 @@ export default function ProtectionModal({
             placed.status === "rejected" ||
             placed.status === "failed"
           ) {
-            firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+            if (!firstErr) {
+              firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+            }
           }
         }
       } else {
@@ -260,10 +274,18 @@ export default function ProtectionModal({
         }
       }
       if (firstErr) {
-        toast.error(firstErr);
+        const msg =
+          cancelled > 0 && atomicTpslPair
+            ? `旧保护单已撤销（${cancelled} 笔），新保护单设置失败，持仓当前无保护，请立即重设：${firstErr}`
+            : firstErr;
+        toast.error(msg);
         onSaved();
         if (cancelled > 0) {
-          setNote(`已撤 ${cancelled} 笔旧单，存在未确认保护单：${firstErr}`);
+          setNote(
+            atomicTpslPair
+              ? `已撤 ${cancelled} 笔旧单，新保护单失败，请立即重设：${firstErr}`
+              : `已撤 ${cancelled} 笔旧单，存在未确认保护单：${firstErr}`,
+          );
         } else {
           setNote(firstErr);
         }
@@ -272,11 +294,22 @@ export default function ProtectionModal({
       onSaved();
       onClose();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-      if (cancelled > 0) {
-        setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，可重试`);
+      const raw = e instanceof Error ? e.message : String(e);
+      if (cancelled > 0 && atomicTpslPair) {
+        toast.error(
+          `旧保护单已撤销（${cancelled} 笔），新保护单设置失败，持仓当前无保护，请立即重设：${raw}`,
+        );
+        onSaved();
+        setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，请立即重设：${raw}`);
+      } else {
+        toast.error(raw);
+        if (cancelled > 0) {
+          onSaved();
+          setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，可重试`);
+        }
       }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

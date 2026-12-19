@@ -618,7 +618,7 @@ where
         .as_array()
         .map(|arr| {
             arr.iter()
-                .map(|u| u["szDecimals"].as_u64().unwrap_or(0) as u8)
+                .map(|u| u["szDecimals"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8)
                 .collect()
         })
         .unwrap_or_default();
@@ -779,7 +779,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     async fn connect(&self) -> VenueResult<()> {
         crate::core::util::lock_recover(super::active_hl_adapters()).insert(
             self.account_id.clone(),
-            (self.address.clone(), self.id.clone()),
+            (self.instance_id, self.address.clone(), self.id.clone()),
         );
         self.running.store(true, Ordering::SeqCst);
         self.spawn_agent_expiry_preflight();
@@ -788,7 +788,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
-        crate::core::util::lock_recover(super::active_hl_adapters()).remove(&self.account_id);
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
+        self.unregister_active_adapter();
         self.running.store(false, Ordering::SeqCst);
         self.stop.notify_waiters();
         self.wake.notify_waiters();
@@ -885,8 +886,28 @@ impl ExchangeAdapter for HyperliquidAdapter {
             || matches!(req.order_type.as_str(), "ioc" | "market");
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
             .map_err(VenueError::rejected)?;
-        let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
-        let aligned_qty = qty_wire.parse::<f64>().unwrap_or(req.quantity);
+        let aligned_price = price_wire.parse::<f64>().unwrap_or(price);
+        if sz_decimals > 28 {
+            return Err(VenueError::rejected(format!(
+                "标的精度 szDecimals 超出范围：{sz_decimals}"
+            )));
+        }
+        let qty_step =
+            rust_decimal::Decimal::try_new(1, u32::from(sz_decimals)).map_err(|_| {
+                VenueError::rejected(format!("标的精度 szDecimals 超出范围：{sz_decimals}"))
+            })?;
+        let qty_dec = crate::core::precision::align_down(
+            crate::core::precision::to_decimal(req.quantity),
+            qty_step,
+        );
+        if qty_dec <= rust_decimal::Decimal::ZERO {
+            return Err(VenueError::rejected(
+                "归整后数量不大于 0，无法下单".to_string(),
+            ));
+        }
+        let qty_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&qty_dec).unwrap_or(0.0);
+        let qty_wire = decimal_to_wire(qty_f64).map_err(VenueError::rejected)?;
+        let aligned_qty = qty_wire.parse::<f64>().unwrap_or(qty_f64);
         let is_ioc =
             req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         let cloid = req
@@ -895,6 +916,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .filter(|c| !c.is_empty())
             .unwrap_or_else(signing::generate_cloid);
         let trigger_px_wire: String;
+        let mut aligned_trigger_px: Option<f64> = None;
         let order_type = if let Some(tp) = req.trigger_px {
             if !tp.is_finite() || tp <= 0.0 {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
@@ -913,6 +935,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let hl_is_taker = earlier_up == (req.side == "buy");
             trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", hl_is_taker)
                 .map_err(VenueError::rejected)?;
+            aligned_trigger_px = trigger_px_wire.parse::<f64>().ok().or(Some(tp));
             OrderTypeWire::Trigger {
                 is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
@@ -971,11 +994,11 @@ impl ExchangeAdapter for HyperliquidAdapter {
             price: Some(if filled_quantity > 0.0 && fill_px > 0.0 {
                 fill_px
             } else {
-                price
+                aligned_price
             }),
             status,
             ts: now_ms(),
-            trigger_px: req.trigger_px,
+            trigger_px: aligned_trigger_px,
             tpsl: req.tpsl,
             filled_quantity,
             average_fill_price: if filled_quantity > 0.0 && fill_px > 0.0 {
@@ -1097,7 +1120,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn is_isolated_symbol(&self, symbol: &str) -> bool {
-        if !self.dex_name().is_empty() {
+        if !self.dex_name().is_empty() && symbol.contains(':') {
             return true;
         }
         self.resolve_asset_info(symbol)
@@ -1654,6 +1677,39 @@ mod tests {
         assert_eq!(st_limit, OrderStatus::Filled);
         assert!((filled_limit - 0.4).abs() < 1e-12);
     }
+
+    #[tokio::test]
+    async fn entropy_is_isolated_symbol_checks_colon_for_main_dex_symbols() {
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::venues::hyperliquid::AssetMeta;
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+
+        let adapter = HyperliquidAdapter::new(
+            "entropy",
+            Some("io"),
+            "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
+            "acc-io-iso-test".to_string(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(ReconcileState::new()),
+            None,
+            Arc::new(crate::store::orders::OrderStore::new()),
+            Arc::new(crate::market::sync::SyncManager::new()),
+        );
+        *adapter.main_asset_meta.lock().unwrap() = Some(AssetMeta {
+            fetched_at: Instant::now(),
+            universe: vec!["BTC".to_string(), "ISO_ONLY".to_string()],
+            sz_decimals: vec![5, 2],
+            only_isolated: vec![false, true],
+            dex_offset: 0,
+        });
+
+        assert!(!adapter.is_isolated_symbol("BTC").await);
+        assert!(adapter.is_isolated_symbol("ISO_ONLY").await);
+        assert!(adapter.is_isolated_symbol("io:NVDA").await);
+    }
 }
 
 
@@ -1722,5 +1778,25 @@ mod prop_tests {
 
         assert_eq!(res, (1, 2, false));
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_asset_meta_with_saturates_huge_sz_decimals_instead_of_wrapping() {
+        use super::fetch_asset_meta_with;
+        let meta = fetch_asset_meta_with("", false, |_body| async {
+            Ok(serde_json::json!({
+                "universe": [
+                    {"name": "BAD256", "szDecimals": 256},
+                    {"name": "BAD30", "szDecimals": 30},
+                    {"name": "BTC", "szDecimals": 5}
+                ]
+            }))
+        })
+        .await
+        .expect("meta parses");
+        assert_eq!(meta.sz_decimals, vec![u8::MAX, 30, 5]);
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[0])).is_err());
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[1])).is_err());
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[2])).is_ok());
     }
 }

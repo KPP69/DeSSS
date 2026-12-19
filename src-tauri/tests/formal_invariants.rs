@@ -573,6 +573,7 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
                 _ => None,
             };
             let ev_is_close_completed = matches!(ev, RotationEvent::CloseCompleted { .. });
+            let ev_is_reconcile_completed = matches!(ev, RotationEvent::ReconcileCompleted { .. });
             let ev_is_flat_holding = matches!(
                 &ev,
                 RotationEvent::HoldingTick { legs, step_a, step_b, .. } if legs.both_flat(*step_a, *step_b)
@@ -581,10 +582,14 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
             let (next, cmds) = step(&state, ev, &params);
 
             // Invariant 1: cycle_count is monotonically non-decreasing (and increments by 1
-            // iff Closing + CloseCompleted or Holding + HoldingTick(both_flat)).
+            // iff Closing + CloseCompleted, Holding + HoldingTick(both_flat),
+            // or Reconciling(with active_symbol) + ReconcileCompleted).
             let expected_inc = u64::from(
                 (state.phase == RotationPhase::Closing && ev_is_close_completed)
-                    || (state.phase == RotationPhase::Holding && ev_is_flat_holding),
+                    || (state.phase == RotationPhase::Holding && ev_is_flat_holding)
+                    || (state.phase == RotationPhase::Reconciling
+                        && state.active_symbol.is_some()
+                        && ev_is_reconcile_completed),
             );
             assert_eq!(
                 next.cycle_count,

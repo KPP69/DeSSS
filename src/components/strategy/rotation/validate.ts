@@ -90,7 +90,7 @@ export function validateRotationForm(
   if (!errors.holdMinutes && parsed.holdMinutes < 1) {
     errors.holdMinutes = "需 ≥ 1 分钟";
   }
-  if (!errors.holdMinutesMax && parsed.holdMinutesMax < parsed.holdMinutes) {
+  if (!errors.holdMinutes && !errors.holdMinutesMax && parsed.holdMinutesMax < parsed.holdMinutes) {
     errors.holdMinutesMax = "需 ≥ 轮换周期下限";
   }
   if (!errors.cooldownSeconds && parsed.cooldownSeconds < 0) {
@@ -104,9 +104,11 @@ export function validateRotationForm(
   }
   if (
     !errors.closeCorridorPct &&
-    (parsed.closeCorridorPct < 0.1 || parsed.closeCorridorPct >= parsed.minCorridorPct)
+    (parsed.closeCorridorPct < 0.1 ||
+      parsed.closeCorridorPct > 80 ||
+      (!errors.minCorridorPct && parsed.closeCorridorPct >= parsed.minCorridorPct))
   ) {
-    errors.closeCorridorPct = "需 ≥ 0.1% 且严格小于开仓走廊下限";
+    errors.closeCorridorPct = "需在 0.1% ~ 80% 之间且严格小于开仓走廊下限";
   }
   if (
     !errors.monitorCloseFraction &&
@@ -135,8 +137,14 @@ export function validateRotationForm(
   if (!errors.timingTimeoutMin && parsed.timingTimeoutMin < 0) {
     errors.timingTimeoutMin = "不能为负数";
   }
-  if (!errors.makerTimeoutSec && parsed.makerTimeoutSec < 0) {
-    errors.makerTimeoutSec = "不能为负数";
+  if (
+    !errors.makerTimeoutSec &&
+    !(
+      parsed.makerTimeoutSec === 0 ||
+      (parsed.makerTimeoutSec >= 1 && parsed.makerTimeoutSec <= 600)
+    )
+  ) {
+    errors.makerTimeoutSec = "需为 0（关闭）或在 1 ~ 600 秒之间";
   }
   if (
     !errors.orderSlippageBps &&

@@ -66,8 +66,8 @@ fn parse_market_specs(v: &Value) -> Result<HashMap<String, MarketSpec>, String> 
             MarketSpec {
                 base,
                 quote,
-                step_size: num_field(item, "baseIncrement"),
-                tick_size: num_field(item, "quoteIncrement"),
+                step_size: num_field(item, "baseIncrement").filter(|v| v.is_finite() && *v > 0.0),
+                tick_size: num_field(item, "quoteIncrement").filter(|v| v.is_finite() && *v > 0.0),
                 max_leverage,
                 trading,
             },

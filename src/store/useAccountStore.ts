@@ -66,6 +66,16 @@ let lastVaultErrorLogged: string | null = null;
  * retried by the list reload, only by the manual 连接 button. */
 const connectTried = new Set<string>();
 
+/** Per-account generation counter so an in-flight connect() completing after
+ * disconnect() or remove() cannot resurrect the account in useLiveStore. */
+const connectGenById = new Map<string, number>();
+
+function bumpConnectGen(id: string): number {
+  const next = (connectGenById.get(id) ?? 0) + 1;
+  connectGenById.set(id, next);
+  return next;
+}
+
 export const useAccountStore = create<AccountState>((set, get) => {
   /** Monotonic generation counter to drop stale in-flight fetchAll() responses. */
   let fetchGen = 0;
@@ -145,7 +155,11 @@ export const useAccountStore = create<AccountState>((set, get) => {
       try {
         await api.updateAccount(id, label, exchangeId, credentials, makerFeePct, takerFeePct);
         connectTried.delete(id);
-        if (credentials !== null && Object.keys(credentials).length > 0) {
+        const hasCredentialValues =
+          credentials !== null &&
+          Object.values(credentials).some((v) => String(v ?? "").trim() !== "");
+        if (hasCredentialValues) {
+          bumpConnectGen(id);
           useLiveStore.getState().removeLive(id);
         }
         await get().fetchAll();
@@ -156,9 +170,11 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     remove: async (id) => {
+      bumpConnectGen(id);
       try {
         await api.deleteAccount(id);
         ++fetchGen;
+        connectGenById.delete(id);
         connectTried.delete(id);
         useLiveStore.getState().removeLive(id);
         set((s) => ({ accounts: s.accounts.filter((a) => a.id !== id) }));
@@ -173,8 +189,15 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     connect: async (id, silent = false) => {
+      const gen = bumpConnectGen(id);
       try {
         const a = await api.connectAccount(id);
+        if (
+          connectGenById.get(id) !== gen ||
+          !get().accounts.some((acc) => acc.id === id)
+        ) {
+          return false;
+        }
         useLiveStore.getState().setLive(a, true);
         return true;
       } catch (e) {
@@ -187,6 +210,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
     },
     disconnect: async (id) => {
       connectTried.add(id);
+      bumpConnectGen(id);
       try {
         await api.disconnectAccount(id);
       } catch (e) {

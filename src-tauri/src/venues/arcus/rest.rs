@@ -49,7 +49,11 @@ pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, Stri
         .map(|m| m.eq_ignore_ascii_case("ISOLATED"));
     let leverage = crate::core::market::opt_f64(&p["leverage"]).filter(|v| *v > 0.0);
     Ok(Some(LivePosition {
-        symbol: p["marketDisplayName"].as_str().unwrap_or("").to_string(),
+        symbol: p["marketDisplayName"]
+            .as_str()
+            .or_else(|| p["market"].as_str())
+            .unwrap_or("")
+            .to_string(),
         side: parse_side(&p["side"], size).to_string(),
         qty: size.abs(),
         entry_price: f64_from(&p["averageEntryPrice"]),
@@ -69,19 +73,19 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
 }
 
 /// Parse a `/v1/account` payload into
-/// (equity, available, pnl, positions). PnL is derived: there is no
-/// total-PnL field on the endpoint.
+/// (equity, available, pnl, positions). PnL is the sum of position
+/// `unrealizedPnl` (`0.0` when flat), matching OndoPerps & Lighter.
 fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String> {
-    if v.get("equity").is_none() {
-        return Err("账户数据格式异常（缺少 equity）".to_string());
-    }
-    let equity = f64_from(&v["equity"]);
-    let available = f64_from(&v["freeCollateral"]);
-    let pnl = equity - f64_from(&v["netDeposits"]);
+    let equity = parse_finite_f64(&v["equity"])
+        .ok_or_else(|| format!("账户数据格式异常（equity={}）", v["equity"]))?;
+    let available = parse_finite_f64(&v["freeCollateral"])
+        .ok_or_else(|| format!("账户数据格式异常（freeCollateral={}）", v["freeCollateral"]))?;
     let mut positions = Vec::new();
+    let mut pnl = 0.0;
     if let Some(map) = v["positions"].as_object() {
         for p in map.values() {
             if let Some(pos) = try_parse_position(p)? {
+                pnl += pos.unrealized_pnl;
                 positions.push(pos);
             }
         }
@@ -164,7 +168,7 @@ impl ArcusAdapter {
                 self.cool_down.note(Some(status.as_u16() as i64), 120);
             }
             let body = resp.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(200).collect();
+            let snippet = crate::venues::common::body_snippet(&body, 200);
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
         }
         let v: Value = resp
@@ -245,15 +249,27 @@ impl ArcusAdapter {
         if self.check_cool().is_err() {
             return;
         }
+        let backoff_key = format!("{}:{}", self.id, self.account_id);
+        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
+            return;
+        }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
         match self.fetch_account_state().await {
             Ok(snap) => {
+                crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_polled_snapshot(snap, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
+                if let Some(suffix) =
+                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
+                {
+                    self.log(
+                        "error",
+                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
+                    );
+                }
                 self.set_rest(false, None);
             }
         }
@@ -438,6 +454,9 @@ impl ArcusAdapter {
                     let st = reqwest::StatusCode::from_u16(code)
                         .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
                     let raw = v.to_string();
+                    if is_timestamp_error(&raw) {
+                        self.spawn_authoritative_clock_sync();
+                    }
                     let err = if is_cancel {
                         map_order_error(st, &raw)
                     } else {
@@ -454,10 +473,14 @@ impl ArcusAdapter {
                     inner_status,
                     Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
                 ) {
+                    let raw = result.to_string();
+                    if is_timestamp_error(&raw) {
+                        self.spawn_authoritative_clock_sync();
+                    }
                     let err = if is_cancel {
-                        map_order_error(reqwest::StatusCode::OK, &result.to_string())
+                        map_order_error(reqwest::StatusCode::OK, &raw)
                     } else {
-                        map_place_order_error(reqwest::StatusCode::OK, &result.to_string())
+                        map_place_order_error(reqwest::StatusCode::OK, &raw)
                     };
                     return Err(err);
                 }
@@ -490,6 +513,9 @@ impl ArcusAdapter {
             .map_err(VenueError::UnknownOutcome)?;
         let is_cancel = path == "/v1/cancelOrder";
         if !status.is_success() {
+            if is_timestamp_error(&body) {
+                self.spawn_authoritative_clock_sync();
+            }
             let err = if is_cancel {
                 map_order_error(status, &body)
             } else {
@@ -506,6 +532,9 @@ impl ArcusAdapter {
             v.get("order").unwrap_or(&v)["status"].as_str(),
             Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
         ) {
+            if is_timestamp_error(&body) {
+                self.spawn_authoritative_clock_sync();
+            }
             return Err(if is_cancel {
                 map_order_error(status, &body)
             } else {
@@ -570,6 +599,9 @@ impl ArcusAdapter {
             self.log("error", msg);
         }
         if !status.is_success() {
+            if is_timestamp_error(&body) {
+                self.spawn_authoritative_clock_sync();
+            }
             return Err(match map_place_order_error(status, &body) {
                 VenueError::Transport(m) => VenueError::UnknownOutcome(m),
                 other => other,
@@ -584,6 +616,9 @@ impl ArcusAdapter {
             v.get("order").unwrap_or(&v)["status"].as_str(),
             Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
         ) {
+            if is_timestamp_error(&body) {
+                self.spawn_authoritative_clock_sync();
+            }
             return Err(map_place_order_error(status, &body));
         }
         Ok(v)
@@ -613,36 +648,12 @@ impl ArcusAdapter {
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
         self.cool_down.check("Arcus")
     }
-}
 
-#[async_trait]
-impl ExchangeAdapter for ArcusAdapter {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn name(&self) -> &str {
-        "Arcus"
-    }
-
-    async fn connect(&self) -> VenueResult<()> {
-        self.running.store(true, Ordering::SeqCst);
+    /// Spawn a background `GET /v1/time` call to recalibrate `CLOCK_OFFSET_NS`
+    /// authoritatively (allowing bounded `LAST_NS` rewind recovery).
+    pub(crate) fn spawn_authoritative_clock_sync(&self) {
         let http = self.http();
         let bus = self.bus.clone();
-        let markets_cache = Arc::clone(&self.markets);
-        let prewarm_http = http.clone();
-        tokio::spawn(async move {
-            let url = format!("{ARCUS_REST_URL}/v1/markets");
-            if let Ok(v) = crate::core::market::get_json(&prewarm_http, &url).await {
-                let rows = super::order::parse_all_market_rows(&v);
-                if !rows.is_empty() {
-                    let now = Instant::now();
-                    let mut cache = markets_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    for (sym, row) in rows {
-                        cache.insert(sym, (Arc::new(row), now));
-                    }
-                }
-            }
-        });
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");
             if let Ok(v) = crate::core::market::get_json(&http, &url).await {
@@ -669,10 +680,56 @@ impl ExchangeAdapter for ArcusAdapter {
                 }
             }
         });
+    }
+}
+
+pub(crate) fn is_timestamp_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("timestampexpired")
+        || lower.contains("timestamp_expired")
+        || lower.contains("timestamp expired")
+        || lower.contains("invalid timestamp")
+        || lower.contains("invalid_timestamp")
+        || lower.contains("signature expired")
+        || lower.contains("signature_expired")
+        || lower.contains("stale timestamp")
+        || lower.contains("clock skew")
+        || lower.contains("out of window")
+}
+
+#[async_trait]
+impl ExchangeAdapter for ArcusAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        "Arcus"
+    }
+
+    async fn connect(&self) -> VenueResult<()> {
+        self.running.store(true, Ordering::SeqCst);
+        let http = self.http();
+        let markets_cache = Arc::clone(&self.markets);
+        let prewarm_http = http.clone();
+        tokio::spawn(async move {
+            let url = format!("{ARCUS_REST_URL}/v1/markets");
+            if let Ok(v) = crate::core::market::get_json(&prewarm_http, &url).await {
+                let rows = super::order::parse_all_market_rows(&v);
+                if !rows.is_empty() {
+                    let now = Instant::now();
+                    let mut cache = markets_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for (sym, row) in rows {
+                        cache.insert(sym, (Arc::new(row), now));
+                    }
+                }
+            }
+        });
+        self.spawn_authoritative_clock_sync();
         Ok(())
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.running.store(false, Ordering::SeqCst);
         self.wake.notify_waiters();
         self.stop.notify_waiters();
@@ -784,17 +841,71 @@ mod tests {
         let (equity, available, pnl, positions) = parse_account(&v).expect("parse");
         assert!((equity - 101000.0).abs() < 1e-9);
         assert!((available - 90000.0).abs() < 1e-9);
-        assert!((pnl - 1000.0).abs() < 1e-9);
+        assert!((pnl - 700.0).abs() < 1e-9);
         assert_eq!(positions.len(), 2);
         assert_eq!(positions[0].side, "long");
         assert_eq!(positions[1].side, "short");
         assert!((positions[1].qty - 2.0).abs() < 1e-9);
+
+        let flat = serde_json::json!({
+            "equity": "101000",
+            "freeCollateral": "101000",
+            "netDeposits": "100000",
+            "positions": {}
+        });
+        assert!(matches!(
+            parse_account(&flat),
+            Ok((_, _, flat_pnl, flat_pos)) if flat_pnl == 0.0 && flat_pos.is_empty()
+        ));
     }
 
     #[test]
     fn account_parse_rejects_unexpected_shape() {
         let v = serde_json::json!({"code": 403, "msg": "forbidden"});
         assert!(parse_account(&v).is_err());
+    }
+
+    #[test]
+    fn account_parse_rejects_null_or_non_finite_balances() {
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("bad"),
+        ] {
+            let bad_eq = serde_json::json!({
+                "equity": bad.clone(),
+                "freeCollateral": "900",
+                "positions": {}
+            });
+            assert!(
+                parse_account(&bad_eq).is_err(),
+                "bad equity must return Err: {bad}"
+            );
+            let bad_avail = serde_json::json!({
+                "equity": "1000",
+                "freeCollateral": bad.clone(),
+                "positions": {}
+            });
+            assert!(
+                parse_account(&bad_avail).is_err(),
+                "bad freeCollateral must return Err: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_parse_position_falls_back_to_market_field() {
+        let p = serde_json::json!({
+            "market": "SOL-USD",
+            "side": "LONG",
+            "size": "1.5",
+            "averageEntryPrice": "150",
+            "markPx": "155",
+            "unrealizedPnl": "7.5"
+        });
+        let pos = try_parse_position(&p).expect("parse").expect("some");
+        assert_eq!(pos.symbol, "SOL-USD");
     }
 
     #[test]
@@ -1037,5 +1148,16 @@ mod tests {
             assert_eq!(entry.positions.len(), 1);
             assert!((entry.positions[0].qty - 0.3).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn is_timestamp_error_matches_expiry_and_skew_messages() {
+        assert!(is_timestamp_error(r#"{"error":"TimestampExpired"}"#));
+        assert!(is_timestamp_error(r#"{"error":"timestamp_expired"}"#));
+        assert!(is_timestamp_error(r#"{"message":"Signature expired for request"}"#));
+        assert!(is_timestamp_error(r#"{"error":"invalid timestamp"}"#));
+        assert!(is_timestamp_error(r#"{"error":"clock skew too large"}"#));
+        assert!(!is_timestamp_error(r#"{"error":"insufficient margin"}"#));
+        assert!(!is_timestamp_error(r#"{"error":"ORDER_NOT_FOUND"}"#));
     }
 }

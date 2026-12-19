@@ -17,7 +17,8 @@ use super::OndoPerpsAdapter;
 use crate::core::types::{LivePosition, TradeInfo};
 use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing,
+    id_str, run_private_ws_loop, sync_orders_on_reconnect, to_ms, AccountWsLifecycle,
+    PrivateWsHandler, PrivateWsPing,
 };
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -188,7 +189,7 @@ impl OndoPerpsAdapter {
         let msg_type = v["type"].as_str().unwrap_or("");
         match msg_type {
             "pong" | "subscribed" | "unsubscribed" | "loggedIn" => {
-                self.note_ws_frame();
+                self.note_ws_heartbeat();
                 return;
             }
             "error" => {
@@ -227,12 +228,6 @@ impl OndoPerpsAdapter {
             return;
         };
         self.note_ws_frame();
-        {
-            let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.equity_usd = equity;
-            snap.available_usd = available;
-            snap.pnl_usd = pnl;
-        }
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Merge only balance fields into the existing `self.live` entry so
         // balance-only frames never overwrite fresh fill-updated `live.positions`
@@ -253,6 +248,12 @@ impl OndoPerpsAdapter {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(std::sync::atomic::Ordering::Acquire) {
                 return;
+            }
+            {
+                let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.equity_usd = equity;
+                snap.available_usd = available;
+                snap.pnl_usd = pnl;
             }
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
@@ -444,46 +445,6 @@ impl OndoPerpsAdapter {
         }
     }
 
-    fn note_ws_frame(&self) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_degraded = st.degraded;
-        st.on_frame(Instant::now());
-        if was_degraded {
-            st.degraded = false;
-            drop(st);
-            let error = self
-                .last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let status = crate::core::util::live_status(true, error.is_some()).to_string();
-            let updated = {
-                let mut map = crate::core::util::write_recover(&self.live);
-                if !self.running.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
-                }
-                if let Some(entry) = map.get_mut(&self.account_id) {
-                    entry.degraded = false;
-                    entry.status = status;
-                    entry.source = "ws".to_string();
-                    entry.error = error;
-                    entry.ts = now_ms();
-                    Some(entry.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(live) = updated {
-                self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-            } else {
-                self.publish_live("ws");
-            }
-            self.log(
-                "info",
-                format!("[私有 WS] {} 数据已恢复", self.account_tag()),
-            );
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -520,16 +481,16 @@ impl PrivateWsHandler for OndoPerpsAdapter {
     }
     async fn baseline_sync(&self, attempt: u32) {
         self.poll_account_force().await;
-        if attempt > 0 && self.check_cool().is_ok() {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                self.sync.as_deref(),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
+        sync_orders_on_reconnect(
+            self,
+            &self.orders,
+            self.sync.as_deref(),
+            &self.bus,
+            &self.account_id,
+            attempt,
+            self.check_cool().is_ok(),
+        )
+        .await;
     }
     async fn build_subscriptions(&self) -> Vec<String> {
         Self::private_subscriptions().into_iter().collect()
@@ -539,7 +500,7 @@ impl PrivateWsHandler for OndoPerpsAdapter {
         Ok(None)
     }
     fn on_ws_control_frame(&self) {
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
     }
 }
 
@@ -551,6 +512,15 @@ impl AccountWsLifecycle for OndoPerpsAdapter {
         &self,
     ) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
         &self.live
+    }
+    fn last_error_lock(&self) -> &std::sync::Mutex<Option<String>> {
+        &self.last_error
+    }
+    fn ws_running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn ws_bus_ref(&self) -> &crate::bus::EventBus {
+        &self.bus
     }
     fn ws_account_id(&self) -> &str {
         &self.account_id
@@ -768,31 +738,23 @@ mod tests {
         live.write().unwrap().insert(
             "acc-ondo-2".to_string(),
             crate::core::types::AccountLive {
-                account_id: "acc-ondo-2".to_string(),
-                adapter_id: "ondoperps".to_string(),
-                wallet_key: None,
                 status: "degraded".to_string(),
-                latency_ms: None,
-                equity_usd: 5000.0,
                 available_usd: Some(4000.0),
-                pnl_usd: Some(0.0),
-                currency: "USD".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "AAPL-USD.P".into(),
-                    side: "long".into(),
-                    qty: 2.0,
-                    entry_price: 225.0,
-                    mark_price: 226.0,
-                    unrealized_pnl: 2.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(5.0),
-                }],
-                source: "rest".to_string(),
                 degraded: true,
-                error: None,
                 ts: now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-ondo-2",
+                    "ondoperps",
+                    "USD",
+                    5000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(5.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "AAPL-USD.P", "long", 2.0, 225.0, 226.0,
+                        )
+                    }],
+                )
             },
         );
         {
@@ -920,31 +882,22 @@ mod tests {
         live.write().unwrap().insert(
             "acc-ondo-inc".to_string(),
             crate::core::types::AccountLive {
-                account_id: "acc-ondo-inc".to_string(),
-                adapter_id: "ondoperps".to_string(),
-                wallet_key: None,
-                status: "connected".to_string(),
-                latency_ms: None,
-                equity_usd: 5000.0,
                 available_usd: Some(4000.0),
-                pnl_usd: Some(0.0),
-                currency: "USD".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "AAPL-USD.P".into(),
-                    side: "long".into(),
-                    qty: 2.0,
-                    entry_price: 225.0,
-                    mark_price: 226.0,
-                    unrealized_pnl: 2.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(5.0),
-                }],
                 source: "ws".to_string(),
-                degraded: false,
-                error: None,
                 ts: now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-ondo-inc",
+                    "ondoperps",
+                    "USD",
+                    5000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(5.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "AAPL-USD.P", "long", 2.0, 225.0, 226.0,
+                        )
+                    }],
+                )
             },
         );
 

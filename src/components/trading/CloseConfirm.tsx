@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ConfirmDialog, Input, UnstyledButton } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
@@ -68,12 +68,15 @@ export default function CloseConfirm({
   const [qtyInput, setQtyInput] = useState("");
   const [qtyError, setQtyError] = useState<string | undefined>(undefined);
   const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
 
   const liveBook = useLiveStore((s) =>
     target ? s.books[`${target.adapterId}:${target.symbol}`] : undefined,
   );
   const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
-  const livePosition = liveAccount?.positions.find((p) => p.symbol === target?.symbol);
+  const livePosition = liveAccount?.positions.find(
+    (p) => p.symbol.toUpperCase() === target?.symbol.toUpperCase(),
+  );
   const liveQty = !target
     ? 0
     : livePosition
@@ -91,9 +94,11 @@ export default function CloseConfirm({
   }, [target]);
 
   const confirm = async () => {
-    if (!target || closing) return;
+    if (!target || closing || closingRef.current) return;
     const acctLive = useLiveStore.getState().live[target.accountId];
-    const currentPos = acctLive?.positions.find((p) => p.symbol === target.symbol);
+    const currentPos = acctLive?.positions.find(
+      (p) => p.symbol.toUpperCase() === target.symbol.toUpperCase(),
+    );
     const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : target.qty;
     if (maxQty <= 0) {
       toast.error("该持仓已平仓，无需重复下单");
@@ -118,6 +123,7 @@ export default function CloseConfirm({
       onClose();
       return;
     }
+    closingRef.current = true;
     setClosing(true);
     try {
       const info = await api.placeOrder({
@@ -138,6 +144,7 @@ export default function CloseConfirm({
       toast.error(e instanceof Error ? e.message : String(e));
       onClose();
     } finally {
+      closingRef.current = false;
       setClosing(false);
     }
   };

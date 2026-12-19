@@ -329,12 +329,19 @@ pub fn cloid_to_client_order_index(cloid: &str) -> Option<i64> {
 }
 
 /// 10^`decimals` as a Decimal (rust_decimal has no `powi`).
-fn scale_10(decimals: u32) -> rust_decimal::Decimal {
+/// Rejects `decimals > 28` and overflow instead of panicking.
+fn scale_10(decimals: u32) -> Result<rust_decimal::Decimal, String> {
+    if decimals > 28 {
+        return Err(format!("精度位数 {decimals} 超出 Decimal 支持范围 (0..=28)"));
+    }
+    let ten = rust_decimal::Decimal::from(10i64);
     let mut s = rust_decimal::Decimal::ONE;
     for _ in 0..decimals {
-        s *= rust_decimal::Decimal::from(10i64);
+        s = s
+            .checked_mul(ten)
+            .ok_or_else(|| format!("精度缩放 10^{decimals} 超出范围"))?;
     }
-    s
+    Ok(s)
 }
 
 /// Exact conversion quantity → integer base amount
@@ -346,7 +353,10 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
         return Err("数量必须为非负有限数值".to_string());
     }
     let q = crate::core::precision::to_decimal(quantity);
-    let v = q * scale_10(size_decimals);
+    let scale = scale_10(size_decimals)?;
+    let v = q
+        .checked_mul(scale)
+        .ok_or_else(|| format!("数量 {quantity} 超出范围"))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
             "数量 {quantity} 不是最小步长 10^-{size_decimals} 的倍数"
@@ -365,7 +375,10 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<u32, String> {
         return Err("价格必须大于 0".to_string());
     }
     let p = crate::core::precision::to_decimal(price);
-    let v = p * scale_10(price_decimals);
+    let scale = scale_10(price_decimals)?;
+    let v = p
+        .checked_mul(scale)
+        .ok_or_else(|| format!("价格 {price} 超出范围"))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
             "价格 {price} 不是最小 tick 10^-{price_decimals} 的倍数"
@@ -1292,5 +1305,15 @@ mod tests {
         assert!(to_base_amount(-0.5, 4).is_err());
         assert_eq!(to_base_amount(0.0, 4).unwrap(), 0);
         assert_eq!(to_base_amount(0.25, 4).unwrap(), 2500);
+    }
+
+    #[test]
+    fn scale_10_and_conversions_reject_decimals_gt_28_and_overflow() {
+        assert!(scale_10(29).is_err());
+        assert!(scale_10(u32::MAX).is_err());
+        assert!(to_base_amount(1.0, 29).is_err());
+        assert!(to_price_int(1.0, 29).is_err());
+        assert!(to_base_amount(1e20, 12).is_err());
+        assert!(to_price_int(1e20, 12).is_err());
     }
 }

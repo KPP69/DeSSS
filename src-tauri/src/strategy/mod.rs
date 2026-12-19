@@ -350,6 +350,24 @@ pub struct SaveStrategyResult {
 /// Runtime stats for one instance (memory only, restart resets).
 /// `last_skip` is the last round-skip reason, kept so the runner logs
 /// a skip only when the reason changes; it is never sent to the frontend.
+/// Live telemetry for an active `费率对冲轮换` (`rotation`) strategy position,
+/// populated in-memory by the rotation runner (and hydrated from persisted
+/// `RotationState` on cold start / pause) so `交易 → 持仓` displays native
+/// funding/corridor metrics without extra network calls.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationLiveSummary {
+    pub phase: String,
+    pub accrued_funding_usd: f64,
+    pub opened_at_ms: Option<i64>,
+    pub net_apr_pct: Option<f64>,
+    pub next_funding_time_ms: Option<i64>,
+    pub rate_a_1h_bps: Option<f64>,
+    pub rate_b_1h_bps: Option<f64>,
+    pub corridor_lower_px: Option<f64>,
+    pub corridor_upper_px: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StrategyStats {
     pub last_eval_ms: Option<i64>,
@@ -360,6 +378,8 @@ pub struct StrategyStats {
     pub status_note: Option<String>,
     /// Last timestamp (ms) when `[监控中]` heartbeat log was emitted (60s cadence).
     pub last_ready_log_ms: Option<i64>,
+    /// Live telemetry snapshot for `rotation` strategies while a position is open.
+    pub rotation_live: Option<RotationLiveSummary>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -387,6 +407,8 @@ pub struct StrategyView {
     pub status_phase: String,
     pub status_note: Option<String>,
     pub orders_placed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_live: Option<RotationLiveSummary>,
 }
 
 const SETTINGS_KEY: &str = "strategies";
@@ -429,11 +451,13 @@ pub fn reconcile_saved_leg_symbols(
             && !p.leg_a.symbol.is_empty()
             && !p.leg_b.symbol.is_empty()
         {
-            if leg_a.symbol.is_empty() || leg_b.symbol.is_empty() {
+            let both_empty = leg_a.symbol.is_empty() && leg_b.symbol.is_empty();
+            let both_match = leg_a.symbol == p.leg_a.symbol && leg_b.symbol == p.leg_b.symbol;
+            if both_empty || both_match {
                 leg_a.symbol = p.leg_a.symbol.clone();
                 leg_b.symbol = p.leg_b.symbol.clone();
+                return p.active_symbol.clone();
             }
-            return p.active_symbol.clone();
         }
     }
     leg_a.symbol.clear();
@@ -638,6 +662,11 @@ pub fn save_strategy(
     let (id, created_at, active_symbol) = match &input.id {
         Some(id) if !id.is_empty() => {
             let prev = list.iter().find(|s| &s.id == id);
+            if let Some(p) = prev {
+                if p.kind != input.kind {
+                    return Err("不能通过此接口修改策略类型".to_string());
+                }
+            }
             let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
             (
                 id.clone(),
@@ -689,6 +718,11 @@ pub fn save_rotation_strategy(
     let (id, created_at, active_symbol) = match &input.id {
         Some(id) if !id.is_empty() => {
             let prev = list.iter().find(|s| &s.id == id);
+            if let Some(p) = prev {
+                if p.kind != "rotation" {
+                    return Err("不能通过此接口修改策略类型".to_string());
+                }
+            }
             let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
             (
                 id.clone(),
@@ -892,13 +926,16 @@ pub fn update_active_symbol(
 
 /// Return the display tag of the first strategy (enabled or disabled) that
 /// references `account_id`, or `None` if the account is unreferenced.
-pub fn strategy_referencing_account(db: &DataEngine, account_id: &str) -> Option<String> {
-    load_strategies(db).ok().and_then(|strategies| {
-        strategies
-            .iter()
-            .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
-            .map(|s| s.display_tag())
-    })
+/// Propagates DB/deserialization errors so callers fail closed.
+pub fn strategy_referencing_account(
+    db: &DataEngine,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let strategies = load_strategies(db)?;
+    Ok(strategies
+        .iter()
+        .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
+        .map(|s| s.display_tag()))
 }
 
 /// Startup I4 guard: scan enabled strategies in creation order; if two
@@ -1047,13 +1084,58 @@ pub fn list_strategy_views(
     // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
     let list = runtime::cached_strategies(db)?;
     let counts = orders.counts_by_origin();
-    let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
+    // Snapshot runtime stats and drop the Mutex guard BEFORE any SQLite I/O.
+    let stats_snap: HashMap<String, StrategyStats> = {
+        let guard = stats.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter()
+            .filter_map(|s| guard.get(&s.id).cloned().map(|st| (s.id.clone(), st)))
+            .collect()
+    };
     Ok(list
         .into_iter()
         .map(|s| {
             let origin = format!("strategy:{}", s.id);
             let orders_placed = counts.get(&origin).copied().unwrap_or(0);
-            let st = stats.get(&s.id);
+            let st = stats_snap.get(&s.id);
+            let rotation_live = if s.kind == "rotation" {
+                st.and_then(|x| x.rotation_live.clone()).or_else(|| {
+                    let persisted = rotation::store::load_rotation_state(db, &s.id);
+                    let is_flat_phase = matches!(
+                        persisted.phase,
+                        rotation::state_machine::RotationPhase::Idle
+                            | rotation::state_machine::RotationPhase::Cooldown
+                    );
+                    if !is_flat_phase
+                        || persisted.active_symbol.is_some()
+                        || persisted.accrued_funding_usd.abs() > 1e-9
+                    {
+                        Some(RotationLiveSummary {
+                            phase: match persisted.phase {
+                                rotation::state_machine::RotationPhase::Idle
+                                | rotation::state_machine::RotationPhase::Cooldown => "monitoring",
+                                rotation::state_machine::RotationPhase::Opening
+                                | rotation::state_machine::RotationPhase::Closing => "trading",
+                                rotation::state_machine::RotationPhase::Holding => "holding",
+                                rotation::state_machine::RotationPhase::Reconciling => "reconciling",
+                                rotation::state_machine::RotationPhase::Paused => "paused",
+                            }
+                            .to_string(),
+                            accrued_funding_usd: persisted.accrued_funding_usd,
+                            opened_at_ms: persisted.opened_at_ms,
+                            net_apr_pct: None,
+                            next_funding_time_ms: None,
+                            rate_a_1h_bps: None,
+                            rate_b_1h_bps: None,
+                            corridor_lower_px: None,
+                            corridor_upper_px: None,
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             StrategyView {
                 id: s.id.clone(),
                 kind: s.kind.clone(),
@@ -1076,6 +1158,7 @@ pub fn list_strategy_views(
                 },
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
+                rotation_live,
             }
         })
         .collect())
@@ -1705,7 +1788,9 @@ mod prop_tests {
             db.set_setting("strategies", &blob).unwrap();
 
             let target = format!("acc-{query_idx}");
-            let blocked = strategy_referencing_account(&db, &target).is_some();
+            let blocked = strategy_referencing_account(&db, &target)
+                .map_err(proptest::test_runner::TestCaseError::fail)?
+                .is_some();
             prop_assert_eq!(blocked, query_idx == 0 || query_idx == 1);
         }
     }

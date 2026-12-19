@@ -286,7 +286,7 @@ fn static_architecture_gates_hold() {
                 }
             }
         }
-        // 6) Zero `.unwrap()` in production code.
+        // 6) Zero `.unwrap()`, `panic!`, `todo!`, `unimplemented!` in production code.
         for (idx, line) in prod.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") {
@@ -297,6 +297,40 @@ fn static_architecture_gates_hold() {
                 "`.unwrap()` forbidden in production {rel}:{}: {t}",
                 idx + 1
             );
+            for macro_pat in ["panic!(", "todo!(", "unimplemented!("] {
+                assert!(
+                    !t.contains(macro_pat),
+                    "`{macro_pat}` forbidden in production {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        // 6b) Strict zero cross-imports between strategy/spread/ and strategy/rotation/.
+        if rel.starts_with("strategy/spread/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("strategy::rotation"),
+                    "cross-import to strategy::rotation forbidden in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        if rel.starts_with("strategy/rotation/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("strategy::spread"),
+                    "cross-import to strategy::spread forbidden in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
         }
         // 7) Redline #3: rescue & manual strategy close never auto-disable a strategy.
         if rel.starts_with("strategy/rescue/") {

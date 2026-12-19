@@ -282,6 +282,120 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
     }
 }
 
+/// Extract an error message from a venue WS control/error frame, if present.
+fn extract_ws_error(v: &serde_json::Value) -> Option<String> {
+    v.get("error")
+        .filter(|e| !e.is_null() && **e != serde_json::Value::Bool(false))
+        .map(|e| e.to_string())
+        .or_else(|| {
+            (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
+                v.get("msg")
+                    .or_else(|| v.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string())
+            })
+        })
+}
+
+/// Reconcile local `subscribed` set against venue `Already subscribed` /
+/// `Not subscribed` error frames (e.g. Arcus reconnect/unsub races).
+/// Returns `true` when the error was handled as a benign state-sync event.
+fn is_non_symbol_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("order_book/") || lower.starts_with("order_book:") {
+        return true;
+    }
+    if token.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "l2orderbook"
+            | "orderbook"
+            | "order_book"
+            | "l2book"
+            | "depthbooksperps"
+            | "trades"
+            | "ticker"
+            | "channel"
+            | "stream"
+            | "subscribed"
+            | "subscription"
+    )
+}
+
+fn is_request_id_prefix(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("sub-")
+        || lower.starts_with("sub_")
+        || lower.starts_with("req-")
+        || lower.starts_with("req_")
+        || lower.starts_with("unsub-")
+        || lower.starts_with("unsub_")
+}
+
+fn apply_sub_error_sync(
+    v: &serde_json::Value,
+    err: &str,
+    subscribed: &mut HashSet<String>,
+) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let is_already = lower.contains("already subscribed");
+    let is_not = lower.contains("not subscribed");
+    if !is_already && !is_not {
+        return false;
+    }
+    let sym = v
+        .get("symbol")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            v.get("id")
+                .and_then(|s| s.as_str())
+                .filter(|id| !id.is_empty() && subscribed.contains(*id))
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            // Fallback: extract trailing token like "Already subscribed to l2Orderbook BTC-USD".
+            err.split_whitespace()
+                .last()
+                .map(|s| {
+                    s.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/')
+                })
+                .filter(|s| {
+                    !s.is_empty()
+                        && !is_non_symbol_token(s)
+                        && s.contains(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
+                })
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            if !is_already {
+                return None;
+            }
+            v.get("id")
+                .and_then(|s| s.as_str())
+                .filter(|id| {
+                    !id.is_empty()
+                        && !is_request_id_prefix(id)
+                        && !is_non_symbol_token(id)
+                        && (id.contains(|c: char| c.is_ascii_uppercase())
+                            || id.contains(['-', '_', '/']))
+                })
+                .map(|s| s.to_string())
+        });
+    if let Some(s) = sym {
+        if is_already {
+            subscribed.insert(s);
+        } else {
+            subscribed.remove(&s);
+        }
+    }
+    true
+}
+
 /// Extract the catalog symbol from an incoming multiplexed data frame.
 fn route_mux_symbol(
     kind: StreamKind,
@@ -668,11 +782,11 @@ impl RealtimeEngine {
         book_ts_override: Option<i64>,
         now_ms: i64,
     ) -> bool {
-        let primed = self.symbol_last_update_at(key);
-        let Some(book_ts) = book_ts_override.or(primed) else {
+        let Some(primed) = self.symbol_last_update_at(key) else {
             return false;
         };
-        let socket_alive = primed.and_then(|_| self.exchange_alive_at(&key.0));
+        let book_ts = book_ts_override.unwrap_or(primed);
+        let socket_alive = self.exchange_alive_at(&key.0);
         is_fresh_timestamps(book_ts, socket_alive, now_ms)
     }
 
@@ -909,6 +1023,15 @@ impl RealtimeEngine {
         };
         let mut books: HashMap<String, BookState> = HashMap::new();
 
+        // Drain stale Subscribe/Unsubscribe commands queued before reconnect so
+        // the fresh connection strictly reflects the current registry wanted set.
+        // If a Reconnect command was queued, honor it by restarting the session.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, MuxCmd::Reconnect) {
+                return Err(("主动触发重连".to_string(), true));
+            }
+        }
+
         // Snapshot current wanted symbols for this exchange and subscribe all of them.
         let initial_syms: Vec<String> = self
             .registry
@@ -1037,6 +1160,8 @@ impl RealtimeEngine {
                                         let key = (exchange_id.to_string(), mkt.clone());
                                         let book = books.entry(mkt).or_default();
                                         if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                                            book.clear();
+                                            self.clear_stream_state(&key);
                                             self.bus.log(
                                                 "warn",
                                                 "行情",
@@ -1053,27 +1178,33 @@ impl RealtimeEngine {
                                     continue;
                                 }
                             }
+                            if let Some(err) = extract_ws_error(&v) {
+                                if apply_sub_error_sync(&v, &err, &mut sub_ctx.subscribed) {
+                                    self.bus.log(
+                                        "debug",
+                                        "行情",
+                                        format!(
+                                            "[公共 WS] {} 订阅状态已按服务端响应同步：{err}",
+                                            crate::core::util::exchange_label(exchange_id)
+                                        ),
+                                    );
+                                } else {
+                                    self.bus.log(
+                                        "warn",
+                                        "行情",
+                                        format!(
+                                            "[公共 WS] {} 实时流错误：{err}",
+                                            crate::core::util::exchange_label(exchange_id)
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
                             let Some(sym) = route_mux_symbol(
                                 kind,
                                 &v,
                                 &sub_ctx.lighter_id_to_sym,
                             ) else {
-                                let ws_err = v.get("error").map(|e| e.to_string()).or_else(|| {
-                                    (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
-                                        v.get("msg")
-                                            .or_else(|| v.get("message"))
-                                            .and_then(|m| m.as_str())
-                                            .map(|s| s.to_string())
-                                            .unwrap_or_else(|| v.to_string())
-                                    })
-                                });
-                                if let Some(err) = ws_err {
-                                    self.bus.log(
-                                        "warn",
-                                        "行情",
-                                        format!("[公共 WS] {} 实时流错误：{err}", crate::core::util::exchange_label(exchange_id)),
-                                    );
-                                }
                                 continue;
                             };
                             if !sub_ctx.subscribed.contains(&sym) {
@@ -1131,6 +1262,11 @@ impl RealtimeEngine {
     }
 
     /// C9: clear one stream's primed timestamp and cached EventBus book.
+    #[cfg(test)]
+    pub(crate) fn seed_primed_for_test(&self, key: &StreamKey, ts: i64) {
+        crate::core::util::write_recover(&self.last_update).insert(key.clone(), ts);
+    }
+
     pub fn clear_stream_state(&self, key: &StreamKey) {
         crate::core::util::write_recover(&self.last_update).remove(key);
         self.bus.remove_book(&key.0, &key.1);
@@ -2244,4 +2380,176 @@ mod prop_tests {
             prop_assert_eq!(fresh, expected);
         }
     }
+
+    #[test]
+    fn sub_error_sync_handles_already_and_not_subscribed() {
+        let mut subscribed = HashSet::new();
+        let already = serde_json::json!({
+            "type": "error",
+            "message": "Already subscribed to l2Orderbook BTC-USD"
+        });
+        let err = super::extract_ws_error(&already).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&already, &err, &mut subscribed));
+        assert!(subscribed.contains("BTC-USD"));
+
+        let not_sub = serde_json::json!({
+            "type": "error",
+            "id": "ETH-USD",
+            "message": "Not subscribed"
+        });
+        subscribed.insert("ETH-USD".to_string());
+        let err2 = super::extract_ws_error(&not_sub).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&not_sub, &err2, &mut subscribed));
+        assert!(!subscribed.contains("ETH-USD"));
+
+        let other = serde_json::json!({ "type": "error", "message": "rate limit" });
+        let err3 = super::extract_ws_error(&other).unwrap_or_default();
+        assert!(!super::apply_sub_error_sync(&other, &err3, &mut subscribed));
+
+        // Arbitrary request "id" like "sub-1" must NOT override the symbol parsed from message.
+        let req_id_err = serde_json::json!({
+            "type": "error",
+            "id": "sub-1",
+            "message": "Not subscribed to ETH-USD"
+        });
+        subscribed.insert("ETH-USD".to_string());
+        subscribed.insert("BTC-USD".to_string());
+        let err4 = super::extract_ws_error(&req_id_err).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&req_id_err, &err4, &mut subscribed));
+        assert!(!subscribed.contains("ETH-USD"));
+        assert!(subscribed.contains("BTC-USD"));
+
+        // "error": null and "error": false must be ignored by extract_ws_error.
+        assert_eq!(
+            super::extract_ws_error(&serde_json::json!({ "error": null, "data": {} })),
+            None
+        );
+        assert_eq!(
+            super::extract_ws_error(&serde_json::json!({ "error": false, "data": {} })),
+            None
+        );
+    }
+
+    #[test]
+    fn is_fresh_at_requires_primed_even_with_book_ts_override() {
+        let bus = EventBus::new(16);
+        let rt = RealtimeEngine::new(
+            bus.clone(),
+            Arc::new(MarketCatalog::new(bus)),
+            None,
+        );
+        let key = ("hyperliquid".to_string(), "BTC".to_string());
+        let now = 1_700_000_000_000i64;
+        // Unprimed stream must return false even when book_ts_override is fresh.
+        assert!(!rt.is_fresh_at(&key, Some(now), now));
+        // After priming, is_fresh_at returns true.
+        crate::core::util::write_recover(&rt.last_update).insert(key.clone(), now);
+        assert!(rt.is_fresh_at(&key, Some(now), now));
+        // After clear_stream_state, stale book_ts_override must NOT bypass primed gate.
+        rt.clear_stream_state(&key);
+        assert!(!rt.is_fresh_at(&key, Some(now), now));
+    }
+
+    #[test]
+    fn sub_error_sync_already_subscribed_uses_symbol_id_when_untracked() {
+        let mut subscribed = HashSet::new();
+        let already_id = serde_json::json!({
+            "type": "error",
+            "id": "ETH-USD",
+            "message": "Already subscribed"
+        });
+        let err = super::extract_ws_error(&already_id).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&already_id, &err, &mut subscribed));
+        assert!(subscribed.contains("ETH-USD"));
+
+        // Pure-lowercase request id noise must not be inserted into subscribed.
+        let req_id_noise = serde_json::json!({
+            "type": "error",
+            "id": "sub-1",
+            "message": "Already subscribed"
+        });
+        let err2 = super::extract_ws_error(&req_id_noise).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&req_id_noise, &err2, &mut subscribed));
+        assert!(!subscribed.contains("sub-1"));
+        assert_eq!(subscribed.len(), 1);
+    }
+
+    #[test]
+    fn sub_error_sync_prefers_subscribed_id_over_channel_trailing_token() {
+        let mut subscribed = HashSet::new();
+        subscribed.insert("BTC-USD".to_string());
+        let frame = serde_json::json!({
+            "type": "error",
+            "id": "BTC-USD",
+            "message": "Not subscribed to l2Orderbook"
+        });
+        let err = super::extract_ws_error(&frame).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&frame, &err, &mut subscribed));
+        assert!(!subscribed.contains("BTC-USD"));
+        assert!(subscribed.is_empty());
+    }
+
+    #[test]
+    fn sub_error_sync_rejects_uppercase_request_id_prefix() {
+        let mut subscribed = HashSet::new();
+        let frame = serde_json::json!({
+            "type": "error",
+            "id": "REQ-1",
+            "message": "Already subscribed"
+        });
+        let err = super::extract_ws_error(&frame).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&frame, &err, &mut subscribed));
+        assert!(!subscribed.contains("REQ-1"));
+        assert!(subscribed.is_empty());
+    }
+
+    #[test]
+    fn sub_error_sync_ignores_empty_symbol_and_falls_back_to_id() {
+        let mut subscribed = HashSet::new();
+        let frame = serde_json::json!({
+            "type": "error",
+            "symbol": "",
+            "id": "ETH-USD",
+            "message": "Already subscribed"
+        });
+        let err = super::extract_ws_error(&frame).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&frame, &err, &mut subscribed));
+        assert!(!subscribed.contains(""));
+        assert!(subscribed.contains("ETH-USD"));
+        assert_eq!(subscribed.len(), 1);
+    }
+
+    #[test]
+    fn sub_error_sync_rejects_numeric_and_order_book_channel_tokens() {
+        let mut subscribed = HashSet::new();
+        subscribed.insert("BTC-USD".to_string());
+
+        let ch_slash = serde_json::json!({
+            "type": "error",
+            "message": "Already subscribed to channel order_book/42"
+        });
+        let err1 = super::extract_ws_error(&ch_slash).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&ch_slash, &err1, &mut subscribed));
+        assert!(!subscribed.contains("order_book/42"));
+
+        let ch_colon = serde_json::json!({
+            "type": "error",
+            "message": "Already subscribed to channel order_book:42"
+        });
+        let err2 = super::extract_ws_error(&ch_colon).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&ch_colon, &err2, &mut subscribed));
+        assert!(!subscribed.contains("order_book:42"));
+
+        let numeric_code = serde_json::json!({
+            "type": "error",
+            "message": "Already subscribed (code 4001)"
+        });
+        let err3 = super::extract_ws_error(&numeric_code).unwrap_or_default();
+        assert!(super::apply_sub_error_sync(&numeric_code, &err3, &mut subscribed));
+        assert!(!subscribed.contains("4001"));
+
+        assert_eq!(subscribed.len(), 1);
+        assert!(subscribed.contains("BTC-USD"));
+    }
+
 }

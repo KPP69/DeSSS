@@ -16,7 +16,8 @@ use super::{ArcusAdapter, Snapshot};
 use crate::core::types::{Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, to_ms, PrivateWsHandler, WsRpcHub,
+    id_str, run_private_ws_loop, sync_orders_on_reconnect, to_ms, AccountWsLifecycle,
+    PrivateWsHandler, WsRpcHub,
 };
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
@@ -32,9 +33,11 @@ pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
     if eq_val.is_null() {
         return None;
     }
-    let equity_usd = f64_from(eq_val);
-    let available_usd = f64_from(&contents["freeCollateral"]);
-    let pnl_usd = equity_usd - f64_from(&contents["netDeposits"]);
+    let equity_usd = parse_finite_f64(eq_val)?;
+    let available_usd = match contents.get("freeCollateral") {
+        Some(v) if !v.is_null() => parse_finite_f64(v)?,
+        _ => 0.0,
+    };
     let is_snapshot = contents
         .get("isSnapshot")
         .and_then(|v| v.as_bool())
@@ -61,6 +64,7 @@ pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
             }
         }
     }
+    let pnl_usd = positions.iter().map(|p| p.unrealized_pnl).sum();
     Some(Snapshot {
         equity_usd,
         available_usd,
@@ -105,7 +109,7 @@ pub(crate) fn parse_ws_fill(
         side: f["side"].as_str().unwrap_or("").to_ascii_lowercase(),
         price: f64_from(&f["price"]),
         quantity: qty,
-        fee: Some(f64_from(&f["fee"])),
+        fee: Some(f64_from(&f["fee"]).abs()),
         fee_currency: Some("USDG".to_string()),
         timestamp: ts,
     })
@@ -155,11 +159,11 @@ impl ArcusAdapter {
         }
         let msg_type = v["type"].as_str().unwrap_or("");
         if msg_type == "ping" {
-            self.note_ws_frame();
+            self.note_ws_heartbeat();
             return Some(r#"{"type":"pong"}"#.to_string());
         }
         if msg_type == "pong" {
-            self.note_ws_frame();
+            self.note_ws_heartbeat();
             return None;
         }
         if msg_type == "error" {
@@ -204,7 +208,7 @@ impl ArcusAdapter {
             .get("isSnapshot")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let (equity, available, pnl) = (snap.equity_usd, snap.available_usd, snap.pnl_usd);
+        let (equity, available) = (snap.equity_usd, snap.available_usd);
         let (ws_healthy, degraded) = {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
@@ -259,6 +263,7 @@ impl ArcusAdapter {
                 } else {
                     snap.positions
                 };
+                let pnl: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
                 cur.equity_usd = equity;
                 cur.available_usd = available;
                 cur.pnl_usd = pnl;
@@ -290,7 +295,7 @@ impl ArcusAdapter {
             self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         } else {
             // Balance-only account frame: patch balance/status fields in place so
-            // fresh fill-derived `live.positions` are never overwritten by `self.snapshot`.
+            // fresh fill-derived `live.positions` and unrealized `pnl_usd` are never overwritten.
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let live = {
                 let mut map = crate::core::util::write_recover(&self.live);
@@ -300,7 +305,7 @@ impl ArcusAdapter {
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 cur.equity_usd = equity;
                 cur.available_usd = available;
-                cur.pnl_usd = pnl;
+                let fallback_pnl = cur.pnl_usd;
                 let fallback_positions = cur.positions.clone();
                 drop(cur);
 
@@ -308,7 +313,6 @@ impl ArcusAdapter {
                 if let Some(entry) = map.get_mut(&self.account_id) {
                     entry.equity_usd = equity;
                     entry.available_usd = Some(available);
-                    entry.pnl_usd = Some(pnl);
                     entry.status = status;
                     entry.latency_ms = latency_ms;
                     entry.source = source;
@@ -325,7 +329,7 @@ impl ArcusAdapter {
                         latency_ms,
                         equity_usd: equity,
                         available_usd: Some(available),
-                        pnl_usd: Some(pnl),
+                        pnl_usd: Some(fallback_pnl),
                         currency: "USDG".to_string(),
                         positions: fallback_positions,
                         source,
@@ -419,44 +423,6 @@ impl ArcusAdapter {
         }
     }
 
-    fn note_ws_frame(&self) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_degraded = st.degraded;
-        st.on_frame(Instant::now());
-        if was_degraded {
-            st.degraded = false;
-            drop(st);
-            let error = self
-                .last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let status = crate::core::util::live_status(true, error.is_some()).to_string();
-            let updated = {
-                let mut map = crate::core::util::write_recover(&self.live);
-                if !self.running.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
-                }
-                if let Some(entry) = map.get_mut(&self.account_id) {
-                    entry.degraded = false;
-                    entry.status = status;
-                    entry.source = "ws".to_string();
-                    entry.error = error;
-                    entry.ts = now_ms();
-                    Some(entry.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(live) = updated {
-                self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-            } else {
-                self.publish_live("ws");
-            }
-            self.log("info", format!("[私有 WS] {} 数据已恢复", self.account_tag()));
-        }
-    }
-
 }
 
 
@@ -466,6 +432,15 @@ impl crate::venues::common::AccountWsLifecycle for ArcusAdapter {
     }
     fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
         &self.live
+    }
+    fn last_error_lock(&self) -> &std::sync::Mutex<Option<String>> {
+        &self.last_error
+    }
+    fn ws_running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn ws_bus_ref(&self) -> &crate::bus::EventBus {
+        &self.bus
     }
     fn ws_account_id(&self) -> &str {
         &self.account_id
@@ -520,16 +495,16 @@ impl PrivateWsHandler for ArcusAdapter {
     }
     async fn baseline_sync(&self, attempt: u32) {
         self.poll_account_force().await;
-        if attempt > 0 && self.check_cool().is_ok() {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                self.sync.as_deref(),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
+        sync_orders_on_reconnect(
+            self,
+            &self.orders,
+            self.sync.as_deref(),
+            &self.bus,
+            &self.account_id,
+            attempt,
+            self.check_cool().is_ok(),
+        )
+        .await;
     }
     async fn build_subscriptions(&self) -> Vec<String> {
         self.ws_subscriptions().into_iter().collect()
@@ -538,7 +513,7 @@ impl PrivateWsHandler for ArcusAdapter {
         Ok(self.on_ws_text(text))
     }
     fn on_ws_control_frame(&self) {
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
     }
 }
 
@@ -568,10 +543,51 @@ mod tests {
         let snap = parse_ws_account_contents(&contents).expect("snap");
         assert!((snap.equity_usd - 10250.0).abs() < 1e-6);
         assert!((snap.available_usd - 9500.0).abs() < 1e-6);
-        assert!((snap.pnl_usd - 250.0).abs() < 1e-6);
+        assert!((snap.pnl_usd - 50.0).abs() < 1e-6);
         assert_eq!(snap.positions.len(), 1);
         assert_eq!(snap.positions[0].symbol, "BTC-USD");
         assert_eq!(snap.positions[0].side, "long");
+    }
+
+    #[test]
+    fn parse_ws_account_contents_uses_unrealized_pnl_and_zero_when_flat() {
+        let multi = serde_json::json!({
+            "isSnapshot": true,
+            "accountEquity": "10999.00",
+            "freeCollateral": "9000.00",
+            "netDeposits": "10000.00",
+            "positions": {
+                "1": {
+                    "marketDisplayName": "BTC-USD",
+                    "side": "LONG",
+                    "size": "0.5",
+                    "averageEntryPrice": "60000",
+                    "markPx": "61000",
+                    "unrealizedPnl": "500"
+                },
+                "2": {
+                    "marketDisplayName": "ETH-USD",
+                    "side": "SHORT",
+                    "size": "-2",
+                    "averageEntryPrice": "3000",
+                    "markPx": "2900",
+                    "unrealizedPnl": "200"
+                }
+            }
+        });
+        let snap = parse_ws_account_contents(&multi).expect("multi");
+        assert!((snap.pnl_usd - 700.0).abs() < 1e-6);
+
+        let flat = serde_json::json!({
+            "isSnapshot": true,
+            "accountEquity": "10999.00",
+            "freeCollateral": "10999.00",
+            "netDeposits": "10000.00",
+            "positions": {}
+        });
+        let flat_snap = parse_ws_account_contents(&flat).expect("flat");
+        assert_eq!(flat_snap.pnl_usd, 0.0);
+        assert!(flat_snap.positions.is_empty());
     }
 
     #[test]
@@ -684,31 +700,23 @@ mod tests {
         live.write().unwrap().insert(
             "acc-arcus-bal".to_string(),
             AccountLive {
-                account_id: "acc-arcus-bal".to_string(),
-                adapter_id: "arcus".to_string(),
-                wallet_key: None,
                 status: "degraded".to_string(),
-                latency_ms: None,
-                equity_usd: 10000.0,
                 available_usd: Some(8000.0),
-                pnl_usd: Some(0.0),
-                currency: "USDG".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "BTC-USD".to_string(),
-                    side: "long".to_string(),
-                    qty: 0.2,
-                    entry_price: 90000.0,
-                    mark_price: 90500.0,
-                    unrealized_pnl: 100.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(10.0),
-                }],
-                source: "rest".to_string(),
                 degraded: true,
-                error: None,
                 ts: now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-arcus-bal",
+                    "arcus",
+                    "USDG",
+                    10000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(10.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "BTC-USD", "long", 0.2, 90000.0, 90500.0,
+                        )
+                    }],
+                )
             },
         );
         {
@@ -717,7 +725,27 @@ mod tests {
             st.degraded = true;
         }
 
+        *adapter.last_error.lock().unwrap() = Some("ws timeout".to_string());
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Heartbeat and control frames must NOT clear degraded/last_error or flip source to "ws".
+        adapter.note_ws_heartbeat();
+        adapter.on_ws_control_frame();
+        assert_eq!(
+            adapter.on_ws_text(r#"{"type":"ping"}"#).as_deref(),
+            Some(r#"{"type":"pong"}"#)
+        );
+        assert!(adapter.on_ws_text(r#"{"type":"pong"}"#).is_none());
+        {
+            assert!(adapter.ws_state.lock().unwrap().degraded);
+            assert_eq!(
+                adapter.last_error.lock().unwrap().as_deref(),
+                Some("ws timeout")
+            );
+            let map = live.read().unwrap();
+            let entry = map.get("acc-arcus-bal").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+        }
         // Degraded recovery via `note_ws_frame()` must patch status/degraded/source in place
         // without wiping fill-derived `live.positions`.
         adapter.note_ws_frame();
@@ -752,7 +780,7 @@ mod tests {
             let entry = map.get("acc-arcus-bal").unwrap();
             assert!((entry.equity_usd - 10250.0).abs() < 1e-9);
             assert_eq!(entry.available_usd, Some(8250.0));
-            assert_eq!(entry.pnl_usd, Some(250.0));
+            assert_eq!(entry.pnl_usd, Some(0.0));
             assert_eq!(entry.positions.len(), 1);
             assert!((entry.positions[0].qty - 0.2).abs() < 1e-12);
         }
@@ -787,31 +815,22 @@ mod tests {
         live.write().unwrap().insert(
             "acc-arcus-inc".to_string(),
             AccountLive {
-                account_id: "acc-arcus-inc".to_string(),
-                adapter_id: "arcus".to_string(),
-                wallet_key: None,
-                status: "connected".to_string(),
-                latency_ms: None,
-                equity_usd: 10000.0,
                 available_usd: Some(8000.0),
-                pnl_usd: Some(0.0),
-                currency: "USDG".to_string(),
-                positions: vec![LivePosition {
-                    symbol: "BTC-USD".to_string(),
-                    side: "long".to_string(),
-                    qty: 0.2,
-                    entry_price: 90000.0,
-                    mark_price: 90500.0,
-                    unrealized_pnl: 100.0,
-                    liquidation_price: None,
-                    margin_used: None,
-                    is_isolated: Some(false),
-                    leverage: Some(10.0),
-                }],
                 source: "ws".to_string(),
-                degraded: false,
-                error: None,
                 ts: now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-arcus-inc",
+                    "arcus",
+                    "USDG",
+                    10000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(10.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "BTC-USD", "long", 0.2, 90000.0, 90500.0,
+                        )
+                    }],
+                )
             },
         );
 
@@ -876,5 +895,44 @@ mod tests {
             t1 - Duration::from_millis(5),
         );
         assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 2);
+    }
+
+    #[test]
+    fn parse_ws_account_contents_rejects_non_finite_and_malformed_balances() {
+        for bad in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("-Infinity"),
+            serde_json::json!("inf"),
+            serde_json::json!("not-a-number"),
+            serde_json::json!("1,000"),
+        ] {
+            let bad_eq = serde_json::json!({
+                "accountEquity": bad,
+                "freeCollateral": "1000.0",
+                "positions": []
+            });
+            assert!(
+                parse_ws_account_contents(&bad_eq).is_none(),
+                "bad accountEquity={bad} must return None"
+            );
+            let bad_avail = serde_json::json!({
+                "accountEquity": "10000.0",
+                "freeCollateral": bad,
+                "positions": []
+            });
+            assert!(
+                parse_ws_account_contents(&bad_avail).is_none(),
+                "bad freeCollateral={bad} must return None"
+            );
+        }
+        // Valid equity with missing/null freeCollateral falls back to 0.0.
+        let missing_avail = serde_json::json!({
+            "accountEquity": "10000.0",
+            "positions": []
+        });
+        let snap = parse_ws_account_contents(&missing_avail).expect("valid snapshot");
+        assert!((snap.equity_usd - 10000.0).abs() < 1e-12);
+        assert!((snap.available_usd - 0.0).abs() < 1e-12);
     }
 }

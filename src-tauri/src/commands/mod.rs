@@ -27,3 +27,13 @@ pub mod system;
 // is re-exported: it is a plain function, and `lib.rs` calls it as
 // `commands::spawn_bus_forwarder`.
 pub use system::spawn_bus_forwarder;
+
+pub(crate) fn exec_deps(state: &crate::AppState) -> crate::execution::ExecDeps {
+    crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    }
+}

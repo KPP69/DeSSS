@@ -35,10 +35,10 @@ describe("StrategyList phaseMeta status stratification", () => {
     });
   });
 
-  it("maps terminal paused or lastError to down 异常", () => {
+  it("maps paused to warn 暂停保护 and lastError to down 异常", () => {
     expect(phaseMeta({ ...base, statusPhase: "paused", statusNote: "风控暂停" })).toEqual({
-      label: "异常",
-      tone: "down",
+      label: "暂停保护",
+      tone: "warn",
       sub: "风控暂停",
     });
     expect(phaseMeta({ ...base, statusPhase: "monitoring", lastError: "保证金不足" })).toEqual({
