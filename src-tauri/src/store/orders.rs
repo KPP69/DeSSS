@@ -720,8 +720,16 @@ impl OrderStore {
         }
         let real_vwap = {
             let mut m = crate::core::util::write_recover(&self.fills);
-            m.insert(cloid.to_string(), fills);
-            m.get(cloid).and_then(|entry| vwap_of_real_fills(entry))
+            let entry = m.entry(cloid.to_string()).or_default();
+            if replace_local {
+                entry.retain(|e| !e.trade_id.starts_with("local:"));
+            }
+            for f in fills {
+                if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                    entry.push(f);
+                }
+            }
+            vwap_of_real_fills(entry)
         };
         if let Some(vwap) = real_vwap {
             self.backfill_vwap_and_notify(cloid, vwap);

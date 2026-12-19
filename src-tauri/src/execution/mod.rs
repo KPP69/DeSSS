@@ -1472,6 +1472,23 @@ pub async fn place_position_tpsl_pair(
                 true,
             )
             .await;
+            let bad = |st: OrderStatus| {
+                matches!(
+                    st,
+                    OrderStatus::Unresolved
+                        | OrderStatus::Rejected
+                        | OrderStatus::Failed
+                        | OrderStatus::Canceled
+                )
+            };
+            if bad(sl_confirmed.status) || bad(tp_confirmed.status) {
+                return Err(format!(
+                    "原子止盈止损保护单未完整确认（SL={:?}, TP={:?}）：{}",
+                    sl_confirmed.status,
+                    tp_confirmed.status,
+                    crate::core::util::sanitize_error(&msg)
+                ));
+            }
             return Ok((sl_confirmed, tp_confirmed));
         }
         Err(VenueError::NotConnected) => {

@@ -1055,8 +1055,13 @@ pub async fn tick_rotation_strategy(
                         }
                     }
                 };
-                let (s_next, _) = step(&state, ev, &params);
+                let (s_next, cmds) = step(&state, ev, &params);
                 state = s_next;
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                if cmds.iter().any(|c| matches!(c, RotationCommand::SyncProtect)) {
+                    sync_protect_orders(deps, inst, &state, &params).await;
+                }
+                return;
             } else {
                 state.phase = RotationPhase::Idle;
             }
@@ -1632,6 +1637,27 @@ async fn run_reconcile(
     else {
         return;
     };
+    if legs.is_hedged(step_a, step_b) {
+        let now = now_ms();
+        state.phase = RotationPhase::Holding;
+        state.resume_at_ms = None;
+        state.close_urgent = false;
+        state.wait_started_ms = None;
+        state.last_reason = None;
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[轮动对账] 策略 {} 权威查仓确认双腿仍保持对冲（A={:.6}, B={:.6}），恢复持仓监控而非单腿强平",
+                inst.display_tag(),
+                legs.qty_a,
+                legs.qty_b
+            ),
+        );
+        persist_and_cache(deps, cache, inst, state, now).await;
+        sync_protect_orders(deps, inst, state, params).await;
+        return;
+    }
     cancel_both_legs_open_orders(deps, inst, sym_a, sym_b).await;
 
     let (mark_px_a, mark_px_b) =
@@ -1807,32 +1833,61 @@ async fn sync_protect_orders(
                 cancel_order_ids,
                 targets,
             } => {
+                let mut all_cancels_settled = true;
                 for oid in cancel_order_ids {
                     if oid.is_empty() {
                         continue;
                     }
-                    if let Err(err) =
-                        execution::cancel_order(&deps.exec, &leg_ref.account_id, &oid, sym).await
-                    {
-                        tracing::warn!(
-                            "[rotation] sync_protect_orders cancel failed for {} ({}/{} {}): {err}",
-                            inst.id,
-                            leg_ref.exchange_id,
-                            sym,
-                            oid
-                        );
-                        deps.exec.bus.log(
-                            "warn",
-                            "策略",
-                            format!(
-                                "[保护单] 策略 {} 撤销旧保护单失败 ({}/{} {}): {err}",
-                                inst.display_tag(),
+                    match execution::cancel_order(&deps.exec, &leg_ref.account_id, &oid, sym).await {
+                        Ok(info) if info.status.is_terminal() => {}
+                        Ok(info) => {
+                            all_cancels_settled = false;
+                            tracing::warn!(
+                                "[rotation] sync_protect_orders cancel not terminal for {} ({}/{} {}): {:?}",
+                                inst.id,
+                                leg_ref.exchange_id,
+                                sym,
+                                oid,
+                                info.status
+                            );
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[保护单] 策略 {} 撤销旧保护单尚未终态 ({}/{} {} 状态 {:?})，延后下一轮补挂新组",
+                                    inst.display_tag(),
+                                    leg_ref.exchange_id,
+                                    sym,
+                                    oid,
+                                    info.status
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            all_cancels_settled = false;
+                            tracing::warn!(
+                                "[rotation] sync_protect_orders cancel failed for {} ({}/{} {}): {err}",
+                                inst.id,
                                 leg_ref.exchange_id,
                                 sym,
                                 oid
-                            ),
-                        );
+                            );
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[保护单] 策略 {} 撤销旧保护单失败 ({}/{} {}): {err}，延后下一轮重试",
+                                    inst.display_tag(),
+                                    leg_ref.exchange_id,
+                                    sym,
+                                    oid
+                                ),
+                            );
+                        }
                     }
+                }
+                if !all_cancels_settled {
+                    continue;
                 }
                 let sl_intent = PlaceIntent {
                     account_id: leg_ref.account_id.clone(),

@@ -1194,6 +1194,7 @@ impl LighterAdapter {
         let mut info = self
             .orders
             .get(cloid)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         let oid: u64 = match info.order_id.parse::<u64>() {
             Ok(o) => o,

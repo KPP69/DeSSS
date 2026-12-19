@@ -6,6 +6,7 @@ import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
 import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
 import { toast } from "../../store/useToastStore";
+import { useLiveStore } from "../../store/useLiveStore";
 import { useVenueStore } from "../../store/useVenueStore";
 
 /** Parse and validate an optional TP/SL quantity against the position's max size. */
@@ -74,6 +75,17 @@ export default function ProtectionModal({
       : venueSchemas?.find((v) => v.id === target.adapterId)?.capabilities;
   const supportsLimitTrigger = venueCaps?.triggerLimitOrders ?? true;
   const atomicTpslPair = venueCaps?.atomicTpslPair ?? false;
+  const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
+  const livePosition = liveAccount?.positions.find((p) => p.symbol === target?.symbol);
+  const liveQty = !target
+    ? 0
+    : livePosition
+      ? Math.abs(livePosition.qty)
+      : liveAccount
+        ? 0
+        : Math.abs(target.qty);
+  const liveMarkPrice =
+    livePosition && livePosition.markPrice > 0 ? livePosition.markPrice : (target?.markPrice ?? 0);
 
   useEffect(() => {
     if (!target) return;
@@ -93,8 +105,17 @@ export default function ProtectionModal({
 
   const save = async () => {
     if (!target || busy) return;
-    const maxQty = Math.abs(target.qty);
-    const errs = validateProtect(target.side, target.markPrice, tpInput, slInput);
+    const acctLive = useLiveStore.getState().live[target.accountId];
+    const currentPos = acctLive?.positions.find((p) => p.symbol === target.symbol);
+    const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : Math.abs(target.qty);
+    if (maxQty <= 0) {
+      toast.error("该持仓已平仓，无需设置止盈止损");
+      onClose();
+      return;
+    }
+    const currentMarkPrice =
+      currentPos && currentPos.markPrice > 0 ? currentPos.markPrice : target.markPrice;
+    const errs = validateProtect(target.side, currentMarkPrice, tpInput, slInput);
     const tpQ =
       !atomicTpslPair && tpInput.trim() ? parseQty(tpQtyInput, maxQty) : { val: maxQty };
     const slQ =
@@ -307,10 +328,10 @@ export default function ProtectionModal({
               开仓价 <span className="num text-ds-text-1 font-medium">{fmtPrice(target.entryPrice)}</span>
             </span>
             <span>
-              标记价 <span className="num text-ds-text-1 font-medium">{fmtPrice(target.markPrice)}</span>
+              标记价 <span className="num text-ds-text-1 font-medium">{fmtPrice(liveMarkPrice)}</span>
             </span>
             <span>
-              持仓量 <span className="num text-ds-text-1 font-medium">{fmtQty(Math.abs(target.qty))}</span>
+              持仓量 <span className="num text-ds-text-1 font-medium">{fmtQty(liveQty)}</span>
             </span>
           </div>
 

@@ -288,7 +288,7 @@ impl OndoPerpsAdapter {
             self.orders
                 .get_by_account_oid(&self.account_id, &order_id)
                 .map(|s| s.client_order_id)
-                .unwrap_or_else(|| order_id.clone())
+                .unwrap_or_default()
         } else {
             String::new()
         };

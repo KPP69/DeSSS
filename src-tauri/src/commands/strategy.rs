@@ -224,17 +224,44 @@ async fn acquire_delete_round_guard(
     id: &str,
     timeout: std::time::Duration,
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
-    let exists = crate::strategy::load_strategies(db)
+    let existing = crate::strategy::load_strategies(db)
         .ok()
-        .is_some_and(|list| list.iter().any(|s| s.id == id));
-    if !exists {
+        .and_then(|list| list.into_iter().find(|s| s.id == id));
+    let Some(existing) = existing else {
         return Ok(None);
+    };
+    let was_enabled = existing.enabled;
+    struct DeleteGuardRollback<'a> {
+        db: &'a crate::data_engine::DataEngine,
+        id: &'a str,
+        was_enabled: bool,
+        armed: bool,
+    }
+    impl Drop for DeleteGuardRollback<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                if self.was_enabled {
+                    let _ = crate::strategy::set_strategy_enabled(self.db, self.id, true);
+                    crate::strategy::runtime::invalidate_strategy_cache(self.db);
+                }
+                crate::strategy::runtime::clear_strategy_cancel(self.id);
+            }
+        }
     }
     // Disable in SQLite, invalidate cache, and signal cooperative cancellation
     // BEFORE waiting for the round lock so no new round starts and any resting
-    // Maker poll exits promptly; deletion itself only proceeds once the lock is held.
-    let _ = crate::strategy::set_strategy_enabled(db, id, false);
-    crate::strategy::runtime::invalidate_strategy_cache(db);
+    // Maker poll exits promptly; if lock acquisition times out or is canceled,
+    // `rollback` restores the prior enabled state and clears `cancel_flag`.
+    let mut rollback = DeleteGuardRollback {
+        db,
+        id,
+        was_enabled,
+        armed: true,
+    };
+    if was_enabled {
+        let _ = crate::strategy::set_strategy_enabled(db, id, false);
+        crate::strategy::runtime::invalidate_strategy_cache(db);
+    }
     crate::strategy::runtime::signal_strategy_cancel(id);
     let guard = crate::strategy::runtime::acquire_strategy_round_lock(
         id,
@@ -244,6 +271,7 @@ async fn acquire_delete_round_guard(
     )
     .await
     .ok_or_else(|| "策略正在执行当前轮次，请稍后重试删除".to_string())?;
+    rollback.armed = false;
     Ok(Some(guard))
 }
 
@@ -776,13 +804,17 @@ mod lock_concurrency_tests {
         .expect_err("delete must fail while round lock is held");
         assert_eq!(err, "策略正在执行当前轮次，请稍后重试删除");
 
-        // Strategy must remain intact in SQLite (not deleted), with enabled=false to prevent new rounds.
+        // Strategy must remain intact in SQLite (not deleted), with enabled restored and cancel flag cleared on rollback.
         let remaining = crate::strategy::load_strategies(&env.db).expect("load strategies");
         let kept = remaining
             .iter()
             .find(|s| s.id == id)
             .expect("strategy must not be deleted on round-lock timeout");
-        assert!(!kept.enabled);
+        assert!(kept.enabled, "enabled must be restored after delete round-lock timeout");
+        assert!(
+            !crate::strategy::runtime::get_or_create_cancel_flag(&id).load(std::sync::atomic::Ordering::Acquire),
+            "cancel flag must be cleared after delete round-lock timeout"
+        );
         assert!(!remove_strategy_round_lock(&id));
 
         // Once the active round releases the lock, delete guard acquisition succeeds cleanly.
